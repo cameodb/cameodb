@@ -288,6 +288,8 @@ curl -s -X POST http://localhost:9480/api/books/search \
 >
 > Sorting is exact on a field the built index has a fast column for, which `GET /api/{index}/_config` reports per field as `sortable`. A numeric or date field needs one to be sorted at all. A text or string field without one is sorted *approximately* rather than refused: the top `2 × limit` matches by relevance are collected and then ordered alphabetically, so the result is not the alphabetically first documents in the index. Such a response carries `_approximate_sort` naming the field — do not page through one, since each page orders a different set of candidates and the pages are not slices of a single order.
 >
+> A path inside a `json` field sorts on its own column: `"sort": {"field": "cells.amount", "order": "desc"}`. Values of several kinds at one path come numbers, then dates, then text, then booleans, whichever way the sort goes, and a page holding several carries `_sort_kinds` naming them — see **JSON fields**.
+>
 > **Narrowed default fields (`_narrowed_default_fields`):** a term with no field in front of it searches the index's default fields, capped by `[security.limits] max_default_fields` (default 64). When the cap cut them short *and* the query had such a term, the response says which fields it reached, beside the hits:
 >
 > ```json
@@ -888,8 +890,9 @@ Only `text`, `string`, `i64`, `u64`, `f64`, `date`, `ip` and `json` can carry a 
 `boolean`, `bytes` or `facet` field the request is accepted and `fast` reads back as `false`, because
 no column is built for those types and reporting `true` would describe an index that does not exist.
 A `json` field carries one only where it indexes paths, a column per path, and is fast by default
-there: a range at a path runs from it. A sort naming a `boolean`, `bytes`, `facet` or `json` field is
-refused with `400` saying so — a json field has no single value to order by. An `ip` field has no column unless it
+there: a range or a sort at a path runs from it. A sort naming a `boolean`, `bytes`, `facet` or
+`json` field is refused with `400` saying so — a json field has no single value to order by, and a
+sort names a path inside it instead (see **JSON fields**). An `ip` field has no column unless it
 declares `fast: true` — ranges run without one; a sort needs it.
 
 **Tokenizers.** `tokenizer` is optional on a `text` field and decides how its text becomes
@@ -1066,8 +1069,25 @@ A range or comparison at a path runs from the field's fast column, a column per 
 field with paths has unless it declares `fast: false`; without one the clause is dropped and
 reported, as is a range on the field itself. A key holding a dot is a path written escaped —
 `cells.k8s\.node:n1` — unless the field declares `expand_dots: true`, which reads it as nested keys
-(`cells.k8s.node:n1`). A json field cannot be sorted on, and the stored document is returned as it
-was written.
+(`cells.k8s.node:n1`). The stored document is returned as it was written.
+
+A json field is not sorted on itself, since its whole value has nothing to order by, but a path
+inside it is, on the path's column, wherever `GET /_config` reports the field `paths_sortable`:
+`sort cells.amount:desc`, or `sort cells.k8s\.node` for a dotted key. A path is free to hold values
+of several kinds (`amount` a number in most documents and `"n/a"` in a few, which `paths_seen`
+shows), so the order runs kind by kind, the same on every shard and node:
+
+```text
+numbers  →  dates  →  text  →  booleans  →  no value at the path
+```
+
+Each kind is in the order asked and the kinds keep theirs under `desc`, so a descending sort on
+amounts still leads with the amounts. Integers and floats are one kind, compared by value. A
+document holding several values at the path, in an array, sorts by its first. A page whose hits
+ordered on more than one kind says which, as `_sort_kinds: ["number", "text"]`. A path no document
+holds is not an error: every hit sorts as missing, so take the path from `paths_seen`. A sort on a
+path into a field without `paths`, or one declared `fast: false`, is refused with `400` naming the
+declaration that would allow it.
 
 `paths: false` keeps the field the words of its value alone, which is what every json field was
 before paths existed: an index created then reads as `paths: false` and is unchanged, its
@@ -1254,6 +1274,7 @@ The per-field keys:
 | `fast` | Whether the field **declares** a fast column. Required to sort on a numeric or date field, where it is also the default; declaring `false` on one declines the column and gives up sorting it, keeping its ranges and comparisons. Always `false` on a `boolean`, `bytes` or `facet` field, which carry no column, and on a `json` field without `paths`; `true` by default on a `json` field with them, a column per path for ranges at a path |
 | `paths` | On a `json` field: whether each value is indexed under its path and by its own type beside the words of the whole value. `true` unless declared `false`; `false` on a field of an index created before paths existed |
 | `expand_dots` | On a `json` field with `paths`: whether a key holding a dot is read as nested keys. `false` unless declared |
+| `paths_sortable` | On a `json` field: whether a sort can order on a path inside it — the field indexes `paths` and has their columns. The field itself always reports `sortable: false`. Read-only, ignored when the read is written back |
 | `paths_seen` | On a `json` field with `paths` that holds documents: each path the index holds, as a query writes it, to the types of the values found there — `{"amount": ["f64", "i64"], "lines.sku": ["text"]}`. At most 200; `paths_seen_truncated: true` when there are more. Read-only, ignored when the read is written back |
 | `shadow` | The field carries the identifier under its original name; queried through `id` |
 | `returned_as` | Present on `id` alone, and only on an index that has a shadow field: names the field hits carry the identifier under instead, since no hit on such an index carries an `id` |

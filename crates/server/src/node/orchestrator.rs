@@ -4328,6 +4328,14 @@ impl NodeOrchestrator {
                 if let Some(expand_dots) = field.expand_dots {
                     entry.insert("expand_dots".to_string(), JsonValue::Bool(expand_dots));
                 }
+                // The field itself is never `sortable`; a path inside it is, on its column
+                // (ROADMAP P7). Read-only, like `sortable`: a write ignores it.
+                if field.field_type == TantivyFieldType::Json {
+                    entry.insert(
+                        "paths_sortable".to_string(),
+                        JsonValue::Bool(field.indexes_paths() && field.is_fast()),
+                    );
+                }
                 Some(JsonValue::Object(entry))
             })
             .collect()

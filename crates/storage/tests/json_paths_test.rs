@@ -323,3 +323,184 @@ fn the_paths_a_field_holds_are_listed_with_their_types() {
     assert_eq!(listed["cells"].paths.len(), storage::MAX_JSON_PATHS_LISTED);
     assert!(listed["cells"].truncated);
 }
+
+/// A page sorted on a path (P7): each hit's id with the key it ordered on, as JSON.
+fn sorted(
+    store: &HybridStore,
+    query: &str,
+    field: &str,
+    order: storage::SortOrder,
+    limit: usize,
+) -> Vec<(String, Option<serde_json::Value>)> {
+    let sort = storage::SortSpec {
+        field: field.to_string(),
+        order,
+    };
+    store
+        .search_keys(
+            "t",
+            query,
+            limit,
+            Some(&sort),
+            &storage::SearchOptions::default(),
+        )
+        .unwrap_or_else(|err| panic!("sort on {field:?} failed: {err}"))
+        .hits
+        .into_iter()
+        .map(|hit| (hit.id, hit.sort_key.map(|key| key.to_json())))
+        .collect()
+}
+
+fn order_of(page: &[(String, Option<serde_json::Value>)]) -> Vec<&str> {
+    page.iter().map(|(id, _)| id.as_str()).collect()
+}
+
+/// A path holding every kind, written across segments: integers and a float share one
+/// segment's column, another segment holds integers alone, and the first segment written holds
+/// no value at the path at all.
+fn mixed_store(temp: &TempDir) -> HybridStore {
+    let store = store_with(temp, cells(true), &[("none", json!({"tag": "x"}))]);
+    let batches = [
+        vec![
+            ("five", json!({"cells": {"amount": 5}})),
+            ("half", json!({"cells": {"amount": 2.5}})),
+        ],
+        vec![
+            ("forty", json!({"cells": {"amount": 40}})),
+            ("text", json!({"cells": {"amount": "n/a"}})),
+            ("date", json!({"cells": {"amount": "2024-03-01T10:00:00Z"}})),
+            ("yes", json!({"cells": {"amount": true}})),
+            ("empty", json!({"cells": {"unit": "kn"}})),
+        ],
+    ];
+    for batch in batches {
+        for (id, body) in batch {
+            let mut body = body;
+            body["tag"] = json!("x");
+            store
+                .apply_write(
+                    "t",
+                    WalOp::Put {
+                        id: id.to_string(),
+                        json_blob: Some(body),
+                    },
+                )
+                .unwrap();
+        }
+        store.commit_index("t").unwrap();
+    }
+    store
+}
+
+#[test]
+fn a_sort_on_a_path_orders_kind_by_kind_across_segments() {
+    use storage::SortOrder::{Asc, Desc};
+    let temp = TempDir::new().unwrap();
+    let store = mixed_store(&temp);
+
+    let ascending = sorted(&store, "tag:x", "cells.amount", Asc, 20);
+    assert_eq!(
+        order_of(&ascending)[..6],
+        ["half", "five", "forty", "date", "text", "yes"],
+        "{ascending:?}"
+    );
+    // Missing last, whichever way.
+    let mut tail: Vec<&str> = order_of(&ascending)[6..].to_vec();
+    tail.sort();
+    assert_eq!(tail, ["empty", "none"]);
+    assert!(ascending[6..].iter().all(|(_, key)| key.is_none()));
+
+    let keys: HashMap<&str, serde_json::Value> = ascending
+        .iter()
+        .filter_map(|(id, key)| Some((id.as_str(), key.clone()?)))
+        .collect();
+    assert_eq!(keys["half"], json!(2.5));
+    assert_eq!(keys["forty"], json!(40));
+    assert_eq!(keys["text"], json!("n/a"));
+    assert_eq!(keys["yes"], json!(true));
+    let when = chrono::DateTime::parse_from_rfc3339("2024-03-01T10:00:00Z").unwrap();
+    assert_eq!(keys["date"], json!({"date": when.timestamp()}));
+
+    // The kinds keep their order; the values in each turn around.
+    let descending = sorted(&store, "tag:x", "cells.amount", Desc, 20);
+    assert_eq!(
+        order_of(&descending)[..6],
+        ["forty", "five", "half", "date", "text", "yes"],
+        "{descending:?}"
+    );
+
+    // A page shorter than the matches keeps the first of that order, not a sample of it.
+    assert_eq!(
+        order_of(&sorted(&store, "tag:x", "cells.amount", Desc, 2)),
+        ["forty", "five"]
+    );
+}
+
+#[test]
+fn a_sort_on_a_path_orders_text_and_an_arrays_first_value() {
+    use storage::SortOrder::{Asc, Desc};
+    let temp = TempDir::new().unwrap();
+    let store = store_with(&temp, cells(true), &rows());
+
+    assert_eq!(
+        order_of(&sorted(
+            &store,
+            "cells:payment OR tag:c",
+            "cells.unit",
+            Asc,
+            10
+        ))[..1],
+        ["r2"],
+        "eur before kn"
+    );
+    // r3's lines hold qty 2 and 9: it sorts by the first.
+    let by_qty = sorted(&store, "tag:c", "cells.lines.qty", Desc, 10);
+    assert_eq!(by_qty, vec![("r3".to_string(), Some(json!(2)))]);
+    let by_when = sorted(&store, "cells:payment", "cells.when", Desc, 10);
+    assert_eq!(order_of(&by_when), ["r1", "r2"]);
+}
+
+#[test]
+fn a_sort_reaches_a_dotted_key_escaped_or_expanded() {
+    use storage::SortOrder::Asc;
+    let docs = [
+        ("k1", json!({"tag": "a", "cells": {"k8s.node": "n2"}})),
+        ("k2", json!({"tag": "a", "cells": {"k8s.node": "n1"}})),
+    ];
+
+    let temp = TempDir::new().unwrap();
+    let store = store_with(&temp, cells(true), &docs);
+    assert_eq!(
+        order_of(&sorted(&store, "tag:a", r"cells.k8s\.node", Asc, 10)),
+        ["k2", "k1"]
+    );
+
+    let temp = TempDir::new().unwrap();
+    let mut expanded = cells(true);
+    expanded.expand_dots = Some(true);
+    let store = store_with(&temp, expanded, &docs);
+    assert_eq!(
+        order_of(&sorted(&store, "tag:a", "cells.k8s.node", Asc, 10)),
+        ["k2", "k1"]
+    );
+}
+
+#[test]
+fn a_sort_on_a_path_without_columns_is_refused() {
+    let temp = TempDir::new().unwrap();
+    let store = store_with(&temp, cells(false), &rows());
+    let sort = storage::SortSpec {
+        field: "cells.amount".to_string(),
+        order: storage::SortOrder::Asc,
+    };
+    let refused = store
+        .search_keys(
+            "t",
+            "tag:a",
+            10,
+            Some(&sort),
+            &storage::SearchOptions::default(),
+        )
+        .expect_err("no column, no sort");
+    assert!(refused.to_string().contains("FAST"), "{refused}");
+}

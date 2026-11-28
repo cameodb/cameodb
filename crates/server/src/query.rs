@@ -39,7 +39,8 @@ fn parse_sort_spec(token: &str) -> Option<SortSpec> {
         None => (token, SortOrder::Asc),
     };
 
-    is_field_name(field).then(|| SortSpec {
+    // A path inside a json field may name a key holding a dot, escaped: `cells.k8s\.node`.
+    is_field_name(&field.replace("\\.", ".")).then(|| SortSpec {
         field: field.to_string(),
         order,
     })
@@ -461,6 +462,19 @@ mod tests {
             Some(vec!["title".to_string(), "author".to_string()])
         );
         assert_eq!(parsed_sort, None);
+    }
+
+    #[test]
+    fn a_sort_on_a_json_path_may_escape_a_dot_in_a_key() {
+        for (query, field) in [
+            ("kn sort cells.amount:desc", "cells.amount"),
+            (r"kn sort cells.k8s\.node", r"cells.k8s\.node"),
+        ] {
+            let sort = parse_query_keywords(query).sort.expect(query);
+            assert_eq!(sort.field, field);
+        }
+        // Only an escaped dot: any other backslash is no field name.
+        assert_eq!(parse_query_keywords(r"kn sort cells\x").sort, None);
     }
 
     #[test]

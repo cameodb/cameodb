@@ -37,6 +37,7 @@ mod deadline;
 mod delete_query;
 mod directory;
 pub mod doc_codec;
+mod json_sort;
 mod matched;
 mod merge;
 mod metrics;
@@ -335,6 +336,12 @@ pub enum SortKey {
     /// a `u128`, which a JSON number cannot carry exactly; fixed-width, so it orders as text in
     /// the order the addresses do, and both merges compare it as they compare a string.
     Ip(String),
+    /// A date at a path inside a json field, as epoch seconds. Not [`SortKey::Date`], because a
+    /// path may hold numbers as well and a sort there places every date after every number; the
+    /// JSON form, `{"date": seconds}`, is what lets a merge tell the two apart.
+    JsonDate(i64),
+    /// A boolean at a path inside a json field: `false` before `true`, after every other kind.
+    Bool(bool),
 }
 
 impl SortKey {
@@ -348,6 +355,8 @@ impl SortKey {
                 .map(JsonValue::Number)
                 .unwrap_or(JsonValue::Null),
             SortKey::Str(value) | SortKey::Ip(value) => JsonValue::String(value.clone()),
+            SortKey::JsonDate(value) => serde_json::json!({ "date": value }),
+            SortKey::Bool(value) => JsonValue::Bool(*value),
         }
     }
 }

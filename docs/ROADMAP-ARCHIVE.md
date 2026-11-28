@@ -4959,9 +4959,11 @@ forward made from the actor carries `None`, as before.
 already abandoned — and the router's retry in `handle_remote` spends the peer's writer time
 again.
 
-## P. Post-0.3.7 features — delivered items
+## P. Post-0.3.7 features ✅ Done
 
-The introduction to this group and its open items are in [ROADMAP.md](../ROADMAP.md), under [P. Post-0.3.7 features](../ROADMAP.md#p-post-037-features--partial).
+Features agreed after the 0.3.7 release, for the iterations that follow it. Each is scoped against
+the code as it stands at `1cf4f66`, so the paths and line numbers below are where the work starts,
+not a promise they will not move.
 
 ### P1 — A hit's arrays are capped the way its hits are
 
@@ -5200,7 +5202,7 @@ column-type list and an *IP addresses* section; the MCP ip type hint.
 ### P5 — Native json fields: paths, typed values, ranges
 
 ✅ **Done** 2026-11-28, unreleased (0.3.11), as decided below; the sort on a path is filed apart
-as [P7](../ROADMAP.md#p7--a-sort-on-a-json-path). Filed 2026-10-21 from the json analysis behind OB28/OB29.
+as [P7](#p7--a-sort-on-a-json-path), since done. Filed 2026-10-21 from the json analysis behind OB28/OB29.
 
 **What landed.** `paths` and `expand_dots` on a json field (`FieldDef`), three-state like `fast`:
 absent on a stored schema reads `false`, the text-only build and thumbprint it had; a declaration
@@ -5213,7 +5215,7 @@ the write (`IndexFields::document`, shared with the WAL replay) adds the object 
 (`add_json_paths`), tantivy's conversion typing each leaf and reading an RFC 3339 string as a date.
 `screen_clauses` keys on a `JsonMode` — text, paths, paths with ranges — so a path takes values,
 phrases and sets on a paths field, ranges where the built column is fast, and each refusal names what
-works. Sorting a json field is refused, and it is never `sortable`. On a cluster a schema with paths
+works. Sorting a json field is refused, and it is never `sortable` (P7 then sorted a path inside it). On a cluster a schema with paths
 is refused while a node lacks the `json_paths` feature. Discovery: `HybridStore::json_paths` lists a
 field's paths and types from the term dictionary, one seek per path and type, at most 200; `GET
 /_config` and `describe_index` carry them as `paths_seen`, `validate_query` names a path the index
@@ -5230,7 +5232,58 @@ answered with a zero or a 500. The stored document is whole and returned unchang
 **Measured** with a throwaway tantivy test, one json field fed both the object and today's text:
 
 | Query | object + text | object + text, `fast` |
-|
+|---|---|---|
+| `cells:kn`, `cells:unit` (bag of words, as today) | ✓ | ✓ |
+| `cells.unit:kn` (path) | ✓ | ✓ |
+| `cells.amount:5` (typed number) | ✓ | ✓ |
+| `cells.amount:>3`, `cells.amount:[1 TO 6]` | tantivy refuses | ✓ |
+| `cells.when:[2024-01-01T00:00:00Z TO *]` | tantivy refuses | 0 — an RFC 3339 string stays text |
+
+Feeding both keeps every existing `field:value` query meaning what it does. A value at a path is
+matched without a fast column; a range or comparison on a path needs one — `RangeQuery` on json
+runs only from the fast column.
+
+**Decided** (2026-10-21):
+
+1. A json field declared or inferred from here on indexes paths (`paths: true`). A stored schema
+   without the key reads as `paths: false`: today's text-only build, behaviour and thumbprint, until
+   the index opts in and is rebuilt.
+2. A string inside a json value that parses as RFC 3339 is written as a date, so date ranges at a
+   path work.
+3. A json field is `fast: true` by default, so ranges and comparisons at a path work — search
+   needs no column, ranges do. The cost is one column per distinct path: cheap for a small regular
+   object (a table row), large for a wide or irregular one (a threat-intel record); `fast: false`
+   declines it, and `schema detect` reports the path count it profiled so the choice is visible.
+
+**Design.**
+
+- *Schema.* `paths` (and `expand_dots`, tantivy's `expand_dots_enabled`, for keys holding a dot) on
+  a json field; `fast` admitted for json in `FieldDef::can_be_fast`. All built-column properties:
+  in the thumbprint, reported by `GET /_config` (P3), a change refused with `409` on a populated
+  index.
+- *Write.* A `paths` field gets the object (`add_field_value`) beside the flattened text; arrays of
+  objects index each element under its path; RFC 3339 strings at any depth as dates. The stored
+  document is unchanged.
+- *Build.* `JsonObjectOptions` from `TEXT`, `set_fast(Some("raw"))` when fast,
+  `set_expand_dots_enabled` when asked.
+- *Query.* `screen_clauses` keys on the field's mode rather than on "is json": on a `paths` field a
+  path takes values, phrases and sets, and ranges and comparisons when fast; a range on the whole
+  field stays dropped (no root value to range on); a `paths: false` field keeps today's notes.
+- *Discovery.* The client profiler records each json field's paths, their value types and coverage;
+  `schema detect` and `--report` print them; `describe_index` lists a field's leading paths (capped)
+  and `validate_query` checks a path against them; the MCP json hint and syntax reference say what
+  each mode takes; the API reference gets a *JSON fields* section.
+- *Sort on a path* (`sort: cells.amount`) reads the path's dynamic column, as the ip sort reads
+  its column (P4), the merge key typed by the column — after the rest.
+
+**Cost.** The json field's postings roughly double (paths beside text); fast adds a column per
+path; one more walk of each object on write. Existing indexes change only when they opt in and are
+rebuilt; a node on an older build reading a `paths` schema builds text-only and its thumbprint
+differs, so a cluster is upgraded before such a schema is applied.
+
+**Tests.** A path, a typed value, a date, and ranges at a path on a fast field; the bag of words
+unchanged; a `paths: false` field unchanged, notes included; arrays of objects; the thumbprint and
+`GET /_config` round trip with the new properties; the profiler's path report.
 
 ### P6 — A hit's matching elements come first
 
@@ -5346,6 +5399,55 @@ with positions, a projected-away field moving nothing, the coordinator's re-cap 
 and the positions, and a two-node search answered by the owning shard. **Docs:**
 `docs/API_REFERENCE.md` (P1's "first N in stored order" restated), `docs/CONFIGURATION.md`, the
 MCP syntax reference (`crates/mcp/src/syntax.rs`), `cameodb.example.toml`, `CHANGELOG.md`.
+
+### P7 — A sort on a json path
+
+✅ **Done** 2026-11-28, unreleased (0.3.11). Filed the same day as the part of
+[P5](#p5--native-json-fields-paths-typed-values-ranges)'s design left for after the rest; built with
+the kinds ordered one after another rather than one picked or refused (decided 2026-11-28).
+
+**The problem.** A json field with paths has a fast column per path, and ranges at a path ran on
+it, but a sort on one (`sort cells.amount`) was refused with `400`, as a sort on any json field
+was. Tantivy's own collectors do not serve it: its typed sort checks the field's declared type,
+which is json, and its type-erased sort fails on a segment holding no column at the path. A path
+is also free to hold several kinds of value — numbers in most documents and `"n/a"` in a few — and
+each shard sorting by whichever kind it holds would leave the merges comparing numbers with strings.
+
+**What landed.**
+
+- *One order across kinds.* Numbers, then dates, then text, then booleans, each kind in the order
+  asked, a document with no value at the path last; the kinds keep their order under `desc`, so a
+  descending sort on amounts still leads with the amounts. Integers and floats are one kind,
+  compared by value across segments typed differently. A document with several values at the path
+  sorts by the earliest kind it holds, and within it by the first value.
+- *The engine* (`storage/src/json_sort.rs`). `SortByJsonPath`, a tantivy `SortKeyComputer`: per
+  segment it opens the path's columns through `dynamic_column_handles`, which resolves `\.` escapes
+  and `expand_dots` itself, each as the order-preserving `u64` the column stores (a string as its
+  term ordinal); a segment without the path gives every document no value. The segment key is the
+  kind's rank and the ranked value; the global key converts it back, so text ordinals never cross a
+  segment. `walk_keys` resolves a sort name that is no field of its own with `find_field` and
+  takes this arm for a json field.
+- *The merges.* `SortKey` gains `JsonDate` (written `{"date": seconds}`, so a date at a path is told
+  from a number) and `Bool`. `compare_sort_values` orders by kind before value, whichever way the
+  sort goes — the same order the shard used — for the shard merge, the node merge and the MCP
+  federated merge alike.
+- *Saying so.* `strip_sort_keys`, the boundary every response passes, attaches `_sort_kinds` when
+  the page's keys were of more than one kind; MCP search turns it into a note. The page's own kinds:
+  a page of numbers says nothing, the page where the text begins does.
+- *Refusals and reporting.* `unsortable_sort_field` resolves `root.path` with
+  `IndexSchema::json_path_root`: a field without paths, or declared `fast: false`, is refused
+  naming the declaration to change, and the field itself names `'field.<path>'`. `GET /_config`
+  and `describe_index` report `paths_sortable` on a json field. The sort parser takes an escaped
+  dot. `validate_query` reads the sort field as it reads a clause — a path not in `paths_seen` is
+  named with the nearest — and warns when the path holds several kinds.
+
+**Tests.** Storage: the kind order both ways and numbers across types (`json_sort`), and end to
+end over three segments — integers and a float sharing a column, integers alone, a segment without
+the path — with a short page keeping the head of the order; text, an array's first value, dates;
+an escaped and an expanded dotted key; the refusal without columns. Server: the guard's cases, the
+kind order in `compare_sort_values` and `_sort_kinds`, the escaped sort field, `validate_query` on a
+sort, and an HTTP sort over four shards. **Docs:** `docs/API_REFERENCE.md` (*JSON fields*, the sort
+note, `paths_sortable`), the MCP syntax reference and guidance, `CHANGELOG.md`.
 
 ## Q. Post-0.3.8 features ✅ Done
 

@@ -1129,9 +1129,21 @@ impl HybridStore {
                 return Err(StoreError::FieldNotFound(sort_spec.field.clone()));
             }
 
-            let field = schema
-                .get_field(column_name)
-                .map_err(|_| StoreError::FieldNotFound(sort_spec.field.clone()))?;
+            // A name that is no field of its own may be a path inside a json field:
+            // `cells.amount`, `cells.k8s\.node`. Anything else after a dot names nothing.
+            let (field, json_path) = match schema.get_field(column_name) {
+                Ok(field) => (field, ""),
+                Err(_) => schema
+                    .find_field(column_name)
+                    .filter(|(field, path)| {
+                        !path.is_empty()
+                            && matches!(
+                                schema.get_field_entry(*field).field_type(),
+                                tantivy::schema::FieldType::JsonObject(_)
+                            )
+                    })
+                    .ok_or_else(|| StoreError::FieldNotFound(sort_spec.field.clone()))?,
+            };
 
             let field_entry = schema.get_field_entry(field);
 
@@ -1252,6 +1264,35 @@ impl HybridStore {
                             };
                             (present.then(|| SortKey::Ip(format!("{value:032x}"))), addr)
                         })
+                        .collect();
+                    (SearchResult::Sorted(docs), total_hits, extremes)
+                }
+                // A path inside a json field: numbers, then dates, then text, then booleans,
+                // each in the order asked — see `json_sort`. The fast check above is the json
+                // field's, which has a column per path only when it indexes paths.
+                tantivy::schema::FieldType::JsonObject(_) if !json_path.is_empty() => {
+                    let descending = matches!(order, tantivy::Order::Desc);
+                    let top_docs_collector =
+                        tantivy::collector::TopDocs::with_limit(limit).order_by(
+                            crate::json_sort::SortByJsonPath::new(column_name, descending),
+                        );
+                    let walk_start = Instant::now();
+                    let (sorted, total_hits, extremes): (
+                        Vec<(crate::json_sort::PathSortKey, tantivy::DocAddress)>,
+                        _,
+                        _,
+                    ) = collect_page(
+                        &searcher,
+                        parsed_query.as_ref(),
+                        top_docs_collector,
+                        false,
+                        metrics.as_ref(),
+                        opts.deadline.as_ref(),
+                    )?;
+                    timings.walk_ms += walk_start.elapsed().as_millis() as u64;
+                    let docs: Vec<(Option<SortKey>, tantivy::DocAddress)> = sorted
+                        .into_iter()
+                        .map(|(key, addr)| (key.into_sort_key(), addr))
                         .collect();
                     (SearchResult::Sorted(docs), total_hits, extremes)
                 }

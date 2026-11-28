@@ -433,6 +433,20 @@ pub(super) fn approximate_sort_note(field: &str) -> String {
     )
 }
 
+/// What a sorted page holding keys of several kinds means for the caller reading it.
+///
+/// Attached whenever the engine reports [`crate::node::SORT_KINDS_FIELD`]: a sort on a json path
+/// that holds, say, numbers and text, or a sort across indexes typing one field differently. The
+/// order is exact, but it is not one order of one kind of value, and the hits do not say so.
+pub(super) fn sort_kinds_note(kinds: &[&str]) -> String {
+    format!(
+        "These hits are sorted on values of several kinds ({}). Each kind is in the order asked, \
+         and the kinds come in this order whichever way the sort goes: numbers, then dates, then \
+         text, then booleans, and hits with no value last.",
+        kinds.join(", ")
+    )
+}
+
 /// What a narrowed set of default fields means for the caller holding the hits.
 ///
 /// Attached whenever the engine reports [`crate::node::NARROWED_DEFAULT_FIELDS`]. Not a refusal:
@@ -774,7 +788,36 @@ pub(super) fn analyze_query(query_text: &str, field_infos: &[FieldInfo]) -> Json
         );
     }
 
-    let referenced_fields = referenced_field_names(query_text);
+    // Read from the query with its modifiers off, then the sort field added: left on, `sort
+    // year:desc` read as a clause on `year` and `sort year` read as nothing at all.
+    let modifiers = parse_query_keywords(query_text);
+    let mut referenced_fields = referenced_field_names(&modifiers.query);
+    if let Some(sort) = &modifiers.sort
+        && !referenced_fields.contains(&sort.field)
+    {
+        referenced_fields.push(sort.field.clone());
+    }
+
+    // A sort on a json path holding values of several kinds orders them kind by kind.
+    if let Some(sort) = &modifiers.sort
+        && let Some((json, kinds)) = field_infos.iter().find_map(|info| {
+            let path = sort
+                .field
+                .strip_prefix(info.name.as_str())?
+                .strip_prefix('.')?;
+            let (_, kinds) = info.mixed_paths.iter().find(|(seen, _)| seen == path)?;
+            Some((info, kinds))
+        })
+        && json.paths_sortable
+    {
+        warnings.push(format!(
+            "'{}' holds values of several kinds ({}). A sort on it orders them kind by kind — \
+             numbers, then dates, then text, then booleans, whichever way it goes — each kind \
+             in the order asked.",
+            sort.field,
+            kinds.join(", ")
+        ));
+    }
 
     let queryable_names: Vec<&str> = field_infos
         .iter()
@@ -1101,6 +1144,8 @@ mod search_error_interception_tests {
             sortable: false,
             paths_seen: None,
             paths_seen_truncated: false,
+            mixed_paths: Vec::new(),
+            paths_sortable: false,
         }
     }
 
@@ -1249,6 +1294,8 @@ mod field_suggestion_tests {
             sortable: false,
             paths_seen: None,
             paths_seen_truncated: false,
+            mixed_paths: Vec::new(),
+            paths_sortable: false,
         }
     }
 
@@ -1502,6 +1549,43 @@ mod field_suggestion_tests {
         assert!(
             analysis["suggestions"].as_array().unwrap().is_empty(),
             "{analysis}"
+        );
+    }
+
+    /// A sort names a field as a clause does, with or without an order: a path the index does
+    /// not hold is named with the nearest, and one holding several kinds says how they order.
+    #[test]
+    fn a_sort_on_a_path_is_checked_like_a_clause() {
+        let mut cells = info("cells", "json");
+        cells.paths_seen = Some(["amount", "unit"].map(String::from).to_vec());
+        cells.mixed_paths = vec![("amount".to_string(), vec!["number", "text"])];
+        cells.paths_sortable = true;
+        let fields = vec![cells];
+        let said = |query: &str| {
+            let analysis = analyze_query(query, &fields);
+            let mut said: Vec<String> = Vec::new();
+            for key in ["warnings", "suggestions"] {
+                for line in analysis[key].as_array().unwrap() {
+                    said.push(line.as_str().unwrap().to_string());
+                }
+            }
+            said
+        };
+
+        assert!(said("kn sort cells.unit").is_empty());
+        for query in ["kn sort cells.unti", "kn sort cells.unti:desc"] {
+            let typo = said(query);
+            assert!(
+                typo.iter().any(|s| s.contains("Did you mean: cells.unit")),
+                "{query}: {typo:?}"
+            );
+        }
+        let mixed = said("kn sort cells.amount:desc");
+        assert!(
+            mixed
+                .iter()
+                .any(|s| s.contains("several kinds (number, text)")),
+            "{mixed:?}"
         );
     }
 

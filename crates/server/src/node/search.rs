@@ -1192,6 +1192,25 @@ pub(super) fn unsortable_sort_field(
         return refuse("the field is internal and no index reports it".to_string());
     }
 
+    // A path inside a json field (ROADMAP P7), sorted on the path's columns. Whether any document
+    // holds a value there only the shards know; one that holds none sorts every hit as missing.
+    if let Some((root, def, _)) = schema.json_path_root(field) {
+        if !def.indexes_paths() {
+            return refuse(format!(
+                "'{root}' is a json field indexed as the words of its value, not by path \
+                 (`paths: false`), so nothing inside it has a value to sort by; declare it with \
+                 `paths: true` and load it again"
+            ));
+        }
+        if !def.is_fast() {
+            return refuse(format!(
+                "'{root}' is declared `fast: false`, so its paths have no column to sort on; \
+                 declare it `fast: true` and load it again"
+            ));
+        }
+        return None;
+    }
+
     let Some(def) = schema.fields.get(field) else {
         return refuse("the index has no column of that name".to_string());
     };
@@ -1205,12 +1224,16 @@ pub(super) fn unsortable_sort_field(
         ));
     }
 
-    // A json field's fast column is one per path, there for ranges at a path; the whole value
-    // has nothing to order by, and a sort on a path is not built.
+    // A json field's columns are one per path; the whole value has nothing to order by.
     if def.field_type == TantivyFieldType::Json {
-        return refuse(
-            "a json field has no single value to sort by; sort on another field".to_string(),
-        );
+        return refuse(if def.indexes_paths() {
+            format!(
+                "a json field has no single value to sort by; sort on a path inside it, \
+                 '{field}.<path>'"
+            )
+        } else {
+            "a json field has no single value to sort by; sort on another field".to_string()
+        });
     }
 
     if def.is_fast()
@@ -1390,18 +1413,6 @@ pub(super) fn collect_narrowed_default_fields(
     })
 }
 
-/// Remove the internal `SORT_KEY_FIELD` from every hit in a search response, in place.
-/// Called once at the client boundary so the key never leaks to callers.
-pub(super) fn strip_sort_keys(response: &mut JsonValue) {
-    if let Some(hits) = response.get_mut("hits").and_then(|h| h.as_array_mut()) {
-        for hit in hits.iter_mut() {
-            if let Some(o) = hit.as_object_mut() {
-                o.remove(SORT_KEY_FIELD);
-            }
-        }
-    }
-}
-
 /// Cap the arrays of every hit in a search response, in place. See
 /// [`storage::cap_document_arrays`].
 ///
@@ -1429,6 +1440,10 @@ pub(super) fn cap_hit_arrays(response: &mut JsonValue, max: usize) {
 /// stamped `SORT_KEY_FIELD` values on documents (the cross-node merge), and the
 /// [`storage::SortKey`] a key-phase hit carries (the shard merge). One comparator keeps
 /// the two orders identical.
+///
+/// Values of different kinds order by kind — numbers, then dates at a json path, then text,
+/// then booleans — whichever way the sort goes, which is the order a shard sorts a json path
+/// holding several kinds in (ROADMAP P7). A field of any other type gives keys of one kind.
 pub(super) fn compare_sort_values(
     a: Option<&JsonValue>,
     b: Option<&JsonValue>,
@@ -1438,13 +1453,18 @@ pub(super) fn compare_sort_values(
 
     match (a, b) {
         (Some(x), Some(y)) => {
+            let kinds = SortKind::of(x).cmp(&SortKind::of(y));
+            if kinds != Ordering::Equal {
+                return kinds;
+            }
             let base = match (x.as_i64(), y.as_i64()) {
                 (Some(nx), Some(ny)) => nx.cmp(&ny),
                 _ => match (x.as_f64(), y.as_f64()) {
                     (Some(nx), Some(ny)) => nx.partial_cmp(&ny).unwrap_or(Ordering::Equal),
-                    _ => match (x.as_str(), y.as_str()) {
-                        (Some(sx), Some(sy)) => sx.cmp(sy),
-                        _ => Ordering::Equal,
+                    _ => match (x, y) {
+                        (JsonValue::String(sx), JsonValue::String(sy)) => sx.cmp(sy),
+                        (JsonValue::Bool(bx), JsonValue::Bool(by)) => bx.cmp(by),
+                        _ => json_date(x).cmp(&json_date(y)),
                     },
                 },
             };
@@ -1457,6 +1477,82 @@ pub(super) fn compare_sort_values(
         (Some(_), None) => Ordering::Less,
         (None, Some(_)) => Ordering::Greater,
         (None, None) => Ordering::Equal,
+    }
+}
+
+/// The kind of a sort key, in the order [`compare_sort_values`] places the kinds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum SortKind {
+    Number,
+    /// A date at a json path, which [`storage::SortKey::JsonDate`] writes as `{"date": seconds}`.
+    /// A date field's key is a number: a date field holds nothing else.
+    Date,
+    Text,
+    Boolean,
+    Other,
+}
+
+impl SortKind {
+    pub(crate) fn of(value: &JsonValue) -> SortKind {
+        match value {
+            JsonValue::Number(_) => SortKind::Number,
+            JsonValue::Object(_) if json_date(value).is_some() => SortKind::Date,
+            JsonValue::String(_) => SortKind::Text,
+            JsonValue::Bool(_) => SortKind::Boolean,
+            _ => SortKind::Other,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            SortKind::Number => "number",
+            SortKind::Date => "date",
+            SortKind::Text => "text",
+            SortKind::Boolean => "boolean",
+            SortKind::Other => "other",
+        }
+    }
+}
+
+/// The seconds of a json-path date key, `{"date": seconds}`.
+fn json_date(value: &JsonValue) -> Option<i64> {
+    value.get("date")?.as_i64()
+}
+
+/// Response key naming the kinds of value a page's sort ordered on, when there were several:
+/// `["number", "text"]`. Only a json path can hold more than one kind, and a sort across indexes
+/// can meet a field typed differently in each; the hits are in the order
+/// [`compare_sort_values`] gives, which the caller needs in order to read them.
+pub(crate) const SORT_KINDS_FIELD: &str = "_sort_kinds";
+
+/// Remove the internal `SORT_KEY_FIELD` from every hit in a search response, in place, and say
+/// so under [`SORT_KINDS_FIELD`] when the keys were of more than one kind.
+///
+/// Called once at each client boundary so the key never leaks to callers. The kinds are the
+/// page's own: a page holding only the numbers of a path that also holds text says nothing,
+/// and the page where the text begins says so.
+pub(crate) fn strip_sort_keys(response: &mut JsonValue) {
+    let mut kinds: Vec<SortKind> = Vec::new();
+    if let Some(hits) = response.get_mut("hits").and_then(|h| h.as_array_mut()) {
+        for hit in hits.iter_mut() {
+            if let Some(o) = hit.as_object_mut()
+                && let Some(key) = o.remove(SORT_KEY_FIELD)
+            {
+                let kind = SortKind::of(&key);
+                if !kinds.contains(&kind) {
+                    kinds.push(kind);
+                }
+            }
+        }
+    }
+    if kinds.len() > 1
+        && let Some(obj) = response.as_object_mut()
+    {
+        kinds.sort();
+        obj.insert(
+            SORT_KINDS_FIELD.to_string(),
+            JsonValue::from(kinds.iter().map(|kind| kind.name()).collect::<Vec<_>>()),
+        );
     }
 }
 

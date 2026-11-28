@@ -3719,6 +3719,91 @@ fn a_declared_fast_on_a_type_with_no_column_is_still_refused() {
     );
 }
 
+/// A path inside a json field sorts on its column, when the field indexes paths and has them
+/// (ROADMAP P7); otherwise the refusal names the declaration that would give it one.
+#[test]
+fn a_path_inside_a_json_field_sorts_when_the_field_has_its_columns() {
+    let mut schema = IndexSchema::default();
+    let mut words = FieldDef::new("words".to_string(), TantivyFieldType::Json);
+    words.paths = Some(false);
+    let mut slim = FieldDef::new("slim".to_string(), TantivyFieldType::Json);
+    slim.fast = Some(false);
+    for def in [
+        FieldDef::new("cells".to_string(), TantivyFieldType::Json),
+        words,
+        slim,
+    ] {
+        schema.fields.insert(def.name.clone(), def);
+    }
+    let refusal = |field: &str| {
+        unsortable_sort_field(
+            &schema,
+            Some(&SortSpec {
+                field: field.to_string(),
+                order: SortOrder::Desc,
+            }),
+        )
+        .map(|refused| match refused {
+            OrchestratorError::UnsortableField { reason, .. } => reason,
+            other => panic!("{other:?}"),
+        })
+    };
+
+    for field in ["cells.amount", "cells.lines.qty", r"cells.k8s\.node"] {
+        assert_eq!(refusal(field), None, "{field}");
+    }
+    let whole = refusal("cells").expect("the whole value has nothing to order by");
+    assert!(whole.contains("'cells.<path>'"), "{whole}");
+    let words = refusal("words.amount").expect("a field without paths has no path to sort");
+    assert!(words.contains("`paths: true`"), "{words}");
+    let slim = refusal("slim.amount").expect("a field without columns cannot sort");
+    assert!(slim.contains("`fast: true`"), "{slim}");
+}
+
+/// Keys of different kinds order kind by kind, whichever way the sort goes, as a shard orders
+/// a json path holding several kinds; and a page holding several says which.
+#[test]
+fn sort_keys_of_several_kinds_order_by_kind_and_are_named() {
+    use std::cmp::Ordering;
+    let date = json!({"date": 1_700_000_000});
+    let (number, text, boolean) = (json!(5), json!("n/a"), json!(true));
+    for order in [SortOrder::Asc, SortOrder::Desc] {
+        let ordered = [&number, &date, &text, &boolean];
+        for pair in ordered.windows(2) {
+            assert_eq!(
+                compare_sort_values(Some(pair[0]), Some(pair[1]), order),
+                Ordering::Less,
+                "{order:?}: {} before {}",
+                pair[0],
+                pair[1]
+            );
+        }
+        assert_eq!(
+            compare_sort_values(Some(&boolean), None, order),
+            Ordering::Less
+        );
+    }
+    assert_eq!(
+        compare_sort_values(
+            Some(&date),
+            Some(&json!({"date": 1_600_000_000})),
+            SortOrder::Desc
+        ),
+        Ordering::Less
+    );
+
+    let mut response = json!({
+        "hits": [
+            {"_sort_key": 5}, {"_sort_key": "n/a"}, {"_sort_key": 7}, {"title": "no key"},
+        ],
+    });
+    strip_sort_keys(&mut response);
+    assert_eq!(response[SORT_KINDS_FIELD], json!(["number", "text"]));
+    let mut one_kind = json!({"hits": [{"_sort_key": 5}, {"_sort_key": 7}]});
+    strip_sort_keys(&mut one_kind);
+    assert!(one_kind.get(SORT_KINDS_FIELD).is_none(), "{one_kind}");
+}
+
 /// A gather with no successful shard refuses, and carries whose fault it was.
 ///
 /// The verdict decides the status — 400 for a request the caller can fix, 500 for a node that

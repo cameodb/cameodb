@@ -45,6 +45,7 @@ When a user asks a question, you must follow this deterministic loop:
 * **Sorting Strategy (`sort` clause):** When results need to be ordered by a specific field (e.g., newest first, highest price first), use inline `sort field:asc` or `sort field:desc` in the query string, or the `sort` parameter on `search_across_indexes`.
     * *Numeric and date fields:* A true sort, but only on a field `describe_index` reports `sortable`. Every hit then has `_score` of 1.0 — no relevance is computed, so do not read it as a ranking.
     * *Text and string fields:* **Approximate.** The top `2 × limit` matches by relevance are collected and then ordered alphabetically, so the result is not the alphabetically first documents in the index. Do not use it to page through a sorted list or to answer "which is first".
+    * *Json paths:* A json field never sorts, but a path inside it does where `describe_index` reports the field `paths_sortable`: `sort cells.amount:desc`. A path may hold several kinds of value; they come numbers, then dates, then text, then booleans, whichever way the sort goes, and a page holding several carries `_sort_kinds`. Take the path from `paths_seen`: one no document holds orders nothing.
     * *Default order:* Ascending (`asc`) when not specified.
     * *Example:* `title:rust sort year:desc limit 10` returns the 10 highest `year` values among documents matching "rust" in title.
 

@@ -15,8 +15,9 @@ need every node of a cluster upgraded first:
 - **A json field declared or created from now on indexes its paths**, unless it says
   `"paths": false`. While any node runs 0.3.10 such a schema is refused with `400`, naming the
   nodes; a json field declared with `"paths": false` is accepted as before. A json field with
-  paths is `fast` by default, and a sort on a json field is refused with `400` — it has no single
-  value to order by.
+  paths is `fast` by default. A sort on the json field itself is refused with `400` — it has no
+  single value to order by — and a sort names a path inside it instead, which a node still on
+  0.3.10 refuses.
 
 ### Added
 
@@ -37,6 +38,15 @@ need every node of a cluster upgraded first:
   the types found there, at most 200 — and `validate_query` names a path the index does not hold
   with the nearest ones, or the paths under one that is an object. `schema detect --report` lists
   a source's json paths, how often each is filled and what it holds, before anything is loaded.
+- **A sort on a json path** (ROADMAP P7). `sort cells.amount:desc` orders on the path's column,
+  on any json field `GET /_config` reports `paths_sortable`; a key holding a dot is
+  `sort cells.k8s\.node`. A path holding several kinds of value orders them kind by kind —
+  numbers, then dates, then text, then booleans, each in the order asked, the kinds in that order
+  whichever way the sort goes — identically on every shard and node, and a page holding several
+  carries `_sort_kinds` naming them, which MCP search turns into a note. A sort on a path into a
+  field without paths or without columns is refused with `400` naming the declaration to change.
+  `validate_query` checks a sort field as it checks a clause: a path the index does not hold is
+  named with the nearest, and one holding several kinds says how they order.
 
 - **`code`, `code_ident` and `code_stem` tokenizers, for source code in any programming
   language.** `code` cuts each identifier into its words at `_` and at changes of case and

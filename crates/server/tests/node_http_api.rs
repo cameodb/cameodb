@@ -1795,6 +1795,118 @@ async fn a_range_the_index_cannot_run_is_a_bad_request_not_a_zero_or_a_failure()
     assert_eq!(body["total_hits"], 1, "{body}");
 }
 
+/// A sort on a path inside a json field (ROADMAP P7), over every shard: numbers, then dates,
+/// then text, each in the order asked and missing last, with the page saying it held several
+/// kinds. The field itself, and a path into a field without paths, are refused naming the fix.
+#[tokio::test]
+async fn a_sort_on_a_json_path_orders_every_shard_kind_by_kind() {
+    let node = TestNode::start("").await;
+    let (status, body) = put_config(
+        &node,
+        "ledger",
+        &json!({"fields": {
+            "id": {"field_type": "text"},
+            "tag": {"field_type": "string"},
+            "cells": {"field_type": "json"},
+            "words": {"field_type": "json", "paths": false}
+        }}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let config = get_json(&node, "/api/ledger/_config").await;
+    let field = |name: &str| config_field(&config, name).clone();
+    assert_eq!(field("cells")["paths_sortable"], true, "{config}");
+    assert_eq!(field("words")["paths_sortable"], false, "{config}");
+    assert_eq!(field("cells")["sortable"], false, "{config}");
+
+    let client = node.client();
+    let amounts = [
+        ("a1", json!(7)),
+        ("a2", json!(40)),
+        ("a3", json!(2.5)),
+        ("a4", json!("n/a")),
+        ("a5", json!("2024-03-01T10:00:00Z")),
+        ("a6", json!(12)),
+    ];
+    for (id, amount) in &amounts {
+        client
+            .write_document(
+                "ledger",
+                id,
+                &json!({"tag": "x", "cells": {"amount": amount}, "words": {"amount": 1}}),
+                None,
+            )
+            .await
+            .expect("write");
+    }
+    client
+        .write_document("ledger", "a7", &json!({"tag": "x", "cells": {}}), None)
+        .await
+        .expect("write");
+    client.admin_index_commit("ledger").await.expect("commit");
+
+    let sorted = |order: &'static str, limit: usize| {
+        let node = &node;
+        async move {
+            let (status, body) = post_json(
+                node,
+                "/api/ledger/search",
+                json!({"query": "tag:x", "limit": limit,
+                       "sort": {"field": "cells.amount", "order": order}}),
+            )
+            .await;
+            assert_eq!(status.as_u16(), 200, "{body}");
+            body
+        }
+    };
+    let ascending = sorted("asc", 10).await;
+    assert_eq!(
+        hit_ids(&ascending),
+        ["a3", "a1", "a6", "a2", "a5", "a4", "a7"],
+        "{ascending}"
+    );
+    assert_eq!(
+        ascending["_sort_kinds"],
+        json!(["number", "date", "text"]),
+        "{ascending}"
+    );
+    assert!(
+        ascending["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|hit| hit.get("_sort_key").is_none()),
+        "{ascending}"
+    );
+    let descending = sorted("desc", 10).await;
+    assert_eq!(
+        hit_ids(&descending),
+        ["a2", "a6", "a1", "a3", "a5", "a4", "a7"],
+        "{descending}"
+    );
+    // A page of numbers alone is one kind, and says nothing.
+    let top = sorted("desc", 2).await;
+    assert_eq!(hit_ids(&top), ["a2", "a6"], "{top}");
+    assert!(top.get("_sort_kinds").is_none(), "{top}");
+
+    for (field, says) in [
+        ("cells", "'cells.<path>'"),
+        ("words.amount", "`paths: true`"),
+    ] {
+        let (status, body) = post_json(
+            &node,
+            "/api/ledger/search",
+            json!({"query": "tag:x", "sort": {"field": field, "order": "asc"}}),
+        )
+        .await;
+        assert_eq!(status.as_u16(), 400, "{field}: {body}");
+        assert!(
+            body["error"].as_str().unwrap_or("").contains(says),
+            "{field}: {body}"
+        );
+    }
+}
+
 /// A schema read from the node is a schema the node takes back, unchanged.
 ///
 /// The index holds documents, so anything the read lost would be refused as a change to the

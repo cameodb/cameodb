@@ -105,8 +105,8 @@ pub(crate) use orchestrator::{NodeOrchestrator, lookup_peer_orchestrator};
 pub(crate) use quota::TenantQuotas;
 pub(crate) use router::{RouterActor, ShardAffineConfig, StreamingSearchConfig};
 pub(crate) use search::{
-    APPROXIMATE_SORT_FIELD, DISCARDED_CLAUSES_FIELD, NARROWED_DEFAULT_FIELDS, SearchWindow,
-    order_hit_blocks, renumber_reasons,
+    APPROXIMATE_SORT_FIELD, DISCARDED_CLAUSES_FIELD, NARROWED_DEFAULT_FIELDS, SORT_KINDS_FIELD,
+    SearchWindow, order_hit_blocks, renumber_reasons, strip_sort_keys,
 };
 pub(crate) use shard::{ReadPoolHealth, WriterLiveness};
 

@@ -8,13 +8,14 @@ use cameodb_mcp::{McpIndexSearchRequest, McpSearchBounds, ToolError};
 use crate::cluster_coordinator::OperationType;
 use crate::mcp::diagnostics::{
     WholeValueClause, approximate_sort_note, names_a_missing_field, narrowed_default_fields_note,
-    paged_past_the_end, refuse_if_clauses_discarded, short_page_note, string_value_clauses,
-    tool_error, whole_value_advice, with_field_suggestions, without_string_value_quotes,
-    zero_results_advice,
+    paged_past_the_end, refuse_if_clauses_discarded, short_page_note, sort_kinds_note,
+    string_value_clauses, tool_error, whole_value_advice, with_field_suggestions,
+    without_string_value_quotes, zero_results_advice,
 };
 use crate::mcp::schema::{extract_field_info, index_schema};
 use crate::node::{
-    APPROXIMATE_SORT_FIELD, ClientOp, NARROWED_DEFAULT_FIELDS, SearchWindow, order_hit_blocks,
+    APPROXIMATE_SORT_FIELD, ClientOp, NARROWED_DEFAULT_FIELDS, SORT_KINDS_FIELD, SearchWindow,
+    order_hit_blocks, strip_sort_keys,
 };
 use crate::query::parse_query_keywords;
 use crate::state::AppState;
@@ -203,6 +204,14 @@ fn annotate_search_response(
         .and_then(|value| value.as_str())
     {
         notes.push(approximate_sort_note(field));
+    }
+
+    if let Some(kinds) = response
+        .get(SORT_KINDS_FIELD)
+        .and_then(|value| value.as_array())
+    {
+        let kinds: Vec<&str> = kinds.iter().filter_map(|kind| kind.as_str()).collect();
+        notes.push(sort_kinds_note(&kinds));
     }
 
     // One index's account is the value itself; a federated search keys one per index narrowed.
@@ -643,18 +652,12 @@ pub(super) fn search_across_indexes(
         // those tie, by the order the caller named the indexes in. The same merge the routing
         // layer uses across shards and nodes, one level up.
         blocks.sort_by_key(|(named_at, _)| *named_at);
-        let mut merged_hits = order_hit_blocks(
+        let merged_hits = order_hit_blocks(
             blocks.into_iter().map(|(_, block)| block).collect(),
             global_sort.as_ref(),
             window,
         );
 
-        // Strip internal _sort_key from merged hits before returning
-        for hit in &mut merged_hits {
-            if let Some(o) = hit.as_object_mut() {
-                o.remove("_sort_key");
-            }
-        }
         let hits_returned = merged_hits.len();
 
         let mut response = serde_json::json!({
@@ -664,6 +667,9 @@ pub(super) fn search_across_indexes(
             "limit": requested_limit,
             "offset": requested_offset,
         });
+        // The internal `_sort_key` leaves here, saying first whether the page ordered on keys of
+        // more than one kind: one field may be typed differently in each index.
+        strip_sort_keys(&mut response);
 
         // Present only when something is missing, so that its presence means something. The
         // engine's own search response uses the same key for shard-level failures.

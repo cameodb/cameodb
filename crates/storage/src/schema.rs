@@ -2361,6 +2361,25 @@ impl IndexSchema {
             .is_some_and(|field| field.is_shadow)
     }
 
+    /// The json field `name` is a path inside, with that path: `cells.unit` is `unit` in `cells`.
+    ///
+    /// `None` when `name` is a field of its own, or no json field is a prefix of it at a dot. The
+    /// longest such field wins, since a field name may itself hold a dot. The path is returned as
+    /// written, a key holding a dot escaped as `\.`.
+    pub fn json_path_root<'a>(&self, name: &'a str) -> Option<(&str, &FieldDef, &'a str)> {
+        if self.fields.contains_key(name) {
+            return None;
+        }
+        self.fields
+            .iter()
+            .filter(|(_, def)| def.field_type == TantivyFieldType::Json && def.ghost.is_none())
+            .filter_map(|(root, def)| {
+                let path = name.strip_prefix(root.as_str())?.strip_prefix('.')?;
+                (!path.is_empty()).then_some((root.as_str(), def, path))
+            })
+            .max_by_key(|(root, _, _)| root.len())
+    }
+
     /// Evolve schema based on a JSON document
     pub fn evolve_from_document(&mut self, json_blob: &JsonValue) -> Vec<String> {
         let mut evolved_fields = Vec::new();

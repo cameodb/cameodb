@@ -79,6 +79,27 @@ pub(super) struct FieldInfo {
     pub(super) paths_seen: Option<Vec<String>>,
     /// The listing was cut at its cap, so a path missing from it may still exist.
     pub(super) paths_seen_truncated: bool,
+    /// The listed paths holding values of more than one kind a sort tells apart — numbers,
+    /// dates, text, booleans — with those kinds: `("amount", ["number", "text"])`.
+    pub(super) mixed_paths: Vec<(String, Vec<&'static str>)>,
+    /// A json field whose paths a sort can order on: it indexes paths and has their columns.
+    pub(super) paths_sortable: bool,
+}
+
+/// The kinds a sort on a json path tells apart, from the types `paths_seen` lists there, in the
+/// order the sort places them.
+fn sort_kinds(types: &[JsonValue]) -> Vec<&'static str> {
+    let mut kinds: Vec<&'static str> = Vec::new();
+    for kind in ["number", "date", "text", "boolean"] {
+        let holds = types.iter().filter_map(|t| t.as_str()).any(|t| match kind {
+            "number" => matches!(t, "i64" | "u64" | "f64"),
+            other => t == other,
+        });
+        if holds {
+            kinds.push(kind);
+        }
+    }
+    kinds
 }
 
 impl FieldInfo {
@@ -150,6 +171,23 @@ pub(super) fn extract_field_info(value: &JsonValue) -> Vec<FieldInfo> {
                         .get("paths_seen_truncated")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false),
+                    mixed_paths: def
+                        .get("paths_seen")
+                        .and_then(|v| v.as_object())
+                        .map(|paths| {
+                            paths
+                                .iter()
+                                .filter_map(|(path, types)| {
+                                    let kinds = sort_kinds(types.as_array()?);
+                                    (kinds.len() > 1).then(|| (path.clone(), kinds))
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                    paths_sortable: def
+                        .get("paths_sortable")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false),
                 })
                 .filter(|info| !info.name.is_empty())
                 .collect()
@@ -182,6 +220,7 @@ const FIELD_KEY_ORDER: &[&str] = &[
     "description",
     "searchable",
     "sortable",
+    "paths_sortable",
     "returned",
     "default_search",
     "shadow",

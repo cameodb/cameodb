@@ -20,7 +20,7 @@ The reviews that filed whole groups are
 [N. Pre-0.3.6 whole-code review](#n-pre-036-whole-code-review--partial) and
 [O. Post-0.3.6 review](#o-post-036-review--the-base-for-the-next-iteration--partial).
 Features agreed after each release are filed as
-[P. Post-0.3.7 features](#p-post-037-features--partial),
+[P. Post-0.3.7 features](docs/ROADMAP-ARCHIVE.md#p-post-037-features--done) (archived),
 [Q. Post-0.3.8 features](docs/ROADMAP-ARCHIVE.md#q-post-038-features--done) (archived),
 [R. Key and tenant provisioning](#r-key-and-tenant-provisioning--partial) and
 [S. Delete by query](docs/ROADMAP-ARCHIVE.md#s-delete-by-query--done) (archived) and
@@ -79,7 +79,7 @@ on one.
 | M — The 0.3.5 goal set: multi-tenant exposure | ✅ Done, released in 0.3.5 on 2026-09-28 | M0 closed; M1, M2, M3, M4, M5 and M7 done — the blocker is cleared, the surface is metered, and tenants are bounded and isolated per index. No feature build remains; M8 closed with the prefix floor and default-field cap, the clause cap deferred. M6 done: the open-loop arms show goodput degrading rather than collapsing on the bulk, single-write and read lanes, after fixing the two defects its arms found — [OB14](#ob14--a-timed-out-request-never-leaves-the-worker-pool-and-the-node-degrades-until-it-is-restarted) and [OB15](docs/ROADMAP-ARCHIVE.md#ob15--every-refused-request-was-an-error-line-and-under-write-overload-the-logging-cost-half-the-goodput), and its confirmation run on 2026-09-27 found OB22 costs a single node nothing measurable |
 | N — Pre-0.3.6 whole-code review | ◐ Partial | N1–N10 and N10a done 2026-10-07/08, in 0.3.6: a `HEAD` authorization gap, batched writes that never learn a field, a peer's 400 answered as 503, node identity replaced silently, query rewrites by substring, three client errors, the first shard's memory budget, streaming broadcast, a storage shutdown race, flattened storage errors, a search of a missing index answering 200. Left, planned and not release blockers: N11–N17 — one way to reach a peer, dead surface, `run_change`, typed boundaries, single owners, the orchestrator split. Done of them 2026-11-09, in 0.3.10: N12's coordinator dead surface (with OB26), and N17's shutdown, snapshot, checksum, peer-task, audit, streamed-search, index-listing and two client items |
 | O — Post-0.3.6 review: the next-iteration base | ◐ Partial | O1 (the `wal_sync=false` durability barrier) and O2 (deadlines on every remote ask) done 2026-10-15; O4 (the request budget on the wire) 2026-11-09. Left: O3, shard-map merges on a per-owner epoch (the prerequisite N15 does not name, and since 2026-10-18 the one [OB27](#ob27--a-replaced-node-never-leaves-the-cluster)'s `forget` needs). O5 folds Rust-surface items into N16/N17; O6 reconciles the architecture doc |
-| P — Post-0.3.7 features | ◐ Partial | P1, a cap on how many elements of each array a search hit carries — a node default, a node maximum, and `array N` per request — done 2026-10-19. P2, one declaration of an index's default fields — `searched_by_default` dropped, the `--id` reload keeps the list — done 2026-10-20. P3, a schema read is a schema write — `PUT` takes a `GET`, which now reports every property the thumbprint covers — done 2026-10-21. P4, ip fields queried the way addresses are — CIDR, bare addresses, IPv4-bounded ranges, a fast ip sort — done 2026-10-21. P6, a cut array leads with the elements the query matched — `_matched_elements`, on by default — done 2026-11-02. P5, native json fields — paths, typed values, dates and ranges at a path, `paths_seen` — done 2026-11-28, unreleased (0.3.11). Left: P7, a sort on a json path, planned |
+| P — Post-0.3.7 features | ✅ Done | P1, a cap on how many elements of each array a search hit carries — a node default, a node maximum, and `array N` per request — done 2026-10-19. P2, one declaration of an index's default fields — `searched_by_default` dropped, the `--id` reload keeps the list — done 2026-10-20. P3, a schema read is a schema write — `PUT` takes a `GET`, which now reports every property the thumbprint covers — done 2026-10-21. P4, ip fields queried the way addresses are — CIDR, bare addresses, IPv4-bounded ranges, a fast ip sort — done 2026-10-21. P6, a cut array leads with the elements the query matched — `_matched_elements`, on by default — done 2026-11-02. P5, native json fields — paths, typed values, dates and ranges at a path, `paths_seen` — done 2026-11-28, unreleased (0.3.11). P7, a sort on a json path — numbers, then dates, then text, then booleans, `_sort_kinds` — done 2026-11-28, unreleased (0.3.11) |
 | Q — Post-0.3.8 features | ✅ Done, released in 0.3.9 on 2026-11-05 | Q1, ghost fields — a column filled from another field of the stored body, for every document or under an `in` / `not_in` condition, never stored — done 2026-10-27. Q2, the Croatian analyzers read Serbian Cyrillic — done 2026-10-27. The `pt_stem`, `it_stem` and `es`/`fr`/`pt`/`de` `_stem_fold` analyzers of the same days are in the changelog, not filed here |
 | R — Key and tenant provisioning | ◐ Partial, R1 and R2 released in 0.3.9 on 2026-11-05 | R1 and R2 done 2026-11-01, single node: included key and tenant files reloaded on change, live tenant quotas and scopes, `allowed_indexes` prefixes; a provisioner minting and revoking keys through `/_keys` (no tenant) and `/_tenants`, changing a key's indexes in place with `PATCH /_keys/{key_id}`, and granting only within its own `allowed_indexes`; client, SDK and a live suite, validated on Linux under systemd and across a restart. Left: R3, every change broadcast to every node, deferred until cluster support is decided — until then a change applies on the node that received it |
 | S — Delete by query | ✅ Done, released in 0.3.9 on 2026-11-05 | S1, `POST /api/{index}/delete` — exact clauses, refused past `max_docs` unless confirmed — done 2026-11-02 |
@@ -377,8 +377,8 @@ declaration, so no existing index changes until its schema asks for something ne
   paths, typed values, dates and ranges at a path, and the paths an index holds listed — **done
   2026-11-28**. [J2](docs/ROADMAP-ARCHIVE.md#j2--a-json-field-should-mean-subfield-addressing)
   closed with it, and [J3](docs/ROADMAP-ARCHIVE.md#j3--the-flattening-lane-and-the-reference-that-describes-neither-lane-correctly)'s
-  reference rewrite was done in the same pass. A sort on a path is [P7](#p7--a-sort-on-a-json-path),
-  outside the scope.
+  reference rewrite was done in the same pass. ✅ [P7](docs/ROADMAP-ARCHIVE.md#p7--a-sort-on-a-json-path), a sort on a path,
+  added to the scope and done the same day.
 - **Tooling:** [Y7](#y7--the-code-index-loader), the code index loader, with C and C++ — checked
   against a large C++ codebase, millions of lines, before the cut.
 
@@ -466,7 +466,7 @@ first written down here, so the chronology stays visible under the cost ordering
 | [P4](docs/ROADMAP-ARCHIVE.md#p4--ip-fields-queried-the-way-addresses-are) | Ip fields queried the way addresses are — CIDR as its range, a bare address searching the ip fields, an open IPv4 range kept among IPv4, `fast` on ip for a sort by address, write refusals naming the value | — | 2026-10-21 | ✅ |
 | [P5](docs/ROADMAP-ARCHIVE.md#p5--native-json-fields-paths-typed-values-ranges) | Native json fields — a json field indexes its object beside its text: paths and typed values match, ranges at a path run from the fast column it gets by default, RFC 3339 strings are dates; existing indexes unchanged until rebuilt; done 2026-11-28 | — | 2026-10-21 | ✅ |
 | [P6](docs/ROADMAP-ARCHIVE.md#p6--a-hits-matching-elements-come-first) | A hit's matching elements come first — an array the cap cuts leads with the elements the query matched, filled from the rest in stored order, `_matched_elements` naming their positions; on by default, `matches off` per request | — | 2026-10-21 | ✅ |
-| [P7](#p7--a-sort-on-a-json-path) | A sort on a json path — the path's dynamic column as the merge key; a path holding two types sorted by one and said, or refused | — | 2026-11-28 | 📋 |
+| [P7](docs/ROADMAP-ARCHIVE.md#p7--a-sort-on-a-json-path) | A sort on a json path — the path's columns read per segment, kinds ordered numbers, dates, text, booleans whichever way the sort goes, `_sort_kinds` on a page holding several; done 2026-11-28 | — | 2026-11-28 | ✅ |
 | [Q1](docs/ROADMAP-ARCHIVE.md#q1--ghost-fields-index-columns-derived-from-another-field-under-a-condition) | Ghost fields — an index column derived from another field's value, for every document or under an `in` / `not_in` condition on a discriminator field, indexed in Tantivy and never stored in redb; one copy of the text in redb instead of one per analyzer — about 38% less disk on a multilingual sample | — | 2026-10-26 | ✅ |
 | [Q2](docs/ROADMAP-ARCHIVE.md#q2--the-croatian-analyzers-read-serbian-cyrillic) | The Croatian analyzers read Serbian Cyrillic — a word in Serbian Cyrillic is mapped to Latin inside `hr_stem` and `hr_stem_fold`, per token; a field already holding Cyrillic text is reloaded | — | 2026-10-26 | ✅ |
 | [R1](docs/ROADMAP-ARCHIVE.md#r1--included-key-and-tenant-files-reloaded-when-they-change) | Included key and tenant files, reloaded when they change — `include` adds keys and tenants only, a watcher reloads, tenant quotas swap live with usage kept, a tenant scopes its keys' indexes | — | 2026-11-01 | ✅ |
@@ -2567,82 +2567,10 @@ workload whose projections are column-coverable — a large `limit` over a few s
 TS5 shape — measured on a real index with the fields declared `fast`, not on a synthetic bench.
 Until then `fast` stays what it is today: a sort and range column.
 
-## P. Post-0.3.7 features ◐ Partial
+## P. Post-0.3.7 features ✅ Done
 
-Features agreed after the 0.3.7 release, for the iterations that follow it. Each is scoped against
-the code as it stands at `1cf4f66`, so the paths and line numbers below are where the work starts,
-not a promise they will not move.
-
-- ✅ [**P1 — A hit's arrays are capped the way its hits are**](docs/ROADMAP-ARCHIVE.md#p1--a-hits-arrays-are-capped-the-way-its-hits-are)
-- ✅ [**P2 — One declaration of an index's default fields**](docs/ROADMAP-ARCHIVE.md#p2--one-declaration-of-an-indexs-default-fields)
-- ✅ [**P3 — A schema read is a schema write**](docs/ROADMAP-ARCHIVE.md#p3--a-schema-read-is-a-schema-write)
-- ✅ [**P4 — Ip fields queried the way addresses are**](docs/ROADMAP-ARCHIVE.md#p4--ip-fields-queried-the-way-addresses-are)
-- ✅ [**P5 — Native json fields: paths, typed values, ranges**](docs/ROADMAP-ARCHIVE.md#p5--native-json-fields-paths-typed-values-ranges)
-- ✅ [**P6 — A hit's matching elements come first**](docs/ROADMAP-ARCHIVE.md#p6--a-hits-matching-elements-come-first)
-
-### P7 — A sort on a json path
-
-📋 **Planned.** Filed 2026-11-28, the part of [P5](docs/ROADMAP-ARCHIVE.md#p5--native-json-fields-paths-typed-values-ranges)'s
-design left for after the rest. A json field with paths has a fast column per path, and ranges at a
-path run on it; a sort on one (`sort: cells.amount`) is refused today with `400`, as a sort on any
-json field is. Built, it reads the path's dynamic column as the ip sort reads its column
-([P4](docs/ROADMAP-ARCHIVE.md#p4--ip-fields-queried-the-way-addresses-are)): the column's type decides the merge key
-across shards, and a path holding values of two types (`amount` as `i64` on some documents and
-`f64` on others, which `paths_seen` shows) sorts by one of them and says so, or is refused naming
-both. `describe_index` then reports the sortable paths. Not in the 0.3.11 scope unless asked for.
-
----|---|---|
-| `cells:kn`, `cells:unit` (bag of words, as today) | ✓ | ✓ |
-| `cells.unit:kn` (path) | ✓ | ✓ |
-| `cells.amount:5` (typed number) | ✓ | ✓ |
-| `cells.amount:>3`, `cells.amount:[1 TO 6]` | tantivy refuses | ✓ |
-| `cells.when:[2024-01-01T00:00:00Z TO *]` | tantivy refuses | 0 — an RFC 3339 string stays text |
-
-Feeding both keeps every existing `field:value` query meaning what it does. A value at a path is
-matched without a fast column; a range or comparison on a path needs one — `RangeQuery` on json
-runs only from the fast column.
-
-**Decided** (2026-10-21):
-
-1. A json field declared or inferred from here on indexes paths (`paths: true`). A stored schema
-   without the key reads as `paths: false`: today's text-only build, behaviour and thumbprint, until
-   the index opts in and is rebuilt.
-2. A string inside a json value that parses as RFC 3339 is written as a date, so date ranges at a
-   path work.
-3. A json field is `fast: true` by default, so ranges and comparisons at a path work — search
-   needs no column, ranges do. The cost is one column per distinct path: cheap for a small regular
-   object (a table row), large for a wide or irregular one (a threat-intel record); `fast: false`
-   declines it, and `schema detect` reports the path count it profiled so the choice is visible.
-
-**Design.**
-
-- *Schema.* `paths` (and `expand_dots`, tantivy's `expand_dots_enabled`, for keys holding a dot) on
-  a json field; `fast` admitted for json in `FieldDef::can_be_fast`. All built-column properties:
-  in the thumbprint, reported by `GET /_config` (P3), a change refused with `409` on a populated
-  index.
-- *Write.* A `paths` field gets the object (`add_field_value`) beside the flattened text; arrays of
-  objects index each element under its path; RFC 3339 strings at any depth as dates. The stored
-  document is unchanged.
-- *Build.* `JsonObjectOptions` from `TEXT`, `set_fast(Some("raw"))` when fast,
-  `set_expand_dots_enabled` when asked.
-- *Query.* `screen_clauses` keys on the field's mode rather than on "is json": on a `paths` field a
-  path takes values, phrases and sets, and ranges and comparisons when fast; a range on the whole
-  field stays dropped (no root value to range on); a `paths: false` field keeps today's notes.
-- *Discovery.* The client profiler records each json field's paths, their value types and coverage;
-  `schema detect` and `--report` print them; `describe_index` lists a field's leading paths (capped)
-  and `validate_query` checks a path against them; the MCP json hint and syntax reference say what
-  each mode takes; the API reference gets a *JSON fields* section.
-- *Sort on a path* (`sort: cells.amount`) reads the path's dynamic column, as the ip sort reads
-  its column (P4), the merge key typed by the column — after the rest.
-
-**Cost.** The json field's postings roughly double (paths beside text); fast adds a column per
-path; one more walk of each object on write. Existing indexes change only when they opt in and are
-rebuilt; a node on an older build reading a `paths` schema builds text-only and its thumbprint
-differs, so a cluster is upgraded before such a schema is applied.
-
-**Tests.** A path, a typed value, a date, and ranges at a path on a fast field; the bag of words
-unchanged; a `paths: false` field unchanged, notes included; arrays of objects; the thumbprint and
-`GET /_config` round trip with the new properties; the profiler's path report.
+P1–P7 are done; see
+[P. Post-0.3.7 features](docs/ROADMAP-ARCHIVE.md#p-post-037-features--done).
 
 ---
 
@@ -3342,6 +3270,7 @@ was delivered, its stub stands above in its place; these groups were delivered w
 - ✅ [**J. Phase 18 — Field types: Facet and JSON**](docs/ROADMAP-ARCHIVE.md#j-phase-18--field-types-facet-and-json--done) — J1–J3, J2 and J3 built as P5
 - ✅ [**L. Post-0.3.4 review — preparing the next cycle**](docs/ROADMAP-ARCHIVE.md#l-post-034-review--preparing-the-next-cycle--done) — L1–L20
 - ✅ [**M. The 0.3.5 goal set — multi-tenant exposure**](docs/ROADMAP-ARCHIVE.md#m-the-035-goal-set--multi-tenant-exposure--done) — M0–M8
+- ✅ [**P. Post-0.3.7 features**](docs/ROADMAP-ARCHIVE.md#p-post-037-features--done) — P1–P7
 - ✅ [**Q. Post-0.3.8 features**](docs/ROADMAP-ARCHIVE.md#q-post-038-features--done) — Q1–Q2
 - ✅ [**S. Delete by query**](docs/ROADMAP-ARCHIVE.md#s-delete-by-query--done) — S1
 - ✅ [**T. OAuth for MCP clients**](docs/ROADMAP-ARCHIVE.md#t-oauth-for-mcp-clients--done) — T1

@@ -519,18 +519,25 @@ pub const SORT_RULES: &[&str] = &[
     "A sort the index cannot answer is a refusal, not a degraded result: the request fails with \
      `cannot sort by 'FIELD'` and the reason — the index has no column of that name, or the type \
      needs a fast column it does not have. It is decided before any shard runs, so no partial \
-     answer comes back with it. Boolean, bytes, ip, json and facet fields are the ones this \
-     catches in practice — a json field's columns are one per path, for ranges at a path, and the \
-     field has no single value to order by. Retry on a different field rather than re-sending.",
+     answer comes back with it. Boolean, bytes, facet and whole json fields are the ones this \
+     catches in practice. Retry on a different field rather than re-sending.",
+    "A json field is never `sortable` itself, but a path inside it sorts exactly when \
+     `describe_index` reports the field `paths_sortable`: `sort cells.amount:desc`, and a key \
+     holding a dot escaped, `sort cells.k8s\\.node`. `paths_seen` lists the paths and what they \
+     hold. A path may hold values of several kinds; they come kind by kind, in this order \
+     whichever way the sort goes — numbers, then dates, then text, then booleans — each kind in \
+     the order asked, and hits with no value at the path last. A page holding several kinds \
+     carries `_sort_kinds` naming them. A path no document holds sorts every hit as missing, \
+     so check it against `paths_seen`.",
     "An approximate sort collects the top `2 × limit` matches by relevance and orders those \
      alphabetically, so the result is not the alphabetically first documents in the index and \
      paging through it re-orders a different sample on each page. The response says so: it \
      carries `_approximate_sort` naming the field, and a `_warning`.",
     "A field's fast column is written when the index is built, so `sortable` cannot be turned on \
      for an index that already has data. Declare the field `fast` before writing to it — which \
-     works for text, string and the numeric and date types. It does nothing on a boolean, bytes, \
-     ip, json or facet field: no column is built for those, so `fast` on one reads back as \
-     `false`.",
+     works for text, string, ip, json with paths and the numeric and date types. It does nothing \
+     on a boolean, bytes or facet field: no column is built for those, so `fast` on one reads \
+     back as `false`.",
     "Under a numeric or date sort every hit carries `_score` of 1.0, because no relevance score is \
      computed. Do not read it as a ranking.",
     "Ascending unless `desc` is given.",
@@ -647,8 +654,9 @@ pub const FIELD_TYPES: &[(&str, &str)] = &[
         TYPE_JSON,
         "Nested object. `field:value` matches any key or value inside it, as words. Where the \
          field's `paths` is true, each value is also at its path by its own type: \
-         `field.key:value`, `field.key:>3`, `field.list.key:value` for an array of objects. Never \
-         sortable.",
+         `field.key:value`, `field.key:>3`, `field.list.key:value` for an array of objects. The \
+         field never sorts; a path inside it does where `paths_sortable` is true: \
+         `sort field.key:desc`.",
     ),
     (TYPE_FACET, "Hierarchical category path."),
 ];
