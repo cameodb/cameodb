@@ -260,12 +260,6 @@
         "dependencies.tokio-stream.workspace": [
           "boolean"
         ],
-        "dependencies.tokio-util.workspace": [
-          "boolean"
-        ],
-        "dependencies.tokio.features": [
-          "text"
-        ],
         "dependencies.tokio.workspace": [
           "boolean"
         ],
@@ -296,24 +290,6 @@
         "dependencies.zstd-safe.version": [
           "text"
         ],
-        "dev-dependencies.flate2": [
-          "text"
-        ],
-        "dev-dependencies.rcgen": [
-          "text"
-        ],
-        "dev-dependencies.reqwest.workspace": [
-          "boolean"
-        ],
-        "dev-dependencies.sha2": [
-          "text"
-        ],
-        "dev-dependencies.tempfile": [
-          "text"
-        ],
-        "dev-dependencies.uuid.workspace": [
-          "boolean"
-        ],
         "env.JEMALLOC_SYS_WITH_LG_PAGE": [
           "text"
         ],
@@ -322,9 +298,6 @@
         ],
         "index_settings.docstore_compression": [
           "text"
-        ],
-        "licenses.private.ignore": [
-          "boolean"
         ],
         "limits.max_body_size_mb": [
           "i64"
@@ -383,15 +356,6 @@
         "network.cluster.ping_timeout_secs": [
           "i64"
         ],
-        "network.http.bind_address": [
-          "text"
-        ],
-        "network.http.max_concurrent_requests": [
-          "i64"
-        ],
-        "network.http.port": [
-          "i64"
-        ],
         "node.label": [
           "text"
         ],
@@ -404,16 +368,10 @@
         "opstamp": [
           "i64"
         ],
-        "output.feature-depth": [
-          "i64"
-        ],
         "package.checksum": [
           "text"
         ],
         "package.dependencies": [
-          "text"
-        ],
-        "package.dependencies.name": [
           "text"
         ],
         "package.description": [
@@ -462,48 +420,6 @@
           "date"
         ],
         "package.wheels.url": [
-          "text"
-        ],
-        "payload": [
-          "text"
-        ],
-        "profile.release-docker.codegen-units": [
-          "i64"
-        ],
-        "profile.release-docker.inherits": [
-          "text"
-        ],
-        "profile.release-docker.lto": [
-          "text"
-        ],
-        "profile.release.codegen-units": [
-          "i64"
-        ],
-        "profile.release.debug": [
-          "boolean"
-        ],
-        "profile.release.lto": [
-          "boolean"
-        ],
-        "profile.release.opt-level": [
-          "i64"
-        ],
-        "profile.release.panic": [
-          "text"
-        ],
-        "profile.release.strip": [
-          "boolean"
-        ],
-        "project.description": [
-          "text"
-        ],
-        "project.name": [
-          "text"
-        ],
-        "project.requires-python": [
-          "text"
-        ],
-        "project.version": [
           "text"
         ],
         "requires-python": [
@@ -671,18 +587,6 @@
         "target.cfg(windows).rustflags": [
           "text"
         ],
-        "target.x86_64-unknown-linux-musl.rustflags": [
-          "text"
-        ],
-        "tool.uv.package": [
-          "boolean"
-        ],
-        "toolchain.channel": [
-          "text"
-        ],
-        "toolchain.profile": [
-          "text"
-        ],
         "version": [
           "i64"
         ],
@@ -734,11 +638,143 @@
         "workspace.dependencies.redb": [
           "text"
         ],
-        "workspace.lints.rust.unsafe_code": [
+        "workspace.dependencies.reqwest.default-features": [
+          "boolean"
+        ],
+        "workspace.dependencies.reqwest.features": [
+          "text"
+        ],
+        "workspace.dependencies.reqwest.version": [
+          "text"
+        ],
+        "workspace.dependencies.rustls.default-features": [
+          "boolean"
+        ],
+        "workspace.dependencies.rustls.features": [
+          "text"
+        ],
+        "workspace.dependencies.rustls.version": [
+          "text"
+        ],
+        "workspace.dependencies.rustyline": [
+          "text"
+        ],
+        "workspace.dependencies.serde-saphyr": [
+          "text"
+        ],
+        "workspace.dependencies.serde.features": [
+          "text"
+        ],
+        "workspace.dependencies.serde.version": [
+          "text"
+        ],
+        "workspace.dependencies.serde_json.features": [
+          "text"
+        ],
+        "workspace.dependencies.serde_json.version": [
+          "text"
+        ],
+        "workspace.dependencies.sysinfo": [
+          "text"
+        ],
+        "workspace.dependencies.tantivy.features": [
+          "text"
+        ],
+        "workspace.dependencies.tantivy.version": [
+          "text"
+        ],
+        "workspace.dependencies.thiserror": [
+          "text"
+        ],
+        "workspace.dependencies.tokio-stream": [
+          "text"
+        ],
+        "workspace.dependencies.tokio-util.features": [
+          "text"
+        ],
+        "workspace.dependencies.tokio-util.version": [
+          "text"
+        ],
+        "workspace.dependencies.tokio.features": [
+          "text"
+        ],
+        "workspace.dependencies.tokio.version": [
+          "text"
+        ],
+        "workspace.dependencies.toml": [
+          "text"
+        ],
+        "workspace.dependencies.tower": [
+          "text"
+        ],
+        "workspace.dependencies.tower-http.features": [
+          "text"
+        ],
+        "workspace.dependencies.tower-http.version": [
+          "text"
+        ],
+        "workspace.dependencies.tracing": [
+          "text"
+        ],
+        "workspace.dependencies.tracing-appender": [
+          "text"
+        ],
+        "workspace.dependencies.tracing-subscriber.features": [
+          "text"
+        ],
+        "workspace.dependencies.tracing-subscriber.version": [
+          "text"
+        ],
+        "workspace.dependencies.uuid.features": [
+          "text"
+        ],
+        "workspace.dependencies.uuid.version": [
+          "text"
+        ],
+        "workspace.dependencies.xxhash-rust.features": [
+          "text"
+        ],
+        "workspace.dependencies.xxhash-rust.version": [
           "text"
         ]
       },
-      "paths_seen_truncated": true
+      "paths_seen_truncated": true,
+      "paths_seen_top": [
+        "advisories",
+        "bans",
+        "bin",
+        "build",
+        "dependencies",
+        "dev-dependencies",
+        "env",
+        "index_settings",
+        "licenses",
+        "limits",
+        "lints",
+        "logging",
+        "mcp",
+        "network",
+        "node",
+        "opstamp",
+        "output",
+        "package",
+        "payload",
+        "profile",
+        "project",
+        "requires-python",
+        "revision",
+        "schema",
+        "search",
+        "security",
+        "segments",
+        "sources",
+        "storage",
+        "target",
+        "tool",
+        "toolchain",
+        "version",
+        "workspace"
+      ]
     },
     {
       "name": "depth",

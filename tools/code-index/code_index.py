@@ -52,6 +52,9 @@ FIELDS = {
     'repo': ('string', None, 'Repository the row belongs to, e.g. cameodb'),
     'path': ('string', None, 'File path from the repository root, e.g. crates/server/src/auth.rs; path:crates/server/* for a subtree'),
     'path_text': ('text', 'default', 'The path split into words: path_text:auth finds crates/server/src/auth.rs', {'ghost': {'source': 'path'}}),
+    'path_rev': ('text', 'raw', 'The path reversed, for a suffix: path:*.rs or path:*/tests/mod.rs runs on it, in case as written', {'ghost': {'source': 'path', 'fn': 'reverse'}}),
+    'path_sub': ('text', 'trigram', 'Any piece of the path, three characters or more, in any case: path:*/tests/* runs on it', {'ghost': {'source': 'path'}}),
+    'path_ext': ('text', 'raw_fold', 'Extension of the file, any case: path_ext:rs, path_ext:hpp', {'ghost': {'source': 'path', 'fn': 'extension'}}),
     'dir': ('string', None, 'Directory of the file, e.g. crates/server/src'),
     'file_name': ('string', None, 'File name, e.g. auth.rs'),
     'lang': ('string', None, 'Language of the file: rust, python, bash, markdown, toml, json, yaml, text …'),
@@ -64,7 +67,8 @@ FIELDS = {
     'name': ('string', None, 'Name of the element as written: KeyReloader, spawn, tests'),
     'name_text': ('text', 'code_ident', 'The name whole, in any case: name_text:key_reloader finds KEY_RELOADER, not KeyReloader', {'ghost': {'source': 'name'}}),
     'name_parts': ('text', 'code_stem', 'The words of the name, stemmed: name_parts:reload finds KeyReloader, reload_keys, reloading', {'ghost': {'source': 'name'}}),
-    'name_sub': ('text', 'trigram', 'Any piece of the name, three characters or more, in any case: name_sub:eload finds KeyReloader', {'ghost': {'source': 'name'}}),
+    'name_sub': ('text', 'trigram', 'Any piece of the name, three characters or more, in any case: name_sub:eload finds KeyReloader; name:*eload* runs on it', {'ghost': {'source': 'name'}}),
+    'name_rev': ('text', 'raw_fold', 'The name reversed, for a suffix in any case: name:*Reloader runs on it and finds KeyReloader', {'ghost': {'source': 'name', 'fn': 'reverse'}}),
     'symbol': ('string', None, 'Qualified name: crate::module::Type::method in Rust, module.Class.method in Python'),
     'signature': ('text', 'code', 'Declaration up to the body, whitespace collapsed, identifiers read as words: signature:"key reloader" finds Arc<KeyReloader>'),
     'doc': ('text', 'en_stem', 'Doc comments (///, //!, docstrings) without the comment markers, stemmed: what the element is for'),
@@ -846,10 +850,13 @@ def main():
             status, r = call('PUT', f'{db.url}/api/{a.index}/_config', schema_body())
         print(status, json.dumps(r)[:1000])
         pending = r.get('pending_reindex_fields') if status == 200 and isinstance(r, dict) else None
-        if pending and a.reset:
+        if status == 200 and a.reset:
             # declared but not built: a populated index gains a column only when it is rebuilt, and
-            # dropping the documents (the schema stays) rebuilds it on the next load
-            print(f'columns not built on the populated index: {", ".join(pending)}; deleting its documents, then load again')
+            # dropping the documents (the schema stays) rebuilds it on the next load. Done whenever
+            # --reset is asked: a schema applied before reads back unchanged, and nothing reports
+            # the columns it left unbuilt.
+            print(f'deleting the documents so every column is built on the next load'
+                  + (f' (not built: {", ".join(pending)})' if pending else ''))
             call('DELETE', f'{db.url}/api/{a.index}')
         elif pending:
             print(f'columns declared but not built until the index is rebuilt: {", ".join(pending)}; '

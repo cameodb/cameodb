@@ -1,0 +1,1385 @@
+{
+  "name": "code",
+  "version": 4,
+  "thumbprint": "03943d79d3c541a1",
+  "description": "Source code of git repositories, one row per structural element: file, imports, fn, struct, enum, trait, impl, mod, const, macro, end (closing brace), markdown section, toml table. A file is its rows in order: path:<path> sort seq asc, concatenated text. Find a definition by name or symbol; who calls or uses it by calls or refs.",
+  "default_fields": [
+    "name_parts",
+    "signature",
+    "doc",
+    "text_words",
+    "text_prose",
+    "path_text"
+  ],
+  "field_count": 49,
+  "fields": [
+    {
+      "name": "id",
+      "type": "text",
+      "indexed": true,
+      "stored": true,
+      "fast": true,
+      "shadow": false,
+      "searchable": true,
+      "sortable": true,
+      "default_search": false,
+      "tokenizer": "raw",
+      "index_record_option": "Basic"
+    },
+    {
+      "name": "attrs",
+      "type": "string",
+      "indexed": true,
+      "stored": false,
+      "fast": false,
+      "shadow": false,
+      "searchable": true,
+      "sortable": false,
+      "default_search": false,
+      "description": "Attributes as written inside #[…]: test, tokio::test, cfg(test), derive(Debug, Clone)",
+      "tokenizer": "raw",
+      "index_record_option": "Basic"
+    },
+    {
+      "name": "blob",
+      "type": "string",
+      "indexed": true,
+      "stored": false,
+      "fast": false,
+      "shadow": false,
+      "searchable": true,
+      "sortable": false,
+      "default_search": false,
+      "description": "File row only: git blob id of the content loaded (git hash-object); sync reloads a file when it differs",
+      "tokenizer": "raw",
+      "index_record_option": "Basic"
+    },
+    {
+      "name": "bytes",
+      "type": "u64",
+      "indexed": true,
+      "stored": false,
+      "fast": true,
+      "shadow": false,
+      "searchable": true,
+      "sortable": true,
+      "default_search": false,
+      "description": "Bytes of the row; on the file row, of the whole file"
+    },
+    {
+      "name": "calls",
+      "type": "string",
+      "indexed": true,
+      "stored": false,
+      "fast": false,
+      "shadow": false,
+      "searchable": true,
+      "sortable": false,
+      "default_search": false,
+      "description": "Functions and methods the element calls: bare names (spawn, reload) and paths as written (Arc::new)",
+      "tokenizer": "raw",
+      "index_record_option": "Basic"
+    },
+    {
+      "name": "commit",
+      "type": "string",
+      "indexed": true,
+      "stored": false,
+      "fast": false,
+      "shadow": false,
+      "searchable": true,
+      "sortable": false,
+      "default_search": false,
+      "description": "HEAD commit when the file was loaded",
+      "tokenizer": "raw",
+      "index_record_option": "Basic"
+    },
+    {
+      "name": "content",
+      "type": "string",
+      "indexed": true,
+      "stored": false,
+      "fast": false,
+      "shadow": false,
+      "searchable": true,
+      "sortable": false,
+      "default_search": false,
+      "description": "File row only: text (rows hold the text), binary or omitted (text file above the size limit)",
+      "tokenizer": "raw",
+      "index_record_option": "Basic"
+    },
+    {
+      "name": "crate",
+      "type": "string",
+      "indexed": true,
+      "stored": false,
+      "fast": false,
+      "shadow": false,
+      "searchable": true,
+      "sortable": false,
+      "default_search": false,
+      "description": "Rust crate (package name) the file belongs to, e.g. server, storage",
+      "tokenizer": "raw",
+      "index_record_option": "Basic"
+    },
+    {
+      "name": "data",
+      "type": "json",
+      "indexed": true,
+      "stored": false,
+      "fast": true,
+      "shadow": false,
+      "searchable": true,
+      "sortable": false,
+      "default_search": false,
+      "description": "Parsed content of a TOML table row or of a JSON file loaded as one row, by path and type: data.workspace.dependencies.tokio.version:1*, data.package.name:serde, data.package.edition:2024",
+      "paths": true,
+      "expand_dots": false,
+      "paths_sortable": true,
+      "paths_seen": {
+        "advisories.ignore": [
+          "text"
+        ],
+        "advisories.ignore.id": [
+          "text"
+        ],
+        "advisories.ignore.reason": [
+          "text"
+        ],
+        "advisories.informational_warnings": [
+          "text"
+        ],
+        "bin.name": [
+          "text"
+        ],
+        "bin.path": [
+          "text"
+        ],
+        "build.incremental": [
+          "boolean"
+        ],
+        "build.jobs": [
+          "i64"
+        ],
+        "dependencies.anyhow.workspace": [
+          "boolean"
+        ],
+        "dependencies.axum.workspace": [
+          "boolean"
+        ],
+        "dependencies.chrono.features": [
+          "text"
+        ],
+        "dependencies.chrono.version": [
+          "text"
+        ],
+        "dependencies.clap.features": [
+          "text"
+        ],
+        "dependencies.clap.version": [
+          "text"
+        ],
+        "dependencies.client.path": [
+          "text"
+        ],
+        "dependencies.client.version": [
+          "text"
+        ],
+        "dependencies.colored": [
+          "text"
+        ],
+        "dependencies.colored_json": [
+          "text"
+        ],
+        "dependencies.csv": [
+          "text"
+        ],
+        "dependencies.dashmap": [
+          "text"
+        ],
+        "dependencies.dirs": [
+          "text"
+        ],
+        "dependencies.flate2": [
+          "text"
+        ],
+        "dependencies.futures.workspace": [
+          "boolean"
+        ],
+        "dependencies.lz4_flex.default-features": [
+          "boolean"
+        ],
+        "dependencies.lz4_flex.features": [
+          "text"
+        ],
+        "dependencies.lz4_flex.version": [
+          "text"
+        ],
+        "dependencies.redb.workspace": [
+          "boolean"
+        ],
+        "dependencies.reqwest.workspace": [
+          "boolean"
+        ],
+        "dependencies.rust-stemmers": [
+          "text"
+        ],
+        "dependencies.rustls.workspace": [
+          "boolean"
+        ],
+        "dependencies.rustyline.workspace": [
+          "boolean"
+        ],
+        "dependencies.serde.workspace": [
+          "boolean"
+        ],
+        "dependencies.serde_json.workspace": [
+          "boolean"
+        ],
+        "dependencies.sha2": [
+          "text"
+        ],
+        "dependencies.storage.path": [
+          "text"
+        ],
+        "dependencies.storage.version": [
+          "text"
+        ],
+        "dependencies.sysinfo.workspace": [
+          "boolean"
+        ],
+        "dependencies.tantivy-fst": [
+          "text"
+        ],
+        "dependencies.tantivy.workspace": [
+          "boolean"
+        ],
+        "dependencies.thiserror.workspace": [
+          "boolean"
+        ],
+        "dependencies.tokio-stream.workspace": [
+          "boolean"
+        ],
+        "dependencies.tokio.workspace": [
+          "boolean"
+        ],
+        "dependencies.tracing.workspace": [
+          "boolean"
+        ],
+        "dependencies.uuid.workspace": [
+          "boolean"
+        ],
+        "dependencies.walkdir": [
+          "text"
+        ],
+        "dependencies.xxhash-rust.workspace": [
+          "boolean"
+        ],
+        "dependencies.zeroize": [
+          "text"
+        ],
+        "dependencies.zip": [
+          "text"
+        ],
+        "dependencies.zstd-safe.default-features": [
+          "boolean"
+        ],
+        "dependencies.zstd-safe.features": [
+          "text"
+        ],
+        "dependencies.zstd-safe.version": [
+          "text"
+        ],
+        "env.JEMALLOC_SYS_WITH_LG_PAGE": [
+          "text"
+        ],
+        "index_settings.docstore_blocksize": [
+          "i64"
+        ],
+        "index_settings.docstore_compression": [
+          "text"
+        ],
+        "limits.max_body_size_mb": [
+          "i64"
+        ],
+        "limits.max_open_indexes": [
+          "i64"
+        ],
+        "limits.max_record_size_mb": [
+          "i64"
+        ],
+        "limits.total_memory_limit_mb": [
+          "i64"
+        ],
+        "lints.workspace": [
+          "boolean"
+        ],
+        "logging.directory": [
+          "text"
+        ],
+        "logging.level": [
+          "text"
+        ],
+        "logging.max_files": [
+          "i64"
+        ],
+        "mcp.enabled": [
+          "boolean"
+        ],
+        "mcp.legacy_sse_enabled": [
+          "boolean"
+        ],
+        "mcp.max_sessions": [
+          "i64"
+        ],
+        "mcp.session_idle_timeout_secs": [
+          "i64"
+        ],
+        "mcp.sse_keepalive_secs": [
+          "i64"
+        ],
+        "network.cluster.bind_address": [
+          "text"
+        ],
+        "network.cluster.cluster_name": [
+          "text"
+        ],
+        "network.cluster.cluster_port": [
+          "i64"
+        ],
+        "network.cluster.enabled": [
+          "boolean"
+        ],
+        "network.cluster.ping_interval_secs": [
+          "i64"
+        ],
+        "network.cluster.ping_timeout_secs": [
+          "i64"
+        ],
+        "node.label": [
+          "text"
+        ],
+        "node.profile": [
+          "text"
+        ],
+        "node.zone": [
+          "text"
+        ],
+        "opstamp": [
+          "i64"
+        ],
+        "package.checksum": [
+          "text"
+        ],
+        "package.dependencies": [
+          "text"
+        ],
+        "package.description": [
+          "text"
+        ],
+        "package.edition": [
+          "text"
+        ],
+        "package.license": [
+          "text"
+        ],
+        "package.name": [
+          "text"
+        ],
+        "package.publish": [
+          "boolean"
+        ],
+        "package.sdist.hash": [
+          "text"
+        ],
+        "package.sdist.size": [
+          "i64"
+        ],
+        "package.sdist.upload-time": [
+          "date"
+        ],
+        "package.sdist.url": [
+          "text"
+        ],
+        "package.source": [
+          "text"
+        ],
+        "package.source.registry": [
+          "text"
+        ],
+        "package.version": [
+          "text"
+        ],
+        "package.wheels.hash": [
+          "text"
+        ],
+        "package.wheels.size": [
+          "i64"
+        ],
+        "package.wheels.upload-time": [
+          "date"
+        ],
+        "package.wheels.url": [
+          "text"
+        ],
+        "requires-python": [
+          "text"
+        ],
+        "revision": [
+          "i64"
+        ],
+        "schema.name": [
+          "text"
+        ],
+        "schema.options.expand_dots_enabled": [
+          "boolean"
+        ],
+        "schema.options.fast": [
+          "boolean"
+        ],
+        "schema.options.fieldnorms": [
+          "boolean"
+        ],
+        "schema.options.indexed": [
+          "boolean"
+        ],
+        "schema.options.indexing.fieldnorms": [
+          "boolean"
+        ],
+        "schema.options.indexing.record": [
+          "text"
+        ],
+        "schema.options.indexing.tokenizer": [
+          "text"
+        ],
+        "schema.options.precision": [
+          "text"
+        ],
+        "schema.options.stored": [
+          "boolean"
+        ],
+        "schema.type": [
+          "text"
+        ],
+        "search.commit_interval_ms": [
+          "i64"
+        ],
+        "search.default_array_limit": [
+          "i64"
+        ],
+        "search.default_search_limit": [
+          "i64"
+        ],
+        "search.delete_max_docs": [
+          "i64"
+        ],
+        "search.enable_early_termination": [
+          "boolean"
+        ],
+        "search.enable_streaming_search": [
+          "boolean"
+        ],
+        "search.indexer_memory_max_mb": [
+          "i64"
+        ],
+        "search.indexer_memory_min_mb": [
+          "i64"
+        ],
+        "search.match_elements_first": [
+          "boolean"
+        ],
+        "search.max_concurrent_remote_searches": [
+          "i64"
+        ],
+        "search.max_concurrent_shard_searches": [
+          "i64"
+        ],
+        "search.memory_pressure_threshold_percent": [
+          "i64"
+        ],
+        "search.reclaim_deleted_ratio": [
+          "i64"
+        ],
+        "search.search_threads": [
+          "i64"
+        ],
+        "search.supervisor_timeout_secs": [
+          "i64"
+        ],
+        "security.enabled": [
+          "boolean"
+        ],
+        "segments.deletes.num_deleted_docs": [
+          "i64"
+        ],
+        "segments.deletes.opstamp": [
+          "i64"
+        ],
+        "segments.max_doc": [
+          "i64"
+        ],
+        "segments.segment_id": [
+          "text"
+        ],
+        "storage.data_paths": [
+          "text"
+        ],
+        "storage.default_batch_size": [
+          "i64"
+        ],
+        "storage.disk_usage_threshold_percent": [
+          "i64"
+        ],
+        "storage.document_compression": [
+          "text"
+        ],
+        "storage.max_shards_per_node": [
+          "i64"
+        ],
+        "storage.num_shards_init": [
+          "i64"
+        ],
+        "storage.quick_repair": [
+          "boolean"
+        ],
+        "storage.shard_affine_dispatch": [
+          "boolean"
+        ],
+        "storage.wal_segment_size_mb": [
+          "i64"
+        ],
+        "storage.wal_sync": [
+          "boolean"
+        ],
+        "storage.worker_core_affinity": [
+          "boolean"
+        ],
+        "storage.writer_core_affinity": [
+          "boolean"
+        ],
+        "target.aarch64-unknown-linux-musl.rustflags": [
+          "text"
+        ],
+        "target.cfg(all(target_os = \"linux\", target_env = \"gnu\")).dependencies.tikv-jemalloc-sys.features": [
+          "text"
+        ],
+        "target.cfg(all(target_os = \"linux\", target_env = \"gnu\")).dependencies.tikv-jemalloc-sys.version": [
+          "text"
+        ],
+        "target.cfg(all(target_os = \"linux\", target_env = \"gnu\")).dependencies.tikv-jemallocator.features": [
+          "text"
+        ],
+        "target.cfg(all(target_os = \"linux\", target_env = \"gnu\")).dependencies.tikv-jemallocator.version": [
+          "text"
+        ],
+        "target.cfg(target_env = \"musl\").dependencies.tikv-jemalloc-sys.features": [
+          "text"
+        ],
+        "target.cfg(target_env = \"musl\").dependencies.tikv-jemalloc-sys.version": [
+          "text"
+        ],
+        "target.cfg(target_env = \"musl\").dependencies.tikv-jemallocator.features": [
+          "text"
+        ],
+        "target.cfg(target_env = \"musl\").dependencies.tikv-jemallocator.version": [
+          "text"
+        ],
+        "target.cfg(windows).rustflags": [
+          "text"
+        ],
+        "version": [
+          "i64"
+        ],
+        "workspace.dependencies.anyhow": [
+          "text"
+        ],
+        "workspace.dependencies.arc-swap": [
+          "text"
+        ],
+        "workspace.dependencies.axum": [
+          "text"
+        ],
+        "workspace.dependencies.axum-server.features": [
+          "text"
+        ],
+        "workspace.dependencies.axum-server.version": [
+          "text"
+        ],
+        "workspace.dependencies.bytes": [
+          "text"
+        ],
+        "workspace.dependencies.futures": [
+          "text"
+        ],
+        "workspace.dependencies.http-body-util": [
+          "text"
+        ],
+        "workspace.dependencies.kameo.features": [
+          "text"
+        ],
+        "workspace.dependencies.kameo.version": [
+          "text"
+        ],
+        "workspace.dependencies.libp2p.features": [
+          "text"
+        ],
+        "workspace.dependencies.libp2p.version": [
+          "text"
+        ],
+        "workspace.dependencies.notify": [
+          "text"
+        ],
+        "workspace.dependencies.num_cpus": [
+          "text"
+        ],
+        "workspace.dependencies.rayon": [
+          "text"
+        ],
+        "workspace.dependencies.redb": [
+          "text"
+        ],
+        "workspace.dependencies.reqwest.default-features": [
+          "boolean"
+        ],
+        "workspace.dependencies.reqwest.features": [
+          "text"
+        ],
+        "workspace.dependencies.reqwest.version": [
+          "text"
+        ],
+        "workspace.dependencies.rustls.default-features": [
+          "boolean"
+        ],
+        "workspace.dependencies.rustls.features": [
+          "text"
+        ],
+        "workspace.dependencies.rustls.version": [
+          "text"
+        ],
+        "workspace.dependencies.rustyline": [
+          "text"
+        ],
+        "workspace.dependencies.serde-saphyr": [
+          "text"
+        ],
+        "workspace.dependencies.serde.features": [
+          "text"
+        ],
+        "workspace.dependencies.serde.version": [
+          "text"
+        ],
+        "workspace.dependencies.serde_json.features": [
+          "text"
+        ],
+        "workspace.dependencies.serde_json.version": [
+          "text"
+        ],
+        "workspace.dependencies.sysinfo": [
+          "text"
+        ],
+        "workspace.dependencies.tantivy.features": [
+          "text"
+        ],
+        "workspace.dependencies.tantivy.version": [
+          "text"
+        ],
+        "workspace.dependencies.thiserror": [
+          "text"
+        ],
+        "workspace.dependencies.tokio-stream": [
+          "text"
+        ],
+        "workspace.dependencies.tokio-util.features": [
+          "text"
+        ],
+        "workspace.dependencies.tokio-util.version": [
+          "text"
+        ],
+        "workspace.dependencies.tokio.features": [
+          "text"
+        ],
+        "workspace.dependencies.tokio.version": [
+          "text"
+        ],
+        "workspace.dependencies.toml": [
+          "text"
+        ],
+        "workspace.dependencies.tower": [
+          "text"
+        ],
+        "workspace.dependencies.tower-http.features": [
+          "text"
+        ],
+        "workspace.dependencies.tower-http.version": [
+          "text"
+        ],
+        "workspace.dependencies.tracing": [
+          "text"
+        ],
+        "workspace.dependencies.tracing-appender": [
+          "text"
+        ],
+        "workspace.dependencies.tracing-subscriber.features": [
+          "text"
+        ],
+        "workspace.dependencies.tracing-subscriber.version": [
+          "text"
+        ],
+        "workspace.dependencies.uuid.features": [
+          "text"
+        ],
+        "workspace.dependencies.uuid.version": [
+          "text"
+        ],
+        "workspace.dependencies.xxhash-rust.features": [
+          "text"
+        ],
+        "workspace.dependencies.xxhash-rust.version": [
+          "text"
+        ]
+      },
+      "paths_seen_truncated": true,
+      "paths_seen_top": [
+        "advisories",
+        "bans",
+        "bin",
+        "build",
+        "dependencies",
+        "dev-dependencies",
+        "env",
+        "index_settings",
+        "licenses",
+        "limits",
+        "lints",
+        "logging",
+        "mcp",
+        "network",
+        "node",
+        "opstamp",
+        "output",
+        "package",
+        "payload",
+        "profile",
+        "project",
+        "requires-python",
+        "revision",
+        "schema",
+        "search",
+        "security",
+        "segments",
+        "sources",
+        "storage",
+        "target",
+        "tool",
+        "toolchain",
+        "version",
+        "workspace"
+      ]
+    },
+    {
+      "name": "depth",
+      "type": "i64",
+      "indexed": true,
+      "stored": false,
+      "fast": true,
+      "shadow": false,
+      "searchable": true,
+      "sortable": true,
+      "default_search": false,
+      "description": "Nesting depth: 0 file, 1 top-level element, 2 inside an impl, trait or mod …; heading level for markdown"
+    },
+    {
+      "name": "derives",
+      "type": "string",
+      "indexed": true,
+      "stored": false,
+      "fast": false,
+      "shadow": false,
+      "searchable": true,
+      "sortable": false,
+      "default_search": false,
+      "description": "Traits derived: Debug, Clone, Serialize",
+      "tokenizer": "raw",
+      "index_record_option": "Basic"
+    },
+    {
+      "name": "dir",
+      "type": "string",
+      "indexed": true,
+      "stored": false,
+      "fast": false,
+      "shadow": false,
+      "searchable": true,
+      "sortable": false,
+      "default_search": false,
+      "description": "Directory of the file, e.g. crates/server/src",
+      "tokenizer": "raw",
+      "index_record_option": "Basic"
+    },
+    {
+      "name": "doc",
+      "type": "text",
+      "indexed": true,
+      "stored": false,
+      "fast": false,
+      "shadow": false,
+      "searchable": true,
+      "sortable": false,
+      "default_search": true,
+      "description": "Doc comments (///, //!, docstrings) without the comment markers, stemmed: what the element is for",
+      "tokenizer": "en_stem",
+      "index_record_option": "WithFreqsAndPositions"
+    },
+    {
+      "name": "file_name",
+      "type": "string",
+      "indexed": true,
+      "stored": false,
+      "fast": false,
+      "shadow": false,
+      "searchable": true,
+      "sortable": false,
+      "default_search": false,
+      "description": "File name, e.g. auth.rs",
+      "tokenizer": "raw",
+      "index_record_option": "Basic"
+    },
+    {
+      "name": "hash",
+      "type": "string",
+      "indexed": true,
+      "stored": false,
+      "fast": false,
+      "shadow": false,
+      "searchable": true,
+      "sortable": false,
+      "default_search": false,
+      "description": "SHA-1 of the row text, to compare rows across loads",
+      "tokenizer": "raw",
+      "index_record_option": "Basic"
+    },
+    {
+      "name": "is_async",
+      "type": "boolean",
+      "indexed": true,
+      "stored": false,
+      "fast": false,
+      "shadow": false,
+      "searchable": true,
+      "sortable": false,
+      "default_search": false,
+      "description": "An async fn"
+    },
+    {
+      "name": "is_test",
+      "type": "boolean",
+      "indexed": true,
+      "stored": false,
+      "fast": false,
+      "shadow": false,
+      "searchable": true,
+      "sortable": false,
+      "default_search": false,
+      "description": "A test function (#[test], #[tokio::test], test_* in Python)"
+    },
+    {
+      "name": "lang",
+      "type": "string",
+      "indexed": true,
+      "stored": false,
+      "fast": false,
+      "shadow": false,
+      "searchable": true,
+      "sortable": false,
+      "default_search": false,
+      "description": "Language of the file: rust, python, bash, markdown, toml, json, yaml, text …",
+      "tokenizer": "raw",
+      "index_record_option": "Basic"
+    },
+    {
+      "name": "line_from",
+      "type": "i64",
+      "indexed": true,
+      "stored": false,
+      "fast": true,
+      "shadow": false,
+      "searchable": true,
+      "sortable": true,
+      "default_search": false,
+      "description": "First line of the row in its file, from 1"
+    },
+    {
+      "name": "line_to",
+      "type": "i64",
+      "indexed": true,
+      "stored": false,
+      "fast": true,
+      "shadow": false,
+      "searchable": true,
+      "sortable": true,
+      "default_search": false,
+      "description": "Last line of the row in its file"
+    },
+    {
+      "name": "lines",
+      "type": "i64",
+      "indexed": true,
+      "stored": false,
+      "fast": true,
+      "shadow": false,
+      "searchable": true,
+      "sortable": true,
+      "default_search": false,
+      "description": "Lines of the row; on the file row, of the whole file"
+    },
+    {
+      "name": "macros",
+      "type": "string",
+      "indexed": true,
+      "stored": false,
+      "fast": false,
+      "shadow": false,
+      "searchable": true,
+      "sortable": false,
+      "default_search": false,
+      "description": "Macros the element invokes: info, warn, format, json",
+      "tokenizer": "raw",
+      "index_record_option": "Basic"
+    },
+    {
+      "name": "members",
+      "type": "string",
+      "indexed": true,
+      "stored": false,
+      "fast": false,
+      "shadow": false,
+      "searchable": true,
+      "sortable": false,
+      "default_search": false,
+      "description": "Names declared inside the element: fields and variants of a struct or enum, items of an impl, trait or mod",
+      "tokenizer": "raw",
+      "index_record_option": "Basic"
+    },
+    {
+      "name": "name",
+      "type": "string",
+      "indexed": true,
+      "stored": false,
+      "fast": false,
+      "shadow": false,
+      "searchable": true,
+      "sortable": false,
+      "default_search": false,
+      "description": "Name of the element as written: KeyReloader, spawn, tests",
+      "tokenizer": "raw",
+      "index_record_option": "Basic"
+    },
+    {
+      "name": "name_parts",
+      "type": "text",
+      "indexed": true,
+      "stored": false,
+      "fast": false,
+      "shadow": false,
+      "searchable": true,
+      "sortable": false,
+      "default_search": true,
+      "description": "The words of the name, stemmed: name_parts:reload finds KeyReloader, reload_keys, reloading",
+      "tokenizer": "code_stem",
+      "index_record_option": "WithFreqsAndPositions",
+      "ghost": {
+        "source": "name"
+      }
+    },
+    {
+      "name": "name_rev",
+      "type": "text",
+      "indexed": true,
+      "stored": false,
+      "fast": false,
+      "shadow": false,
+      "searchable": true,
+      "sortable": false,
+      "default_search": false,
+      "description": "The name reversed, for a suffix in any case: name:*Reloader runs on it and finds KeyReloader",
+      "tokenizer": "raw_fold",
+      "index_record_option": "Basic",
+      "ghost": {
+        "source": "name",
+        "fn": "reverse"
+      }
+    },
+    {
+      "name": "name_sub",
+      "type": "text",
+      "indexed": true,
+      "stored": false,
+      "fast": false,
+      "shadow": false,
+      "searchable": true,
+      "sortable": false,
+      "default_search": false,
+      "description": "Any piece of the name, three characters or more, in any case: name_sub:eload finds KeyReloader; name:*eload* runs on it",
+      "tokenizer": "trigram",
+      "index_record_option": "WithFreqsAndPositions",
+      "ghost": {
+        "source": "name"
+      }
+    },
+    {
+      "name": "name_text",
+      "type": "text",
+      "indexed": true,
+      "stored": false,
+      "fast": false,
+      "shadow": false,
+      "searchable": true,
+      "sortable": false,
+      "default_search": false,
+      "description": "The name whole, in any case: name_text:key_reloader finds KEY_RELOADER, not KeyReloader",
+      "tokenizer": "code_ident",
+      "index_record_option": "WithFreqsAndPositions",
+      "ghost": {
+        "source": "name"
+      }
+    },
+    {
+      "name": "owner",
+      "type": "string",
+      "indexed": true,
+      "stored": false,
+      "fast": false,
+      "shadow": false,
+      "searchable": true,
+      "sortable": false,
+      "default_search": false,
+      "description": "Type, trait or module the element sits in: the impl type for a method",
+      "tokenizer": "raw",
+      "index_record_option": "Basic"
+    },
+    {
+      "name": "parent_id",
+      "type": "string",
+      "indexed": true,
+      "stored": false,
+      "fast": false,
+      "shadow": false,
+      "searchable": true,
+      "sortable": false,
+      "default_search": false,
+      "description": "id of the enclosing element: the impl, trait or mod a fn sits in, else the file row",
+      "tokenizer": "raw",
+      "index_record_option": "Basic"
+    },
+    {
+      "name": "path",
+      "type": "string",
+      "indexed": true,
+      "stored": false,
+      "fast": false,
+      "shadow": false,
+      "searchable": true,
+      "sortable": false,
+      "default_search": false,
+      "description": "File path from the repository root, e.g. crates/server/src/auth.rs; path:crates/server/* for a subtree",
+      "tokenizer": "raw",
+      "index_record_option": "Basic"
+    },
+    {
+      "name": "path_ext",
+      "type": "text",
+      "indexed": true,
+      "stored": false,
+      "fast": false,
+      "shadow": false,
+      "searchable": true,
+      "sortable": false,
+      "default_search": false,
+      "description": "Extension of the file, any case: path_ext:rs, path_ext:hpp",
+      "tokenizer": "raw_fold",
+      "index_record_option": "Basic",
+      "ghost": {
+        "source": "path",
+        "fn": "extension"
+      }
+    },
+    {
+      "name": "path_rev",
+      "type": "text",
+      "indexed": true,
+      "stored": false,
+      "fast": false,
+      "shadow": false,
+      "searchable": true,
+      "sortable": false,
+      "default_search": false,
+      "description": "The path reversed, for a suffix: path:*.rs or path:*/tests/mod.rs runs on it, in case as written",
+      "tokenizer": "raw",
+      "index_record_option": "WithFreqsAndPositions",
+      "ghost": {
+        "source": "path",
+        "fn": "reverse"
+      }
+    },
+    {
+      "name": "path_text",
+      "type": "text",
+      "indexed": true,
+      "stored": false,
+      "fast": false,
+      "shadow": false,
+      "searchable": true,
+      "sortable": false,
+      "default_search": true,
+      "description": "The path split into words: path_text:auth finds crates/server/src/auth.rs",
+      "tokenizer": "default",
+      "index_record_option": "WithFreqsAndPositions",
+      "ghost": {
+        "source": "path"
+      }
+    },
+    {
+      "name": "refs",
+      "type": "string",
+      "indexed": true,
+      "stored": false,
+      "fast": false,
+      "shadow": false,
+      "searchable": true,
+      "sortable": false,
+      "default_search": false,
+      "description": "Identifiers and type names the element mentions in code, comments and strings left out",
+      "tokenizer": "raw",
+      "index_record_option": "Basic"
+    },
+    {
+      "name": "repo",
+      "type": "string",
+      "indexed": true,
+      "stored": false,
+      "fast": false,
+      "shadow": false,
+      "searchable": true,
+      "sortable": false,
+      "default_search": false,
+      "description": "Repository the row belongs to, e.g. cameodb",
+      "tokenizer": "raw",
+      "index_record_option": "Basic"
+    },
+    {
+      "name": "seq",
+      "type": "u64",
+      "indexed": true,
+      "stored": false,
+      "fast": true,
+      "shadow": false,
+      "searchable": true,
+      "sortable": true,
+      "default_search": false,
+      "description": "Order of the row within its file, from 0 (the file row). A file is its rows sorted by seq"
+    },
+    {
+      "name": "signature",
+      "type": "text",
+      "indexed": true,
+      "stored": false,
+      "fast": false,
+      "shadow": false,
+      "searchable": true,
+      "sortable": false,
+      "default_search": true,
+      "description": "Declaration up to the body, whitespace collapsed, identifiers read as words: signature:\"key reloader\" finds Arc<KeyReloader>",
+      "tokenizer": "code",
+      "index_record_option": "WithFreqsAndPositions"
+    },
+    {
+      "name": "symbol",
+      "type": "string",
+      "indexed": true,
+      "stored": false,
+      "fast": false,
+      "shadow": false,
+      "searchable": true,
+      "sortable": false,
+      "default_search": false,
+      "description": "Qualified name: crate::module::Type::method in Rust, module.Class.method in Python",
+      "tokenizer": "raw",
+      "index_record_option": "Basic"
+    },
+    {
+      "name": "test_code",
+      "type": "boolean",
+      "indexed": true,
+      "stored": false,
+      "fast": false,
+      "shadow": false,
+      "searchable": true,
+      "sortable": false,
+      "default_search": false,
+      "description": "The row is test code: a test, inside #[cfg(test)], or under a tests/ directory"
+    },
+    {
+      "name": "text",
+      "type": "text",
+      "indexed": true,
+      "stored": false,
+      "fast": false,
+      "shadow": false,
+      "searchable": true,
+      "sortable": false,
+      "default_search": false,
+      "description": "Exact source text of the row, comments, attributes and trailing blank lines included; rows of a file concatenated in seq order are the file",
+      "tokenizer": "default",
+      "index_record_option": "WithFreqsAndPositions"
+    },
+    {
+      "name": "text_ident",
+      "type": "text",
+      "indexed": true,
+      "stored": false,
+      "fast": false,
+      "shadow": false,
+      "searchable": true,
+      "sortable": false,
+      "default_search": false,
+      "description": "The text of a code or config file, identifiers whole: text_ident:key_reloader finds that identifier only, in any case",
+      "tokenizer": "code_ident",
+      "index_record_option": "WithFreqsAndPositions",
+      "ghost": {
+        "source": "text",
+        "when": {
+          "field": "lang",
+          "not_in": [
+            "markdown",
+            "text",
+            "tsv",
+            "csv"
+          ]
+        }
+      }
+    },
+    {
+      "name": "text_prose",
+      "type": "text",
+      "indexed": true,
+      "stored": false,
+      "fast": false,
+      "shadow": false,
+      "searchable": true,
+      "sortable": false,
+      "default_search": true,
+      "description": "The text of markdown and plain-text files, English stemmed",
+      "tokenizer": "en_stem",
+      "index_record_option": "WithFreqsAndPositions",
+      "ghost": {
+        "source": "text",
+        "when": {
+          "field": "lang",
+          "in": [
+            "markdown",
+            "text"
+          ]
+        }
+      }
+    },
+    {
+      "name": "text_sub",
+      "type": "text",
+      "indexed": true,
+      "stored": false,
+      "fast": false,
+      "shadow": false,
+      "searchable": true,
+      "sortable": false,
+      "default_search": false,
+      "description": "Any piece of the source text, three characters or more, in any case, across spaces and punctuation: text_sub:\"fn spawn(\" or text_sub:\"Arc<Key\". Quote a value holding a space or punctuation",
+      "tokenizer": "trigram",
+      "index_record_option": "WithFreqsAndPositions",
+      "ghost": {
+        "source": "text"
+      }
+    },
+    {
+      "name": "text_words",
+      "type": "text",
+      "indexed": true,
+      "stored": false,
+      "fast": false,
+      "shadow": false,
+      "searchable": true,
+      "sortable": false,
+      "default_search": true,
+      "description": "The text of a code or config file with identifiers read as words: text_words:KeyReloader finds key_reloader and \"key reloader\" in a comment",
+      "tokenizer": "code",
+      "index_record_option": "WithFreqsAndPositions",
+      "ghost": {
+        "source": "text",
+        "when": {
+          "field": "lang",
+          "not_in": [
+            "markdown",
+            "text",
+            "tsv",
+            "csv"
+          ]
+        }
+      }
+    },
+    {
+      "name": "trait",
+      "type": "string",
+      "indexed": true,
+      "stored": false,
+      "fast": false,
+      "shadow": false,
+      "searchable": true,
+      "sortable": false,
+      "default_search": false,
+      "description": "Trait an impl implements: impl Display for X has trait Display",
+      "tokenizer": "raw",
+      "index_record_option": "Basic"
+    },
+    {
+      "name": "unit_type",
+      "type": "string",
+      "indexed": true,
+      "stored": false,
+      "fast": false,
+      "shadow": false,
+      "searchable": true,
+      "sortable": false,
+      "default_search": false,
+      "description": "Kind of element: file, imports, fn, struct, enum, union, trait, impl, mod, const, static, type, macro, macro_call, end, section, table, script, chunk, item",
+      "tokenizer": "raw",
+      "index_record_option": "Basic"
+    },
+    {
+      "name": "uses",
+      "type": "string",
+      "indexed": true,
+      "stored": false,
+      "fast": false,
+      "shadow": false,
+      "searchable": true,
+      "sortable": false,
+      "default_search": false,
+      "description": "Imported paths of an imports row, expanded: std::sync::Arc, crate::auth::KeyReloader",
+      "tokenizer": "raw",
+      "index_record_option": "Basic"
+    },
+    {
+      "name": "visibility",
+      "type": "string",
+      "indexed": true,
+      "stored": false,
+      "fast": false,
+      "shadow": false,
+      "searchable": true,
+      "sortable": false,
+      "default_search": false,
+      "description": "pub, pub(crate), pub(super) or private",
+      "tokenizer": "raw",
+      "index_record_option": "Basic"
+    }
+  ]
+}
