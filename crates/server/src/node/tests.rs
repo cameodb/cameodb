@@ -4822,6 +4822,7 @@ fn a_metric_the_engine_cannot_answer_is_refused_before_any_shard_runs() {
     ghost.ghost = Some(storage::Ghost {
         source: "rank".to_string(),
         when: None,
+        functions: Vec::new(),
     });
     schema.fields.insert("rank_copy".to_string(), ghost);
 

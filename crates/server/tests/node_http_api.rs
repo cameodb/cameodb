@@ -1907,6 +1907,85 @@ async fn a_sort_on_a_json_path_orders_every_shard_kind_by_kind() {
     }
 }
 
+/// Ghost functions over HTTP (ROADMAP Y3): a ghost's value transformed before it is analysed,
+/// the declaration read back as written and taken back unchanged, and a change of functions on
+/// a populated index refused like a tokenizer change.
+#[tokio::test]
+async fn a_ghost_with_functions_reads_back_and_its_functions_are_its_column() {
+    let node = TestNode::start("").await;
+    let declaration = json!({"fields": {
+        "id": {"field_type": "text"},
+        "path": {"field_type": "string"},
+        "path_ext": {"field_type": "text", "tokenizer": "raw_fold",
+                     "ghost": {"source": "path", "fn": "extension"}},
+        "path_dir": {"field_type": "text", "tokenizer": "raw",
+                     "ghost": {"source": "path", "fn": ["dirname", "reverse"]}},
+    }});
+    let (status, body) = put_config(&node, "repo", &declaration).await;
+    assert_eq!(status, 200, "{body}");
+    let client = node.client();
+    client
+        .write_document(
+            "repo",
+            "f1",
+            &json!({"path": "crates/storage/src/lib.rs"}),
+            None,
+        )
+        .await
+        .expect("write");
+    client.admin_index_commit("repo").await.expect("commit");
+
+    for (query, total) in [
+        ("path_ext:RS", 1),
+        (r#"path_dir:"crs/egarots/setarc""#, 1),
+        ("path_ext:md", 0),
+    ] {
+        let (status, body) = post_json(
+            &node,
+            "/api/repo/search",
+            json!({"query": query, "limit": 5}),
+        )
+        .await;
+        assert_eq!(status.as_u16(), 200, "{query}: {body}");
+        assert_eq!(body["total_hits"], total, "{query}: {body}");
+    }
+
+    let read = get_json(&node, "/api/repo/_config").await;
+    assert_eq!(
+        config_field(&read, "path_ext")["ghost"],
+        json!({"source": "path", "fn": "extension"}),
+        "{read}"
+    );
+    assert_eq!(
+        config_field(&read, "path_dir")["ghost"],
+        json!({"source": "path", "fn": ["dirname", "reverse"]}),
+        "{read}"
+    );
+    let (status, again) = put_config(&node, "repo", &read).await;
+    assert_eq!(status, 200, "{again}");
+    assert_eq!(again["unchanged"], json!(true), "{again}");
+
+    let mut changed = declaration.clone();
+    changed["fields"]["path_ext"]["ghost"]["fn"] = json!("basename");
+    let (status, refused) = put_config(&node, "repo", &changed).await;
+    assert_eq!(status, 409, "{refused}");
+    assert!(
+        refused
+            .to_string()
+            .contains("path_ext: fn extension → basename"),
+        "{refused}"
+    );
+
+    let mut unknown = declaration;
+    unknown["fields"]["path_ext"]["ghost"]["fn"] = json!("suffix");
+    let (status, refused) = put_config(&node, "other", &unknown).await;
+    assert_eq!(status, 400, "{refused}");
+    assert!(
+        refused.to_string().contains("the functions are reverse"),
+        "{refused}"
+    );
+}
+
 /// A json field too wide for one listing: the read names its top-level keys, and
 /// `?paths_under=` lists one part of it in full — a path and everything beneath it.
 #[tokio::test]

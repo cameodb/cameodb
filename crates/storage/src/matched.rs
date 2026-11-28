@@ -368,7 +368,13 @@ impl ElementMatcher {
             return found;
         }
         for (position, item) in items.iter().enumerate() {
-            if live.iter_mut().any(|probe| probe.test.matches(item)) {
+            // A ghost's probe tests the element as the ghost wrote it, its functions applied.
+            if live.iter_mut().any(|probe| match &probe.ghost {
+                Some(ghost) => ghost
+                    .fed_value(item)
+                    .is_some_and(|fed| probe.test.matches(&fed)),
+                None => probe.test.matches(item),
+            }) {
                 found.push(position);
                 if found.len() == limit {
                     break;

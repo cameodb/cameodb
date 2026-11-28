@@ -32,7 +32,7 @@ and T, and R's R1 and R2, were released in 0.3.9 on 2026-11-05.
 [X. Stored documents, compressed](docs/ROADMAP-ARCHIVE.md#x-stored-documents-compressed--done) (archived), filed and closed 2026-11-13, stores a document row LZ4-compressed against a dictionary the index's own first documents fill: X1, in 0.3.10, and the first change to the storage format since 0.3.9; X2, 2026-11-14, adds zstd as a node's choice beside LZ4.
 What 0.3.10 carries is set under [The 0.3.10 scope](#the-0310-scope-2026-11-09).
 [Y. Indexing posture](#y-indexing-posture--code-substrings-regex-and-json--partial), opened 2026-11-28, is what makes the
-engine fit source code and other structured text: Y1 (the `code` analyzers) and Y2 (`trigram`, `default_fold`) are done, and Y3–Y7 with
+engine fit source code and other structured text: Y1 (the `code` analyzers), Y2 (`trigram`, `default_fold`) and Y3 (ghost functions) are done, and Y4–Y7 with
 [P5](docs/ROADMAP-ARCHIVE.md#p5--native-json-fields-paths-typed-values-ranges) are the target of 0.3.11, set under
 [The 0.3.11 scope](#the-0311-scope-2026-11-28).
 
@@ -87,7 +87,7 @@ on one.
 | V — Cluster HA | ◐ Partial | V1–V13, opened 2026-11-08; V1 (a node bringing new shards refused) and V13 (a node moved to another machine) done 2026-11-09, with OB26, O4 and N17's cluster items, in 0.3.10. A cluster is partitioned (`replication_factor = 1`, today's behaviour, for systems that are not critical or whose HA is in the hardware) or replicated; two nodes are partitioned or a mirror. Phase 1, HA: the mirror — document versions, the change stream, the copy operation (V2–V5), with the schema round working with a peer down (OB26's bootstrap is done); no shard placement needed. Phase 2, a robust partitioned cluster: N11, then cluster metadata on a quorum of voters with a single-key compare-and-set, no Raft log, and shards owned by the cluster (V6–V8). Phase 3: move, drain, rebalance (V10) and replication with fewer copies than nodes (V9). Phase 4: online reindex and splitting (V11, V12) |
 | U — Post-0.3.9 features | ✅ Done, unreleased (0.3.10) | U3, `raw_fold` — a whole value matched in any case, diacritics folded — done 2026-11-09, in 0.3.10. U1, CJK analyzers — `cjk` (characters and character pairs, so Chinese, Japanese and Korean are searchable by word) and `cjk_fold` (traditional Chinese folded to simplified first, so a query in either script finds both) — done 2026-11-06. U2, Japanese and Korean folds — `cjk_ja_fold` (old-style kanji to new) and `cjk_ko_fold` (Hanja to Hangul, with the initial-sound rule) — done 2026-11-06 |
 | X — Stored documents, compressed | ✅ Done, unreleased (0.3.10) | X1 done 2026-11-13: a document row in a shard's `store.redb` is LZ4-compressed against a 64 KB dictionary of the index's first documents, append-only so every row stays readable as it fills. Text rows take 29–61% of their bytes, bulk ingest +20%, search and single writes unchanged; `cameodb compact --rewrite` compresses what a node wrote before. 0.3.9 cannot read what 0.3.10 then writes. X2 done 2026-11-14: `[storage] document_compression = "lz4"` (default) or `"zstd"` (level 1), per node, for writes only — rows of both kinds are always read; prose rows 45% of their bytes against LZ4's 61%; dictionary size, level, frame and trained dictionaries measured |
-| Y — Indexing posture: code, substrings, regex and JSON | ◐ Partial | Y1, the `code`, `code_ident` and `code_stem` analyzers, done 2026-11-28, unreleased. Y2, the `trigram` and `default_fold` analyzers, done 2026-11-28, unreleased. Y8, a wide json field listed a part at a time, done 2026-11-28, unreleased. Y3–Y7 are the 0.3.11 target: ghost functions, leading wildcards answered from ghosts, term regex, grep over stored text, and the code index loader |
+| Y — Indexing posture: code, substrings, regex and JSON | ◐ Partial | Y1, the `code`, `code_ident` and `code_stem` analyzers, done 2026-11-28, unreleased. Y2, the `trigram` and `default_fold` analyzers, done 2026-11-28, unreleased. Y3, ghost functions — `reverse`, `basename`, `dirname`, `extension`, `host` — done 2026-11-28, unreleased. Y8, a wide json field listed a part at a time, done 2026-11-28, unreleased. Y4–Y7 are the 0.3.11 target: leading wildcards answered from ghosts, term regex, grep over stored text, and the code index loader |
 | W — Mixed-workload review | ✅ Done, unreleased (0.3.10) | W1–W7 done 2026-11-13: a review of one node taking searches, bulk and single writes and deletes by query together. One bug (an index lost its idle commit when its shard's writer thread was replaced), one cadence regression (the operation backstop committed ahead of the interval under bulk), a delete by query that paid a store lookup per match on any index under ingestion, unserialized reader reloads, admission at the door that let one kind of request take every permit, and a worker that stopped serving reads behind its limit of set-aside writes |
 
 ## Reconciliation, 2026-08-26
@@ -366,7 +366,7 @@ declaration, so no existing index changes until its schema asks for something ne
 - **Already built, in `[Unreleased]`:** [Y1](docs/ROADMAP-ARCHIVE.md#y1--code-analyzers-identifiers-read-in-any-naming-convention),
   the `code`, `code_ident` and `code_stem` analyzers.
 - **Analyzers:** ✅ [Y2](docs/ROADMAP-ARCHIVE.md#y2--trigram-and-default_fold), `trigram` and `default_fold` — **done 2026-11-28**.
-- **Ghost fields:** [Y3](#y3--ghost-functions-a-value-transformed-before-it-is-analysed), a short list
+- **Ghost fields:** ✅ [Y3](docs/ROADMAP-ARCHIVE.md#y3--ghost-functions-a-value-transformed-before-it-is-analysed), a short list
   of functions applied to a ghost's value before it is analysed, and
   [Y4](#y4--leading-wildcards-answered-from-ghosts), `*suffix` and `*infix*` answered from the
   ghosts that make them cheap.
@@ -492,7 +492,7 @@ first written down here, so the chronology stays visible under the cost ordering
 | [V13](docs/ROADMAP-ARCHIVE.md#v13--a-node-whose-disks-move-to-another-machine-rejoins-as-itself) | A node whose disks move to another machine rejoins as itself — the recovery a partitioned cluster relies on when its HA is in the hardware — rehearsed by `cluster.sh` 2026-11-09, nothing needed fixing | 15 | 2026-11-09 | ✅ |
 | [Y1](docs/ROADMAP-ARCHIVE.md#y1--code-analyzers-identifiers-read-in-any-naming-convention) | `code` analyzers — identifiers read in any naming convention: `code`, `code_ident`, `code_stem` | — | 2026-11-28 | ✅ |
 | [Y2](docs/ROADMAP-ARCHIVE.md#y2--trigram-and-default_fold) | `trigram` and `default_fold` — exact substrings as phrases of trigrams, words folded without a language; done 2026-11-28 | — | 2026-11-28 | ✅ |
-| [Y3](#y3--ghost-functions-a-value-transformed-before-it-is-analysed) | Ghost functions — a ghost's value transformed before it is analysed: `reverse`, path parts, host | — | 2026-11-28 | 📋 |
+| [Y3](docs/ROADMAP-ARCHIVE.md#y3--ghost-functions-a-value-transformed-before-it-is-analysed) | Ghost functions — a ghost's value transformed before it is analysed: `reverse`, path parts, host; done 2026-11-28 | — | 2026-11-28 | ✅ |
 | [Y4](#y4--leading-wildcards-answered-from-ghosts) | Leading wildcards answered from ghosts — `*suffix` from a `reverse` ghost, `*infix*` from a `trigram` ghost | — | 2026-11-28 | 📋 |
 | [Y5](#y5--term-regex) | Term regex — `field:/pattern/` over a field's terms | — | 2026-11-28 | 📋 |
 | [Y6](#y6--grep-a-regex-over-stored-text) | Grep — a regex over stored text: trigram candidates, verified, matching lines returned | — | 2026-11-28 | 📋 |
@@ -3093,52 +3093,8 @@ value (P5). The target is 0.3.11 ([scope](#the-0311-scope-2026-11-28)).
 
 - ✅ [**Y1 — `code` analyzers: identifiers read in any naming convention**](docs/ROADMAP-ARCHIVE.md#y1--code-analyzers-identifiers-read-in-any-naming-convention)
 - ✅ [**Y2 — `trigram` and `default_fold`**](docs/ROADMAP-ARCHIVE.md#y2--trigram-and-default_fold)
+- ✅ [**Y3 — Ghost functions: a value transformed before it is analysed**](docs/ROADMAP-ARCHIVE.md#y3--ghost-functions-a-value-transformed-before-it-is-analysed)
 - ✅ [**Y8 — A wide json field listed a part at a time**](docs/ROADMAP-ARCHIVE.md#y8--a-wide-json-field-listed-a-part-at-a-time)
-
-### Y3 — Ghost functions: a value transformed before it is analysed
-
-📋 **Planned.** A ghost today feeds its column the source's value as it is. Some columns need the
-value changed first — reversed, cut to the part of a path, reduced to the host of a URL — and no
-analyzer is the right place: each change would multiply the analyzers (`raw_reverse`,
-`raw_fold_reverse`, `code_ident_reverse` …), when it is one change composed with any of them.
-
-**Shape.** A ghost names its functions, applied in order, then its tokenizer analyses the result:
-
-```json
-"name_rev":  {"type": "text", "tokenizer": "raw_fold", "ghost": {"source": "name", "fn": "reverse"}},
-"path_dir":  {"type": "text", "tokenizer": "raw",      "ghost": {"source": "path", "fn": "dirname"}},
-"url_host":  {"type": "text", "tokenizer": "raw_fold", "ghost": {"source": "url",  "fn": "host"}}
-```
-
-**The first list**, each one pass over the value, borrowing it where nothing changes:
-
-| Function | Value | For |
-|---|---|---|
-| `reverse` | The characters in reverse order | Suffix search (Y4) |
-| `basename` · `dirname` · `extension` | The last part of a `/` or `\` path, everything before it, the part after its last `.` | File paths: `path_ext:rs`, a directory as one value |
-| `host` | The host of a URL, or the domain of an email address, lowercased | Links, senders, indicators: `url_host:example.com` |
-
-Later, when asked for: `regex_extract` and `regex_replace` (a pattern compiled once per schema),
-`json_path` (after P5), `registered_domain` (needs the public suffix list).
-
-**Where it runs.** At write only, in the one place a ghost is filled
-(`IndexFields::document`, shared by the write and the WAL replay, so a replay indexes as the write
-did) and in the array-match probe (`matched.rs`). The functions are parsed into an enum when the
-schema is loaded, so a write pays one match and one pass per value; an array is transformed per
-element. A query value is written in the function's output — `path_ext:rs` — except under
-`reverse`, which Y4 handles so that no caller writes reversed text.
-
-**Rules.** The functions are part of the column, as the tokenizer is: in the thumbprint, reported
-by `GET /_config`, and a change refused with `409` on a populated index. `reverse` is accepted only
-with an analyzer whose word boundaries read the same in both directions (`raw`, `raw_fold`,
-`default`, `default_fold`, `whitespace`, `code_ident`) and refused with the rest — a stemmer or the
-`code` split read backwards produces terms that mean nothing. An unknown function is refused with
-`400` naming it and listing the known ones. On a cluster, a schema with functions is refused while
-any node runs a build that does not know them, as ghosts were.
-
-**Tests.** Each function on its edge cases (a path with no directory, a URL with a port, user
-information or none, an address with no `@`); arrays; a replay indexing as the write did; the
-`409` on a change; `reverse` refused with `code` and `en_stem`.
 
 ### Y4 — Leading wildcards answered from ghosts
 

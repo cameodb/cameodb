@@ -454,6 +454,24 @@ async fn run_change(
         }
     }
 
+    // Likewise ghost functions: an older build refuses a ghost naming them, so it could not read
+    // the schema at all, let alone fill the column as the others do.
+    if schema.declares_ghost_functions() {
+        let behind: Vec<String> = readiness
+            .iter()
+            .filter(|(_, ready)| !ready.features.iter().any(|feature| feature == "ghost_fn"))
+            .map(|(node, _)| node.name())
+            .collect();
+        if !behind.is_empty() {
+            reach.release(&index, change).await;
+            return Err(OrchestratorError::Validation(format!(
+                "index '{index}' was not changed: it declares a ghost with functions (\"fn\"), \
+                 and {} run a build that does not know them. Upgrade every node first",
+                behind.join(", ")
+            )));
+        }
+    }
+
     // One version for every node: one past the highest any node holds, a dropped index's record
     // included, so the declaration is newer than everything the cluster has seen.
     let highest = readiness

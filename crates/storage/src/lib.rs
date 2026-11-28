@@ -37,6 +37,7 @@ mod deadline;
 mod delete_query;
 mod directory;
 pub mod doc_codec;
+mod ghost_fn;
 mod json_sort;
 mod matched;
 mod merge;
@@ -57,6 +58,7 @@ mod tests;
 pub use analysis::TOKENIZERS;
 pub use deadline::{DeadlineQuery, SearchDeadline};
 pub use delete_query::{DeleteCount, DeleteMatches};
+pub use ghost_fn::GhostFn;
 pub use merge::MergeStarted;
 pub use metrics::{FieldMetrics, MetricValue, MetricsSpec, merge_metrics_json};
 pub use projection::{

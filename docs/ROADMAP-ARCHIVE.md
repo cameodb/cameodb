@@ -7035,7 +7035,7 @@ describes the procedure, beside the existing "restore it whole" rule.
 
 ## Y. Indexing posture — delivered items
 
-Y3–Y7 stand in [ROADMAP.md](../ROADMAP.md#y-indexing-posture--code-substrings-regex-and-json--partial).
+Y4–Y7 stand in [ROADMAP.md](../ROADMAP.md#y-indexing-posture--code-substrings-regex-and-json--partial).
 
 ### Y1 — `code` analyzers: identifiers read in any naming convention
 
@@ -7115,6 +7115,68 @@ been asked for.
 found when its characters stand apart; one and two characters, which have no trigram, refused with
 a note rather than matching nothing; offsets for highlighting; `default_fold` against `default` and
 `raw_fold`.
+
+### Y3 — Ghost functions: a value transformed before it is analysed
+
+✅ **Done** 2026-11-28, unreleased (0.3.11), as filed below, with two additions.
+
+**What landed.** `GhostFn` (`storage/src/ghost_fn.rs`) is the five functions, each one pass over
+a value, borrowing it where nothing changes and giving nothing where it has nothing to give (a path
+with no directory, a name with no extension); `apply_all` runs a list in order. `Ghost.functions`
+is declared as `"fn"`, one name or a list, read back as declared, and hashed only when present, so
+every ghost declared before keeps its thumbprint. `Ghost::fed_value` transforms a value, an array
+element by element, in `IndexFields::document` (the write and the WAL replay) and in the
+array-match probe (`matched.rs`). A change of functions is a conflict in `rebuild_changes` (`409`);
+a change of source or condition stays a change for new writes. `validate_ghosts` refuses `reverse`
+outside `REVERSIBLE_TOKENIZERS` and exempts a ghost with functions from the same-column-twice
+refusal. On a cluster, `ghost_fn` is a schema feature, and a schema with functions is refused while
+a node lacks it. The additions: an unknown function is refused with `400` listing the functions,
+which needed `PUT /_config` to read its body itself — a body the extractor could not read had been
+a plain-text `422`, now `400` with the reason for every schema; and the API reference has a *Ghost
+functions* section and the MCP texts say a ghost's `fn` decides the value a query is written in.
+
+**As filed.** A ghost fed its column the source's value as it was. Some columns need the
+value changed first — reversed, cut to the part of a path, reduced to the host of a URL — and no
+analyzer is the right place: each change would multiply the analyzers (`raw_reverse`,
+`raw_fold_reverse`, `code_ident_reverse` …), when it is one change composed with any of them.
+
+**Shape.** A ghost names its functions, applied in order, then its tokenizer analyses the result:
+
+```json
+"name_rev":  {"type": "text", "tokenizer": "raw_fold", "ghost": {"source": "name", "fn": "reverse"}},
+"path_dir":  {"type": "text", "tokenizer": "raw",      "ghost": {"source": "path", "fn": "dirname"}},
+"url_host":  {"type": "text", "tokenizer": "raw_fold", "ghost": {"source": "url",  "fn": "host"}}
+```
+
+**The first list**, each one pass over the value, borrowing it where nothing changes:
+
+| Function | Value | For |
+|---|---|---|
+| `reverse` | The characters in reverse order | Suffix search (Y4) |
+| `basename` · `dirname` · `extension` | The last part of a `/` or `\` path, everything before it, the part after its last `.` | File paths: `path_ext:rs`, a directory as one value |
+| `host` | The host of a URL, or the domain of an email address, lowercased | Links, senders, indicators: `url_host:example.com` |
+
+Later, when asked for: `regex_extract` and `regex_replace` (a pattern compiled once per schema),
+`json_path` (after P5), `registered_domain` (needs the public suffix list).
+
+**Where it runs.** At write only, in the one place a ghost is filled
+(`IndexFields::document`, shared by the write and the WAL replay, so a replay indexes as the write
+did) and in the array-match probe (`matched.rs`). The functions are parsed into an enum when the
+schema is loaded, so a write pays one match and one pass per value; an array is transformed per
+element. A query value is written in the function's output — `path_ext:rs` — except under
+`reverse`, which Y4 handles so that no caller writes reversed text.
+
+**Rules.** The functions are part of the column, as the tokenizer is: in the thumbprint, reported
+by `GET /_config`, and a change refused with `409` on a populated index. `reverse` is accepted only
+with an analyzer whose word boundaries read the same in both directions (`raw`, `raw_fold`,
+`default`, `default_fold`, `whitespace`, `code_ident`) and refused with the rest — a stemmer or the
+`code` split read backwards produces terms that mean nothing. An unknown function is refused with
+`400` naming it and listing the known ones. On a cluster, a schema with functions is refused while
+any node runs a build that does not know them, as ghosts were.
+
+**Tests.** Each function on its edge cases (a path with no directory, a URL with a port, user
+information or none, an address with no `@`); arrays; a replay indexing as the write did; the
+`409` on a change; `reverse` refused with `code` and `en_stem`.
 
 ### Y8 — A wide json field listed a part at a time
 

@@ -287,6 +287,51 @@ pub struct Ghost {
     /// Which documents feed it; every document with the source when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub when: Option<GhostCondition>,
+    /// What is done to the source's value before the ghost's tokenizer reads it, in order:
+    /// `"fn": "reverse"`, or a list (ROADMAP Y3, [`GhostFn`]). Part of the column, as the
+    /// tokenizer is. Written back as declared: one name alone, more as a list.
+    #[serde(
+        default,
+        rename = "fn",
+        deserialize_with = "ghost_functions",
+        serialize_with = "write_ghost_functions",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub functions: Vec<GhostFn>,
+}
+
+/// A ghost's functions: one name, or a list of them. An unknown name is refused naming the
+/// functions there are.
+fn ghost_functions<'de, D>(deserializer: D) -> Result<Vec<GhostFn>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let names: Vec<JsonValue> = match JsonValue::deserialize(deserializer)? {
+        JsonValue::Null => Vec::new(),
+        JsonValue::Array(names) => names,
+        name => vec![name],
+    };
+    names
+        .iter()
+        .map(|name| {
+            name.as_str().and_then(GhostFn::named).ok_or_else(|| {
+                serde::de::Error::custom(format!(
+                    "unknown ghost function {name}; the functions are {}",
+                    GhostFn::ALL.map(GhostFn::name).join(", ")
+                ))
+            })
+        })
+        .collect()
+}
+
+fn write_ghost_functions<S>(functions: &[GhostFn], serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    match functions {
+        [one] => one.serialize(serializer),
+        many => many.serialize(serializer),
+    }
 }
 
 /// The documents a ghost is fed from: those whose `field` is one of the `in` values, or none of
@@ -355,6 +400,27 @@ impl Ghost {
     pub fn feeds(&self, body: &JsonMap<String, JsonValue>) -> bool {
         body.contains_key(&self.source) && self.when.as_ref().is_none_or(|when| when.matches(body))
     }
+
+    /// The value the ghost's column takes from `value`, its source's: the value itself without
+    /// functions, else each text of it transformed — an array element by element — leaving out
+    /// what a function has nothing to give. `None` when nothing is left.
+    pub fn fed_value<'a>(&self, value: &'a JsonValue) -> Option<std::borrow::Cow<'a, JsonValue>> {
+        use std::borrow::Cow;
+        if self.functions.is_empty() {
+            return Some(Cow::Borrowed(value));
+        }
+        let one = |value: &JsonValue| {
+            crate::ghost_fn::apply_all(&self.functions, value.as_str()?)
+                .map(|text| JsonValue::String(text.into_owned()))
+        };
+        match value {
+            JsonValue::Array(items) => {
+                let fed: Vec<JsonValue> = items.iter().filter_map(one).collect();
+                (!fed.is_empty()).then(|| Cow::Owned(JsonValue::Array(fed)))
+            }
+            value => one(value).map(Cow::Owned),
+        }
+    }
 }
 
 /// `ghost(text, lang, ["en"])`, `ghost(text, lang, not ["en"])`, or `ghost(text)`: how a change
@@ -370,6 +436,9 @@ impl std::fmt::Display for Ghost {
                 when.field,
                 JsonValue::from(when.values().to_vec())
             )?;
+        }
+        if !self.functions.is_empty() {
+            write!(f, ", fn {}", self.functions.map_names().join(" → "))?;
         }
         write!(f, ")")
     }
@@ -1297,6 +1366,29 @@ pub(crate) fn index_record_option(declared: Option<&str>) -> IndexRecordOption {
 /// A `string` field builds Tantivy's `STRING` — the raw tokenizer with `Basic` postings — whatever
 /// it declares, so a `text` field declaring those two builds the same column. `None` for a field
 /// that builds no text column.
+/// The tokenizers a `reverse` ghost may use: ones whose terms read the same whichever way the
+/// text runs — a whole value, or words split at spaces and punctuation — so a reversed value's
+/// terms are its terms reversed.
+pub const REVERSIBLE_TOKENIZERS: &[&str] = &[
+    "raw",
+    "raw_fold",
+    "default",
+    "default_fold",
+    "whitespace",
+    "code_ident",
+];
+
+/// Names of ghost functions, for messages.
+trait FunctionNames {
+    fn map_names(&self) -> Vec<&'static str>;
+}
+
+impl FunctionNames for [GhostFn] {
+    fn map_names(&self) -> Vec<&'static str> {
+        self.iter().map(|function| function.name()).collect()
+    }
+}
+
 fn text_analysis(field: &FieldDef) -> Option<(&str, IndexRecordOption)> {
     match field.field_type {
         TantivyFieldType::String => Some(("raw", IndexRecordOption::Basic)),
@@ -1698,6 +1790,15 @@ impl IndexSchema {
                         }
                     }
                 }
+                // Only when there are any, so a ghost declared before functions existed keeps
+                // the thumbprint it had. Two nodes must agree on what the column's values are.
+                if !ghost.functions.is_empty() {
+                    combined.push(0x46);
+                    combined.extend_from_slice(&(ghost.functions.len() as u64).to_le_bytes());
+                    for function in &ghost.functions {
+                        push_str(&mut combined, function.name());
+                    }
+                }
             }
             // Only when on, so a json field stored before paths existed keeps the thumbprint it
             // had. Two nodes must agree on whether a path holds terms and how a dotted key reads.
@@ -1841,7 +1942,35 @@ impl IndexSchema {
                     // Where the column's values come from. The column stays, so documents
                     // written before and after share it and answer the same queries; which
                     // documents fed it changes from here on.
-                    if was.ghost != now.ghost {
+                    // What a ghost does to its value decides the terms it writes, as a tokenizer
+                    // does: documents written before a change would answer differently.
+                    let functions = |field: &FieldDef| {
+                        field
+                            .ghost
+                            .as_ref()
+                            .map(|ghost| ghost.functions.clone())
+                            .unwrap_or_default()
+                    };
+                    if functions(&was) != functions(&now) {
+                        let named = |functions: Vec<GhostFn>| {
+                            if functions.is_empty() {
+                                "none".to_string()
+                            } else {
+                                functions.map_names().join(" → ")
+                            }
+                        };
+                        conflict(format!(
+                            "{name}: fn {} → {}",
+                            named(functions(&was)),
+                            named(functions(&now))
+                        ));
+                    }
+                    let same_feed = match (&was.ghost, &now.ghost) {
+                        (Some(a), Some(b)) => a.source == b.source && a.when == b.when,
+                        (None, None) => true,
+                        _ => false,
+                    };
+                    if !same_feed {
                         let feed = |ghost: &Option<Ghost>| {
                             ghost
                                 .as_ref()
@@ -1965,6 +2094,17 @@ impl IndexSchema {
                 field.paths = Some(true);
             }
         }
+    }
+
+    /// Whether a ghost of this declaration names functions, which a build that predates them
+    /// cannot read.
+    pub fn declares_ghost_functions(&self) -> bool {
+        self.fields.values().any(|field| {
+            field
+                .ghost
+                .as_ref()
+                .is_some_and(|ghost| !ghost.functions.is_empty())
+        })
     }
 
     /// Whether a json field of this declaration indexes its paths — one saying nothing does
@@ -2094,8 +2234,23 @@ impl IndexSchema {
                 ));
             }
 
+            if ghost.functions.contains(&GhostFn::Reverse) {
+                let tokenizer = text_analysis(field).map_or("default", |(tokenizer, _)| tokenizer);
+                if !REVERSIBLE_TOKENIZERS.contains(&tokenizer) {
+                    return Err(format!(
+                        "ghost field '{name}' reverses its value under the tokenizer \
+                         '{tokenizer}', which reads words in one direction only — a stemmer or \
+                         a split read backwards makes terms that mean nothing; reverse under {}",
+                        REVERSIBLE_TOKENIZERS.join(", ")
+                    ));
+                }
+            }
+
             let Some(when) = &ghost.when else {
-                if source.indexed && text_analysis(source) == text_analysis(field) {
+                if ghost.functions.is_empty()
+                    && source.indexed
+                    && text_analysis(source) == text_analysis(field)
+                {
                     return Err(format!(
                         "ghost field '{name}' reads every value of '{}' under the analysis \
                          '{}' already has, so it would build the same column twice; give it \
@@ -2752,12 +2907,15 @@ impl SchemaFields {
             if !ghost.feeds(body) {
                 continue;
             }
+            let Some(value) = ghost.fed_value(value) else {
+                continue;
+            };
             add_json_value_to_doc(
                 &mut document,
                 *column,
                 name,
                 &self.write_type(name, &field.field_type),
-                value,
+                &value,
                 bad_value,
             )?;
         }

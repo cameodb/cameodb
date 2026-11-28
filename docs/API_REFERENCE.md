@@ -1048,6 +1048,35 @@ the field; a ghost without a condition on an indexed source under the source's o
 would build the same column twice; and a declaration that leaves out a field a ghost reads. On a
 cluster a schema with ghosts is refused while any node runs a build that does not know them.
 
+**Ghost functions.** A ghost may change its source's value before its tokenizer reads it: `fn`
+names one function, or a list applied in order.
+
+```json
+"path_ext": {"type": "text", "tokenizer": "raw_fold", "ghost": {"source": "path", "fn": "extension"}},
+"path_dir": {"type": "text", "tokenizer": "raw",      "ghost": {"source": "path", "fn": "dirname"}},
+"url_host": {"type": "text", "tokenizer": "raw_fold", "ghost": {"source": "url",  "fn": "host"}},
+"name_rev": {"type": "text", "tokenizer": "raw_fold", "ghost": {"source": "name", "fn": "reverse"}}
+```
+
+| Function | The value it makes |
+|---|---|
+| `reverse` | The characters in reverse order: `KeyReloader` → `redaoleRyeK`, so a suffix is a prefix of the reversed value — `name_rev:redaoler*` finds every name ending in `reloader` |
+| `basename` | The last part of a `/` or `\` path: `crates/storage/src/lib.rs` → `lib.rs` |
+| `dirname` | Everything before it: `crates/storage/src`; a path with no directory gives nothing, a file at the root gives `/` |
+| `extension` | The part of the last part after its last `.`: `archive.tar.gz` → `gz`; nothing for `Makefile` or a hidden `.gitignore` |
+| `host` | The host of a URL — scheme, user information and port left out — or the domain of an email address, lowercased: `https://user@Docs.example.com:8443/a` → `docs.example.com`, `Ana <ana@example.hr>` → `example.hr` |
+
+Each element of a list is transformed alone, and a value a function has nothing to give leaves
+the ghost without it. A query is written in the function's output — `path_ext:rs` — through the
+ghost's tokenizer as usual. The functions are part of the column, as the tokenizer is: in the
+thumbprint, read back by `GET /_config` as declared (one name alone, more as a list), and a change
+on an index holding documents refused with `409`. `reverse` is accepted only under a tokenizer whose
+terms read the same either way — `raw`, `raw_fold`, `default`, `default_fold`, `whitespace`,
+`code_ident` — since a stemmer or the `code` split read backwards makes terms that mean nothing.
+An unknown name is refused with `400` listing the functions. A ghost with functions is never the
+same column as its source, so it needs no condition or other tokenizer to differ from it. On a
+cluster a schema with functions is refused while any node runs a build that does not know them.
+
 **IP addresses.** An `ip` field takes an IPv4 or IPv6 address as a string — `"10.1.2.3"`,
 `"2001:db8::1"`, `"::ffff:10.1.2.3"` — or a list of them. Each is held as IPv6, an IPv4 address in
 its mapped form, so `10.1.2.3` and `::ffff:10.1.2.3` are one value; the document keeps the address as

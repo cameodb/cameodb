@@ -123,9 +123,15 @@ pub(super) async fn create_config_handler(
     Path(index): Path<String>,
     State(state): State<AppState>,
     authz: Option<Extension<crate::authz::Authz>>,
-    Json(mut schema): Json<IndexSchema>,
+    Json(body): Json<JsonValue>,
 ) -> Result<Json<JsonValue>, AppError> {
     validate_index_name(&index)?;
+    // Read here rather than by the extractor, whose refusal of a declaration it cannot read is a
+    // `422` in plain text: a field of the wrong shape, an unknown key in a ghost or an unknown
+    // ghost function is a request to fix, answered `400` with the reason, as every other refusal
+    // of a schema is.
+    let mut schema: IndexSchema = serde_json::from_value(body)
+        .map_err(|err| AppError::bad_request(format!("the schema could not be read: {err}")))?;
 
     // Ownership is decided by who is calling, never by what they sent. `tenant` is a
     // deserialized field, so a body can carry one — naming another tenant, or `null` to escape

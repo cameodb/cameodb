@@ -7,11 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-**Upgrading from 0.3.10.** Existing indexes are unchanged, their json fields included. Two things
-need every node of a cluster upgraded first:
+**Upgrading from 0.3.10.** Existing indexes are unchanged, their json fields included. Three
+things need every node of a cluster upgraded first:
 
 - **An index declaring `code`, `code_ident`, `code_stem`, `trigram` or `default_fold`** — an older
   node cannot build them, and a peer still on 0.3.10 refuses the schema with `400`.
+- **A ghost with functions (`"fn"`)** — an older node cannot read it; while any node runs 0.3.10
+  such a schema is refused with `400`, naming the nodes.
 - **A json field declared or created from now on indexes its paths**, unless it says
   `"paths": false`. While any node runs 0.3.10 such a schema is refused with `400`, naming the
   nodes; a json field declared with `"paths": false` is accepted as before. A json field with
@@ -47,6 +49,16 @@ need every node of a cluster upgraded first:
   field without paths or without columns is refused with `400` naming the declaration to change.
   `validate_query` checks a sort field as it checks a clause: a path the index does not hold is
   named with the nearest, and one holding several kinds says how they order.
+- **Ghost functions** (ROADMAP Y3). A ghost may transform its source's value before its tokenizer
+  reads it: `"ghost": {"source": "path", "fn": "extension"}`, or a list applied in order.
+  `basename`, `dirname` and `extension` cut a path, `host` reduces a URL or an email address to its
+  host, lowercased, and `reverse` reverses the characters, so a suffix is a prefix of a reversed
+  column (`name_rev:redaoler*`). Each element of a list is transformed alone, at write, at WAL
+  replay and in the array-match probe alike. The functions are part of the column: hashed, read
+  back as declared, and a change on a populated index refused with `409`; `reverse` is accepted
+  only under `raw`, `raw_fold`, `default`, `default_fold`, `whitespace` and `code_ident`. A schema
+  body that cannot be read — an unknown function, a field of the wrong shape — is now refused with
+  `400` and the reason, where it was a plain-text `422`.
 - **A wide json field listed a part at a time** (ROADMAP Y8). A listing cut at 200 paths — a field
   whose keys are data, such as dependency names — names the field's top-level keys as
   `paths_seen_top`, and `GET /_config?paths_under=data.package` (MCP `describe_index` with
