@@ -534,6 +534,8 @@ schema, and the table below, which is generated and checked against the tables b
 | `raw_fold` | The whole value is one term, matched in any case and with or without diacritics: `rjesenje` finds `RJEŠENJE`, `"hrvatski sabor"` finds `Hrvatski sabor`. Spaces and punctuation still count, and a word or a part of the value matches nothing. Quote a value holding a space. |
 | `whitespace` | Split at spaces only; case and punctuation are kept, so `Word,` and `word` are different terms. |
 | `default` | Words, in any case; punctuation splits them. No stemming, and diacritics are kept: `run` does not find `running`, `cafe` does not find `café`. |
+| `default_fold` | Words, in any case and with or without diacritics: `zupanija` finds `Županija`, `cafe` finds `café`. No stemming and no language. |
+| `trigram` | Substrings: a value of three characters or more is found wherever those characters stand together, in any case — inside a word, across spaces and punctuation: `field:reload` finds `KeyReloader`. Quote a value holding a space or punctuation, `field:"fn spawn("`. One or two characters, a `*` or a range is dropped and reported; `field:IN [a b]` is each value as a substring. A bare term does not search this field unless the index's `default_fields` names it. |
 | `en_stem` | Words in any case, English stemmed: `running` finds `runs`. |
 | `de_stem` | Words in any case, German stemmed; `Groesse` does not find `Größe`. |
 | `de_stem_fold` | Words in any case, German stemmed, umlauts folded: `Groesse` and `Grosse` find `Größe`. |

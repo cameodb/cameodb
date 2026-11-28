@@ -4212,7 +4212,7 @@ impl NodeOrchestrator {
             .filter(|name| {
                 schema.fields.get(*name).is_some_and(|field| {
                     field.field_type.is_default_searchable() && !field.is_shadow
-                })
+                }) && !schema.kept_from_default_search(name)
             })
             .cloned();
         storage::select_default_fields(

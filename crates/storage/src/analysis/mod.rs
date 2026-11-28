@@ -15,6 +15,7 @@ mod croatian;
 mod german;
 mod italian;
 mod portuguese;
+mod trigram;
 
 use tantivy::Index;
 use tantivy::tokenizer::{
@@ -29,6 +30,7 @@ pub(crate) use croatian::{CroatianStemmer, SerbianCyrillic};
 pub(crate) use german::GermanSpelling;
 pub(crate) use italian::ItalianStemmer;
 pub(crate) use portuguese::PortuguesePlural;
+pub(crate) use trigram::TrigramTokenizer;
 
 /// Longest token, in bytes, that the tokenizing analyzers keep.
 ///
@@ -51,9 +53,11 @@ pub(crate) const MAX_INDEXED_TOKEN_LEN: usize = 128;
 /// WAL, and then fail every commit because the writer cannot find the analyzer.
 pub const TOKENIZERS: &[&str] = &[
     "default",
+    "default_fold",
     "raw",
     "raw_fold",
     "whitespace",
+    "trigram",
     "en_stem",
     "cjk",
     "cjk_fold",
@@ -115,6 +119,14 @@ pub(crate) fn register_tokenizers(index: &Index) {
     };
 
     manager.register("default", lowercased().build());
+    // `default` with diacritics folded and no language: words in any case, with or without their
+    // accents (`zupanija` finds `Županija`), for a field holding names, mixed text or comments in
+    // code — what `raw_fold` does for a whole value, done per word. Folding after lowercasing, as
+    // every `_fold` analyzer here does.
+    manager.register(
+        "default_fold",
+        lowercased().filter(AsciiFoldingFilter).build(),
+    );
 
     // The whole value as one term, as `raw` keeps it, lowercased and with diacritics folded: a
     // field of names, codes or labels whose case varies in the data (`Vlada Republike Hrvatske`
@@ -282,6 +294,16 @@ pub(crate) fn register_tokenizers(index: &Index) {
         "code_stem",
         code(CodeTokenizer::parts())
             .filter(Stemmer::new(Language::English))
+            .build(),
+    );
+
+    // Substrings: every window of three characters, lowercased, at consecutive positions, so a
+    // substring is a phrase of its trigrams — see [`TrigramTokenizer`]. No length cap: a window is
+    // three characters, whatever the text.
+    manager.register(
+        "trigram",
+        TextAnalyzer::builder(TrigramTokenizer::default())
+            .filter(LowerCaser)
             .build(),
     );
 }
@@ -627,6 +649,25 @@ mod tests {
         assert_eq!(analyze("raw_fold", &long), vec![long.clone()]);
     }
 
+    /// `default_fold` is `default` per word, folded: words in any case and with or without their
+    /// diacritics, where `default` keeps the diacritics and `raw_fold` keeps the value whole.
+    #[test]
+    fn default_fold_folds_each_word() {
+        assert_eq!(
+            analyze("default_fold", "Županija Istarska, ČLANAK 5."),
+            ["zupanija", "istarska", "clanak", "5"]
+        );
+        assert_eq!(
+            analyze("default_fold", "Città façade"),
+            analyze("default_fold", "citta facade")
+        );
+        assert_eq!(analyze("default", "Županija"), ["županija"]);
+        assert_eq!(
+            analyze("raw_fold", "Županija Istarska"),
+            ["zupanija istarska"]
+        );
+    }
+
     /// Every tokenizing analyzer keeps a token of exactly the cap, not only the two that
     /// existed when the cap was introduced.
     #[test]
@@ -635,7 +676,7 @@ mod tests {
         let over = "0".repeat(MAX_INDEXED_TOKEN_LEN + 1);
         for name in TOKENIZERS
             .iter()
-            .filter(|name| !matches!(**name, "raw" | "raw_fold" | "whitespace"))
+            .filter(|name| !matches!(**name, "raw" | "raw_fold" | "whitespace" | "trigram"))
         {
             assert_eq!(analyze(name, &digest), vec![digest.clone()], "{name}");
             assert!(analyze(name, &over).is_empty(), "{name}");

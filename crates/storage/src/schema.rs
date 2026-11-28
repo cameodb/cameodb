@@ -2361,6 +2361,19 @@ impl IndexSchema {
             .is_some_and(|field| field.is_shadow)
     }
 
+    /// Whether a bare term leaves `name` out although it is a text field: a `trigram` field, whose
+    /// matches are substrings, unless `default_fields` names it. Searched by default, it would turn
+    /// every bare term into a substring search, `cat` finding `concatenate`.
+    pub fn kept_from_default_search(&self, name: &str) -> bool {
+        self.fields
+            .get(name)
+            .is_some_and(|field| field.tokenizer.as_deref() == Some("trigram"))
+            && !self
+                .default_fields
+                .as_ref()
+                .is_some_and(|declared| declared.iter().any(|field| field == name))
+    }
+
     /// The json field `name` is a path inside, with that path: `cells.unit` is `unit` in `cells`.
     ///
     /// `None` when `name` is a field of its own, or no json field is a prefix of it at a dot. The

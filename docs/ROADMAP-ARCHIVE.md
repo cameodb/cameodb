@@ -7035,7 +7035,7 @@ describes the procedure, beside the existing "restore it whole" rule.
 
 ## Y. Indexing posture — delivered items
 
-Y2–Y7 stand in [ROADMAP.md](../ROADMAP.md#y-indexing-posture--code-substrings-regex-and-json--partial).
+Y3–Y7 stand in [ROADMAP.md](../ROADMAP.md#y-indexing-posture--code-substrings-regex-and-json--partial).
 
 ### Y1 — `code` analyzers: identifiers read in any naming convention
 
@@ -7071,6 +7071,50 @@ the API reference shows. Named as a family like `cjk`, chosen over `source_code`
 `default` and on the new ghosts: `ShardWriter` 0 → 18 rows, `"hash set"` 0 → 83, `key_reloader` as
 an identifier 2 (one of them prose) → 1. Eight tests; the MCP tokenizer rules and the API
 reference describe all three.
+
+### Y2 — `trigram` and `default_fold`
+
+✅ **Done** 2026-11-28, unreleased (0.3.11). Filed the same day: two analyzers every search engine
+of this kind offers and this one did not.
+
+**What landed.** `TrigramTokenizer` (`storage/src/analysis/trigram.rs`) emits every window of three
+Unicode scalar values at consecutive positions, with the byte offsets each covers, and `trigram`
+is it followed by the lower-caser, with no length cap; `default_fold` is `default` followed by
+`AsciiFoldingFilter`. Both are in `TOKENIZERS` and registered on every index. On the query side a
+trigram field is screened apart (`screen_trigram_leaf`): a value shorter than three characters, a
+`*` and a range are dropped and noted, and `field:IN [a b]` becomes each value as a quoted
+substring, ORed, since tantivy's own set needs one term per value; both prefix rewrites leave a
+trigram field alone, so a `*` there reaches the screen. Decided while building it: a trigram field
+is not a default field unless `default_fields` names it (`IndexSchema::kept_from_default_search`,
+read by the query path and by the listing alike), so adding one does not turn every bare term into
+a substring search. The MCP tokenizer rules, the API reference and the CHANGELOG describe both.
+
+**As filed.**
+
+**`trigram`.** Every three-character window of the lowercased text, spaces and punctuation
+included, each at the next position. Because the windows of a string overlap and stand at
+consecutive positions, a substring is exactly a phrase of its trigrams: `reload` is `rel elo loa
+oad`, and that phrase matches only where those six characters stand together — inside
+`KeyReloader`, across `fn spawn(`, wherever. So a substring of three characters or more is
+found exactly, with no verification step, in any case. Tantivy's `NgramTokenizer` puts every gram
+at position 0, which makes a query an unordered bag of grams; this one is written for positions.
+Its cost is about one term occurrence per character with positions — several times the text in
+postings — so it belongs on a ghost declared where substring search is wanted, never on a field
+by default. Precedent: Zoekt and GitHub's code search index trigrams; Elasticsearch has `ngram`.
+
+**`default_fold`.** `default` with diacritics folded and no language: `zupanija` finds `Županija`
+in a field that is not in one language — names, mixed text, comments in code. `raw_fold` does this
+for whole values; nothing does it by word. Precedent: Lucene's `asciifolding`.
+
+**Not filed: `edge_ngram`.** Prefix grams for type-ahead. `field:pre*` already matches every term
+starting with a prefix, from the term dictionary, at no index cost, which is what an edge n-gram
+column exists to make cheap elsewhere; its one gain, prefix matches scored as whole terms, has not
+been asked for.
+
+**Tests.** A substring found as a phrase inside a word and across punctuation and spaces, and not
+found when its characters stand apart; one and two characters, which have no trigram, refused with
+a note rather than matching nothing; offsets for highlighting; `default_fold` against `default` and
+`raw_fold`.
 
 ## Phases 1–9 — Foundations through advanced architecture ✅ Done
 

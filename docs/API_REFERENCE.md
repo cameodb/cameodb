@@ -902,6 +902,8 @@ exactly as the documents were. Omitted, it is `default`.
 | Tokenizer | What it does |
 |---|---|
 | `default` | Splits on anything not a letter or digit, lowercases. Matches the forms written |
+| `default_fold` | `default` with diacritics removed, no language: `zupanija` finds `Županija`, `cafe` finds `café`. For names, mixed text and comments in code — what `raw_fold` does for a whole value, done per word |
+| `trigram` | Substrings. Every window of three characters, spaces and punctuation included, lowercased, at consecutive positions, so a value of three characters or more is the phrase of its windows and is found wherever those characters stand together: `reload` finds `KeyReloader`, `"fn spawn("` finds it across the space and the parenthesis. About one term per character, with positions — several times the text — so it belongs on a ghost of a stored field (below), not on a field by default |
 | `raw` | The whole value as one term; exact match only |
 | `raw_fold` | The whole value as one term, lowercased and with diacritics removed, so `rjesenje` finds `RJEŠENJE` and `"hrvatski sabor"` finds `Hrvatski sabor`, and a word or part of the value still finds nothing. For names, codes and labels whose case varies in the data; hits return the value as written. Its postings default to `Basic`: one term has no positions |
 | `whitespace` | Splits on whitespace only; no lowercasing |
@@ -921,7 +923,7 @@ exactly as the documents were. Omitted, it is `default`.
 | `code_ident` | Source code, each identifier whole with `_` kept, lowercased: `key_reloader` finds `KEY_RELOADER` but not `KeyReloader` or the words `key reloader` |
 | `code_stem` | `code`, then the English Snowball stemmer on each word, so `reload` finds `KeyReloader` and `reloading_keys` |
 
-Tokens longer than 128 bytes are dropped by every tokenizer but `raw` and `whitespace`. A name
+Tokens longer than 128 bytes are dropped by every tokenizer but `raw`, `raw_fold`, `whitespace` and `trigram`. A name
 not in this table is refused with `400` naming the field: the node could not build the index.
 The tokenizer decides which terms are written, so changing a field's tokenizer means rebuilding
 the index. The Snowball stemmers are rules and cut words to stems (`regolament`), with the usual
@@ -987,6 +989,19 @@ one source:
                "ghost": {"source": "text", "when": {"field": "lang", "in": ["rust", "python", "bash"]}}},
 "text_ident": {"type": "text", "tokenizer": "code_ident",
                "ghost": {"source": "text", "when": {"field": "lang", "in": ["rust", "python", "bash"]}}}
+```
+
+A `trigram` column answers what a word column cannot: a piece of a word, or a run of text across
+punctuation. `text_sub:reload` is the phrase `rel elo loa oad`, which matches only where those six
+characters stand together, so there is no false match to filter out afterwards; quote a value
+holding a space or punctuation, `text_sub:"Arc<Key"`. A value of one or two characters has no
+trigram, and a `*` or a range compares windows rather than text; each is dropped and reported
+rather than run as a clause that cannot match. `text_sub:IN [reload spawn]` is each value as a
+substring. A bare term does not search a trigram field unless `default_fields` names it, so
+adding one does not turn every word search into a substring search. As a ghost of the stored text:
+
+```json
+"text_sub": {"type": "text", "tokenizer": "trigram", "ghost": {"source": "text"}}
 ```
 
 **Ghost fields.** A text searched under more than one analyzer — stemmed and as written, or

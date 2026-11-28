@@ -634,11 +634,11 @@ pub(crate) fn prepare_query_parser(
     let candidates = fields
         .indexed_fields
         .iter()
-        .filter(|(_, field)| {
+        .filter(|(name, field)| {
             matches!(
                 tantivy_schema.get_field_entry(**field).field_type(),
                 tantivy::schema::FieldType::Str(_) | tantivy::schema::FieldType::JsonObject(_)
-            )
+            ) && !schema.kept_from_default_search(name)
         })
         .map(|(name, _)| name.clone());
     // Capped by the node and ordered by the index's declared list, if it has one — the one
@@ -713,6 +713,20 @@ pub(crate) fn prepare_query_parser(
         .map(|(name, _)| name.clone())
         .collect();
     ip_fields.sort();
+    // The trigram fields, whose clauses are substrings — see [`screen_trigram_leaf`].
+    let trigram_fields: Vec<String> = fields
+        .indexed_fields
+        .iter()
+        .filter(
+            |(_, field)| match tantivy_schema.get_field_entry(**field).field_type() {
+                tantivy::schema::FieldType::Str(options) => options
+                    .get_indexing_options()
+                    .is_some_and(|indexing| indexing.tokenizer() == TRIGRAM),
+                _ => false,
+            },
+        )
+        .map(|(name, _)| name.clone())
+        .collect();
     let parser = tantivy::query::QueryParser::for_index(tantivy_index, default_query_fields);
     Ok(PreparedQuery {
         text,
@@ -722,6 +736,7 @@ pub(crate) fn prepare_query_parser(
         held,
         json_fields,
         ip_fields,
+        trigram_fields,
         default_fields: selected,
     })
 }
@@ -740,6 +755,8 @@ pub(crate) struct PreparedQuery {
     json_fields: HashMap<String, JsonMode>,
     /// The ip fields, by name — see [`screen_clauses`].
     ip_fields: Vec<String>,
+    /// The trigram fields, by name — see [`screen_clauses`].
+    trigram_fields: Vec<String>,
     /// The fields a clause naming none searches, as the parser was given them.
     pub(crate) default_fields: Vec<String>,
 }
@@ -789,6 +806,7 @@ impl PreparedQuery {
         let screen = ScreenFields {
             json: &self.json_fields,
             ip: &self.ip_fields,
+            trigram: &self.trigram_fields,
         };
         let ast = screen_clauses(restore_ranges(ast, &self.held), &screen, notes);
         (ast, grammar_errors)
@@ -1004,7 +1022,15 @@ fn screen_clauses(
 struct ScreenFields<'a> {
     json: &'a HashMap<String, JsonMode>,
     ip: &'a [String],
+    trigram: &'a [String],
 }
+
+/// The tokenizer whose fields hold three-character windows rather than words — see
+/// [`screen_trigram_leaf`].
+const TRIGRAM: &str = "trigram";
+
+/// Characters in a trigram: a value shorter has none, and finds nothing.
+const TRIGRAM_WIDTH: usize = 3;
 
 /// What a json field can be asked, which is decided by how it was built.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1065,9 +1091,110 @@ fn screen_clause(
                     push_note(notes, note);
                     None
                 }
-                None => screen_ip_leaf(*leaf, fields.ip, notes),
+                None => match screen_trigram_leaf(*leaf, fields.trigram, notes) {
+                    Ok(screened) => screened,
+                    Err(leaf) => screen_ip_leaf(leaf, fields.ip, notes),
+                },
             }
         }
+    }
+}
+
+/// A trigram field's clauses, as a substring search means them; `Err` hands back a leaf on any
+/// other field untouched, and `Ok(None)` is a leaf dropped and noted.
+///
+/// A trigram field holds every three-character window of its text, so a value of three
+/// characters or more is found as the phrase of its windows (ROADMAP Y2). What else a clause
+/// can say there:
+///
+/// * A value of one or two characters has no window, and would match nothing without a word: it
+///   is dropped and noted.
+/// * A `*`, or a range, compares windows rather than text, and means nothing a substring does not
+///   already: dropped and noted. The prefix rewrites leave a trigram field alone for this.
+/// * A set, `field:IN [a b]`, is each value as a substring, ORed. Tantivy's own set takes one
+///   term per value, which a value of four characters or more is not.
+fn screen_trigram_leaf(
+    leaf: tantivy::query_grammar::UserInputLeaf,
+    trigram_fields: &[String],
+    notes: &mut Vec<String>,
+) -> Result<Option<tantivy::query_grammar::UserInputAst>, tantivy::query_grammar::UserInputLeaf> {
+    use tantivy::query_grammar::{Delimiter, Occur, UserInputAst, UserInputLeaf, UserInputLiteral};
+    let is_trigram = |field: &Option<String>| {
+        field
+            .as_deref()
+            .is_some_and(|field| trigram_fields.iter().any(|name| name == field))
+    };
+    let short = |field: &str, value: &str| {
+        format!(
+            "`{field}:{value}` is shorter than three characters, and a trigram field holds only \
+             windows of three, so the clause was dropped; search a longer piece of the text, or \
+             a field holding whole words"
+        )
+    };
+    match leaf {
+        UserInputLeaf::Literal(literal) if is_trigram(&literal.field_name) => {
+            let field = literal.field_name.as_deref().unwrap_or_default();
+            if literal.prefix || literal.phrase.contains('*') {
+                let text = literal.phrase.replace('*', "");
+                push_note(
+                    notes,
+                    format!(
+                        "a trigram field finds a value anywhere in its text, so the wildcard in \
+                         `{field}:{}{}` was dropped with its clause; write `{field}:\"{text}\"`",
+                        literal.phrase,
+                        if literal.prefix { "*" } else { "" },
+                    ),
+                );
+                return Ok(None);
+            }
+            if literal.phrase.chars().count() < TRIGRAM_WIDTH {
+                push_note(notes, short(field, &literal.phrase));
+                return Ok(None);
+            }
+            Ok(Some(UserInputAst::Leaf(Box::new(UserInputLeaf::Literal(
+                literal,
+            )))))
+        }
+        UserInputLeaf::Set { field, elements } if is_trigram(&field) => {
+            let name = field.clone().unwrap_or_default();
+            let either: Vec<_> = elements
+                .into_iter()
+                .filter(|value| {
+                    let long_enough = value.chars().count() >= TRIGRAM_WIDTH;
+                    if !long_enough {
+                        push_note(notes, short(&name, value));
+                    }
+                    long_enough
+                })
+                .map(|value| {
+                    let literal = UserInputLiteral {
+                        field_name: field.clone(),
+                        phrase: value,
+                        delimiter: Delimiter::DoubleQuotes,
+                        slop: 0,
+                        prefix: false,
+                    };
+                    (
+                        Some(Occur::Should),
+                        UserInputAst::Leaf(Box::new(UserInputLeaf::Literal(literal))),
+                    )
+                })
+                .collect();
+            Ok((!either.is_empty()).then_some(UserInputAst::Clause(either)))
+        }
+        UserInputLeaf::Range { field, .. } if is_trigram(&field) => {
+            let field = field.unwrap_or_default();
+            push_note(
+                notes,
+                format!(
+                    "a trigram field holds three-character windows of its text, not values to \
+                     compare, so the range on `{field}` was dropped; match a piece of the text \
+                     instead, `{field}:\"...\"`"
+                ),
+            );
+            Ok(None)
+        }
+        other => Err(other),
     }
 }
 
@@ -2042,6 +2169,10 @@ pub(crate) fn normalize_prefix_query(
             return None;
         };
         let indexing = options.get_indexing_options()?;
+        // Left as written, for `screen_clauses` to report: see [`screen_trigram_leaf`].
+        if indexing.tokenizer() == TRIGRAM {
+            return None;
+        }
         let mut analyzer = tantivy_index.tokenizers().get(indexing.tokenizer())?;
 
         let end = clause_value_len(rest);
@@ -2281,6 +2412,11 @@ fn expand_unqualified_prefixes(
                 return None;
             };
             let indexing = options.get_indexing_options()?;
+            // A trigram field already finds a value anywhere in its text; a range over its
+            // three-character windows would match nothing a prefix means.
+            if indexing.tokenizer() == TRIGRAM {
+                return None;
+            }
             let analyzer = tantivy_index.tokenizers().get(indexing.tokenizer())?;
             Some((entry.name().to_string(), analyzer))
         })

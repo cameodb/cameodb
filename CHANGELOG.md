@@ -10,8 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 **Upgrading from 0.3.10.** Existing indexes are unchanged, their json fields included. Two things
 need every node of a cluster upgraded first:
 
-- **An index declaring `code`, `code_ident` or `code_stem`** — an older node cannot build them, and
-  a peer still on 0.3.10 refuses the schema with `400`.
+- **An index declaring `code`, `code_ident`, `code_stem`, `trigram` or `default_fold`** — an older
+  node cannot build them, and a peer still on 0.3.10 refuses the schema with `400`.
 - **A json field declared or created from now on indexes its paths**, unless it says
   `"paths": false`. While any node runs 0.3.10 such a schema is refused with `400`, naming the
   nodes; a json field declared with `"paths": false` is accepted as before. A json field with
@@ -56,6 +56,16 @@ need every node of a cluster upgraded first:
   so `key_reloader` finds only that identifier, in any case. `code_stem` English-stems the words
   of `code`, so `reload` finds `KeyReloader`. An identifier and its words need a column each; two
   ghosts of one stored field give both (API reference, "Tokenizers").
+- **`trigram` and `default_fold` tokenizers** (ROADMAP Y2). `trigram` indexes every window of three
+  characters, spaces and punctuation included, lowercased, at consecutive positions, so a value of
+  three characters or more is the phrase of its windows and is found wherever those characters
+  stand together: `text_sub:reload` finds `KeyReloader`, `text_sub:"fn spawn("` finds it across
+  the space and the parenthesis — exactly, with nothing to verify afterwards. It costs several
+  times the text in postings, so it belongs on a ghost of a stored field. On a trigram field a
+  value of one or two characters, a `*` and a range are dropped and reported rather than matching
+  nothing, `field:IN [a b]` is each value as a substring, and a bare term does not search the
+  field unless `default_fields` names it. `default_fold` is `default` with diacritics folded and no
+  language: `zupanija` finds `Županija`, word by word, where `raw_fold` keeps the whole value.
 
 ## [0.3.10] - 2026-11-15
 
