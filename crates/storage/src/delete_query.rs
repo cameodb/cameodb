@@ -184,7 +184,7 @@ impl HybridStore {
         let exact = screen(&prepared.screened_ast(), &schema)?;
 
         let (parsed, errors, range_notes) = prepared.parse();
-        let mut discarded = describe_discarded_all(&errors, query, &schema);
+        let mut discarded = describe_discarded_all(&errors, &prepared.named, &schema);
         discarded.extend(prepared.notes.iter().cloned());
         discarded.extend(range_notes);
         if !discarded.is_empty() {
@@ -470,6 +470,13 @@ impl Screen<'_> {
                     return Err(refused(format!(
                         "{field}:{}* is a prefix; a delete matches whole values only",
                         literal.phrase.trim_end_matches('*')
+                    )));
+                }
+                // A leading wildcard runs on a ghost in a search (ROADMAP Y4), never here.
+                if literal.phrase.starts_with('*') {
+                    return Err(refused(format!(
+                        "{field}:{} is a wildcard; a delete matches whole values only",
+                        literal.phrase
                     )));
                 }
                 if literal.slop > 0 {

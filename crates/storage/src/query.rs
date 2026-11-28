@@ -62,6 +62,17 @@ fn rewrite_clause_values(
     query: &str,
     mut rewrite: impl FnMut(&str, &str) -> Option<(String, usize)>,
 ) -> String {
+    rewrite_clauses(query, |name, rest| {
+        rewrite(name, rest).map(|(value, consumed)| (None, value, consumed))
+    })
+}
+
+/// [`rewrite_clause_values`], where a rewrite may also put the clause on another field: it
+/// answers the field name to write, already escaped, or `None` to keep the name as written.
+pub(crate) fn rewrite_clauses(
+    query: &str,
+    mut rewrite: impl FnMut(&str, &str) -> Option<(Option<String>, String, usize)>,
+) -> String {
     let mut out = String::with_capacity(query.len());
     let mut cursor = 0;
     for reference in field_references(query) {
@@ -70,8 +81,17 @@ fn rewrite_clause_values(
             continue;
         }
         let value_start = reference.span.end + ':'.len_utf8();
-        if let Some((replacement, consumed)) = rewrite(&reference.name, &query[value_start..]) {
-            out.push_str(&query[cursor..value_start]);
+        if let Some((field, replacement, consumed)) =
+            rewrite(&reference.name, &query[value_start..])
+        {
+            match field {
+                Some(field) => {
+                    out.push_str(&query[cursor..reference.span.start]);
+                    out.push_str(&field);
+                    out.push(':');
+                }
+                None => out.push_str(&query[cursor..value_start]),
+            }
             out.push_str(&replacement);
             cursor = value_start + consumed;
         }
@@ -82,7 +102,7 @@ fn rewrite_clause_values(
 
 /// Bytes of the value `rest` opens with: a quoted value to its closing quote, an unquoted one to
 /// the next whitespace or to the `)` that closes the group it sits in.
-fn clause_value_len(rest: &str) -> usize {
+pub(crate) fn clause_value_len(rest: &str) -> usize {
     if let Some(inner) = rest.strip_prefix('"') {
         return inner.find('"').map_or(rest.len(), |close| close + 2);
     }
@@ -626,6 +646,13 @@ pub(crate) fn prepare_query_parser(
     // Tantivy schema actually carries.
     let query = rewrite_shadow_fields(query, schema);
 
+    // A leading wildcard onto the ghost that answers it (ROADMAP Y4), before any pass reads the
+    // clause as the source's. The text is what the query names from here on, which is what its
+    // unresolvable fields are read from: a source that is not indexed is answered by its ghost.
+    let wildcards =
+        crate::leading_wildcard::answer_leading_wildcards(&query, schema, tantivy_index, policy);
+    let query = wildcards.text;
+
     // Only text and JSON fields are default search fields, so an unqualified term is never
     // attempted against a numeric or date field — which the parser reports as a type error
     // rather than as a non-match. Computed first, because an unqualified prefix is expanded
@@ -668,12 +695,20 @@ pub(crate) fn prepare_query_parser(
 
     // Normalize date literals against the schema so naive inputs match indexed Date fields,
     // then facets, then rewrite single-term prefixes into ranges.
+    let noted: HashSet<(Option<String>, String)> = wildcards
+        .dropped
+        .iter()
+        .map(|(field, value)| (Some(field.clone()), value.clone()))
+        .collect();
     let (normalized_query, prefix_notes) = normalize_prefix_query(
         &normalize_facet_query(&normalize_date_query(&query, schema), schema),
         tantivy_index,
         policy,
         &default_query_fields,
+        noted,
     );
+    let mut notes = wildcards.notes;
+    notes.extend(prefix_notes);
 
     // Last, so every pass above has seen the ranges it rewrites — a date range's quoted bounds
     // are already bare by now — and only what the grammar cannot carry is held.
@@ -729,20 +764,26 @@ pub(crate) fn prepare_query_parser(
         .collect();
     let parser = tantivy::query::QueryParser::for_index(tantivy_index, default_query_fields);
     Ok(PreparedQuery {
+        named: query,
         text,
-        notes: prefix_notes,
+        notes,
         parser,
         narrowed,
         held,
         json_fields,
         ip_fields,
         trigram_fields,
+        dropped_wildcards: wildcards.dropped,
         default_fields: selected,
     })
 }
 
 /// A query ready to run: the normalized text, what normalizing it noted, and the parser.
 pub(crate) struct PreparedQuery {
+    /// The query naming the fields it runs on: shadow names resolved, and each leading wildcard
+    /// on the ghost that answers it. What a field the query names is checked against — see
+    /// [`describe_discarded_all`].
+    pub(crate) named: String,
     /// The query as normalized, with each range clause holding a quoted bound replaced by a
     /// placeholder — see [`hold_quoted_ranges`]. [`PreparedQuery::shown`] is it as written.
     text: String,
@@ -757,6 +798,9 @@ pub(crate) struct PreparedQuery {
     ip_fields: Vec<String>,
     /// The trigram fields, by name — see [`screen_clauses`].
     trigram_fields: Vec<String>,
+    /// The leading wildcards no ghost answered, `(field, value)`, already noted — see
+    /// [`crate::leading_wildcard`].
+    dropped_wildcards: HashSet<(String, String)>,
     /// The fields a clause naming none searches, as the parser was given them.
     pub(crate) default_fields: Vec<String>,
 }
@@ -807,6 +851,7 @@ impl PreparedQuery {
             json: &self.json_fields,
             ip: &self.ip_fields,
             trigram: &self.trigram_fields,
+            dropped_wildcards: &self.dropped_wildcards,
         };
         let ast = screen_clauses(restore_ranges(ast, &self.held), &screen, notes);
         (ast, grammar_errors)
@@ -1023,14 +1068,16 @@ struct ScreenFields<'a> {
     json: &'a HashMap<String, JsonMode>,
     ip: &'a [String],
     trigram: &'a [String],
+    /// Leaves taken out without a word: their notes were written when they were left as written.
+    dropped_wildcards: &'a HashSet<(String, String)>,
 }
 
 /// The tokenizer whose fields hold three-character windows rather than words — see
 /// [`screen_trigram_leaf`].
-const TRIGRAM: &str = "trigram";
+pub(crate) const TRIGRAM: &str = "trigram";
 
 /// Characters in a trigram: a value shorter has none, and finds nothing.
-const TRIGRAM_WIDTH: usize = 3;
+pub(crate) const TRIGRAM_WIDTH: usize = 3;
 
 /// What a json field can be asked, which is decided by how it was built.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1070,6 +1117,14 @@ fn screen_clause(
         UserInputAst::Boost(inner, boost) => screen_clause(*inner, fields, notes)
             .map(|inner| UserInputAst::Boost(Box::new(inner), boost)),
         UserInputAst::Leaf(leaf) => {
+            if let UserInputLeaf::Literal(literal) = leaf.as_ref()
+                && let Some(field) = literal.field_name.as_deref()
+                && fields
+                    .dropped_wildcards
+                    .contains(&(field.replace('\\', ""), literal.phrase.clone()))
+            {
+                return None;
+            }
             let json = fields.json;
             let note = match leaf.as_ref() {
                 UserInputLeaf::Literal(literal) => literal
@@ -2148,6 +2203,8 @@ pub(crate) fn normalize_prefix_query(
     tantivy_index: &Index,
     policy: &QueryPolicy,
     default_fields: &[Field],
+    // What an earlier pass has already noted, so the wildcard pass does not note it twice.
+    mut noted: HashSet<(Option<String>, String)>,
 ) -> (String, Vec<String>) {
     let min_prefix_length = policy.min_prefix_length;
     use tantivy::schema::FieldType;
@@ -2158,9 +2215,6 @@ pub(crate) fn normalize_prefix_query(
 
     let tantivy_schema = tantivy_index.schema();
     let mut notes = Vec::new();
-    // What the rewrite below has already accounted for, so the wildcard pass does not note it
-    // twice.
-    let mut noted: HashSet<(Option<String>, String)> = HashSet::new();
 
     let mut normalized = rewrite_clause_values(query, |name, rest| {
         let field = tantivy_schema.get_field(name).ok()?;

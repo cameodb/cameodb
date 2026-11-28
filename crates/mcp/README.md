@@ -474,6 +474,8 @@ schema, and the table below, which is generated and checked against the tables b
 | `field:"a b"~N` | Phrase allowing N extra words between terms. | text |
 | `"a b pre"*` | Phrase whose last term is a prefix. Two or more terms. | text |
 | `field:pre*` | Match every term starting with `pre`. One term, and the field is required. | text, string |
+| `field:*suffix` | Match values ending with `suffix`, from a `reverse` ghost of the field. | text, string |
+| `field:*infix*` | Match values containing `infix`, from a `trigram` ghost of the field. | text, string |
 | `AND / OR / NOT` | Combine clauses. Uppercase only. | any |
 | `+term / -term` | Require or exclude a clause. | any |
 | `(...)` | Group clauses to control precedence. | any |
@@ -493,7 +495,7 @@ schema, and the table below, which is generated and checked against the tables b
 - `field:[* TO *]` — A range open at both ends is the same presence test, dropped and reported. Bound it on one side from a value no document is below — `year:[0 TO *]`, `tag:["" TO *]`.
 - `json_field:[a TO b]` — A json field's whole value has nothing to compare, so a range or comparison on the field itself is dropped and reported. Where the field indexes its paths, range on a path: `json_field.amount:[1 TO 6]`.
 - `pre*` — A prefix with no field name searches the default fields, unless the node has turned `expand_unqualified_prefix` off; then the `*` is dropped, `pre` is matched as a whole term, and reported. Naming the field always works.
-- `field:*suffix` — Leading and inner wildcards (`*fix`, `pre*fix`) are not supported. The `*` is dropped, the rest is matched as written, and reported. Only a trailing `*` on a field-qualified term is a prefix.
+- `field:pre*fix` — An inner wildcard is not supported. The `*` is dropped, the rest is matched as written, and reported. A trailing `*` is a prefix, and a leading one a suffix or an infix where the index declares the ghost for it.
 - `field.subfield:value` — On a json field whose `paths` is false — declared so, or stored before paths existed — the field is indexed as the words of its value alone, so a clause on a path is dropped and reported. `field:value` matches any key or value inside it.
 - `field:/regex/` — Regular expressions are disabled. A value starting with `/` on a text or string field is read as one and dropped: quote a path stored as text, `location:"/electronics/phones"`.
 

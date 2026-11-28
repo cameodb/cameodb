@@ -7035,7 +7035,7 @@ describes the procedure, beside the existing "restore it whole" rule.
 
 ## Y. Indexing posture — delivered items
 
-Y4–Y7 stand in [ROADMAP.md](../ROADMAP.md#y-indexing-posture--code-substrings-regex-and-json--partial).
+Y5–Y7 stand in [ROADMAP.md](../ROADMAP.md#y-indexing-posture--code-substrings-regex-and-json--partial).
 
 ### Y1 — `code` analyzers: identifiers read in any naming convention
 
@@ -7177,6 +7177,48 @@ any node runs a build that does not know them, as ghosts were.
 **Tests.** Each function on its edge cases (a path with no directory, a URL with a port, user
 information or none, an address with no `@`); arrays; a replay indexing as the write did; the
 `409` on a change; `reverse` refused with `code` and `en_stem`.
+
+### Y4 — Leading wildcards answered from ghosts
+
+✅ **Done** 2026-11-28, unreleased (0.3.11), as filed below, with three additions.
+
+**What landed.** `storage/src/leading_wildcard.rs` is one pass over the query text, after the
+shadow names are resolved and before every other rewrite. `rewrite_clauses` (`query.rs`, the
+clause rewriter `rewrite_clause_values` now wraps) lets it put a clause on another field.
+`field:*suffix` finds a ghost of the field with exactly `fn: reverse` and no `when`, reverses the
+suffix with `GhostFn::Reverse` — the function that built the column — takes it through the ghost's
+tokenizer as one term, and writes the prefix range the prefix pass would, under the node's
+`min_prefix_length`; `field:*infix*` finds a `trigram` ghost with no functions and no `when` and
+writes the phrase, three characters or more. Among several ghosts, one under the source's own
+tokenizer wins, then the first by name. A clause written on the ghost itself is answered by it. A
+clause left as written is noted and recorded in `PreparedQuery.dropped_wildcards`, which the screen
+drops without a second word and the ignored-wildcard pass skips. The additions: the discarded-clause
+notes are read from the query as it names its fields (`PreparedQuery.named`), so a source that is
+not indexed is answered by its ghost rather than reported as unsearchable; a ghost declared on a
+populated index, with no column yet, is named as waiting for a rebuild; and a delete by query
+leaves the clause to its own screen, which refuses a leading `*` as it refuses a trailing one. The
+MCP syntax reference lists `field:*suffix` and `field:*infix*` as operators, with `field:pre*fix`
+the unsupported form; the API reference has a *Leading wildcards* section.
+
+**As filed.** `field:*suffix` and `field:*infix*` are dropped today and reported: a leading
+wildcard would walk the whole term dictionary. With Y2 and Y3 the index can hold what makes them
+cheap, and the query should use it without the caller naming it:
+
+- **`field:*suffix`** is answered as a prefix on a `reverse` ghost of the field with the suffix
+  reversed: `name:*Reloader` runs as `name_rev:redaoler*`. Precedent: Solr's
+  `ReversedWildcardFilterFactory`, which does the same rewrite.
+- **`field:*infix*`** is answered as a phrase on a `trigram` ghost of the field: `name:*load*` runs
+  as `name_tri:"load"`. Three characters or more.
+- Either one written on the ghost itself means the same thing.
+- **With no such ghost**, the clause is still dropped and reported, and the note names the ghost to
+  declare — the same shape as the note a query on an unindexed ghost source gets now.
+
+The rewrite is chosen from the schema before the query reaches a shard, so `validate_query` shows
+it in `normalized_query`, and the MCP syntax reference moves `field:*suffix` from *not supported*
+to *supported where the index declares a ghost for it*.
+
+**Tests.** Each rewrite through the parser and against an index; the analyzer of the ghost applied
+to the reversed suffix (`raw_fold` folds it); a source with both ghosts; neither, and the note.
 
 ### Y8 — A wide json field listed a part at a time
 

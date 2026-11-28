@@ -174,6 +174,7 @@ fn what_a_delete_cannot_run_is_refused() {
         ("expired", "names no field"),
         ("*", "every document"),
         ("status:exp*", "prefix"),
+        ("status:*ired", "wildcard"),
         (r#"company:"acme corp"~2"#, "slop"),
         ("company:acme", "quoted phrase"),
         (r#"company:"Acme Corp" OR status:live"#, "must be required"),

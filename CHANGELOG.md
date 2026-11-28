@@ -59,6 +59,15 @@ things need every node of a cluster upgraded first:
   only under `raw`, `raw_fold`, `default`, `default_fold`, `whitespace` and `code_ident`. A schema
   body that cannot be read — an unknown function, a field of the wrong shape — is now refused with
   `400` and the reason, where it was a plain-text `422`.
+- **Leading wildcards answered from ghosts** (ROADMAP Y4). `name:*Reloader` runs as a prefix of a
+  `reverse` ghost of `name`, the suffix reversed through the ghost's tokenizer, and `name:*load*`
+  as a phrase of a `trigram` ghost — chosen from the schema before any shard sees the query, so
+  `normalized_query` shows it, and meaning the same written on the ghost itself. A source that is
+  not indexed is searched this way too. Where no ghost answers, the clause is dropped and the note
+  names the ghost to declare, where it was matched as the literal term; a ghost declared on a
+  populated index is named as waiting for a rebuild. The node's `min_prefix_length` applies to a
+  suffix as to a prefix, an infix needs three characters, and a delete by query refuses either.
+  The MCP syntax reference lists both forms as supported where the index declares the ghost.
 - **A wide json field listed a part at a time** (ROADMAP Y8). A listing cut at 200 paths — a field
   whose keys are data, such as dependency names — names the field's top-level keys as
   `paths_seen_top`, and `GET /_config?paths_under=data.package` (MCP `describe_index` with

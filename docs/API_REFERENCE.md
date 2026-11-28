@@ -452,9 +452,10 @@ curl -s -X POST http://localhost:9480/api/books/search \
 > Wildcards are reported too, since tantivy drops a `*` it cannot use without an error and
 > matches what is left: a prefix shorter than `[security.limits] min_prefix_length` (default 2),
 > a prefix that names no field (`pre*`, but only when `expand_unqualified_prefix` is turned off —
-> by default it searches the default fields), a leading or inner wildcard (`*fix`, `pre*fix`), and a
-> prefix inside a field group (`title:(pre*)`). Each is matched as the literal term, and the note
-> names the form that works — `title:pre*`. A quoted phrase prefix (`"big bad wo"*`) is tantivy's
+> by default it searches the default fields), an inner wildcard (`pre*fix`), and a prefix inside a
+> field group (`title:(pre*)`). Each is matched as the literal term, and the note names the form
+> that works — `title:pre*`. A leading wildcard with no ghost to answer it (see *Leading
+> wildcards* below) is dropped, and its note names the ghost to declare. A quoted phrase prefix (`"big bad wo"*`) is tantivy's
 > own and is not reported.
 >
 > **Keyword case:** `AND`, `OR`, `NOT`, `TO` and `IN` are keywords in uppercase only, and lowercase
@@ -1060,7 +1061,7 @@ names one function, or a list applied in order.
 
 | Function | The value it makes |
 |---|---|
-| `reverse` | The characters in reverse order: `KeyReloader` → `redaoleRyeK`, so a suffix is a prefix of the reversed value — `name_rev:redaoler*` finds every name ending in `reloader` |
+| `reverse` | The characters in reverse order: `KeyReloader` → `redaoleRyeK`, so a suffix is a prefix of the reversed value — `name:*Reloader` runs as `name_rev:redaoler*` (below) |
 | `basename` | The last part of a `/` or `\` path: `crates/storage/src/lib.rs` → `lib.rs` |
 | `dirname` | Everything before it: `crates/storage/src`; a path with no directory gives nothing, a file at the root gives `/` |
 | `extension` | The part of the last part after its last `.`: `archive.tar.gz` → `gz`; nothing for `Makefile` or a hidden `.gitignore` |
@@ -1076,6 +1077,25 @@ terms read the same either way — `raw`, `raw_fold`, `default`, `default_fold`,
 An unknown name is refused with `400` listing the functions. A ghost with functions is never the
 same column as its source, so it needs no condition or other tokenizer to differ from it. On a
 cluster a schema with functions is refused while any node runs a build that does not know them.
+
+**Leading wildcards.** `field:*suffix` and `field:*infix*` would walk a field's whole term
+dictionary, so they run on a ghost built for them, which the query need not name:
+
+| Clause | Runs as | Needs |
+|---|---|---|
+| `name:*Reloader` | `name_rev:[redaoler TO redaoles}` — the suffix reversed, through the ghost's tokenizer, as a prefix | a ghost of `name` with `"fn": "reverse"` |
+| `name:*load*` | `name_sub:"load"` — a phrase of three-character windows | a ghost of `name` with `"tokenizer": "trigram"` |
+
+The ghost must feed every document (no `when`) and apply nothing else; among several, one under the
+source's own tokenizer is chosen, then the first by name. Its tokenizer decides what matches: under
+`raw_fold` the whole value in any case, under `raw` in its case, under `default_fold` the end of
+each word. Written on the ghost itself, `name_rev:*Reloader` or `name_sub:*load*`, a clause means
+the same. A source that is not indexed is searched this way too. `normalized_query` shows the
+rewrite. The clause is dropped and reported when no ghost answers it — the note names the ghost to
+declare — when the ghost has no column yet (declared on an index holding documents, it waits for a
+rebuild), and when the suffix is under the node's `min_prefix_length`, is more than one term under
+the ghost's tokenizer, or the infix is under three characters. A delete by query never expands
+one.
 
 **IP addresses.** An `ip` field takes an IPv4 or IPv6 address as a string — `"10.1.2.3"`,
 `"2001:db8::1"`, `"::ffff:10.1.2.3"` — or a list of them. Each is held as IPv6, an IPv4 address in

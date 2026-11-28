@@ -182,6 +182,38 @@ pub const OPERATORS: &[Operator] = &[
         ],
     },
     Operator {
+        syntax: "field:*suffix",
+        summary: "Match values ending with `suffix`, from a `reverse` ghost of the field.",
+        examples: &["name:*Reloader", "path:*.rs"],
+        types: &[TYPE_TEXT, TYPE_STRING],
+        caveats: &[
+            Caveat::all(
+                "Only where the index declares a ghost of the field with `fn: reverse` (its \
+                 `ghost.source` is the field): the suffix is reversed and runs as a prefix of \
+                 that ghost, which `normalized_query` shows. Without one the clause is dropped \
+                 and reported, naming the ghost to declare. Written on the ghost itself it \
+                 means the same.",
+            ),
+            Caveat::all(
+                "The ghost's tokenizer decides the unit and the case: under `raw_fold` the whole \
+                 value in any case, under `default_fold` the end of each word. One term only, \
+                 and at least the node's `min_prefix_length`, as a prefix.",
+            ),
+        ],
+    },
+    Operator {
+        syntax: "field:*infix*",
+        summary: "Match values containing `infix`, from a `trigram` ghost of the field.",
+        examples: &["name:*load*", "text:*_reload*"],
+        types: &[TYPE_TEXT, TYPE_STRING],
+        caveats: &[Caveat::all(
+            "Only where the index declares a `trigram` ghost of the field: it runs as a phrase of \
+             that ghost, `name_sub:\"load\"`, in any case and across punctuation. Three \
+             characters or more. Without one the clause is dropped and reported, naming the \
+             ghost to declare.",
+        )],
+    },
+    Operator {
         syntax: "AND / OR / NOT",
         summary: "Combine clauses. Uppercase only.",
         examples: &[
@@ -396,10 +428,10 @@ pub const NOT_SUPPORTED: &[NotSupported] = &[
                  as a whole term, and reported. Naming the field always works.",
     },
     NotSupported {
-        syntax: "field:*suffix",
-        detail: "Leading and inner wildcards (`*fix`, `pre*fix`) are not supported. The `*` is \
-                 dropped, the rest is matched as written, and reported. Only a trailing `*` on \
-                 a field-qualified term is a prefix.",
+        syntax: "field:pre*fix",
+        detail: "An inner wildcard is not supported. The `*` is dropped, the rest is matched as \
+                 written, and reported. A trailing `*` is a prefix, and a leading one a suffix or \
+                 an infix where the index declares the ghost for it.",
     },
     NotSupported {
         syntax: "field.subfield:value",
@@ -1225,7 +1257,7 @@ mod tests {
     /// dropped clause, so the reference has to say so rather than stay silent.
     #[test]
     fn the_known_broken_forms_are_listed_as_unsupported() {
-        for syntax in ["field:*", "pre*", "field:*suffix", "field.subfield:value"] {
+        for syntax in ["field:*", "pre*", "field:pre*fix", "field.subfield:value"] {
             assert!(
                 NOT_SUPPORTED.iter().any(|form| form.syntax == syntax),
                 "{syntax} must be listed as unsupported"

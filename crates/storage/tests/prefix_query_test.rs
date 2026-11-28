@@ -342,8 +342,7 @@ fn a_wildcard_the_grammar_would_ignore_is_reported() {
     for (query, remedy) in [
         // A prefix naming no field is not rewritten unless the node expands them.
         ("qui*", "enable expand_unqualified_prefix"),
-        // Leading and inner wildcards have no rewrite at all.
-        ("title:*uick", "only a trailing '*'"),
+        // An inner wildcard has no rewrite at all.
         ("title:q*ck", "only a trailing '*'"),
         // Inside a field group the rewrite does not reach.
         ("title:(qui*)", "outside any group"),
@@ -356,6 +355,16 @@ fn a_wildcard_the_grammar_would_ignore_is_reported() {
             found[0]
         );
     }
+
+    // A leading wildcard is answered from a ghost (ROADMAP Y4); with none, the note names the
+    // ghost to declare, once.
+    let found = notes(&store, "ignored", "title:*uick");
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(
+        found[0].contains("'title:*uick' was dropped") && found[0].contains("\"title_rev\""),
+        "{}",
+        found[0]
+    );
 
     // Forms that work are not reported: a rewritten prefix, tantivy's own phrase prefix, and a
     // raw field that keeps the `*` inside its term and so matches exactly what was written.

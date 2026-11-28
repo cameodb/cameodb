@@ -754,7 +754,7 @@ impl HybridStore {
             .filter(|err| !matches!(err, tantivy::query::QueryParserError::SyntaxError(_)))
             .collect();
 
-        let mut discarded = describe_discarded_all(&semantic_errors, query, &schema);
+        let mut discarded = describe_discarded_all(&semantic_errors, &prepared.named, &schema);
         discarded.extend(prepared.notes.iter().cloned());
         discarded.extend(range_notes);
 
@@ -928,7 +928,7 @@ impl HybridStore {
                 prepare_query_parser(tantivy_index, &fields, &schema, query, &self.config.query)?;
             let (parsed_query, parse_errors, range_notes) = prepared.parse();
             timings.parse_ms = parse_start.elapsed().as_millis() as u64;
-            let mut discarded = describe_discarded_all(&parse_errors, query, &schema);
+            let mut discarded = describe_discarded_all(&parse_errors, &prepared.named, &schema);
             discarded.extend(prepared.notes.iter().cloned());
             discarded.extend(range_notes);
             let normalized_query = prepared.shown();
@@ -1038,7 +1038,7 @@ impl HybridStore {
         // through `SearchOutcome::discarded` rather than swallowed.
         let (parsed_query, parse_errors, range_notes) = prepared.parse();
         timings.parse_ms = parse_start.elapsed().as_millis() as u64;
-        let mut discarded = describe_discarded_all(&parse_errors, query, &schema);
+        let mut discarded = describe_discarded_all(&parse_errors, &prepared.named, &schema);
         discarded.extend(prepared.notes.iter().cloned());
         discarded.extend(range_notes);
         let normalized_query = prepared.shown();
@@ -1710,7 +1710,7 @@ impl HybridStore {
         let prepared =
             prepare_query_parser(tantivy_index, &fields, &schema, query, &self.config.query)?;
         let (parsed_query, parse_errors, range_notes) = prepared.parse();
-        let mut discarded = describe_discarded_all(&parse_errors, query, &schema);
+        let mut discarded = describe_discarded_all(&parse_errors, &prepared.named, &schema);
         discarded.extend(prepared.notes.iter().cloned());
         discarded.extend(range_notes);
         let emptied =
