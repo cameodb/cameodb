@@ -7,11 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-**Upgrading from 0.3.10.** An index declaring `code`, `code_ident` or `code_stem` needs this
-release: an older node cannot build them, and on a cluster a peer still on 0.3.10 refuses the
-schema with `400`. Upgrade every node before declaring one. Existing fields are unchanged.
+**Upgrading from 0.3.10.** Existing indexes are unchanged, their json fields included. Two things
+need every node of a cluster upgraded first:
+
+- **An index declaring `code`, `code_ident` or `code_stem`** — an older node cannot build them, and
+  a peer still on 0.3.10 refuses the schema with `400`.
+- **A json field declared or created from now on indexes its paths**, unless it says
+  `"paths": false`. While any node runs 0.3.10 such a schema is refused with `400`, naming the
+  nodes; a json field declared with `"paths": false` is accepted as before. A json field with
+  paths is `fast` by default, and a sort on a json field is refused with `400` — it has no single
+  value to order by.
 
 ### Added
+
+- **Json fields indexed by path** (ROADMAP P5). Beside the words of the whole value, which
+  `cells:kn` still matches, each value is indexed under its key's path and by its own type:
+  `cells.unit:kn`, `cells.amount:5`, `cells.paid:true`, an RFC 3339 timestamp as a date, and each
+  object of an array under the same paths. Ranges and comparisons at a path —
+  `cells.amount:>3`, `cells.when:[2024-01-01T00:00:00Z TO *]` — run from a fast column per path,
+  which the field has unless declared `fast: false`. `expand_dots: true` reads a key holding a dot
+  as nested keys. `paths: false` is the text-only field of before, which every json field of an
+  existing index reads as, its thumbprint unchanged. `GET /_config` reports `paths` and
+  `expand_dots`, so a saved read restores them; changing either on an index holding documents is
+  refused with `409`, like a tokenizer. A path into a text-only json field, a range at a path
+  without the column, and a range on the field itself are dropped and reported, each saying what
+  works instead. The MCP syntax reference and agent guidance describe both modes.
+- **The paths a json field holds, listed.** `GET /_config` and MCP `describe_index` carry
+  `paths_seen` on a json field with paths — each path the index holds, as a query writes it, with
+  the types found there, at most 200 — and `validate_query` names a path the index does not hold
+  with the nearest ones, or the paths under one that is an object. `schema detect --report` lists
+  a source's json paths, how often each is filled and what it holds, before anything is loaded.
 
 - **`code`, `code_ident` and `code_stem` tokenizers, for source code in any programming
   language.** `code` cuts each identifier into its words at `_` and at changes of case and

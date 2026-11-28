@@ -435,6 +435,25 @@ async fn run_change(
         }
     }
 
+    // Likewise json paths: an older build reads the field as the words of its value alone, so
+    // its shards would answer no path and hash the schema differently.
+    if schema.declares_json_paths() {
+        let behind: Vec<String> = readiness
+            .iter()
+            .filter(|(_, ready)| !ready.features.iter().any(|feature| feature == "json_paths"))
+            .map(|(node, _)| node.name())
+            .collect();
+        if !behind.is_empty() {
+            reach.release(&index, change).await;
+            return Err(OrchestratorError::Validation(format!(
+                "index '{index}' was not changed: it declares a json field that indexes paths, \
+                 and {} run a build that does not know them. Upgrade every node first, or \
+                 declare the json fields with \"paths\": false",
+                behind.join(", ")
+            )));
+        }
+    }
+
     // One version for every node: one past the highest any node holds, a dropped index's record
     // included, so the declaration is newer than everything the cluster has seen.
     let highest = readiness

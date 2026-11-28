@@ -1455,6 +1455,52 @@ mod detect_tests {
         ));
     }
 
+    /// A column of objects is a json field, and the report lists the paths it will index: how
+    /// often each is filled and what it holds, an array's objects under the same path and a key
+    /// holding a dot written as a query writes it.
+    #[test]
+    fn the_report_lists_a_json_fields_paths() {
+        let mut profiler = Profiler::new(&[], 8192);
+        let docs = [
+            json!({"n": 1, "cells": {"unit": "kn", "amount": 5, "lines": [{"sku": "x1"}]}}),
+            json!({"n": 2, "cells": {"unit": "eur", "amount": 2.5, "k8s.node": "n1"}}),
+            json!({"n": 3, "cells": {"unit": "kn", "lines": [{"sku": "y7"}, {"sku": "z2"}]}}),
+        ];
+        for (n, doc) in docs.iter().enumerate() {
+            profiler.observe_json(doc.as_object().unwrap(), Location::Document(n as u64 + 1));
+        }
+        profiler.finish();
+        let choices = profiler.choices();
+        let id = profiler.choose_id(None, None).expect("id");
+        let report = render_report(
+            "cells.jsonl",
+            &ScanSummary::default(),
+            &profiler,
+            &choices,
+            &id,
+        );
+
+        let line = |start: &str| {
+            report
+                .lines()
+                .find(|line| line.trim_start().starts_with(start))
+                .unwrap_or_else(|| panic!("no line for {start}:\n{report}"))
+                .to_string()
+        };
+        assert!(line("cells ").contains("json"), "{report}");
+        assert!(line("4 paths").starts_with("      "), "{report}");
+        assert!(line("unit ").contains("3 of 3 rows  text 3"), "{report}");
+        assert!(
+            line("amount ").contains("2 of 3 rows  decimal 1, integer 1"),
+            "{report}"
+        );
+        assert!(
+            line("lines.sku ").contains("2 of 3 rows  text 3"),
+            "{report}"
+        );
+        assert!(line("k8s\\.node ").contains("1 of 3 rows"), "{report}");
+    }
+
     /// A file larger than the whole-file limit is read from the head until its columns are
     /// stable, then in blocks spread over the rest — which is where a sorted file keeps what its
     /// head does not show.

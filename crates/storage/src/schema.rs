@@ -439,6 +439,19 @@ pub struct FieldDef {
     /// field became a ghost still carries a value of its own. Omitted when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ghost: Option<Ghost>,
+    /// A json field's paths: its object indexed under each key's path and by each value's own
+    /// type — `cells.unit:kn`, `cells.amount:>3`, a date at a path — beside the words of the
+    /// whole value, which every json field indexes. Three-state for the same reason `fast` is:
+    /// a stored schema written before paths existed has no key and reads as `false`, the
+    /// text-only build it was made with; a declaration ([`IndexSchema::declare_json_paths`]) and
+    /// a field inferred from a write ([`FieldDef::new`]) take `true`. Meaningless on any other
+    /// type, and refused there ([`IndexSchema::validate_json_options`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paths: Option<bool>,
+    /// A json field with paths: a key holding a dot read as nested keys, so `{"k8s.node": 1}` is
+    /// found as `field.k8s.node:1` rather than as `field.k8s\.node:1`. Off unless declared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expand_dots: Option<bool>,
 }
 
 impl FieldDef {
@@ -450,6 +463,9 @@ impl FieldDef {
         // `id` is the exception to the type's default too: the builder always gives the key a
         // fast column, whatever the declaration says — normalization pins the same flags.
         let fast = Some(name == "id" || Self::fast_by_default(&field_type));
+        // A json field made now indexes its paths: only a schema stored before they existed
+        // lacks them.
+        let paths = (field_type == TantivyFieldType::Json).then_some(true);
 
         Self {
             name,
@@ -463,14 +479,28 @@ impl FieldDef {
             index_record_option: None, // Will be set when creating from actual Tantivy schema
             learned: false,
             ghost: None,
+            paths,
+            expand_dots: None,
         }
+    }
+
+    /// Whether this is a json field that indexes its paths — see [`FieldDef::paths`].
+    pub fn indexes_paths(&self) -> bool {
+        self.field_type == TantivyFieldType::Json && self.paths == Some(true)
+    }
+
+    /// Whether this json field reads a dotted key as nested keys — see [`FieldDef::expand_dots`].
+    pub fn expands_dots(&self) -> bool {
+        self.indexes_paths() && self.expand_dots == Some(true)
     }
 
     /// Whether a field of this type gets a fast column when nothing says either way.
     ///
     /// Numeric and date fields do: a range or a sort on them is the ordinary reason to declare
-    /// one, and the column is what a sort orders on. Everything else does not — a text field
-    /// pays for a full copy of every value, so it gets a column only when asked.
+    /// one, and the column is what a sort orders on. A json field with paths does too, because a
+    /// range at a path runs only from its column — tantivy builds no range over a json field's
+    /// postings. Everything else does not — a text field pays for a full copy of every value, so
+    /// it gets a column only when asked.
     pub fn fast_by_default(field_type: &TantivyFieldType) -> bool {
         matches!(
             field_type,
@@ -478,17 +508,19 @@ impl FieldDef {
                 | TantivyFieldType::U64
                 | TantivyFieldType::F64
                 | TantivyFieldType::Date
+                | TantivyFieldType::Json
         )
     }
 
     /// Whether a field of this type can carry a fast column at all.
     ///
-    /// Four types cannot, and the reason is in the index builder rather than in Tantivy: a
-    /// boolean, bytes, json or facet field is added with `add_bool_field`, `add_bytes_field`,
-    /// `add_json_field` and `add_facet_field`, none of which consults `fast`
-    /// — so a schema asking for a column on one gets no column, and a `fast: true` that reads back
-    /// as `true` is a claim the index cannot honour. Text and string can: `set_fast` on them builds
-    /// the string column an exact alphabetical sort orders on.
+    /// Three types cannot, and the reason is in the index builder rather than in Tantivy: a
+    /// boolean, bytes or facet field is added with `add_bool_field`, `add_bytes_field` and
+    /// `add_facet_field`, none of which consults `fast` — so a schema asking for a column on one
+    /// gets no column, and a `fast: true` that reads back as `true` is a claim the index cannot
+    /// honour. Text and string can: `set_fast` on them builds the string column an exact
+    /// alphabetical sort orders on. A json field can only when it indexes its paths — a column
+    /// per path, which a text-only json field has none of ([`FieldDef::is_fast`]).
     ///
     /// A declaration this returns `false` for is not refused at the door — a schema is a
     /// description of intent and a caller may well be declaring a field for a rebuild — it is
@@ -503,6 +535,7 @@ impl FieldDef {
                 | TantivyFieldType::F64
                 | TantivyFieldType::Date
                 | TantivyFieldType::Ip
+                | TantivyFieldType::Json
         )
     }
 
@@ -516,6 +549,10 @@ impl FieldDef {
     /// its `fast` ever being read.
     pub fn is_fast(&self) -> bool {
         if self.is_shadow || !Self::can_be_fast(&self.field_type) {
+            return false;
+        }
+        // A json field written as text alone has no path to make a column of.
+        if self.field_type == TantivyFieldType::Json && !self.indexes_paths() {
             return false;
         }
         self.fast
@@ -560,6 +597,8 @@ impl FieldDef {
             index_record_option: None,
             learned: false,
             ghost: None,
+            paths: None,
+            expand_dots: None,
         }
     }
 
@@ -857,6 +896,33 @@ pub(crate) fn add_json_value_to_doc(
     }
 
     Ok(())
+}
+
+/// A json field's object, indexed by path: each leaf under its key's path and by its own type,
+/// beside the words of the whole value that [`add_json_value_to_doc`] already wrote at the root.
+///
+/// Both go to the one column, so `field:word` keeps matching any key or value as before, and
+/// `field.key:value` matches at a path. Tantivy's conversion types each leaf: a number as a
+/// number, `true` as a boolean, and a string that is an RFC 3339 timestamp as a date, so a
+/// range at a path compares values, not spellings. An array of objects indexes each element
+/// under the same paths. A scalar, or a list of them, holds no path; its words are already in.
+pub(crate) fn add_json_paths(
+    tantivy_doc: &mut tantivy::TantivyDocument,
+    tantivy_field: Field,
+    value: &JsonValue,
+) {
+    use tantivy::schema::OwnedValue;
+    match value {
+        JsonValue::Object(_) => {
+            tantivy_doc.add_field_value(tantivy_field, &OwnedValue::from(value.clone()));
+        }
+        JsonValue::Array(items) => {
+            for item in items.iter().filter(|item| item.is_object()) {
+                tantivy_doc.add_field_value(tantivy_field, &OwnedValue::from(item.clone()));
+            }
+        }
+        _ => {}
+    }
 }
 
 /// A whole number of seconds since the epoch, as tantivy holds it.
@@ -1385,6 +1451,20 @@ impl IndexSchema {
             }
             normalize_description(&mut field_def.description);
 
+            // A json field's paths, resolved before `fast` because they decide whether it can
+            // have a column. Absent is a schema stored before paths existed: the text-only build
+            // it was made with. A declaration has already said `true` where it said nothing
+            // ([`IndexSchema::declare_json_paths`]). `expand_dots` means something only with
+            // paths, and no other type carries either.
+            if field_def.field_type == TantivyFieldType::Json {
+                let paths = field_def.paths.unwrap_or(false);
+                field_def.paths = Some(paths);
+                field_def.expand_dots = paths.then(|| field_def.expand_dots.unwrap_or(false));
+            } else {
+                field_def.paths = None;
+                field_def.expand_dots = None;
+            }
+
             // `fast` is three-state on the wire, and this is where it stops being. `None` — the
             // caller said nothing — becomes the default for the type; a value the caller did
             // declare, `true` or `false`, is left exactly as it arrived. Resolved before the
@@ -1619,6 +1699,12 @@ impl IndexSchema {
                     }
                 }
             }
+            // Only when on, so a json field stored before paths existed keeps the thumbprint it
+            // had. Two nodes must agree on whether a path holds terms and how a dotted key reads.
+            if field.indexes_paths() {
+                combined.push(0x50);
+                push_bool(&mut combined, field.expands_dots());
+            }
         }
 
         // Index-level properties. The routing field earns its place here more than any type
@@ -1724,6 +1810,26 @@ impl IndexSchema {
                         }
                         _ if was.field_type != now.field_type => conflict(retyped()),
                         _ => {}
+                    }
+                    // A json field's paths decide which terms a document writes, as a tokenizer
+                    // does: documents written before a change would answer path clauses
+                    // differently from those written after.
+                    if was.field_type == TantivyFieldType::Json
+                        && now.field_type == TantivyFieldType::Json
+                    {
+                        if was.indexes_paths() != now.indexes_paths() {
+                            conflict(format!(
+                                "{name}: paths {} → {}",
+                                was.indexes_paths(),
+                                now.indexes_paths()
+                            ));
+                        } else if was.expands_dots() != now.expands_dots() {
+                            conflict(format!(
+                                "{name}: expand_dots {} → {}",
+                                was.expands_dots(),
+                                now.expands_dots()
+                            ));
+                        }
                     }
                     if was.is_fast() != now.is_fast() {
                         pending.push(format!(
@@ -1845,6 +1951,59 @@ impl IndexSchema {
              available: {}",
             TOKENIZERS.join(", ")
         ))
+    }
+
+    /// A declaration's json fields index their paths unless they say otherwise.
+    ///
+    /// Called on a declaration before it is normalized, which is where an absent `paths` stops
+    /// meaning "say nothing" and starts meaning the text-only build of a schema stored before
+    /// paths existed ([`FieldDef::paths`]). A read of such a schema reports `paths: false`, so
+    /// writing it back keeps it as it was.
+    pub fn declare_json_paths(&mut self) {
+        for field in self.fields.values_mut() {
+            if field.field_type == TantivyFieldType::Json && field.paths.is_none() {
+                field.paths = Some(true);
+            }
+        }
+    }
+
+    /// Whether a json field of this declaration indexes its paths — one saying nothing does
+    /// ([`Self::declare_json_paths`]). A build that predates paths would read it without them.
+    pub fn declares_json_paths(&self) -> bool {
+        self.fields
+            .values()
+            .any(|field| field.field_type == TantivyFieldType::Json && field.paths != Some(false))
+    }
+
+    /// Refuse `paths` and `expand_dots` where they mean nothing: on a field that is not json, and
+    /// `expand_dots` on a json field without paths. Read against the declaration as written,
+    /// before normalization drops them.
+    pub fn validate_json_options(&self) -> Result<(), String> {
+        let mut names: Vec<&String> = self.fields.keys().collect();
+        names.sort();
+        for name in names {
+            let field = &self.fields[name];
+            if field.field_type != TantivyFieldType::Json {
+                for (key, set) in [
+                    ("paths", field.paths.is_some()),
+                    ("expand_dots", field.expand_dots.is_some()),
+                ] {
+                    if set {
+                        return Err(format!(
+                            "field '{name}' declares {key}, which only a json field takes; it is \
+                             {}",
+                            field.field_type.to_string()
+                        ));
+                    }
+                }
+            } else if field.expand_dots == Some(true) && field.paths == Some(false) {
+                return Err(format!(
+                    "field '{name}' declares expand_dots without paths; a dotted key is read as \
+                     nested only where the field indexes its paths"
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Check every [ghost](FieldDef::ghost) against the fields it reads.
@@ -2540,14 +2699,11 @@ impl SchemaFields {
             let Some(column) = self.indexed_fields.get(name) else {
                 continue;
             };
-            add_json_value_to_doc(
-                &mut document,
-                *column,
-                name,
-                &self.write_type(name, &declared.field_type),
-                value,
-                bad_value,
-            )?;
+            let write_type = self.write_type(name, &declared.field_type);
+            add_json_value_to_doc(&mut document, *column, name, &write_type, value, bad_value)?;
+            if write_type == TantivyFieldType::Json && declared.indexes_paths() {
+                add_json_paths(&mut document, *column, value);
+            }
         }
         let Some(body) = body else {
             return Ok(document);

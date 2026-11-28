@@ -60,7 +60,11 @@ fn store(temp: &TempDir, index: &str) -> HybridStore {
     // A date field, because RFC3339 values carry colons and are the sharpest test of whether a
     // value token can be mistaken for a field reference.
     fields.insert("created".into(), field(TantivyFieldType::Date, true));
-    fields.insert("meta".into(), field(TantivyFieldType::Json, true));
+    // Written as text alone, as a json field stored before paths existed: an unknown name then
+    // parses as a path into it, which is the gap these tests are about.
+    let mut meta = field(TantivyFieldType::Json, true);
+    meta.paths = Some(false);
+    fields.insert("meta".into(), meta);
     fields.insert("url".into(), field(TantivyFieldType::Text, true));
     fields.insert("hidden".into(), field(TantivyFieldType::Text, false));
 
@@ -407,8 +411,8 @@ fn a_clause_opening_straight_after_a_parenthesis_is_read_as_one() {
     }
 }
 
-/// A path inside a json field is reported, not taken as valid. The field is written as the text of
-/// its value, so no path holds a term: `meta.source:api` used to pass this suite as a valid query
+/// A path inside a json field written as text alone is reported, not taken as valid. No path holds
+/// a term: `meta.source:api` used to pass this suite as a valid query
 /// while matching nothing, on a document whose `meta` is `{"source": "api"}`. The value on the
 /// field itself is the form that matches.
 #[test]

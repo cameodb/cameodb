@@ -441,8 +441,9 @@ curl -s -X POST http://localhost:9480/api/books/search \
 > an agent presents rows as fact. Causes include an unknown or unindexed field name, a value that
 > does not match its field's type, an unsupported form such as `field:*` or `field:[* TO *]` (a
 > range open at both ends, which reads as the same presence test), a range or comparison on a json
-> field (it takes only values), any clause on a path inside a json field (`cells.unit:kn` — a json
-> field is indexed as the words of its value, not by path), a lowercase `to` or `in`
+> field itself (its whole value has nothing to compare), a clause on a path inside a json field
+> declared `paths: false` (`cells.unit:kn` — such a field is the words of its value, not paths),
+> a range at a path of a json field without its fast column, a lowercase `to` or `in`
 > where the keyword was meant, and an inline `return` or `sort` naming a field the index does not
 > have.
 >
@@ -883,10 +884,12 @@ column is written when the index is built, so the declaration has to be in place
 is written; `GET /api/{index}/_config` reports what the caller declared as `fast` and what the
 built index actually carries as `sortable`.
 
-Only `text`, `string`, `i64`, `u64`, `f64`, `date` and `ip` can carry a column. On a `boolean`,
-`bytes`, `json` or `facet` field the request is accepted and `fast` reads back as `false`, because no
-column is built for those types and reporting `true` would describe an index that does not exist. A
-sort naming one of them is refused with `400` saying so. An `ip` field has no column unless it
+Only `text`, `string`, `i64`, `u64`, `f64`, `date`, `ip` and `json` can carry a column. On a
+`boolean`, `bytes` or `facet` field the request is accepted and `fast` reads back as `false`, because
+no column is built for those types and reporting `true` would describe an index that does not exist.
+A `json` field carries one only where it indexes paths, a column per path, and is fast by default
+there: a range at a path runs from it. A sort naming a `boolean`, `bytes`, `facet` or `json` field is
+refused with `400` saying so — a json field has no single value to order by. An `ip` field has no column unless it
 declares `fast: true` — ranges run without one; a sort needs it.
 
 **Tokenizers.** `tokenizer` is optional on a `text` field and decides how its text becomes
@@ -1042,6 +1045,50 @@ address; give an IPv6 bound to range over IPv6. A bare address or block, `8.8.8.
 `10.0.0.0/8`, also searches every ip field, beside the default fields. A prefix (`src:10.1.*`) is
 dropped and reported with the CIDR block it stands for. Declared `fast`, an ip field sorts by
 address: `9.9.9.9` before `10.1.2.3`, IPv4 before IPv6.
+
+**JSON fields.** A `json` field takes an object, or a list of them, and is searched two ways. The
+words of the whole value, keys and values alike, are at the field itself: `cells:kn` matches a
+document whose `cells` holds `kn` anywhere. With `paths` — the default for a json field declared or
+created from now on — each value is also indexed under its key's path and by its own type:
+
+```json
+"cells": {"type": "json"}
+```
+```text
+cells.unit:kn                              a string at a path
+cells.amount:5   cells.paid:true           a number, a boolean
+cells.when:[2024-01-01T00:00:00Z TO *]     an RFC 3339 timestamp is a date
+cells.amount:>3   cells.amount:[1 TO 6]    ranges and comparisons at a path
+cells.lines.sku:A-17                       each object of an array, under the same paths
+```
+
+A range or comparison at a path runs from the field's fast column, a column per path, which a json
+field with paths has unless it declares `fast: false`; without one the clause is dropped and
+reported, as is a range on the field itself. A key holding a dot is a path written escaped —
+`cells.k8s\.node:n1` — unless the field declares `expand_dots: true`, which reads it as nested keys
+(`cells.k8s.node:n1`). A json field cannot be sorted on, and the stored document is returned as it
+was written.
+
+`paths: false` keeps the field the words of its value alone, which is what every json field was
+before paths existed: an index created then reads as `paths: false` and is unchanged, its
+thumbprint included. `GET /_config` reports `paths` on every json field, and `expand_dots` where
+paths are on, so a saved read restores the field as it is. Both decide the terms a document writes:
+changed on an index holding documents, they are refused with `409`, like a tokenizer. `paths` or
+`expand_dots` on a field of another type is refused with `400`. The cost of paths is about twice the
+json field's postings, and with `fast` a column for each distinct path — cheap for a regular object
+such as a table row, large for a wide or irregular one; `fast: false` keeps the paths and declines
+the columns. `cameodb client schema detect --report` lists the paths a source's objects hold, how
+often each is filled and what it holds, before anything is loaded; `GET /_config` lists the paths
+an index holds as `paths_seen`.
+
+A JSON value sent to a `text` field is the other way to make a blob searchable without declaring
+its shape: it is serialized and indexed as prose, keys alongside values, so `blob:color` matches
+`{"color": "red"}`. Nothing in it is typed — `blob:42` is the word `42` — and it has no paths: a
+clause on `blob.color` names a field the index does not have and is reported.
+
+A value that starts with `/` is read as a regular expression by the query grammar on a `text` or
+`string` field, and a regular expression is dropped and reported: write a path stored as text
+quoted, `location:"/electronics/phones"`. A `facet` field takes the bare form.
 
 **Date values.** A `date` field takes a string in any of the shapes listed in the
 [date handling reference](../crates/server/README.md#71-write-path-date-normalization) — ISO 8601 /
@@ -1204,7 +1251,10 @@ The per-field keys:
 | `indexed` | What the schema **declares** |
 | `searchable` | Whether the built index can actually match on it. Differs from `indexed` for a field declared after the index was built — see `PATCH /api/{index}/_schema` |
 | `sortable` | Whether the built index can sort on it exactly. The same distinction `searchable` draws, for the fast column a sort orders on: `fast` is the declaration, this is whether the column exists. A numeric sort on a field that is `fast` but not `sortable` fails; a text sort on one returns an approximate order |
-| `fast` | Whether the field **declares** a fast column. Required to sort on a numeric or date field, where it is also the default; declaring `false` on one declines the column and gives up sorting it, keeping its ranges and comparisons. Always `false` on a `boolean`, `bytes`, `ip`, `json` or `facet` field, which carry no column |
+| `fast` | Whether the field **declares** a fast column. Required to sort on a numeric or date field, where it is also the default; declaring `false` on one declines the column and gives up sorting it, keeping its ranges and comparisons. Always `false` on a `boolean`, `bytes` or `facet` field, which carry no column, and on a `json` field without `paths`; `true` by default on a `json` field with them, a column per path for ranges at a path |
+| `paths` | On a `json` field: whether each value is indexed under its path and by its own type beside the words of the whole value. `true` unless declared `false`; `false` on a field of an index created before paths existed |
+| `expand_dots` | On a `json` field with `paths`: whether a key holding a dot is read as nested keys. `false` unless declared |
+| `paths_seen` | On a `json` field with `paths` that holds documents: each path the index holds, as a query writes it, to the types of the values found there — `{"amount": ["f64", "i64"], "lines.sku": ["text"]}`. At most 200; `paths_seen_truncated: true` when there are more. Read-only, ignored when the read is written back |
 | `shadow` | The field carries the identifier under its original name; queried through `id` |
 | `returned_as` | Present on `id` alone, and only on an index that has a shadow field: names the field hits carry the identifier under instead, since no hit on such an index carries an `id` |
 | `stored` | Kept in the search index as well as the document store |

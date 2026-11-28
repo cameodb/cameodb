@@ -1689,7 +1689,14 @@ pub(super) async fn peer_config_response(
     let sortable: HashSet<String> = schema
         .fields
         .iter()
-        .filter(|(_, field)| field.indexed && !field.is_shadow && field.is_fast())
+        // A json field's column is one per path, which ranges at a path run on; the field
+        // itself has no value to sort by.
+        .filter(|(_, field)| {
+            field.indexed
+                && !field.is_shadow
+                && field.is_fast()
+                && field.field_type != TantivyFieldType::Json
+        })
         .map(|(name, _)| name.clone())
         .collect();
     let max_default_fields = shards
@@ -4313,6 +4320,14 @@ impl NodeOrchestrator {
                 if let Some(ghost) = &field.ghost {
                     entry.insert("ghost".to_string(), serde_json::json!(ghost));
                 }
+                // Always on a json field, `false` included: a declaration that says nothing
+                // indexes paths, so a read written back without the key would change the field.
+                if let Some(paths) = field.paths {
+                    entry.insert("paths".to_string(), JsonValue::Bool(paths));
+                }
+                if let Some(expand_dots) = field.expand_dots {
+                    entry.insert("expand_dots".to_string(), JsonValue::Bool(expand_dots));
+                }
                 Some(JsonValue::Object(entry))
             })
             .collect()
@@ -4387,7 +4402,11 @@ impl NodeOrchestrator {
     pub(super) async fn field_capabilities_across_shards(
         &self,
         index: &str,
-    ) -> (HashSet<String>, HashSet<String>) {
+    ) -> (
+        HashSet<String>,
+        HashSet<String>,
+        BTreeMap<String, storage::JsonPaths>,
+    ) {
         let stores: Vec<Arc<HybridStore>> = self
             .shards
             .values()
@@ -4396,18 +4415,54 @@ impl NodeOrchestrator {
 
         let mut searchable = HashSet::new();
         let mut sortable = HashSet::new();
+        let mut json_paths: BTreeMap<String, storage::JsonPaths> = BTreeMap::new();
         for store in stores {
             let idx = index.to_string();
-            if let Ok((found, sorted)) = tokio::task::spawn_blocking(move || {
-                (store.searchable_fields(&idx), store.sortable_fields(&idx))
+            if let Ok((found, sorted, paths)) = tokio::task::spawn_blocking(move || {
+                (
+                    store.searchable_fields(&idx),
+                    store.sortable_fields(&idx),
+                    store.json_paths(&idx),
+                )
             })
             .await
             {
                 searchable.extend(found);
                 sortable.extend(sorted);
+                for (field, listed) in paths {
+                    json_paths.entry(field).or_default().merge(listed);
+                }
             }
         }
-        (searchable, sortable)
+        (searchable, sortable, json_paths)
+    }
+
+    /// Each json field's paths as this node's shards hold them, on the field's entry of a schema
+    /// read: `paths_seen`, path to the types found there, and `paths_seen_truncated` when the
+    /// listing was cut. Read-only, like `searchable`: a read written back ignores them. Only a
+    /// field with paths and at least one document has a listing.
+    pub(super) fn insert_json_paths(
+        response: &mut JsonValue,
+        mut json_paths: BTreeMap<String, storage::JsonPaths>,
+    ) {
+        let Some(fields) = response.get_mut("fields").and_then(JsonValue::as_array_mut) else {
+            return;
+        };
+        for field in fields {
+            let Some(name) = field.get("name").and_then(JsonValue::as_str) else {
+                continue;
+            };
+            let Some(listed) = json_paths.remove(name) else {
+                continue;
+            };
+            let Some(entry) = field.as_object_mut() else {
+                continue;
+            };
+            entry.insert("paths_seen".to_string(), serde_json::json!(listed.paths));
+            if listed.truncated {
+                entry.insert("paths_seen_truncated".to_string(), JsonValue::Bool(true));
+            }
+        }
     }
 
     /// Creates a new NodeOrchestrator with the given configuration and identity.
@@ -6160,6 +6215,12 @@ impl NodeOrchestrator {
     /// a node on an older build refuses in phase one rather than failing every commit after phase
     /// two.
     fn checked_declaration(mut schema: IndexSchema) -> Result<IndexSchema, OrchestratorError> {
+        // Read as written, before normalization resolves them: `paths` where it means nothing is
+        // refused, and a json field that says nothing indexes its paths.
+        schema
+            .validate_json_options()
+            .map_err(OrchestratorError::Validation)?;
+        schema.declare_json_paths();
         schema.normalize_after_deserialization();
         // A declared default-field list names fields of this schema, or it is refused: a typo
         // left to be filtered out at query time would search fewer fields than the caller wrote,
@@ -6595,14 +6656,17 @@ impl NodeOrchestrator {
                         num_fields = s.fields.len(),
                         "Schema found in shard"
                     );
-                    let (searchable, sortable) = self.field_capabilities_across_shards(index).await;
-                    return Ok(Self::schema_response(
+                    let (searchable, sortable, json_paths) =
+                        self.field_capabilities_across_shards(index).await;
+                    let mut response = Self::schema_response(
                         index,
                         &s,
                         &searchable,
                         &sortable,
                         store.query_policy().max_default_fields,
-                    ));
+                    );
+                    Self::insert_json_paths(&mut response, json_paths);
+                    return Ok(response);
                 }
             }
         }

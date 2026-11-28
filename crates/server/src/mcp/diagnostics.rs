@@ -593,6 +593,32 @@ fn similar_fields<'a>(unknown: &str, candidates: &[&'a FieldInfo]) -> Vec<&'a Fi
         .collect()
 }
 
+/// The paths of a json field nearest an unknown one, scored as field names are.
+fn similar_paths<'a>(unknown: &str, known: &'a [String]) -> Vec<&'a String> {
+    let input_tokens = name_tokens(unknown);
+    let mut scored: Vec<(f64, &String)> = known
+        .iter()
+        .map(|path| {
+            let score =
+                token_f1(&input_tokens, &name_tokens(path)).max(trigram_dice(unknown, path));
+            (score, path)
+        })
+        .filter(|(score, _)| *score >= MIN_SUGGESTION_SCORE)
+        .collect();
+    scored.sort_by(|(a_score, a), (b_score, b)| {
+        b_score
+            .partial_cmp(a_score)
+            .unwrap_or(Ordering::Equal)
+            .then(a.len().cmp(&b.len()))
+            .then(a.cmp(b))
+    });
+    scored
+        .into_iter()
+        .take(MAX_FIELD_SUGGESTIONS)
+        .map(|(_, path)| path)
+        .collect()
+}
+
 /// `a (b)` — how a suggestion reads: the name, then the type that decides which
 /// operators it takes.
 fn name_with_type(info: &FieldInfo) -> String {
@@ -812,9 +838,10 @@ pub(super) fn analyze_query(query_text: &str, field_infos: &[FieldInfo]) -> Json
                     .strip_prefix(info.name.as_str())
                     .is_some_and(|path| path.starts_with('.'))
         }) {
-            // A path inside a json field, not an unknown field: the field is there, the path is
-            // what cannot be queried, and the discarded clause says so. A "did you mean" here
-            // would be a second, contradicting verdict. The json hint says what the field takes.
+            // A path inside a json field, not an unknown field. On a field written as text alone
+            // the path is what cannot be queried, and the discarded clause says so — a "did you
+            // mean" here would be a second, contradicting verdict. On a field with paths the
+            // index lists the paths it holds, so one it does not is named with the nearest.
             field_hints.push(serde_json::json!({
                 "field": field_name,
                 "type": json.field_type,
@@ -823,6 +850,49 @@ pub(super) fn analyze_query(query_text: &str, field_infos: &[FieldInfo]) -> Json
             hints
                 .entry(json.field_type.clone())
                 .or_insert_with(|| JsonValue::String(field_query_hint(json)));
+            let path = &field_name[json.name.len() + 1..];
+            if let Some(seen) = &json.paths_seen
+                && !seen.iter().any(|known| known == path)
+                && !json.paths_seen_truncated
+            {
+                let under: Vec<&String> = seen
+                    .iter()
+                    .filter(|known| {
+                        known
+                            .strip_prefix(path)
+                            .is_some_and(|rest| rest.starts_with('.'))
+                    })
+                    .take(MAX_FIELD_SUGGESTIONS)
+                    .collect();
+                if !under.is_empty() {
+                    warnings.push(format!(
+                        "'{field_name}' is an object, which holds no value of its own; its values \
+                         are at {}",
+                        under
+                            .iter()
+                            .map(|known| format!("'{}.{known}'", json.name))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ));
+                } else {
+                    let near = similar_paths(path, seen);
+                    if near.is_empty() {
+                        warnings.push(format!(
+                            "No document of this index has a value at '{field_name}'; \
+                             describe_index lists the paths of '{}' under paths_seen",
+                            json.name
+                        ));
+                    } else {
+                        suggestions.push(format!(
+                            "No document has a value at '{field_name}'. Did you mean: {}?",
+                            near.iter()
+                                .map(|known| format!("{}.{known}", json.name))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ));
+                    }
+                }
+            }
         } else {
             unknown.push(field_name.clone());
         }
@@ -1029,6 +1099,8 @@ mod search_error_interception_tests {
             is_shadow: false,
             searchable: true,
             sortable: false,
+            paths_seen: None,
+            paths_seen_truncated: false,
         }
     }
 
@@ -1175,6 +1247,8 @@ mod field_suggestion_tests {
             is_shadow: false,
             searchable: true,
             sortable: false,
+            paths_seen: None,
+            paths_seen_truncated: false,
         }
     }
 
@@ -1384,6 +1458,51 @@ mod field_suggestion_tests {
             serde_json::json!({"field": "cells.amount", "type": "json", "hint": "json"})
         );
         assert!(analysis["hints"]["json"].is_string(), "{analysis}");
+    }
+
+    /// On a json field with paths, the index lists the paths it holds: one it holds passes, a
+    /// misspelled one is named with the nearest, and an object's path points at its values.
+    #[test]
+    fn a_path_the_index_does_not_hold_is_named_with_the_nearest() {
+        let mut cells = info("cells", "json");
+        cells.paths_seen = Some(
+            ["amount", "unit", "lines.sku", "lines.qty"]
+                .map(String::from)
+                .to_vec(),
+        );
+        let fields = vec![cells.clone(), info("year", "i64")];
+        let said = |query: &str| {
+            let analysis = analyze_query(query, &fields);
+            let mut said: Vec<String> = Vec::new();
+            for key in ["warnings", "suggestions"] {
+                for line in analysis[key].as_array().unwrap() {
+                    said.push(line.as_str().unwrap().to_string());
+                }
+            }
+            said
+        };
+
+        assert!(said("cells.unit:kn AND cells.lines.sku:x1").is_empty());
+        let typo = said("cells.unti:kn");
+        assert!(
+            typo.iter().any(|s| s.contains("Did you mean: cells.unit")),
+            "{typo:?}"
+        );
+        let object = said("cells.lines:x1");
+        assert!(
+            object
+                .iter()
+                .any(|s| s.contains("is an object") && s.contains("'cells.lines.sku'")),
+            "{object:?}"
+        );
+        // A listing cut at its cap is no proof a path is absent.
+        let mut wide = cells;
+        wide.paths_seen_truncated = true;
+        let analysis = analyze_query("cells.unti:kn", &[wide]);
+        assert!(
+            analysis["suggestions"].as_array().unwrap().is_empty(),
+            "{analysis}"
+        );
     }
 
     #[test]

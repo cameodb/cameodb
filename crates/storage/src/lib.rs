@@ -69,7 +69,7 @@ pub use schema::{
     WalOp, byte_value_error, count_drops, date_out_of_range, date_sort_secs, document_key_field,
     facet_path_error, is_date_value, parse_date_to_timestamp_secs, select_default_fields,
 };
-pub use search::SearchOptions;
+pub use search::{JsonPaths, MAX_JSON_PATHS_LISTED, SearchOptions};
 pub use store::{CommitDue, HybridStore};
 // `SchemaFields` is in the list because `HybridStore::get_or_create_index` returns it, not because
 // a caller reads it: its fields are crate-private, so outside the crate it is a handle to hold and

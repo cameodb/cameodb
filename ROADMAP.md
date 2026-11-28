@@ -33,7 +33,7 @@ and T, and R's R1 and R2, were released in 0.3.9 on 2026-11-05.
 What 0.3.10 carries is set under [The 0.3.10 scope](#the-0310-scope-2026-11-09).
 [Y. Indexing posture](#y-indexing-posture--code-substrings-regex-and-json--partial), opened 2026-11-28, is what makes the
 engine fit source code and other structured text: Y1 (the `code` analyzers) is done, and Y2–Y7 with
-[P5](#p5--native-json-fields-paths-typed-values-ranges) are the target of 0.3.11, set under
+[P5](docs/ROADMAP-ARCHIVE.md#p5--native-json-fields-paths-typed-values-ranges) are the target of 0.3.11, set under
 [The 0.3.11 scope](#the-0311-scope-2026-11-28).
 
 ## How to read this file
@@ -72,14 +72,14 @@ on one.
 | 15 — HA: reindex, replication, migration | 📋 Planned | All three stages, designed and built as [V](#v-cluster-ha--replication-the-two-node-mirror-and-elasticity--partial): D1 is V11, D2 is V5 and V9, D3 is V10 and V12 |
 | 16 — Boot & OOM recovery at scale | ◐ Partial | Stage 3's deeper warming options, and the measurement on the reporting node — now with `quick_repair` on and off; E5 (a cap on open indexes) done by M1, E6 (redb's crash repair) done 2026-10-15, E1 (Stage 4.2) overtaken by F9 |
 | 17 — Record deletion | ✅ Done | — |
-| 18 — Field types: Facet and JSON | ◐ Partial | J2 and J3 — a json field behaves exactly like a text one. J1 (facet writable) and OB1 (the `fast` three-state prerequisite) are done. No migration for what remains |
+| 18 — Field types: Facet and JSON | ✅ Done, unreleased (0.3.11) | J1 (facet writable) and OB1 (the `fast` three-state prerequisite) done 2026-08; J2 and J3 built as P5 on 2026-11-28 — a json field indexes its paths, typed, with ranges at a path, and the reference describes both json lanes |
 | 19 — Field metrics: min and max | ✅ Done, unreleased (0.3.10) | K1–K3 done 2026-11-09: `"metrics": {"min": [...], "max": [...]}` on a search or `min(f)`/`max(f)` clauses in the query itself, exact per column type, merged across shards and nodes, on HTTP, MCP `search_index`, the SDK and the CLI. No other aggregation, by design |
 | Code health — reviewed at 0.3.1, extended 2026-09-01 | ◐ Partial | Twelve items; CH1, CH8–CH12 done, CH2's server half absorbed by the split, CH2's storage half closed out by L12 |
 | L — Post-0.3.4 review: the refactor cycle | ✅ Done | All twenty closed — four defects, six security remainder items, three decompositions, six simplifications, and the retrospective (L20, run 2026-09-19) |
 | M — The 0.3.5 goal set: multi-tenant exposure | ✅ Done, released in 0.3.5 on 2026-09-28 | M0 closed; M1, M2, M3, M4, M5 and M7 done — the blocker is cleared, the surface is metered, and tenants are bounded and isolated per index. No feature build remains; M8 closed with the prefix floor and default-field cap, the clause cap deferred. M6 done: the open-loop arms show goodput degrading rather than collapsing on the bulk, single-write and read lanes, after fixing the two defects its arms found — [OB14](#ob14--a-timed-out-request-never-leaves-the-worker-pool-and-the-node-degrades-until-it-is-restarted) and [OB15](docs/ROADMAP-ARCHIVE.md#ob15--every-refused-request-was-an-error-line-and-under-write-overload-the-logging-cost-half-the-goodput), and its confirmation run on 2026-09-27 found OB22 costs a single node nothing measurable |
 | N — Pre-0.3.6 whole-code review | ◐ Partial | N1–N10 and N10a done 2026-10-07/08, in 0.3.6: a `HEAD` authorization gap, batched writes that never learn a field, a peer's 400 answered as 503, node identity replaced silently, query rewrites by substring, three client errors, the first shard's memory budget, streaming broadcast, a storage shutdown race, flattened storage errors, a search of a missing index answering 200. Left, planned and not release blockers: N11–N17 — one way to reach a peer, dead surface, `run_change`, typed boundaries, single owners, the orchestrator split. Done of them 2026-11-09, in 0.3.10: N12's coordinator dead surface (with OB26), and N17's shutdown, snapshot, checksum, peer-task, audit, streamed-search, index-listing and two client items |
 | O — Post-0.3.6 review: the next-iteration base | ◐ Partial | O1 (the `wal_sync=false` durability barrier) and O2 (deadlines on every remote ask) done 2026-10-15; O4 (the request budget on the wire) 2026-11-09. Left: O3, shard-map merges on a per-owner epoch (the prerequisite N15 does not name, and since 2026-10-18 the one [OB27](#ob27--a-replaced-node-never-leaves-the-cluster)'s `forget` needs). O5 folds Rust-surface items into N16/N17; O6 reconciles the architecture doc |
-| P — Post-0.3.7 features | ◐ Partial | P1, a cap on how many elements of each array a search hit carries — a node default, a node maximum, and `array N` per request — done 2026-10-19. P2, one declaration of an index's default fields — `searched_by_default` dropped, the `--id` reload keeps the list — done 2026-10-20. P3, a schema read is a schema write — `PUT` takes a `GET`, which now reports every property the thumbprint covers — done 2026-10-21. P4, ip fields queried the way addresses are — CIDR, bare addresses, IPv4-bounded ranges, a fast ip sort — done 2026-10-21. P6, a cut array leads with the elements the query matched — `_matched_elements`, on by default — done 2026-11-02. Left: P5, native json fields — paths, typed values and ranges, planned |
+| P — Post-0.3.7 features | ◐ Partial | P1, a cap on how many elements of each array a search hit carries — a node default, a node maximum, and `array N` per request — done 2026-10-19. P2, one declaration of an index's default fields — `searched_by_default` dropped, the `--id` reload keeps the list — done 2026-10-20. P3, a schema read is a schema write — `PUT` takes a `GET`, which now reports every property the thumbprint covers — done 2026-10-21. P4, ip fields queried the way addresses are — CIDR, bare addresses, IPv4-bounded ranges, a fast ip sort — done 2026-10-21. P6, a cut array leads with the elements the query matched — `_matched_elements`, on by default — done 2026-11-02. P5, native json fields — paths, typed values, dates and ranges at a path, `paths_seen` — done 2026-11-28, unreleased (0.3.11). Left: P7, a sort on a json path, planned |
 | Q — Post-0.3.8 features | ✅ Done, released in 0.3.9 on 2026-11-05 | Q1, ghost fields — a column filled from another field of the stored body, for every document or under an `in` / `not_in` condition, never stored — done 2026-10-27. Q2, the Croatian analyzers read Serbian Cyrillic — done 2026-10-27. The `pt_stem`, `it_stem` and `es`/`fr`/`pt`/`de` `_stem_fold` analyzers of the same days are in the changelog, not filed here |
 | R — Key and tenant provisioning | ◐ Partial, R1 and R2 released in 0.3.9 on 2026-11-05 | R1 and R2 done 2026-11-01, single node: included key and tenant files reloaded on change, live tenant quotas and scopes, `allowed_indexes` prefixes; a provisioner minting and revoking keys through `/_keys` (no tenant) and `/_tenants`, changing a key's indexes in place with `PATCH /_keys/{key_id}`, and granting only within its own `allowed_indexes`; client, SDK and a live suite, validated on Linux under systemd and across a restart. Left: R3, every change broadcast to every node, deferred until cluster support is decided — until then a change applies on the node that received it |
 | S — Delete by query | ✅ Done, released in 0.3.9 on 2026-11-05 | S1, `POST /api/{index}/delete` — exact clauses, refused past `max_docs` unless confirmed — done 2026-11-02 |
@@ -373,10 +373,12 @@ declaration, so no existing index changes until its schema asks for something ne
 - **Regular expressions:** [Y5](#y5--term-regex), `field:/pattern/` over a field's terms, and
   [Y6](#y6--grep-a-regex-over-stored-text), a regex over the stored text with the matching lines
   returned — the search code is mostly asked for.
-- **JSON:** [P5](#p5--native-json-fields-paths-typed-values-ranges), as decided 2026-10-21: paths,
-  typed values, dates and ranges at a path. [J2](#j2--a-json-field-should-mean-subfield-addressing)
-  is the problem P5 solves and closes with it; [J3](#j3--the-flattening-lane-and-the-reference-that-describes-neither-lane-correctly)'s
-  reference rewrite is done in the same pass.
+- **JSON:** ✅ [P5](docs/ROADMAP-ARCHIVE.md#p5--native-json-fields-paths-typed-values-ranges), as decided 2026-10-21 —
+  paths, typed values, dates and ranges at a path, and the paths an index holds listed — **done
+  2026-11-28**. [J2](docs/ROADMAP-ARCHIVE.md#j2--a-json-field-should-mean-subfield-addressing)
+  closed with it, and [J3](docs/ROADMAP-ARCHIVE.md#j3--the-flattening-lane-and-the-reference-that-describes-neither-lane-correctly)'s
+  reference rewrite was done in the same pass. A sort on a path is [P7](#p7--a-sort-on-a-json-path),
+  outside the scope.
 - **Tooling:** [Y7](#y7--the-code-index-loader), the code index loader, with C and C++ — checked
   against a large C++ codebase, millions of lines, before the cut.
 
@@ -428,10 +430,10 @@ first written down here, so the chronology stays visible under the cost ordering
 | [CH1](docs/ROADMAP-ARCHIVE.md#ch1--one-scatter-gather-written-twice) … [CH7](#ch7--the-string-fast-collector-repeats-the-macros-body) | Code health, seven items — CH1 done | — | 2026-08-16 | 📋 |
 | [CH11](docs/ROADMAP-ARCHIVE.md#ch11--routing-key-derivation-is-written-four-times-with-two-algorithms) | Routing-key derivation, four spellings and two hashes — closed ahead of the split | — | 2026-09-01 | ✅ |
 | [CH8](docs/ROADMAP-ARCHIVE.md#ch8--the-single-write-path-clones-the-whole-schema-and-document) … [CH12](docs/ROADMAP-ARCHIVE.md#ch12--write-path-serialization-and-round-trip-waste) | Code health, write-path efficiency, five items — all done | — | 2026-09-01 | ✅ |
-| [OB1](docs/ROADMAP-ARCHIVE.md#ob1--fast-false-is-not-honoured-on-a-numeric-field) | `fast: false` is not honoured on a numeric field — landed ahead of [J2](#j2--a-json-field-should-mean-subfield-addressing), whose override it would otherwise have eaten | 18 | 2026-08-13 | ✅ |
+| [OB1](docs/ROADMAP-ARCHIVE.md#ob1--fast-false-is-not-honoured-on-a-numeric-field) | `fast: false` is not honoured on a numeric field — landed ahead of [J2](docs/ROADMAP-ARCHIVE.md#j2--a-json-field-should-mean-subfield-addressing), whose override it would otherwise have eaten | 18 | 2026-08-13 | ✅ |
 | [J1](docs/ROADMAP-ARCHIVE.md#j1--a-facet-field-cannot-be-written-to) | A facet field cannot be written to | 18 | 2026-08-27 | ✅ |
-| [J2](#j2--a-json-field-should-mean-subfield-addressing) | A json field should mean subfield addressing | 18 | 2026-08-27 | 📋 |
-| [J3](#j3--the-flattening-lane-and-the-reference-that-describes-neither-lane-correctly) | The flattening lane, and the reference that describes neither | 18 | 2026-08-27 | 📋 |
+| [J2](docs/ROADMAP-ARCHIVE.md#j2--a-json-field-should-mean-subfield-addressing) | A json field should mean subfield addressing — built as P5, 2026-11-28 | 18 | 2026-08-27 | ✅ |
+| [J3](docs/ROADMAP-ARCHIVE.md#j3--the-flattening-lane-and-the-reference-that-describes-neither-lane-correctly) | The flattening lane, and the reference that describes neither — done with P5, 2026-11-28 | 18 | 2026-08-27 | ✅ |
 | [OB2](docs/ROADMAP-ARCHIVE.md#ob2--a-facet-field-cannot-be-written-to) | A `facet` field cannot be written to — the evidence behind J1 | 18 | 2026-08-27 | ✅ |
 | [OB3](docs/ROADMAP-ARCHIVE.md#ob3--a-single-write-or-delete-can-land-on-the-wrong-shard) … [OB12](#ob12--the-schema-gate-deadlocked-a-fan-out-against-itself) | Correctness, ten items from the 2026-09-01 review, the re-read of its own fixes, and the 0.3.3 release check — OB3–OB12 all done | — | 2026-09-01 | ✅ |
 | [OB14](#ob14--a-timed-out-request-never-leaves-the-worker-pool-and-the-node-degrades-until-it-is-restarted) | **A timed-out request never leaves the worker pool** — a `DashMap` self-deadlock in `should_commit_writer` parked every shard writer thread past a 30s TTL. Found by the first [M6](docs/ROADMAP-ARCHIVE.md#m6--close-and-re-measure-the-bulk-lane) arm, fixed and pinned the same day | — | 2026-09-25 | ✅ |
@@ -462,8 +464,9 @@ first written down here, so the chronology stays visible under the cost ordering
 | [P2](docs/ROADMAP-ARCHIVE.md#p2--one-declaration-of-an-indexs-default-fields) | One declaration of an index's default fields — `default_fields` is the only list, each field's `default_search` the effective set; `searched_by_default` dropped, and `data load --id` keeps a declared list | — | 2026-10-20 | ✅ |
 | [P3](docs/ROADMAP-ARCHIVE.md#p3--a-schema-read-is-a-schema-write) | A schema read is a schema write — `PUT /_config` takes a `GET /_config` as it is, and the read reports the record option, `learned` and the routing field it lacked, so a saved read restores its index and the thumbprint proves it | — | 2026-10-21 | ✅ |
 | [P4](docs/ROADMAP-ARCHIVE.md#p4--ip-fields-queried-the-way-addresses-are) | Ip fields queried the way addresses are — CIDR as its range, a bare address searching the ip fields, an open IPv4 range kept among IPv4, `fast` on ip for a sort by address, write refusals naming the value | — | 2026-10-21 | ✅ |
-| [P5](#p5--native-json-fields-paths-typed-values-ranges) | Native json fields — a json field indexes its object beside its text: paths and typed values match, ranges at a path run from the fast column it gets by default, RFC 3339 strings are dates; existing indexes unchanged until rebuilt | — | 2026-10-21 | 📋 |
+| [P5](docs/ROADMAP-ARCHIVE.md#p5--native-json-fields-paths-typed-values-ranges) | Native json fields — a json field indexes its object beside its text: paths and typed values match, ranges at a path run from the fast column it gets by default, RFC 3339 strings are dates; existing indexes unchanged until rebuilt; done 2026-11-28 | — | 2026-10-21 | ✅ |
 | [P6](docs/ROADMAP-ARCHIVE.md#p6--a-hits-matching-elements-come-first) | A hit's matching elements come first — an array the cap cuts leads with the elements the query matched, filled from the rest in stored order, `_matched_elements` naming their positions; on by default, `matches off` per request | — | 2026-10-21 | ✅ |
+| [P7](#p7--a-sort-on-a-json-path) | A sort on a json path — the path's dynamic column as the merge key; a path holding two types sorted by one and said, or refused | — | 2026-11-28 | 📋 |
 | [Q1](docs/ROADMAP-ARCHIVE.md#q1--ghost-fields-index-columns-derived-from-another-field-under-a-condition) | Ghost fields — an index column derived from another field's value, for every document or under an `in` / `not_in` condition on a discriminator field, indexed in Tantivy and never stored in redb; one copy of the text in redb instead of one per analyzer — about 38% less disk on a multilingual sample | — | 2026-10-26 | ✅ |
 | [Q2](docs/ROADMAP-ARCHIVE.md#q2--the-croatian-analyzers-read-serbian-cyrillic) | The Croatian analyzers read Serbian Cyrillic — a word in Serbian Cyrillic is mapped to Latin inside `hr_stem` and `hr_stem_fold`, per token; a field already holding Cyrillic text is reloaded | — | 2026-10-26 | ✅ |
 | [R1](docs/ROADMAP-ARCHIVE.md#r1--included-key-and-tenant-files-reloaded-when-they-change) | Included key and tenant files, reloaded when they change — `include` adds keys and tenants only, a watcher reloads, tenant quotas swap live with usage kept, a tenant scopes its keys' indexes | — | 2026-11-01 | ✅ |
@@ -1992,218 +1995,10 @@ one node's disk therefore breaks the cluster until its metadata is edited by han
 
 ---
 
-## J. Phase 18 — Field types: Facet and JSON ◐ Partial
+## J. Phase 18 — Field types: Facet and JSON ✅ Done
 
-Scoped 2026-08-27, measured against a running engine rather than read off the source.
-
-Two field types exist in the schema and are advertised in the query reference. `facet` could not
-be written to, and is fixed — [J1](docs/ROADMAP-ARCHIVE.md#j1--a-facet-field-cannot-be-written-to) landed 2026-08-31, so a
-declared facet field now takes a path and matches a hierarchy. `json` can be written to, and still
-behaves exactly like `text` — same terms, same matches, no subfield addressing. That is the
-remaining item, and it is not only a fix: it alters what an index means, which is why it is
-planned rather than patched.
-
-**The order is fixed, and one item was a prerequisite rather than a preference.**
-[OB1](docs/ROADMAP-ARCHIVE.md#ob1--fast-false-is-not-honoured-on-a-numeric-field) went first and **landed 2026-08-27**: J2
-defaults a `json` field to `fast` and lets a schema turn it off, and OB1 was the defect that ate
-exactly that override — an unconditional assignment over a `bool` that cannot express "unset".
-Building J2's default the way the numeric types built theirs would have reproduced it, and the
-promised override would silently not have existed. With `fast` three-state on the wire and
-resolved in one place, J2 declares its default rather than assigning one. Then J1, which was
-independent and small and is now done; then J2; then J3, which describes what the first three did.
-
-    OB1 ✅ the override holds  →  J1 ✅ facet writable  →  J2 json subfields  →  J3 the reference
-
-**Neither needs a migration**, which is what keeps the phase small. A `json` field expresses
-nothing a `text` field does not, so there is no behaviour any existing index depends on — see J2's
-own section for the measurement and the boundary that follows from it. `text` holding JSON is
-untouched throughout, and the facet half shipped without one because no index had ever held a
-facet value.
-
-**The shape this phase settles**, and the reason it is worth stating before any of it is built:
-
-| Declared type | What it is for | How it is queried |
-|---|---|---|
-| `text` holding an object | Search everything in a blob without declaring its shape. Deliberate, and staying. | `blob:red` — keys and values alike, one bag of words |
-| `json` | Subfield addressing, with the subfield's own type | `blob.color:red`, `blob.size:>40` |
-| `facet` | One hierarchical path per document, matched at any level | `cat:/electronics` matches every descendant |
-
-The first two are not competitors. Declaring `text` is a decision to treat a blob as prose;
-declaring `json` is a decision to address inside it. Both remain, and the reference has to say
-which is which — today it describes only the second, and describes it wrongly.
-
-- ✅ [**J1 — A facet field cannot be written to**](docs/ROADMAP-ARCHIVE.md#j1--a-facet-field-cannot-be-written-to)
-
-### J2 — A JSON field should mean subfield addressing
-
-📋 **Planned.** The substantive item, and the one with a migration in it.
-
-**Today `json` and `text` are the same field.** Measured on one document carrying
-`{"color":"red","size":42,"nested":{"brand":"acme"},"tags":["a","b"]}` in both:
-
-| Query | `json` field | `text` field |
-|---|---|---|
-| `f:red` | matches | matches |
-| `f:color` | matches | matches |
-| `f:acme` | matches | matches |
-| `f:42` | matches | matches |
-| `f.color:red` | **no match, silently** | no match, **reported** |
-
-The cause is one line: the write path serializes the value with `serde_json::to_string` and calls
-`add_text` on a field declared with `add_json_field`. A JSON field is handed a string, so it holds
-one text blob and no paths. The type costs a different schema declaration and delivers nothing.
-
-**The query half already works.** Tantivy's `Schema::find_field` splits `f.color` into a field and
-a JSON path, so a subfield query parses today and reaches the right field — it simply finds
-nothing there. `unresolvable_fields` deliberately lets a dotted name through when its root is a
-real field ("whether the path is valid for that field's type is the parser's judgement"), so
-nothing upstream objects either.
-
-**Which makes the current failure the worst of the three shapes.** On a `text` field a path is
-rejected and reported as a discarded clause, so a caller learns. On a `json` field it returns zero
-hits with no note — indistinguishable from "nothing matched". An agent reading that reports an
-empty answer to a question the index could have answered.
-
-**The change is one arm of the write path**, and only that one. Each declared type has its own
-arm; the `Json` arm calls `add_text` with a serialization and becomes `add_object` with the map.
-The `Text` arm — which serializes a non-string value and indexes it as prose — is untouched, so a
-JSON value in a `text` field behaves in every respect as it does today. Nothing about this change
-reaches a field the caller declared `text`.
-Each leaf is then indexed under its own path and by its own JSON type — measured on the term
-dictionary, `{"color":"red","size":42,"nested":{"brand":"acme"}}` writes `color·s red`,
-`nested|brand·s acme` and `size·i 42`, where `|` separates path levels and `·s` / `·i` mark the
-leaf's type.
-
-**Equality on a subfield comes with it; a range does not.** `blob.size:42` matches, and
-`blob.size:>40` fails outright — *"RangeQuery on JSON is only supported for fast fields
-currently"*. So `set_fast` is not the optional extra for sorting it first appeared to be: it is
-what a numeric comparison on a subfield requires, and comparisons are a large part of why anyone
-addresses a subfield at all. Treat the fast column as part of the feature rather than as a later
-stage.
-
-**And a JSON subfield is the exception, not the rule** — measured on a plain `i64` field built
-without a column, which is the state a declared `"fast": false` describes:
-
-| | plain numeric field | JSON subfield |
-|---|---|---|
-| `year:2020` / `blob.size:42` | works | works |
-| `year:>2020`, `[a TO b]`, `{a TO b}`, `[a TO *]` | **all work, no column** | **needs the column** |
-| sort | needs the column | needs the column |
-
-A range on an ordinary numeric field is answered from the inverted index and needs nothing; the
-reference already says so ("the `fast` flag is needed for sorting, not for ranges") and that is
-now verified. A range *inside* a JSON field is the case that does not, which is the whole argument
-for defaulting the column on here and the reason the reference will need an exception written into
-that caveat once J2 lands.
-
-**Decisions this item has to make, none of them forced by the code:**
-
-- **`expand_dots`, and it is narrower than it first looked.** A dotted query path is split on the
-  dots *whatever* this option says, so `k8s.node.id:5` already reaches a genuinely nested
-  `{"k8s": {"node": {"id": 5}}}` without it. What the option changes is the *document* side: a
-  flat key that itself contains dots. Measured on two documents in one field —
-  `nested = {"node": {"id": 5}}` and `flatkey = {"node.id": 7}`:
-
-  | Query | `expand_dots` off | `expand_dots` on |
-  |---|---|---|
-  | `k8s.node.id:5` | nested | nested |
-  | `k8s.node.id:7` | — | flatkey |
-  | `k8s.node\.id:7` | flatkey | flatkey |
-  | `k8s.node\.id:5` | — | nested |
-
-  So off, the two shapes stay distinguishable and a literal dotted key is addressed by escaping;
-  on, they collapse — every form finds both. That collapse is the ambiguity Tantivy warns about,
-  and whether it is a cost depends entirely on the data: it is a loss only if a caller needs to
-  tell a dotted key from nesting, and a gain if they never should have to. **Flat dotted keys are
-  what log and telemetry shippers emit**, which is the case that wants it on.
-- **A dotted field name shadows a JSON path, and that is the right way round.** Measured on an
-  index holding a `json` field `k8s` *and* a text field literally named `k8s.node.id`:
-  `k8s.node.id:5` answers from the text field, and the JSON path needs `k8s.node\.id:5`. So the
-  rule CameoDB already documents — a dotted field name is written unescaped — keeps working and
-  keeps precedence, and no existing index changes meaning. What it costs is that a dotted field
-  name prefixed by a JSON field's name makes that part of the JSON unreachable except by escaping,
-  which is a schema-design rule to state rather than a defect to fix.
-- **Indexing options for the string leaves** — `set_indexing_options` takes the same
-  `TextFieldIndexing` a text field does, so tokenizer and position choices apply per JSON field
-  rather than per leaf.
-- **`set_fast` — decided: on by default, and a caller may turn it off.** A comparison on a
-  subfield needs the column, and offering subfield addressing without comparisons would be
-  offering half a feature, so the default carries the cost and a schema that does not want it says
-  so. Two consequences to keep in view. It is a real cost: a fast JSON field builds columnar
-  storage for *every leaf* the documents contain, which for a wide or deep blob is not a rounding
-  error against the same data in a text field. And `set_fast` takes an optional tokenizer name for
-  the string leaves — `None` keeps the untokenized value, which is what an ordering wants —
-  whereas numeric leaves need no such choice.
-
-  **This depended on [OB1](docs/ROADMAP-ARCHIVE.md#ob1--fast-false-is-not-honoured-on-a-numeric-field), which landed
-  2026-08-27.** Defaulting `fast` the way the numeric types used to do it is what caused that
-  defect: an unconditional assignment in `normalize_after_deserialization`, over a `bool` that
-  could not express "unset". Implemented the same way here, a caller's `"fast": false` on a json
-  field would have been silently overwritten and the override this item promises would not have
-  existed. It is now a two-line change instead: add `Json` to `FieldDef::fast_by_default`, and read
-  the value through `FieldDef::is_fast()` like every other type. Nothing in this item resolves
-  `fast` itself.
-
-  `sortable` would then have to report per path rather than per field, which is a listing question
-  no item currently holds — [A4](#a4--what-a-schema-listing-says-about-id-for-projection-and-for-sorting)
-  was the nearest and closed without touching it, since a JSON subfield is not the case it was about.
-
-**The two term spaces are disjoint, and that decides the migration** — measured by writing one
-document each way into the same field and querying both:
-
-| Query | Document written as text (today) | Document written as an object (J2) |
-|---|---|---|
-| `blob:red` | matches | **no match** |
-| `blob:color` | matches — the *key* is a token | no match |
-| `blob.color:red` | no match | matches |
-| `blob.size:42` | no match | matches |
-
-A query with no path reaches only the empty path; a query with one reaches only that path. Nothing
-overlaps. So J2 does change what an existing query against a `json` field finds, and there is no
-version of it that reads both forms.
-
-**It needs no migration path anyway, and this is the point of the phase.** The remaining type
-holds nothing worth preserving. A `json` field is today *indistinguishable from a `text` one* —
-same terms, same matches — so nothing is expressible through it that a `text` field does not
-already express, and nobody choosing bag-of-words search had a reason to reach for it. (The facet
-half shipped with the same property: it became writable only in J1, so no index holds facet data
-that predates the fix.) What the phase changes is what the type will mean, not what any existing
-index relies on.
-
-So: **a stated boundary, not [reindex](#d1--reindex) first.** An existing `json` field's documents
-keep the terms they were written with and stay findable by the query that finds them today; they
-gain paths when they are next written. `text` holding JSON is untouched in every respect — same
-declaration, same terms, same queries — which is the lane any existing deployment is actually
-using. Recording it here so the absence of a migration is a decision with a reason behind it
-rather than an omission.
-
-**What does not change**, and it is what keeps the risk down: nothing about what a search
-*returns*. Document bodies come from redb, so a hit's `blob` field is the object as written either
-way. `add_object` changes only what matches.
-
-### J3 — The flattening lane, and the reference that describes neither lane correctly
-
-📋 **Planned.** Documentation, plus one type-dependent rule.
-
-A JSON value on a `text` field is serialized and tokenized as prose. That is by design and stays:
-it is how a caller says "make this blob searchable without declaring its shape", and it costs one
-field and no schema work. Its properties are worth writing down rather than leaving to be
-discovered — keys are indexed alongside values, so `blob:color` matches; nothing is typed, so
-`blob:42` is the string `42`; and there are no paths.
-
-**The reference is wrong about both lanes.** It documents `json` as "searchable only as
-unstructured text — its keys and values are indexed as a bag of words and paths into it cannot be
-queried", which is an accurate description of *today's json field* and will be an inaccurate one
-the moment J2 lands. And it says nothing at all about the text-flattening lane, which is the
-pattern actually in use. After J2, `field.subfield:value` stops being a single entry in
-`NOT_SUPPORTED` and becomes type-dependent: supported on `json`, reported as an error on `text`.
-
-**One trap belongs here regardless of J1 and J2.** A path-shaped value is read as a *regex* by the
-query grammar: `f:/electronics/phones` on a text or string field parses `/electronics/` as a regex
-literal, regexes are disabled, and the clause is dropped and reported — while the same syntax on a
-facet field works only because `normalize_facet_query` quotes it first. So a caller storing paths
-in a text field must write `f:"/electronics/phones"`. That is true today, undocumented today, and
-independent of everything else in this phase.
+J1, and J2 and J3 built as P5, are done; see
+[J. Phase 18 — Field types: Facet and JSON](docs/ROADMAP-ARCHIVE.md#j-phase-18--field-types-facet-and-json--done).
 
 ---
 
@@ -2782,23 +2577,21 @@ not a promise they will not move.
 - ✅ [**P2 — One declaration of an index's default fields**](docs/ROADMAP-ARCHIVE.md#p2--one-declaration-of-an-indexs-default-fields)
 - ✅ [**P3 — A schema read is a schema write**](docs/ROADMAP-ARCHIVE.md#p3--a-schema-read-is-a-schema-write)
 - ✅ [**P4 — Ip fields queried the way addresses are**](docs/ROADMAP-ARCHIVE.md#p4--ip-fields-queried-the-way-addresses-are)
+- ✅ [**P5 — Native json fields: paths, typed values, ranges**](docs/ROADMAP-ARCHIVE.md#p5--native-json-fields-paths-typed-values-ranges)
 - ✅ [**P6 — A hit's matching elements come first**](docs/ROADMAP-ARCHIVE.md#p6--a-hits-matching-elements-come-first)
 
-### P5 — Native json fields: paths, typed values, ranges
+### P7 — A sort on a json path
 
-📋 **Planned.** Filed 2026-10-21 from the json analysis behind OB28/OB29.
+📋 **Planned.** Filed 2026-11-28, the part of [P5](docs/ROADMAP-ARCHIVE.md#p5--native-json-fields-paths-typed-values-ranges)'s
+design left for after the rest. A json field with paths has a fast column per path, and ranges at a
+path run on it; a sort on one (`sort: cells.amount`) is refused today with `400`, as a sort on any
+json field is. Built, it reads the path's dynamic column as the ip sort reads its column
+([P4](docs/ROADMAP-ARCHIVE.md#p4--ip-fields-queried-the-way-addresses-are)): the column's type decides the merge key
+across shards, and a path holding values of two types (`amount` as `i64` on some documents and
+`f64` on others, which `paths_seen` shows) sorts by one of them and says so, or is refused naming
+both. `describe_index` then reports the sortable paths. Not in the 0.3.11 scope unless asked for.
 
-**Today.** A `json` field is built as tantivy's json field (`add_json_field(name, TEXT)`,
-`store.rs`) but written as one string — the value serialized and `add_text` on the field's root
-(`schema.rs`). So it is a bag of words: `cells:kn` matches any key or value inside, a path
-(`cells.unit:kn`) never matches, a value has no type (`5` is the word "5"), and no range,
-comparison or sort can run. Since OB28/OB29 those clauses are reported as dropped rather than
-answered with a zero or a 500. The stored document is whole and returned unchanged.
-
-**Measured** with a throwaway tantivy test, one json field fed both the object and today's text:
-
-| Query | object + text | object + text, `fast` |
-|---|---|---|
+---|---|---|
 | `cells:kn`, `cells:unit` (bag of words, as today) | ✓ | ✓ |
 | `cells.unit:kn` (path) | ✓ | ✓ |
 | `cells.amount:5` (typed number) | ✓ | ✓ |
@@ -3480,7 +3273,7 @@ the field's analyzer, and is useful on exactly the fields where a term is a whol
 
 **Needed with it.** A cap on the pattern (length, and the automaton size the `tantivy-fst` regex
 builder already bounds), answered with `400` when exceeded; the trap
-[J3](#j3--the-flattening-lane-and-the-reference-that-describes-neither-lane-correctly) records — a
+[J3](docs/ROADMAP-ARCHIVE.md#j3--the-flattening-lane-and-the-reference-that-describes-neither-lane-correctly) records — a
 path-shaped value `f:/a/b` read as a regex — resolved by the grammar: a regex literal ends where
 the clause ends (a space, `)` or the end of the query), so in `f:/electronics/phones` the closing
 slash is followed by more value, the clause is not a regex, and it is reported as today; the regex
@@ -3546,6 +3339,7 @@ time and `verify`.
 Delivered work is in [docs/ROADMAP-ARCHIVE.md](docs/ROADMAP-ARCHIVE.md), kept in full. Where an item of a group still open
 was delivered, its stub stands above in its place; these groups were delivered whole:
 
+- ✅ [**J. Phase 18 — Field types: Facet and JSON**](docs/ROADMAP-ARCHIVE.md#j-phase-18--field-types-facet-and-json--done) — J1–J3, J2 and J3 built as P5
 - ✅ [**L. Post-0.3.4 review — preparing the next cycle**](docs/ROADMAP-ARCHIVE.md#l-post-034-review--preparing-the-next-cycle--done) — L1–L20
 - ✅ [**M. The 0.3.5 goal set — multi-tenant exposure**](docs/ROADMAP-ARCHIVE.md#m-the-035-goal-set--multi-tenant-exposure--done) — M0–M8
 - ✅ [**Q. Post-0.3.8 features**](docs/ROADMAP-ARCHIVE.md#q-post-038-features--done) — Q1–Q2

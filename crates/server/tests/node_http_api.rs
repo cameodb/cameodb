@@ -1716,7 +1716,9 @@ async fn an_ip_field_sorts_finds_and_refuses_by_address() {
 
 /// Two range shapes the index cannot run are refused as emptied, naming what was wrong: an
 /// unbounded range, which the parser dropped without a word so the search answered zero, and a
-/// range on a json field, which a shard refused to build so the search failed with a 500.
+/// range on a json field, which a shard refused to build so the search failed with a 500. A json
+/// field declared with nothing said indexes its paths, so a value or a range at a path runs; one
+/// declared `paths: false` is the words of its value alone, and a path into it is reported.
 #[tokio::test]
 async fn a_range_the_index_cannot_run_is_a_bad_request_not_a_zero_or_a_failure() {
     let node = TestNode::start("").await;
@@ -1726,28 +1728,50 @@ async fn a_range_the_index_cannot_run_is_a_bad_request_not_a_zero_or_a_failure()
         &json!({"fields": {
             "id": {"field_type": "text"},
             "year": {"field_type": "i64"},
-            "cells": {"field_type": "json"}
+            "cells": {"field_type": "json"},
+            "words": {"field_type": "json", "paths": false}
         }}),
     )
     .await;
     assert_eq!(status, 200, "{body}");
+    let config = get_json(&node, "/api/tables/_config").await;
+    let fields = config["fields"].as_array().expect("fields");
+    let field = |name: &str| fields.iter().find(|f| f["name"] == name).unwrap().clone();
+    assert_eq!(field("cells")["paths"], true, "{config}");
+    assert_eq!(field("cells")["fast"], true, "{config}");
+    assert_eq!(field("words")["paths"], false, "{config}");
     let client = node.client();
     client
         .write_document(
             "tables",
             "t1",
-            &json!({"year": 2024, "cells": {"amount": 5}}),
+            &json!({"year": 2024, "cells": {"amount": 5}, "words": {"amount": 5}}),
             None,
         )
         .await
         .expect("write");
     client.admin_index_commit("tables").await.expect("commit");
 
+    for query in ["cells.amount:>3", "cells.amount:5", "words:amount"] {
+        let (status, body) = post_json(
+            &node,
+            "/api/tables/search",
+            json!({"query": query, "limit": 10}),
+        )
+        .await;
+        assert_eq!(status.as_u16(), 200, "{query}: {body}");
+        assert_eq!(body["total_hits"], 1, "{query}: {body}");
+    }
+
     for (query, says) in [
         ("year:[* TO *]", "is a field-presence test"),
-        ("cells:[a TO z]", "is a json field, which takes no range"),
-        ("cells.amount:>3", "is a path inside the json field `cells`"),
-        ("cells.amount:5", "is a path inside the json field `cells`"),
+        (
+            "cells:[a TO z]",
+            "is a json field, whose whole value has nothing to compare",
+        ),
+        ("words:[a TO z]", "is a json field, which takes no range"),
+        ("words.amount:>3", "is a path inside the json field `words`"),
+        ("words.amount:5", "is a path inside the json field `words`"),
     ] {
         let (status, body) = post_json(
             &node,
@@ -1793,7 +1817,9 @@ async fn a_schema_read_back_is_taken_back_unchanged() {
                 "country": {"field_type": "text", "fast": true, "tokenizer": "raw",
                             "index_record_option": "Basic", "description": "ISO code"},
                 "notes": {"field_type": "text"},
-                "n": {"field_type": "i64"}
+                "n": {"field_type": "i64"},
+                "radio": {"field_type": "json", "expand_dots": true},
+                "raw_radio": {"field_type": "json", "paths": false}
             }
         }),
     )
@@ -1804,7 +1830,8 @@ async fn a_schema_read_back_is_taken_back_unchanged() {
         .write_document(
             "wifi",
             "w1",
-            &json!({"country": "HR", "notes": "scan", "n": 1, "seen_by": "probe-7"}),
+            &json!({"country": "HR", "notes": "scan", "n": 1, "seen_by": "probe-7",
+                    "radio": {"band.ghz": 5}, "raw_radio": {"band": 5}}),
             None,
         )
         .await
@@ -1827,6 +1854,19 @@ async fn a_schema_read_back_is_taken_back_unchanged() {
     );
     assert_eq!(field("seen_by")["learned"], json!(true), "{read}");
     assert_eq!(read["routing_field_name"], json!("mac"), "{read}");
+    // A json field declared with nothing said indexes its paths; one declared without them says
+    // so, or the read written back would gain them.
+    assert_eq!(field("radio")["paths"], json!(true), "{read}");
+    assert_eq!(field("radio")["expand_dots"], json!(true), "{read}");
+    assert_eq!(field("raw_radio")["paths"], json!(false), "{read}");
+    assert!(field("raw_radio").get("expand_dots").is_none(), "{read}");
+    // The paths the index holds, read-only: a dotted key read as nested, under expand_dots.
+    assert_eq!(
+        field("radio")["paths_seen"],
+        json!({"band.ghz": ["i64"]}),
+        "{read}"
+    );
+    assert!(field("raw_radio").get("paths_seen").is_none(), "{read}");
 
     let (status, again) = put_config(&node, "wifi", &read).await;
     assert_eq!(status, 200, "{again}");

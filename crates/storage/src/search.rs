@@ -10,7 +10,7 @@
 //! write had superseded. `get_by_key` reads redb and is right by construction.
 use crate::matched::ElementMatcher;
 use crate::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
@@ -2029,7 +2029,9 @@ impl HybridStore {
             Ok(opened) => opened
                 .schema()
                 .fields()
-                .filter(|(_, entry)| entry.is_fast())
+                // A json field's column is one per path; the field itself has no value to
+                // order by.
+                .filter(|(_, entry)| entry.is_fast() && !entry.field_type().is_json())
                 .map(|(_, entry)| entry.name().to_string())
                 .filter(|name| name != "_seq")
                 .collect(),
@@ -2038,6 +2040,69 @@ impl HybridStore {
                 HashSet::new()
             }
         }
+    }
+
+    /// The paths each json field that indexes them holds on this shard, with the types of the
+    /// values found at each — `amount` → `i64`, `when` → `date`, `lines.sku` → `text` — so a
+    /// caller can write `field.path:value` without guessing the keys (P5).
+    ///
+    /// Read from the term dictionary, where a json term is its path, a terminator, a type byte
+    /// and the value: one seek per path and type skips every value, so the cost is the number of
+    /// distinct paths, not of terms. The words of the whole value sit at the empty path and are
+    /// skipped the same way. At most [`MAX_JSON_PATHS_LISTED`] paths per field; a field with
+    /// more says so with `truncated`. Empty for an index with no built directory or no json field
+    /// with paths.
+    pub fn json_paths(&self, index: &str) -> BTreeMap<String, JsonPaths> {
+        let mut listed = BTreeMap::new();
+        let Ok(Some(schema)) = self.get_schema_cached(index) else {
+            return listed;
+        };
+        let fields: Vec<&String> = schema
+            .fields
+            .iter()
+            .filter(|(_, field)| field.indexed && field.indexes_paths())
+            .map(|(name, _)| name)
+            .collect();
+        if fields.is_empty() {
+            return listed;
+        }
+        let Ok(index_path) = self.index_dir(index) else {
+            return listed;
+        };
+        if !index_path.join("meta.json").exists() {
+            return listed;
+        }
+        let searcher = match open_tantivy_index(&index_path).and_then(|opened| {
+            opened
+                .reader()
+                .map(|reader| reader.searcher())
+                .map_err(StoreError::from)
+        }) {
+            Ok(searcher) => searcher,
+            Err(err) => {
+                tracing::debug!(index = %index, error = %err, "Could not read json paths");
+                return listed;
+            }
+        };
+        let tantivy_schema = searcher.schema();
+        for name in fields {
+            let Ok(field) = tantivy_schema.get_field(name) else {
+                continue;
+            };
+            let mut paths = JsonPaths::default();
+            for segment in searcher.segment_readers() {
+                let Ok(inverted) = segment.inverted_index(field) else {
+                    continue;
+                };
+                if !list_json_paths(inverted.terms(), &mut paths) {
+                    break;
+                }
+            }
+            if !paths.paths.is_empty() {
+                listed.insert(name.clone(), paths);
+            }
+        }
+        listed
     }
 
     /// Get list of index names from redb schema table only
@@ -2409,5 +2474,96 @@ impl HybridStore {
         });
 
         Ok(field_names_vec)
+    }
+}
+
+/// Most paths [`HybridStore::json_paths`] lists for one json field. A regular object — a table
+/// row, an event — has a few dozen; a field past this is wide or irregular, and a listing of all
+/// of it would be the bulk of a schema read.
+pub const MAX_JSON_PATHS_LISTED: usize = 200;
+
+/// The paths of one json field and the types of the values at each — see
+/// [`HybridStore::json_paths`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct JsonPaths {
+    /// Each path as a query writes it (`lines.sku`, a dot inside a key escaped), to the types its
+    /// values were indexed as: `text`, `i64`, `u64`, `f64`, `boolean`, `date`.
+    pub paths: BTreeMap<String, BTreeSet<String>>,
+    /// More paths than [`MAX_JSON_PATHS_LISTED`] exist; the listing holds the first in order.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+}
+
+impl JsonPaths {
+    /// Fold another shard's listing in: every path and type of either, capped again.
+    pub fn merge(&mut self, other: JsonPaths) {
+        self.truncated |= other.truncated;
+        for (path, types) in other.paths {
+            if !self.paths.contains_key(&path) && self.paths.len() >= MAX_JSON_PATHS_LISTED {
+                self.truncated = true;
+                continue;
+            }
+            self.paths.entry(path).or_default().extend(types);
+        }
+    }
+}
+
+/// Walk one segment's json terms path by path into `paths`. `false` once the cap is reached, so
+/// the caller stops reading further segments.
+fn list_json_paths(terms: &tantivy::termdict::TermDictionary, paths: &mut JsonPaths) -> bool {
+    // tantivy's json term layout (`tantivy_common::json_path_writer`), part of its index format:
+    // the path's segments joined by 1, then 0, then the value's type byte and the value.
+    const JSON_PATH_SEGMENT_SEP: u8 = 1;
+    const JSON_END_OF_PATH: u8 = 0;
+    let mut from: Vec<u8> = Vec::new();
+    loop {
+        let Ok(mut stream) = terms.range().ge(&from).into_stream() else {
+            return true;
+        };
+        if !stream.advance() {
+            return true;
+        }
+        let key = stream.key();
+        let Some(end) = key.iter().position(|byte| *byte == JSON_END_OF_PATH) else {
+            return true;
+        };
+        let Some(&code) = key.get(end + 1) else {
+            return true;
+        };
+        let path = &key[..end];
+        if !path.is_empty() {
+            let written = path
+                .split(|byte| *byte == JSON_PATH_SEGMENT_SEP)
+                .map(|segment| String::from_utf8_lossy(segment).replace('.', "\\."))
+                .collect::<Vec<_>>()
+                .join(".");
+            if !paths.paths.contains_key(&written) && paths.paths.len() >= MAX_JSON_PATHS_LISTED {
+                paths.truncated = true;
+                return false;
+            }
+            let kind = match code {
+                b's' => "text",
+                b'i' => "i64",
+                b'u' => "u64",
+                b'f' => "f64",
+                b'o' => "boolean",
+                b'd' => "date",
+                b'b' => "bytes",
+                b'p' => "ip",
+                _ => "other",
+            };
+            paths
+                .paths
+                .entry(written)
+                .or_default()
+                .insert(kind.to_string());
+        }
+        // Past every value of this path and type: the same path, the next type byte.
+        if code == u8::MAX {
+            return true;
+        }
+        from.clear();
+        from.extend_from_slice(&key[..=end]);
+        from.push(code + 1);
     }
 }

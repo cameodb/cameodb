@@ -1655,7 +1655,14 @@ mod tests {
         assert_eq!(json_field.field_type, TantivyFieldType::Json);
         assert!(json_field.indexed);
         assert!(!json_field.stored); // Only "id" field is stored in Tantivy
-        assert!(!json_field.is_fast()); // JSON fields are not fast by default
+        // A json field made now indexes its paths, and a range at a path needs the column.
+        assert!(json_field.indexes_paths());
+        assert!(json_field.is_fast());
+        // One stored before paths existed is the text-only build: no path, no column.
+        let mut stored_before = json_field.clone();
+        stored_before.paths = None;
+        assert!(!stored_before.indexes_paths());
+        assert!(!stored_before.is_fast());
 
         println!("✅ FieldDef creation works correctly!");
     }

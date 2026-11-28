@@ -1205,6 +1205,14 @@ pub(super) fn unsortable_sort_field(
         ));
     }
 
+    // A json field's fast column is one per path, there for ranges at a path; the whole value
+    // has nothing to order by, and a sort on a path is not built.
+    if def.field_type == TantivyFieldType::Json {
+        return refuse(
+            "a json field has no single value to sort by; sort on another field".to_string(),
+        );
+    }
+
     if def.is_fast()
         || matches!(
             def.field_type,

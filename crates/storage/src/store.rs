@@ -1675,7 +1675,21 @@ impl HybridStore {
                         schema_builder.add_ip_addr_field(name, INDEXED)
                     }
                 }
-                TantivyFieldType::Json => schema_builder.add_json_field(name, TEXT),
+                // Text-only json is the words of the value at the root. With paths, the same plus
+                // every leaf under its path; `fast` then builds a column per path, which is what
+                // a range at a path runs on, its strings whole (`raw`) as a text column's are.
+                TantivyFieldType::Json => {
+                    let mut options = tantivy::schema::JsonObjectOptions::from(TEXT);
+                    if field_def.indexes_paths() {
+                        if field_def.is_fast() {
+                            options = options.set_fast(Some("raw"));
+                        }
+                        if field_def.expands_dots() {
+                            options = options.set_expand_dots_enabled();
+                        }
+                    }
+                    schema_builder.add_json_field(name, options)
+                }
                 TantivyFieldType::Facet => schema_builder.add_facet_field(name, INDEXED),
             };
 
@@ -1836,6 +1850,11 @@ impl HybridStore {
                     index_record_option,
                     learned: false,
                     ghost: None,
+                    // Not readable from the built index: a json field without a fast column is
+                    // built alike with paths or without. The stored schema says which, and wins
+                    // where both are merged.
+                    paths: None,
+                    expand_dots: None,
                 },
             );
         }
@@ -2033,6 +2052,8 @@ impl HybridStore {
                         index_record_option: Some("Basic".to_string()),
                         learned: false,
                         ghost: None,
+                        paths: None,
+                        expand_dots: None,
                     },
                 );
                 self.store_schema(index, &synced)?;

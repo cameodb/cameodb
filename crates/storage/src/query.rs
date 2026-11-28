@@ -678,18 +678,27 @@ pub(crate) fn prepare_query_parser(
     // Last, so every pass above has seen the ranges it rewrites — a date range's quoted bounds
     // are already bare by now — and only what the grammar cannot carry is held.
     let (text, held) = hold_quoted_ranges(&normalized_query);
-    // The json fields, which take neither a range nor a path — see [`screen_clauses`].
-    let json_fields: HashSet<String> = fields
-        .indexed_fields
-        .iter()
-        .filter(|(_, field)| {
-            tantivy_schema
-                .get_field_entry(**field)
-                .field_type()
-                .is_json()
-        })
-        .map(|(name, _)| name.clone())
-        .collect();
+    // The json fields, by what a clause can ask of them — see [`screen_clauses`]. Paths are the
+    // schema's word, since a json column is built alike with them or without; whether a path can
+    // take a range is the built column's, which has a fast column or does not.
+    let mut json_fields: HashMap<String, JsonMode> = HashMap::new();
+    for (name, field) in &fields.indexed_fields {
+        let tantivy::schema::FieldType::JsonObject(options) =
+            tantivy_schema.get_field_entry(*field).field_type()
+        else {
+            continue;
+        };
+        let paths = schema
+            .fields
+            .get(name)
+            .is_some_and(crate::schema::FieldDef::indexes_paths);
+        let mode = match (paths, options.is_fast()) {
+            (false, _) => JsonMode::Text,
+            (true, false) => JsonMode::Paths,
+            (true, true) => JsonMode::PathsWithRanges,
+        };
+        json_fields.insert(name.clone(), mode);
+    }
     // The ip fields, which a bare address also searches and which take CIDR — see
     // [`screen_clauses`]. Sorted, so every shard expands a bare address the same way.
     let mut ip_fields: Vec<String> = fields
@@ -727,8 +736,8 @@ pub(crate) struct PreparedQuery {
     pub(crate) parser: tantivy::query::QueryParser,
     pub(crate) narrowed: Option<NarrowedDefaultFields>,
     held: Vec<HeldRange>,
-    /// The json fields, which a range or a path cannot run against — see [`screen_clauses`].
-    json_fields: HashSet<String>,
+    /// The json fields, by what a clause can ask of them — see [`screen_clauses`].
+    json_fields: HashMap<String, JsonMode>,
     /// The ip fields, by name — see [`screen_clauses`].
     ip_fields: Vec<String>,
     /// The fields a clause naming none searches, as the parser was given them.
@@ -993,8 +1002,20 @@ fn screen_clauses(
 
 /// The fields [`screen_clauses`] treats apart from the rest.
 struct ScreenFields<'a> {
-    json: &'a HashSet<String>,
+    json: &'a HashMap<String, JsonMode>,
     ip: &'a [String],
+}
+
+/// What a json field can be asked, which is decided by how it was built.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum JsonMode {
+    /// The words of the value at the root and nothing else: no path holds a term.
+    Text,
+    /// Each leaf under its path as well, by type: a value at a path matches, a range does not —
+    /// tantivy runs a range at a json path only from its fast column, and this field has none.
+    Paths,
+    /// Paths, and a fast column per path, so ranges and comparisons at a path run too.
+    PathsWithRanges,
 }
 
 /// [`screen_clauses`] on one node of the query: `None` when nothing of it is left to run.
@@ -1204,25 +1225,33 @@ fn ip_prefix_note(field: &str, prefix: &str) -> String {
     )
 }
 
-/// When `field` is a path inside a json field, why no clause on it can match.
-fn json_path_note(field: &str, json_fields: &HashSet<String>) -> Option<String> {
-    if json_fields.contains(field) {
+/// The json field `field` is a path inside, with its mode: `cells.unit` in `cells`.
+fn json_root<'a>(
+    field: &str,
+    json_fields: &'a HashMap<String, JsonMode>,
+) -> Option<(&'a str, JsonMode)> {
+    json_fields.iter().find_map(|(name, mode)| {
+        field
+            .strip_prefix(name.as_str())
+            .is_some_and(|path| path.starts_with('.'))
+            .then_some((name.as_str(), *mode))
+    })
+}
+
+/// When `field` is a path inside a json field that indexes no paths, why no clause on it can
+/// match. A json field with paths takes a value at a path.
+fn json_path_note(field: &str, json_fields: &HashMap<String, JsonMode>) -> Option<String> {
+    if json_fields.contains_key(field) {
         return None;
     }
-    json_fields
-        .iter()
-        .find(|name| {
-            field
-                .strip_prefix(name.as_str())
-                .is_some_and(|path| path.starts_with('.'))
-        })
-        .map(|name| {
-            format!(
-                "`{field}` is a path inside the json field `{name}`, which is indexed as the words \
-                 of its value, not by path; the clause was dropped. Match a value on the field \
-                 itself, `{name}:value`"
-            )
-        })
+    match json_root(field, json_fields)? {
+        (name, JsonMode::Text) => Some(format!(
+            "`{field}` is a path inside the json field `{name}`, which is indexed as the words \
+             of its value, not by path; the clause was dropped. Match a value on the field \
+             itself, `{name}:value`, or declare the field with `paths: true` and load it again"
+        )),
+        _ => None,
+    }
 }
 
 /// Why a range clause on `field` cannot run, when it cannot — see [`screen_clauses`].
@@ -1230,7 +1259,7 @@ fn range_note(
     field: &str,
     lower: &tantivy::query_grammar::UserInputBound,
     upper: &tantivy::query_grammar::UserInputBound,
-    json_fields: &HashSet<String>,
+    json_fields: &HashMap<String, JsonMode>,
 ) -> Option<String> {
     use tantivy::query_grammar::UserInputBound;
     let open = |bound: &UserInputBound| matches!(bound, UserInputBound::Unbounded);
@@ -1241,12 +1270,27 @@ fn range_note(
              `year:[0 TO *]`, `tag:[\"\" TO *]` — or match an explicit value"
         ));
     }
-    json_fields.contains(field).then(|| {
-        format!(
-            "`{field}` is a json field, which takes no range or comparison; the clause was \
-             dropped. Match a value instead, `{field}:value`"
-        )
-    })
+    if let Some(mode) = json_fields.get(field) {
+        // The root holds the words of the whole value: nothing to compare.
+        return Some(match mode {
+            JsonMode::Text => format!(
+                "`{field}` is a json field, which takes no range or comparison; the clause was \
+                 dropped. Match a value instead, `{field}:value`"
+            ),
+            _ => format!(
+                "`{field}` is a json field, whose whole value has nothing to compare; the clause \
+                 was dropped. Range on a path inside it, `{field}.key:[a TO b]`"
+            ),
+        });
+    }
+    match json_root(field, json_fields)? {
+        (name, JsonMode::Paths) => Some(format!(
+            "`{field}` is a path inside the json field `{name}`, which has no fast column, and a \
+             range at a path runs only from one; the clause was dropped. Match a value at the \
+             path, or declare `{name}` with `fast: true` and load it again"
+        )),
+        _ => None,
+    }
 }
 
 /// Whether any clause of `query` names no field, and so goes to the default fields.

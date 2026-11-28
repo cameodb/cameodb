@@ -3693,7 +3693,7 @@ fn a_declared_fast_on_a_type_with_no_column_is_still_refused() {
         )
     };
 
-    for field in ["flag", "blob", "category", "raw"] {
+    for field in ["flag", "category", "raw"] {
         let Some(OrchestratorError::UnsortableField { reason, .. }) = refusal(field) else {
             panic!("'{field}' declares a column its type cannot carry and must be refused");
         };
@@ -3702,6 +3702,12 @@ fn a_declared_fast_on_a_type_with_no_column_is_still_refused() {
             "the reason must not ask for a declaration that already exists: {reason}"
         );
     }
+    // A json field with paths does have columns, one per path, for ranges at a path; the whole
+    // value still has nothing to order by.
+    let Some(OrchestratorError::UnsortableField { reason, .. }) = refusal("blob") else {
+        panic!("a json field must be refused as a sort field");
+    };
+    assert!(reason.contains("no single value to sort by"), "{reason}");
 
     assert!(
         refusal("rank").is_none(),

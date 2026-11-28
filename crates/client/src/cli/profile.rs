@@ -12,7 +12,7 @@ use anyhow::{Result, anyhow};
 use serde_json::Map as JsonMap;
 use serde_json::Value as JsonValue;
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::time::Duration;
@@ -395,6 +395,8 @@ pub(crate) struct ColumnProfile {
     dates_out_of_range: u64,
     /// The values inside its lists.
     elements: Option<Box<ColumnProfile>>,
+    /// The paths inside its objects, for a column of json objects.
+    paths: Option<Box<PathProfile>>,
     key: KeyTrack,
     /// Its values matched the source's `id` column in every row.
     pub(crate) equals_id: bool,
@@ -417,6 +419,7 @@ impl ColumnProfile {
             ambiguous_dates: false,
             dates_out_of_range: 0,
             elements: None,
+            paths: None,
             key: KeyTrack::new(),
             equals_id: true,
         }
@@ -516,6 +519,10 @@ impl ColumnProfile {
                     elements.observe(&item, at, &mut ignored);
                 }
             }
+            Shape::Object => self
+                .paths
+                .get_or_insert_with(Default::default)
+                .observe(value),
             _ => {}
         }
 
@@ -718,6 +725,106 @@ pub(crate) fn date_orders_from_evidence(evidence: &[(char, DateOrder)]) -> Optio
         }
     }
     Some(orders)
+}
+
+/// Most paths a json column's profile keeps; past it, the report says the field is wide.
+const PATH_CAP: usize = 500;
+
+/// The paths inside a column of json objects: each leaf's path, how many rows hold it, and the
+/// kinds of value found there — what a json field with paths will index, and what its fast
+/// columns, one per path, will cost.
+#[derive(Debug, Default)]
+pub(crate) struct PathProfile {
+    paths: BTreeMap<String, PathSeen>,
+    /// More distinct paths than [`PATH_CAP`] were seen; the rest were not kept.
+    overflow: bool,
+}
+
+#[derive(Debug, Default)]
+struct PathSeen {
+    rows: u64,
+    kinds: BTreeMap<&'static str, u64>,
+}
+
+impl PathProfile {
+    /// One row's object. An array is walked element by element under the same path, as the
+    /// index does; a key holding a dot is written escaped, as a query writes it.
+    fn observe(&mut self, value: &JsonValue) {
+        fn walk(
+            value: &JsonValue,
+            path: &str,
+            seen: &mut BTreeMap<String, BTreeMap<&'static str, u64>>,
+        ) {
+            match value {
+                JsonValue::Object(map) => {
+                    for (key, inner) in map {
+                        let key = key.replace('.', "\\.");
+                        let nested = if path.is_empty() {
+                            key
+                        } else {
+                            format!("{path}.{key}")
+                        };
+                        walk(inner, &nested, seen);
+                    }
+                }
+                JsonValue::Array(items) => {
+                    for item in items {
+                        walk(item, path, seen);
+                    }
+                }
+                JsonValue::Null => {}
+                leaf if !path.is_empty() => {
+                    *seen
+                        .entry(path.to_string())
+                        .or_default()
+                        .entry(classify_json(leaf).label())
+                        .or_default() += 1;
+                }
+                _ => {}
+            }
+        }
+        let mut row = BTreeMap::new();
+        walk(value, "", &mut row);
+        for (path, kinds) in row {
+            if !self.paths.contains_key(&path) && self.paths.len() >= PATH_CAP {
+                self.overflow = true;
+                continue;
+            }
+            let entry = self.paths.entry(path).or_default();
+            entry.rows += 1;
+            for (kind, n) in kinds {
+                *entry.kinds.entry(kind).or_default() += n;
+            }
+        }
+    }
+
+    /// The report's lines under the column: the path count, then each path with its coverage
+    /// and kinds.
+    fn render(&self, rows: u64, out: &mut String) {
+        let more = if self.overflow {
+            format!(" — more than {PATH_CAP}, a column each when fast; the first {PATH_CAP}")
+        } else {
+            String::new()
+        };
+        out.push_str(&format!(
+            "      {} paths{more}\n",
+            grouped(self.paths.len() as u64)
+        ));
+        let width = self.paths.keys().map(String::len).max().unwrap_or(0);
+        for (path, seen) in &self.paths {
+            let kinds = seen
+                .kinds
+                .iter()
+                .map(|(kind, n)| format!("{kind} {}", grouped(*n)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            out.push_str(&format!(
+                "        {path:width$}  {} of {} rows  {kinds}\n",
+                grouped(seen.rows),
+                grouped(rows)
+            ));
+        }
+    }
 }
 
 /// The field a column becomes.
@@ -1443,6 +1550,17 @@ pub(crate) fn render_report(
             field_type,
             notes.join("; ")
         ));
+        // A json field indexes its paths: which, how often each is filled, and what it holds.
+        if choice.field_type == TantivyFieldType::Json {
+            let (paths, rows) = match (&column.paths, &column.elements) {
+                (Some(paths), _) => (Some(paths), column.filled()),
+                (None, Some(elements)) => (elements.paths.as_ref(), elements.filled()),
+                _ => (None, 0),
+            };
+            if let Some(paths) = paths {
+                paths.render(rows, &mut out);
+            }
+        }
     }
     out
 }

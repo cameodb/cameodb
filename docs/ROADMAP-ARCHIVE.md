@@ -1809,7 +1809,7 @@ thread, which is 0.4.0 work.
 
 **Deliberately not in 0.3.5:** [D1–D3](../ROADMAP.md#d-phase-15--high-availability-reindex-replication--migration--planned)
 (reindex, replication, migration), [A1](../ROADMAP.md#a1--mcp-streaming) and [A5](../ROADMAP.md#a5--semantic-routing),
-[J2](../ROADMAP.md#j2--a-json-field-should-mean-subfield-addressing)/[J3](../ROADMAP.md#j3--the-flattening-lane-and-the-reference-that-describes-neither-lane-correctly),
+[J2](#j2--a-json-field-should-mean-subfield-addressing)/[J3](#j3--the-flattening-lane-and-the-reference-that-describes-neither-lane-correctly),
 [K1–K3](#k-phase-19--field-metrics-min-and-max--done),
 [B1](../ROADMAP.md#b1--2f2--cpu-arenas-for-write--read--merge)/[B2](../ROADMAP.md#b2--2f3--per-arena-jemalloc-stats),
 and the four 0.4.0 cleanup items together with automating the dependency gate — all of which
@@ -2931,8 +2931,8 @@ The introduction to this group and its open items are in [ROADMAP.md](../ROADMAP
 ### OB1 — `fast: false` is not honoured on a numeric field
 
 ✅ **Done** 2026-08-27, as the first item of
-[Phase 18](../ROADMAP.md#j-phase-18--field-types-facet-and-json--partial) and ahead of
-[J2](../ROADMAP.md#j2--a-json-field-should-mean-subfield-addressing), whose `fast` override it would otherwise
+[Phase 18](#j-phase-18--field-types-facet-and-json--done) and ahead of
+[J2](#j2--a-json-field-should-mean-subfield-addressing), whose `fast` override it would otherwise
 have eaten. Observed 2026-08-13, carried outside the repository, filed here 2026-08-26. The
 evidence below is what was found; what landed is at the end of the entry.
 
@@ -2968,7 +2968,7 @@ a sort on the field is refused with a 400 naming it. The refusal becomes reachab
 changing.
 
 A prerequisite rather than a curiosity, which is why it went first:
-[J2](../ROADMAP.md#j2--a-json-field-should-mean-subfield-addressing) defaults a `json` field to `fast` and lets
+[J2](#j2--a-json-field-should-mean-subfield-addressing) defaults a `json` field to `fast` and lets
 a caller turn it off, which is precisely the override this defect ate.
 
 Not an MCP defect, and not a sort defect: the engine's fast-column guard refuses a genuinely
@@ -4149,9 +4149,45 @@ linearly with `search_threads` to **11,593 searches/s on 12.8 cores** — which 
 `search_threads` now defaults to the available cores rather than a fixed 8. Durable single writes
 on macOS are bound by the flush rate. Write-scaling claims should be confirmed on Linux.
 
-## J. Phase 18 — Field types: Facet and JSON — delivered items
+## J. Phase 18 — Field types: Facet and JSON ✅ Done
 
-The introduction to this group and its open items are in [ROADMAP.md](../ROADMAP.md), under [J. Phase 18 — Field types: Facet and JSON](../ROADMAP.md#j-phase-18--field-types-facet-and-json--partial).
+Scoped 2026-08-27, measured against a running engine rather than read off the source.
+
+Two field types exist in the schema and are advertised in the query reference. `facet` could not
+be written to, and is fixed — [J1](#j1--a-facet-field-cannot-be-written-to) landed 2026-08-31, so a
+declared facet field now takes a path and matches a hierarchy. `json` can be written to, and still
+behaves exactly like `text` — same terms, same matches, no subfield addressing. That is the
+remaining item, and it is not only a fix: it alters what an index means, which is why it is
+planned rather than patched.
+
+**The order is fixed, and one item was a prerequisite rather than a preference.**
+[OB1](#ob1--fast-false-is-not-honoured-on-a-numeric-field) went first and **landed 2026-08-27**: J2
+defaults a `json` field to `fast` and lets a schema turn it off, and OB1 was the defect that ate
+exactly that override — an unconditional assignment over a `bool` that cannot express "unset".
+Building J2's default the way the numeric types built theirs would have reproduced it, and the
+promised override would silently not have existed. With `fast` three-state on the wire and
+resolved in one place, J2 declares its default rather than assigning one. Then J1, which was
+independent and small and is now done; then J2; then J3, which describes what the first three did.
+
+    OB1 ✅ the override holds  →  J1 ✅ facet writable  →  J2 json subfields  →  J3 the reference
+
+**Neither needs a migration**, which is what keeps the phase small. A `json` field expresses
+nothing a `text` field does not, so there is no behaviour any existing index depends on — see J2's
+own section for the measurement and the boundary that follows from it. `text` holding JSON is
+untouched throughout, and the facet half shipped without one because no index had ever held a
+facet value.
+
+**The shape this phase settles**, and the reason it is worth stating before any of it is built:
+
+| Declared type | What it is for | How it is queried |
+|---|---|---|
+| `text` holding an object | Search everything in a blob without declaring its shape. Deliberate, and staying. | `blob:red` — keys and values alike, one bag of words |
+| `json` | Subfield addressing, with the subfield's own type | `blob.color:red`, `blob.size:>40` |
+| `facet` | One hierarchical path per document, matched at any level | `cat:/electronics` matches every descendant |
+
+The first two are not competitors. Declaring `text` is a decision to treat a blob as prose;
+declaring `json` is a decision to address inside it. Both remain, and the reference has to say
+which is which — today it describes only the second, and describes it wrongly.
 
 ### J1 — A facet field cannot be written to
 
@@ -4206,6 +4242,177 @@ making the type work. Counting documents per level is an aggregation feature, an
 aggregations — [Phase 19](#k-phase-19--field-metrics-min-and-max--done) adds min and max on a
 fast field and nothing else — which is worth saying plainly, because per-level counts are what most
 people mean when they ask for facets. What this item delivers is a hierarchical *filter*.
+
+### J2 — A JSON field should mean subfield addressing
+
+✅ **Done** 2026-11-28, unreleased (0.3.11), built as [P5](#p5--native-json-fields-paths-typed-values-ranges), which settled the design this section measured. Planned as: The substantive item, and the one with a migration in it.
+
+**Today `json` and `text` are the same field.** Measured on one document carrying
+`{"color":"red","size":42,"nested":{"brand":"acme"},"tags":["a","b"]}` in both:
+
+| Query | `json` field | `text` field |
+|---|---|---|
+| `f:red` | matches | matches |
+| `f:color` | matches | matches |
+| `f:acme` | matches | matches |
+| `f:42` | matches | matches |
+| `f.color:red` | **no match, silently** | no match, **reported** |
+
+The cause is one line: the write path serializes the value with `serde_json::to_string` and calls
+`add_text` on a field declared with `add_json_field`. A JSON field is handed a string, so it holds
+one text blob and no paths. The type costs a different schema declaration and delivers nothing.
+
+**The query half already works.** Tantivy's `Schema::find_field` splits `f.color` into a field and
+a JSON path, so a subfield query parses today and reaches the right field — it simply finds
+nothing there. `unresolvable_fields` deliberately lets a dotted name through when its root is a
+real field ("whether the path is valid for that field's type is the parser's judgement"), so
+nothing upstream objects either.
+
+**Which makes the current failure the worst of the three shapes.** On a `text` field a path is
+rejected and reported as a discarded clause, so a caller learns. On a `json` field it returns zero
+hits with no note — indistinguishable from "nothing matched". An agent reading that reports an
+empty answer to a question the index could have answered.
+
+**The change is one arm of the write path**, and only that one. Each declared type has its own
+arm; the `Json` arm calls `add_text` with a serialization and becomes `add_object` with the map.
+The `Text` arm — which serializes a non-string value and indexes it as prose — is untouched, so a
+JSON value in a `text` field behaves in every respect as it does today. Nothing about this change
+reaches a field the caller declared `text`.
+Each leaf is then indexed under its own path and by its own JSON type — measured on the term
+dictionary, `{"color":"red","size":42,"nested":{"brand":"acme"}}` writes `color·s red`,
+`nested|brand·s acme` and `size·i 42`, where `|` separates path levels and `·s` / `·i` mark the
+leaf's type.
+
+**Equality on a subfield comes with it; a range does not.** `blob.size:42` matches, and
+`blob.size:>40` fails outright — *"RangeQuery on JSON is only supported for fast fields
+currently"*. So `set_fast` is not the optional extra for sorting it first appeared to be: it is
+what a numeric comparison on a subfield requires, and comparisons are a large part of why anyone
+addresses a subfield at all. Treat the fast column as part of the feature rather than as a later
+stage.
+
+**And a JSON subfield is the exception, not the rule** — measured on a plain `i64` field built
+without a column, which is the state a declared `"fast": false` describes:
+
+| | plain numeric field | JSON subfield |
+|---|---|---|
+| `year:2020` / `blob.size:42` | works | works |
+| `year:>2020`, `[a TO b]`, `{a TO b}`, `[a TO *]` | **all work, no column** | **needs the column** |
+| sort | needs the column | needs the column |
+
+A range on an ordinary numeric field is answered from the inverted index and needs nothing; the
+reference already says so ("the `fast` flag is needed for sorting, not for ranges") and that is
+now verified. A range *inside* a JSON field is the case that does not, which is the whole argument
+for defaulting the column on here and the reason the reference will need an exception written into
+that caveat once J2 lands.
+
+**Decisions this item has to make, none of them forced by the code:**
+
+- **`expand_dots`, and it is narrower than it first looked.** A dotted query path is split on the
+  dots *whatever* this option says, so `k8s.node.id:5` already reaches a genuinely nested
+  `{"k8s": {"node": {"id": 5}}}` without it. What the option changes is the *document* side: a
+  flat key that itself contains dots. Measured on two documents in one field —
+  `nested = {"node": {"id": 5}}` and `flatkey = {"node.id": 7}`:
+
+  | Query | `expand_dots` off | `expand_dots` on |
+  |---|---|---|
+  | `k8s.node.id:5` | nested | nested |
+  | `k8s.node.id:7` | — | flatkey |
+  | `k8s.node\.id:7` | flatkey | flatkey |
+  | `k8s.node\.id:5` | — | nested |
+
+  So off, the two shapes stay distinguishable and a literal dotted key is addressed by escaping;
+  on, they collapse — every form finds both. That collapse is the ambiguity Tantivy warns about,
+  and whether it is a cost depends entirely on the data: it is a loss only if a caller needs to
+  tell a dotted key from nesting, and a gain if they never should have to. **Flat dotted keys are
+  what log and telemetry shippers emit**, which is the case that wants it on.
+- **A dotted field name shadows a JSON path, and that is the right way round.** Measured on an
+  index holding a `json` field `k8s` *and* a text field literally named `k8s.node.id`:
+  `k8s.node.id:5` answers from the text field, and the JSON path needs `k8s.node\.id:5`. So the
+  rule CameoDB already documents — a dotted field name is written unescaped — keeps working and
+  keeps precedence, and no existing index changes meaning. What it costs is that a dotted field
+  name prefixed by a JSON field's name makes that part of the JSON unreachable except by escaping,
+  which is a schema-design rule to state rather than a defect to fix.
+- **Indexing options for the string leaves** — `set_indexing_options` takes the same
+  `TextFieldIndexing` a text field does, so tokenizer and position choices apply per JSON field
+  rather than per leaf.
+- **`set_fast` — decided: on by default, and a caller may turn it off.** A comparison on a
+  subfield needs the column, and offering subfield addressing without comparisons would be
+  offering half a feature, so the default carries the cost and a schema that does not want it says
+  so. Two consequences to keep in view. It is a real cost: a fast JSON field builds columnar
+  storage for *every leaf* the documents contain, which for a wide or deep blob is not a rounding
+  error against the same data in a text field. And `set_fast` takes an optional tokenizer name for
+  the string leaves — `None` keeps the untokenized value, which is what an ordering wants —
+  whereas numeric leaves need no such choice.
+
+  **This depended on [OB1](#ob1--fast-false-is-not-honoured-on-a-numeric-field), which landed
+  2026-08-27.** Defaulting `fast` the way the numeric types used to do it is what caused that
+  defect: an unconditional assignment in `normalize_after_deserialization`, over a `bool` that
+  could not express "unset". Implemented the same way here, a caller's `"fast": false` on a json
+  field would have been silently overwritten and the override this item promises would not have
+  existed. It is now a two-line change instead: add `Json` to `FieldDef::fast_by_default`, and read
+  the value through `FieldDef::is_fast()` like every other type. Nothing in this item resolves
+  `fast` itself.
+
+  `sortable` would then have to report per path rather than per field, which is a listing question
+  no item currently holds — [A4](../ROADMAP.md#a4--what-a-schema-listing-says-about-id-for-projection-and-for-sorting)
+  was the nearest and closed without touching it, since a JSON subfield is not the case it was about.
+
+**The two term spaces are disjoint, and that decides the migration** — measured by writing one
+document each way into the same field and querying both:
+
+| Query | Document written as text (today) | Document written as an object (J2) |
+|---|---|---|
+| `blob:red` | matches | **no match** |
+| `blob:color` | matches — the *key* is a token | no match |
+| `blob.color:red` | no match | matches |
+| `blob.size:42` | no match | matches |
+
+A query with no path reaches only the empty path; a query with one reaches only that path. Nothing
+overlaps. So J2 does change what an existing query against a `json` field finds, and there is no
+version of it that reads both forms.
+
+**It needs no migration path anyway, and this is the point of the phase.** The remaining type
+holds nothing worth preserving. A `json` field is today *indistinguishable from a `text` one* —
+same terms, same matches — so nothing is expressible through it that a `text` field does not
+already express, and nobody choosing bag-of-words search had a reason to reach for it. (The facet
+half shipped with the same property: it became writable only in J1, so no index holds facet data
+that predates the fix.) What the phase changes is what the type will mean, not what any existing
+index relies on.
+
+So: **a stated boundary, not [reindex](../ROADMAP.md#d1--reindex) first.** An existing `json` field's documents
+keep the terms they were written with and stay findable by the query that finds them today; they
+gain paths when they are next written. `text` holding JSON is untouched in every respect — same
+declaration, same terms, same queries — which is the lane any existing deployment is actually
+using. Recording it here so the absence of a migration is a decision with a reason behind it
+rather than an omission.
+
+**What does not change**, and it is what keeps the risk down: nothing about what a search
+*returns*. Document bodies come from redb, so a hit's `blob` field is the object as written either
+way. `add_object` changes only what matches.
+
+### J3 — The flattening lane, and the reference that describes neither lane correctly
+
+✅ **Done** 2026-11-28, unreleased (0.3.11), with [P5](#p5--native-json-fields-paths-typed-values-ranges): the API reference's *JSON fields* section describes both lanes — a `json` field with and without paths, and a JSON value on a `text` field — the MCP syntax reference makes `field.subfield:value` type-dependent, and the path-shaped value read as a regex is documented, quoted, until [Y5](../ROADMAP.md#y5--term-regex) resolves it in the grammar. Planned as: Documentation, plus one type-dependent rule.
+
+A JSON value on a `text` field is serialized and tokenized as prose. That is by design and stays:
+it is how a caller says "make this blob searchable without declaring its shape", and it costs one
+field and no schema work. Its properties are worth writing down rather than leaving to be
+discovered — keys are indexed alongside values, so `blob:color` matches; nothing is typed, so
+`blob:42` is the string `42`; and there are no paths.
+
+**The reference is wrong about both lanes.** It documents `json` as "searchable only as
+unstructured text — its keys and values are indexed as a bag of words and paths into it cannot be
+queried", which is an accurate description of *today's json field* and will be an inaccurate one
+the moment J2 lands. And it says nothing at all about the text-flattening lane, which is the
+pattern actually in use. After J2, `field.subfield:value` stops being a single entry in
+`NOT_SUPPORTED` and becomes type-dependent: supported on `json`, reported as an error on `text`.
+
+**One trap belongs here regardless of J1 and J2.** A path-shaped value is read as a *regex* by the
+query grammar: `f:/electronics/phones` on a text or string field parses `/electronics/` as a regex
+literal, regexes are disabled, and the clause is dropped and reported — while the same syntax on a
+facet field works only because `normalize_facet_query` quotes it first. So a caller storing paths
+in a text field must write `f:"/electronics/phones"`. That is true today, undocumented today, and
+independent of everything else in this phase.
 
 ## K. Phase 19 — Field metrics: min and max ✅ Done
 
@@ -4989,6 +5196,41 @@ non-address notes, a numeric sort with a missing value last), an HTTP test (sort
 the refusal for a plain field, CIDR and a bare address, each write refusal by value), and the two
 no-column tests narrowed to the four types that still have none. Docs: the API reference's
 column-type list and an *IP addresses* section; the MCP ip type hint.
+
+### P5 — Native json fields: paths, typed values, ranges
+
+✅ **Done** 2026-11-28, unreleased (0.3.11), as decided below; the sort on a path is filed apart
+as [P7](../ROADMAP.md#p7--a-sort-on-a-json-path). Filed 2026-10-21 from the json analysis behind OB28/OB29.
+
+**What landed.** `paths` and `expand_dots` on a json field (`FieldDef`), three-state like `fast`:
+absent on a stored schema reads `false`, the text-only build and thumbprint it had; a declaration
+(`IndexSchema::declare_json_paths`, in `checked_declaration`) and a field inferred from a write
+(`FieldDef::new`) take `true`. Both are hashed only when on, reported by `GET /_config`, and a change
+on a populated index is a conflict (`409`); either on another type, or `expand_dots` without paths,
+is refused with `400`. A json field with paths is fast by default (`fast_by_default`), and only
+then can be (`is_fast`). The build gives it `set_fast(Some("raw"))` and `set_expand_dots_enabled`;
+the write (`IndexFields::document`, shared with the WAL replay) adds the object beside the text
+(`add_json_paths`), tantivy's conversion typing each leaf and reading an RFC 3339 string as a date.
+`screen_clauses` keys on a `JsonMode` — text, paths, paths with ranges — so a path takes values,
+phrases and sets on a paths field, ranges where the built column is fast, and each refusal names what
+works. Sorting a json field is refused, and it is never `sortable`. On a cluster a schema with paths
+is refused while a node lacks the `json_paths` feature. Discovery: `HybridStore::json_paths` lists a
+field's paths and types from the term dictionary, one seek per path and type, at most 200; `GET
+/_config` and `describe_index` carry them as `paths_seen`, `validate_query` names a path the index
+does not hold with the nearest, and `schema detect --report` lists a source's paths, coverage and
+kinds. The API reference has a *JSON fields* section. J2 and J3 closed with it.
+
+**Today.** A `json` field is built as tantivy's json field (`add_json_field(name, TEXT)`,
+`store.rs`) but written as one string — the value serialized and `add_text` on the field's root
+(`schema.rs`). So it is a bag of words: `cells:kn` matches any key or value inside, a path
+(`cells.unit:kn`) never matches, a value has no type (`5` is the word "5"), and no range,
+comparison or sort can run. Since OB28/OB29 those clauses are reported as dropped rather than
+answered with a zero or a 500. The stored document is whole and returned unchanged.
+
+**Measured** with a throwaway tantivy test, one json field fed both the object and today's text:
+
+| Query | object + text | object + text, `fast` |
+|
 
 ### P6 — A hit's matching elements come first
 

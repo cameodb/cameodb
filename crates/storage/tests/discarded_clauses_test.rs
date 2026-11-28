@@ -383,9 +383,9 @@ fn an_unbounded_range_is_reported_as_a_presence_test() {
     assert!(bounded.discarded.is_empty(), "{:?}", bounded.discarded);
 }
 
-/// A range on a json field was accepted by the parser and refused by the shard building it, so
-/// the search failed with an internal error; a clause on a path inside one ran and matched
-/// nothing, unreported. Both are dropped and reported like any clause the index cannot run:
+/// A range on a json field written as text alone was accepted by the parser and refused by the
+/// shard building it, so the search failed with an internal error; a clause on a path inside one
+/// ran and matched nothing, unreported. Both are dropped and reported like any clause the index cannot run:
 /// beside another clause the rest runs, and alone the query is emptied.
 #[test]
 fn a_range_or_a_path_on_a_json_field_is_dropped_and_reported() {
@@ -393,7 +393,10 @@ fn a_range_or_a_path_on_a_json_field_is_dropped_and_reported() {
     let store = HybridStore::new(config(temp.path().to_path_buf()), 1).unwrap();
     let mut fields = HashMap::new();
     fields.insert("tag".into(), field(TantivyFieldType::String, false, true));
-    fields.insert("cells".into(), field(TantivyFieldType::Json, false, true));
+    // Text alone, as a json field stored before paths existed; `json_paths_test` covers paths.
+    let mut cells = field(TantivyFieldType::Json, false, true);
+    cells.paths = Some(false);
+    fields.insert("cells".into(), cells);
     let schema = IndexSchema {
         fields,
         ..Default::default()

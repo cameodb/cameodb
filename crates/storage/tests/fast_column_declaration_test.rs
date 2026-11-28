@@ -248,7 +248,7 @@ fn a_shadow_field_is_never_fast_however_it_is_declared() {
 /// agree, and what makes the guard refuse the sort itself.
 #[test]
 fn a_type_that_can_carry_no_column_is_never_fast() {
-    for type_name in ["boolean", "bytes", "json", "facet"] {
+    for type_name in ["boolean", "bytes", "facet"] {
         let mut schema: IndexSchema = serde_json::from_value(json!({
             "fields": {
                 "asked": {"field_type": type_name, "indexed": true, "fast": true}
@@ -269,6 +269,24 @@ fn a_type_that_can_carry_no_column_is_never_fast() {
         );
         assert!(!FieldDef::can_be_fast(&field.field_type));
     }
+
+    // A json field has a column only where it indexes paths: one per path. Written as text
+    // alone — a schema stored before paths existed — it has no path to make one of.
+    for (paths, fast) in [(json!(false), false), (json!(true), true)] {
+        let mut schema: IndexSchema = serde_json::from_value(json!({
+            "fields": {"asked": {"field_type": "json", "indexed": true, "fast": true, "paths": paths}}
+        }))
+        .unwrap();
+        schema.normalize_after_deserialization();
+        assert_eq!(schema.fields["asked"].is_fast(), fast, "paths {paths}");
+        assert_eq!(schema.fields["asked"].fast, Some(fast), "paths {paths}");
+    }
+    let mut stored_before: IndexSchema = serde_json::from_value(json!({
+        "fields": {"asked": {"field_type": "json", "indexed": true, "fast": true}}
+    }))
+    .unwrap();
+    stored_before.normalize_after_deserialization();
+    assert!(!stored_before.fields["asked"].is_fast());
 
     // The types that *can* carry one are untouched by the same rule.
     for type_name in ["text", "string", "i64", "u64", "f64", "date", "ip"] {

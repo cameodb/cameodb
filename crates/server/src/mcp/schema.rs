@@ -74,6 +74,11 @@ pub(super) struct FieldInfo {
     /// approximately rather than refused, so this is the flag that decides whether an order can
     /// be trusted or paged through.
     pub(super) sortable: bool,
+    /// A json field's paths as the index holds them (`paths_seen`), when the schema read listed
+    /// them; `None` for every other field and for a json field with no listing.
+    pub(super) paths_seen: Option<Vec<String>>,
+    /// The listing was cut at its cap, so a path missing from it may still exist.
+    pub(super) paths_seen_truncated: bool,
 }
 
 impl FieldInfo {
@@ -135,6 +140,14 @@ pub(super) fn extract_field_info(value: &JsonValue) -> Vec<FieldInfo> {
                         .unwrap_or(true),
                     sortable: def
                         .get("sortable")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false),
+                    paths_seen: def
+                        .get("paths_seen")
+                        .and_then(|v| v.as_object())
+                        .map(|paths| paths.keys().cloned().collect()),
+                    paths_seen_truncated: def
+                        .get("paths_seen_truncated")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false),
                 })

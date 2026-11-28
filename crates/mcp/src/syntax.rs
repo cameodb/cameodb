@@ -324,6 +324,35 @@ pub const OPERATORS: &[Operator] = &[
         )],
     },
     Operator {
+        syntax: "field.path:value",
+        summary: "Match a value at a path inside a json field.",
+        examples: &[
+            "cells.unit:kn",
+            "cells.amount:>3",
+            "cells.when:[2024-01-01T00:00:00Z TO *]",
+            "cells.lines.sku:A-17",
+        ],
+        types: &[TYPE_JSON],
+        caveats: &[
+            Caveat::all(
+                "Only on a json field whose `paths` is true; on one written as text alone a path \
+                 holds no term, and the clause is dropped and reported. A value is matched by \
+                 its own type: a number as a number, `true` as a boolean, an RFC 3339 timestamp \
+                 as a date. An array of objects is searched element by element, under the same \
+                 paths.",
+            ),
+            Caveat::all(
+                "Ranges and comparisons at a path run from the field's fast column, which a json \
+                 field with paths has unless it was declared `fast: false`; without one the \
+                 clause is dropped and reported. The field itself takes no range.",
+            ),
+            Caveat::all(
+                "A key holding a dot is written escaped, `cells.k8s\\.node:n1`, unless the field \
+                 declares `expand_dots`, which reads it as nested: `cells.k8s.node:n1`.",
+            ),
+        ],
+    },
+    Operator {
         syntax: "id:value",
         summary: "Look up one document by id. Fastest retrieval path.",
         examples: &["id:doc-12345"],
@@ -356,8 +385,9 @@ pub const NOT_SUPPORTED: &[NotSupported] = &[
     },
     NotSupported {
         syntax: "json_field:[a TO b]",
-        detail: "A json field takes no range or comparison; the clause is dropped and reported. \
-                 Match a value: `json_field:value`.",
+        detail: "A json field's whole value has nothing to compare, so a range or comparison on \
+                 the field itself is dropped and reported. Where the field indexes its paths, \
+                 range on a path: `json_field.amount:[1 TO 6]`.",
     },
     NotSupported {
         syntax: "pre*",
@@ -373,13 +403,16 @@ pub const NOT_SUPPORTED: &[NotSupported] = &[
     },
     NotSupported {
         syntax: "field.subfield:value",
-        detail: "Paths into a json field are not queryable: a json field is indexed as the words \
-                 of its value, so a clause on a path — value, phrase, set or range — is dropped \
-                 and reported. `field:value` matches any key or value inside it.",
+        detail: "On a json field whose `paths` is false — declared so, or stored before paths \
+                 existed — the field is indexed as the words of its value alone, so a clause on \
+                 a path is dropped and reported. `field:value` matches any key or value inside \
+                 it.",
     },
     NotSupported {
         syntax: "field:/regex/",
-        detail: "Regular expressions are disabled.",
+        detail: "Regular expressions are disabled. A value starting with `/` on a text or string \
+                 field is read as one and dropped: quote a path stored as text, \
+                 `location:\"/electronics/phones\"`.",
     },
 ];
 
@@ -487,7 +520,8 @@ pub const SORT_RULES: &[&str] = &[
      `cannot sort by 'FIELD'` and the reason — the index has no column of that name, or the type \
      needs a fast column it does not have. It is decided before any shard runs, so no partial \
      answer comes back with it. Boolean, bytes, ip, json and facet fields are the ones this \
-     catches in practice. Retry on a different field rather than re-sending.",
+     catches in practice — a json field's columns are one per path, for ranges at a path, and the \
+     field has no single value to order by. Retry on a different field rather than re-sending.",
     "An approximate sort collects the top `2 × limit` matches by relevance and orders those \
      alphabetically, so the result is not the alphabetically first documents in the index and \
      paging through it re-orders a different sample on each page. The response says so: it \
@@ -611,8 +645,10 @@ pub const FIELD_TYPES: &[(&str, &str)] = &[
     ),
     (
         TYPE_JSON,
-        "Nested object, searchable only as unstructured text — its keys and values are indexed as \
-         a bag of words and paths into it cannot be queried.",
+        "Nested object. `field:value` matches any key or value inside it, as words. Where the \
+         field's `paths` is true, each value is also at its path by its own type: \
+         `field.key:value`, `field.key:>3`, `field.list.key:value` for an array of objects. Never \
+         sortable.",
     ),
     (TYPE_FACET, "Hierarchical category path."),
 ];

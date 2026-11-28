@@ -1682,7 +1682,7 @@ pub struct SchemaReadiness {
 
 /// The schema properties this build knows that an older one would silently drop: see
 /// [`SchemaReadiness::features`].
-pub const SCHEMA_FEATURES: &[&str] = &["ghost"];
+pub const SCHEMA_FEATURES: &[&str] = &["ghost", "json_paths"];
 
 /// One node's answer to [`ClientOp::ApplySchema`].
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

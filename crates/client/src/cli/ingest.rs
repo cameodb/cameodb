@@ -545,6 +545,8 @@ pub(crate) fn schema_from_analysis(analysis: &SourceAnalysis) -> Result<JsonValu
             index_record_option: Some("Basic".to_string()),
             learned: false,
             ghost: None,
+            paths: None,
+            expand_dots: None,
         },
     );
 

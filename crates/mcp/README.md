@@ -484,17 +484,18 @@ schema, and the table below, which is generated and checked against the tables b
 | `field:>value` | Comparison: `>` `<` `>=` `<=`. | text, string, i64, u64, f64, date |
 | `field: IN [a b c]` | Match any of several values. | text, string, i64, u64, f64, date, boolean |
 | `field:/path/to/value` | Match a facet path. | facet |
+| `field.path:value` | Match a value at a path inside a json field. | json |
 | `id:value` | Look up one document by id. Fastest retrieval path. | any |
 
 **Not supported**
 
 - `field:*` — Field-presence tests are not supported for any field type. The clause is dropped and reported. Use a bounded range, or match an explicit value.
 - `field:[* TO *]` — A range open at both ends is the same presence test, dropped and reported. Bound it on one side from a value no document is below — `year:[0 TO *]`, `tag:["" TO *]`.
-- `json_field:[a TO b]` — A json field takes no range or comparison; the clause is dropped and reported. Match a value: `json_field:value`.
+- `json_field:[a TO b]` — A json field's whole value has nothing to compare, so a range or comparison on the field itself is dropped and reported. Where the field indexes its paths, range on a path: `json_field.amount:[1 TO 6]`.
 - `pre*` — A prefix with no field name searches the default fields, unless the node has turned `expand_unqualified_prefix` off; then the `*` is dropped, `pre` is matched as a whole term, and reported. Naming the field always works.
 - `field:*suffix` — Leading and inner wildcards (`*fix`, `pre*fix`) are not supported. The `*` is dropped, the rest is matched as written, and reported. Only a trailing `*` on a field-qualified term is a prefix.
-- `field.subfield:value` — Paths into a json field are not queryable: a json field is indexed as the words of its value, so a clause on a path — value, phrase, set or range — is dropped and reported. `field:value` matches any key or value inside it.
-- `field:/regex/` — Regular expressions are disabled.
+- `field.subfield:value` — On a json field whose `paths` is false — declared so, or stored before paths existed — the field is indexed as the words of its value alone, so a clause on a path is dropped and reported. `field:value` matches any key or value inside it.
+- `field:/regex/` — Regular expressions are disabled. A value starting with `/` on a text or string field is read as one and dropped: quote a path stored as text, `location:"/electronics/phones"`.
 
 **Inline modifiers**, in one run at the end of the query
 
@@ -557,7 +558,7 @@ schema, and the table below, which is generated and checked against the tables b
 **Sorting**
 
 - Sorting is exact on a field with a fast column, and `describe_index` reports which those are as `sortable`. A text or string field without one is sorted approximately rather than refused; every other type without one is refused.
-- A sort the index cannot answer is a refusal, not a degraded result: the request fails with `cannot sort by 'FIELD'` and the reason — the index has no column of that name, or the type needs a fast column it does not have. It is decided before any shard runs, so no partial answer comes back with it. Boolean, bytes, ip, json and facet fields are the ones this catches in practice. Retry on a different field rather than re-sending.
+- A sort the index cannot answer is a refusal, not a degraded result: the request fails with `cannot sort by 'FIELD'` and the reason — the index has no column of that name, or the type needs a fast column it does not have. It is decided before any shard runs, so no partial answer comes back with it. Boolean, bytes, ip, json and facet fields are the ones this catches in practice — a json field's columns are one per path, for ranges at a path, and the field has no single value to order by. Retry on a different field rather than re-sending.
 - An approximate sort collects the top `2 × limit` matches by relevance and orders those alphabetically, so the result is not the alphabetically first documents in the index and paging through it re-orders a different sample on each page. The response says so: it carries `_approximate_sort` naming the field, and a `_warning`.
 - A field's fast column is written when the index is built, so `sortable` cannot be turned on for an index that already has data. Declare the field `fast` before writing to it — which works for text, string and the numeric and date types. It does nothing on a boolean, bytes, ip, json or facet field: no column is built for those, so `fast` on one reads back as `false`.
 - Under a numeric or date sort every hit carries `_score` of 1.0, because no relevance score is computed. Do not read it as a ranking.
