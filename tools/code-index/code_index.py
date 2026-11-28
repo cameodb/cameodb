@@ -19,7 +19,7 @@ Only `git ls-files` is read, so ignored and untracked paths never get a row. Sta
 tree-sitter. The index name defaults to `code` (one repository per local node); `--index` and
 `--repo` name it otherwise when one node holds many repositories.
 """
-import argparse, hashlib, json, os, re, subprocess, sys, urllib.error, urllib.request
+import argparse, hashlib, json, os, re, subprocess, sys, tomllib, urllib.error, urllib.request
 from pathlib import Path
 
 from tree_sitter import Language, Parser
@@ -64,6 +64,7 @@ FIELDS = {
     'name': ('string', None, 'Name of the element as written: KeyReloader, spawn, tests'),
     'name_text': ('text', 'code_ident', 'The name whole, in any case: name_text:key_reloader finds KEY_RELOADER, not KeyReloader', {'ghost': {'source': 'name'}}),
     'name_parts': ('text', 'code_stem', 'The words of the name, stemmed: name_parts:reload finds KeyReloader, reload_keys, reloading', {'ghost': {'source': 'name'}}),
+    'name_sub': ('text', 'trigram', 'Any piece of the name, three characters or more, in any case: name_sub:eload finds KeyReloader', {'ghost': {'source': 'name'}}),
     'symbol': ('string', None, 'Qualified name: crate::module::Type::method in Rust, module.Class.method in Python'),
     'signature': ('text', 'code', 'Declaration up to the body, whitespace collapsed, identifiers read as words: signature:"key reloader" finds Arc<KeyReloader>'),
     'doc': ('text', 'en_stem', 'Doc comments (///, //!, docstrings) without the comment markers, stemmed: what the element is for'),
@@ -74,6 +75,11 @@ FIELDS = {
                    {'ghost': {'source': 'text', 'when': {'field': 'lang', 'not_in': ['markdown', 'text', 'tsv', 'csv']}}}),
     'text_prose': ('text', 'en_stem', 'The text of markdown and plain-text files, English stemmed',
                    {'ghost': {'source': 'text', 'when': {'field': 'lang', 'in': ['markdown', 'text']}}}),
+    'text_sub': ('text', 'trigram', 'Any piece of the source text, three characters or more, in any case, across spaces and punctuation: '
+                 'text_sub:"fn spawn(" or text_sub:"Arc<Key". Quote a value holding a space or punctuation',
+                 {'ghost': {'source': 'text'}}),
+    'data': ('json', None, 'Parsed content of a TOML table row or of a JSON file loaded as one row, by path and type: '
+             'data.workspace.dependencies.tokio.version:1*, data.package.name:serde, data.package.edition:2024'),
     'attrs': ('string', None, 'Attributes as written inside #[…]: test, tokio::test, cfg(test), derive(Debug, Clone)'),
     'derives': ('string', None, 'Traits derived: Debug, Clone, Serialize'),
     'visibility': ('string', None, 'pub, pub(crate), pub(super) or private'),
@@ -733,7 +739,45 @@ def file_rows(root, path, data, repo, commit, crates):
             row['content'] = 'text'
             row.setdefault('name', p.name)
         rows.append({k: v for k, v in row.items() if v is not None and v != '' and v != []})
+    for row in rows:
+        parsed = parsed_data(lang, row.get('text'), single=len(rows) == 1)
+        if parsed:
+            row['data'] = parsed
     return rows
+
+
+def plain(value):
+    """A parsed value as JSON holds it: TOML dates and times as RFC 3339 text."""
+    if isinstance(value, dict):
+        return {k: plain(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [plain(v) for v in value]
+    if hasattr(value, 'isoformat'):
+        return value.isoformat()
+    return value
+
+
+def parsed_data(lang, text, single):
+    """The structured content of a row, for the `data` json field: a TOML table row parsed on its own
+    (its header nests it, so `[workspace.dependencies]` reads as data.workspace.dependencies), or a
+    JSON file that is one row. An object, or a list of objects; anything else is left out."""
+    if not text:
+        return None
+    try:
+        if lang == 'toml':
+            value = tomllib.loads(text)
+        elif lang == 'json' and single:
+            value = json.loads(text)
+        else:
+            return None
+    except (ValueError, tomllib.TOMLDecodeError):
+        return None
+    value = plain(value)
+    if isinstance(value, dict) and value:
+        return value
+    if isinstance(value, list) and value and all(isinstance(v, dict) for v in value):
+        return value
+    return None
 
 
 def repo_files(root):
@@ -801,6 +845,15 @@ def main():
             call('DELETE', f'{db.url}/api/{a.index}')
             status, r = call('PUT', f'{db.url}/api/{a.index}/_config', schema_body())
         print(status, json.dumps(r)[:1000])
+        pending = r.get('pending_reindex_fields') if status == 200 and isinstance(r, dict) else None
+        if pending and a.reset:
+            # declared but not built: a populated index gains a column only when it is rebuilt, and
+            # dropping the documents (the schema stays) rebuilds it on the next load
+            print(f'columns not built on the populated index: {", ".join(pending)}; deleting its documents, then load again')
+            call('DELETE', f'{db.url}/api/{a.index}')
+        elif pending:
+            print(f'columns declared but not built until the index is rebuilt: {", ".join(pending)}; '
+                  'run `schema --reset`, then `load`')
         if status == 409:
             print('the index holds documents this change acts against: run `schema --reset`, then `load`')
         if status == 200:
