@@ -911,6 +911,9 @@ exactly as the documents were. Omitted, it is `default`.
 | `cjk_fold` | `cjk` with traditional Chinese folded to simplified first, so `學習` finds `学习`, `為` finds `爲` and `为`, and `看着` finds `看著`. For Chinese only; Japanese takes `cjk_ja_fold` |
 | `cjk_ja_fold` | `cjk` with Japanese old-style kanji (旧字体) folded to the post-war forms first, so `清吉` finds `淸吉`, `読書` finds `讀書` and `気` finds `氣`. For Japanese only |
 | `cjk_ko_fold` | `cjk` with Korean Hanja read as Hangul first, so `가족` finds `家族` and `여자` finds `女子`, and decomposed Hangul (jamo) read as the syllables it spells. For Korean only |
+| `code` | Source code in any programming language. Each identifier is cut into its words at `_` and at changes of case (`HTTPServer` is `http` `server`), then lowercased, so `KeyReloader`, `key_reloader`, `KEY_RELOADER` and `key reloader` in a comment are one phrase. Digits stay with their letters (`sha256`, `u64`), and a number stays whole |
+| `code_ident` | Source code, each identifier whole with `_` kept, lowercased: `key_reloader` finds `KEY_RELOADER` but not `KeyReloader` or the words `key reloader` |
+| `code_stem` | `code`, then the English Snowball stemmer on each word, so `reload` finds `KeyReloader` and `reloading_keys` |
 
 Tokens longer than 128 bytes are dropped by every tokenizer but `raw` and `whitespace`. A name
 not in this table is refused with `400` naming the field: the node could not build the index.
@@ -958,6 +961,27 @@ is `여자`, `子女` is `자녀`, `李` is `이`). One reading serves each char
 two meanings read apart takes the common one (`金` is `금`, not the surname `김`), and a word that
 starts inside a run of Hanja keeps its dictionary reading (`新女性` reads `신녀성`). Hangul stored
 decomposed, as conjoining jamo, is read as the syllables it spells.
+
+The `code` analyzers read identifiers as every programming language writes them: anything that is
+not a letter, a digit or `_` separates them — operators, `::`, `.`, `-` (so kebab-case splits),
+sigils such as `$`, `@` and `#` — and a run of `_` alone is not a term. A word boundary inside an
+identifier is a `_`, a lower-case letter or digit followed by a capital, or the last capital of a
+run followed by lower case: `parseHTTPRequest` is `parse` `http` `request`, `X509Certificate` is
+`x509` `certificate`, `Ipv4Addr` is `ipv4` `addr`. A run that starts with a digit is a number and
+stays whole (`1_000_000`, `0xFF`). Under `code` a query is analysed the same way, so
+`text:KeyReloader` is the phrase `"key reloader"`. An identifier and its words cannot share a
+column — the index has no way to say that `keyreloader` spans the two positions of `key` and
+`reloader`, so phrases on one side would break — and a field searched both ways is two ghosts of
+one source:
+
+```json
+"text":       {"type": "text"},
+"lang":       {"type": "string"},
+"text_words": {"type": "text", "tokenizer": "code",
+               "ghost": {"source": "text", "when": {"field": "lang", "in": ["rust", "python", "bash"]}}},
+"text_ident": {"type": "text", "tokenizer": "code_ident",
+               "ghost": {"source": "text", "when": {"field": "lang", "in": ["rust", "python", "bash"]}}}
+```
 
 **Ghost fields.** A text searched under more than one analyzer — stemmed and as written, or
 stemmed by the language of its row — needs a column per analyzer, and a column is filled from a

@@ -10,6 +10,7 @@
 
 mod accents;
 mod cjk;
+mod code;
 mod croatian;
 mod german;
 mod italian;
@@ -23,6 +24,7 @@ use tantivy::tokenizer::{
 
 pub(crate) use accents::SuffixAccents;
 pub(crate) use cjk::{CharFold, CjkBigram, KoreanFold};
+pub(crate) use code::CodeTokenizer;
 pub(crate) use croatian::{CroatianStemmer, SerbianCyrillic};
 pub(crate) use german::GermanSpelling;
 pub(crate) use italian::ItalianStemmer;
@@ -57,6 +59,9 @@ pub const TOKENIZERS: &[&str] = &[
     "cjk_fold",
     "cjk_ja_fold",
     "cjk_ko_fold",
+    "code",
+    "code_ident",
+    "code_stem",
     "de_stem",
     "de_stem_fold",
     "es_stem",
@@ -260,6 +265,23 @@ pub(crate) fn register_tokenizers(index: &Index) {
             .filter(KoreanFold)
             .filter(CjkBigram)
             .filter(RemoveLongFilter::limit(MAX_INDEXED_TOKEN_LEN + 1))
+            .build(),
+    );
+
+    // Source code: identifiers read in any naming convention. The split needs the case as
+    // written, so it is the tokenizer's and the lower-caser comes after it; English stemming
+    // last, as in `en_stem`, on the words rather than the whole identifier.
+    let code = |tokenizer| {
+        TextAnalyzer::builder(tokenizer)
+            .filter(RemoveLongFilter::limit(MAX_INDEXED_TOKEN_LEN + 1))
+            .filter(LowerCaser)
+    };
+    manager.register("code", code(CodeTokenizer::parts()).build());
+    manager.register("code_ident", code(CodeTokenizer::identifiers()).build());
+    manager.register(
+        "code_stem",
+        code(CodeTokenizer::parts())
+            .filter(Stemmer::new(Language::English))
             .build(),
     );
 }

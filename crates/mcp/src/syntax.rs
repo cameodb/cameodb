@@ -724,6 +724,22 @@ pub const TOKENIZER_RULES: &[(&str, &str)] = &[
         "Korean: each character alone and paired with the next, Hanja read as Hangul, so `가족` \
          finds `家族`. Write a word with no spaces.",
     ),
+    (
+        "code",
+        "Source code: each identifier cut into its words at `_` and at changes of case, in any \
+         case, so `KeyReloader` finds `key_reloader`, `KEY_RELOADER` and `key reloader` in a \
+         comment. Digits stay with their letters (`sha256`, `u64`).",
+    ),
+    (
+        "code_ident",
+        "Source code: each identifier whole, `_` kept, in any case, so `key_reloader` finds \
+         `KEY_RELOADER` but not `KeyReloader` or the words `key reloader`.",
+    ),
+    (
+        "code_stem",
+        "Source code: as `code`, each word English stemmed, so `reload` finds `KeyReloader` and \
+         `reloading_keys`.",
+    ),
 ];
 
 /// How a field of this type and tokenizer matches a query value, or `None` for a type that has

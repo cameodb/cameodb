@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+**Upgrading from 0.3.10.** An index declaring `code`, `code_ident` or `code_stem` needs this
+release: an older node cannot build them, and on a cluster a peer still on 0.3.10 refuses the
+schema with `400`. Upgrade every node before declaring one. Existing fields are unchanged.
+
+### Added
+
+- **`code`, `code_ident` and `code_stem` tokenizers, for source code in any programming
+  language.** `code` cuts each identifier into its words at `_` and at changes of case and
+  lowercases them, so `KeyReloader`, `key_reloader`, `KEY_RELOADER` and the words `key reloader`
+  in a comment are one phrase; `HTTPServer` is `http` `server`, digits stay with their letters
+  (`sha256`, `u64`) and numbers stay whole. `code_ident` keeps each identifier whole with its `_`,
+  so `key_reloader` finds only that identifier, in any case. `code_stem` English-stems the words
+  of `code`, so `reload` finds `KeyReloader`. An identifier and its words need a column each; two
+  ghosts of one stored field give both (API reference, "Tokenizers").
+
 ## [0.3.10] - 2026-11-15
 
 **Upgrading from 0.3.9.** No config change is needed for a node to start, and every new setting

@@ -550,6 +550,9 @@ schema, and the table below, which is generated and checked against the tables b
 | `cjk_fold` | Chinese: each character alone and paired with the next, traditional folded to simplified, so `學習` finds `学习`. Write a word with no spaces. |
 | `cjk_ja_fold` | Japanese: each character alone and paired with the next, old kanji folded to new, so `清吉` finds `淸吉`. Write a word with no spaces. |
 | `cjk_ko_fold` | Korean: each character alone and paired with the next, Hanja read as Hangul, so `가족` finds `家族`. Write a word with no spaces. |
+| `code` | Source code: each identifier cut into its words at `_` and at changes of case, in any case, so `KeyReloader` finds `key_reloader`, `KEY_RELOADER` and `key reloader` in a comment. Digits stay with their letters (`sha256`, `u64`). |
+| `code_ident` | Source code: each identifier whole, `_` kept, in any case, so `key_reloader` finds `KEY_RELOADER` but not `KeyReloader` or the words `key reloader`. |
+| `code_stem` | Source code: as `code`, each word English stemmed, so `reload` finds `KeyReloader` and `reloading_keys`. |
 
 **Sorting**
 

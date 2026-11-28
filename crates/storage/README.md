@@ -28,7 +28,9 @@ CameoDB's storage engine combines two complementary storage systems:
   `cjk_ja_fold` · `cjk_ko_fold` for Chinese, Japanese and Korean (`src/analysis/cjk`: each
   character alone and paired with the next; the folds take traditional Chinese to simplified,
   Japanese old-style kanji to new, and Korean Hanja to Hangul, by tables of 12, 4 and 34 KB built
-  by [`tools/cjk-fold`](../../tools/cjk-fold/README.md)). The tokenizer decides the terms written,
+  by [`tools/cjk-fold`](../../tools/cjk-fold/README.md)), and `code` · `code_ident` · `code_stem`
+  for source code (`src/analysis/code.rs`: identifiers cut into their words at `_` and at changes
+  of case, kept whole, or cut and English stemmed). The tokenizer decides the terms written,
   so a change to what a name produces means reindexing the fields that use it.
 
 ### Multi-Tenant Architecture
