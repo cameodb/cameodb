@@ -1,6 +1,6 @@
 # CameoDB
 
-**The search database engine for AI.** An ACID key-value store, a document model and a full-text search engine in one Rust binary, with an MCP surface agents can search through.
+**The precision layer between data and AI.** An ACID key-value store, a document model and a full-text search engine in one Rust binary, with an MCP surface agents can search through.
 
 This image runs a single CameoDB node. It is a minimal distroless image, runs as the non-root user `65532`, and is built for `linux/amd64` and `linux/arm64`.
 
