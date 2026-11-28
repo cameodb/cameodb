@@ -6689,6 +6689,45 @@ to a container with another address and checks it rejoins with its shards, every
 answering as before, and the old address dropped from the registry; fix what it finds; DEPLOYMENT
 describes the procedure, beside the existing "restore it whole" rule.
 
+## Y. Indexing posture — delivered items
+
+Y2–Y7 stand in [ROADMAP.md](../ROADMAP.md#y-indexing-posture--code-substrings-regex-and-json--partial).
+
+### Y1 — `code` analyzers: identifiers read in any naming convention
+
+✅ **Done** 2026-11-28, unreleased (0.3.11). Found indexing this repository's code: `default`
+splits `key_reloader` at the `_` but keeps `KeyReloader` as one term `keyreloader`, so one name in
+its conventions — `KeyReloader`, `key_reloader`, `KEY_RELOADER`, and `key reloader` in a comment —
+met some of its spellings and not others, and `ShardWriter` found nothing at all where the code
+says `shard_writer`. Tantivy has no analyzer for this (`SplitCompoundWords` splits by dictionary,
+and a regex tokenizer cannot see `HTTPServer`'s boundary without lookahead). Lucene's
+`word_delimiter_graph`, ParadeDB's `source_code` and charabia's camelCase segmenter all do it.
+
+**What landed** (`crates/storage/src/analysis/code.rs`). One tokenizer in two modes, then the
+token cap and `LowerCaser`, the split reading the case as written:
+
+- `code` cuts each identifier into its words at `_`, at a lower-case letter or digit followed by a
+  capital, and before the last capital of a run followed by lower case: `parseHTTPRequest` is
+  `parse http request`, `X509Certificate` is `x509 certificate`, `Ipv4Addr` is `ipv4 addr`.
+  Digits stay with their letters (`sha256`, `u64`); a run starting with a digit is a number and
+  stays whole (`1_000_000`, `0xFF`). The words take consecutive positions, so a phrase matches
+  across conventions, and a query is analysed the same way — `text:KeyReloader` is the phrase.
+- `code_ident` keeps each identifier whole with its `_`: `key_reloader` finds `KEY_RELOADER` and
+  not `KeyReloader` or the words in a comment.
+- `code_stem` is `code` with the English stemmer, for names searched by intent: `reload` finds
+  `KeyReloader`.
+
+Anything that is not a letter, digit or `_` separates identifiers, so one family serves every
+programming language: `::`, `.`, `->`, `-` (kebab-case), sigils. An identifier and its words cannot
+share a column — with no position length in the index, `keyreloader` at the position of `key`
+breaks a phrase on one side — so a field searched both ways is two ghosts of one source, which
+the API reference shows. Named as a family like `cjk`, chosen over `source_code` for brevity.
+
+**Measured** on this repository's code index (9,725 rows, 377 files), the same searches on
+`default` and on the new ghosts: `ShardWriter` 0 → 18 rows, `"hash set"` 0 → 83, `key_reloader` as
+an identifier 2 (one of them prose) → 1. Eight tests; the MCP tokenizer rules and the API
+reference describe all three.
+
 ## Phases 1–9 — Foundations through advanced architecture ✅ Done
 
 **Phase 1**: Storage Durability & WAL Recovery ✅ Done

@@ -31,6 +31,10 @@ and T, and R's R1 and R2, were released in 0.3.9 on 2026-11-05.
 [W. Mixed-workload review](docs/ROADMAP-ARCHIVE.md#w-mixed-workload-review--done) (archived), filed and closed 2026-11-13, is a review of a node taking searches, bulk and single writes and deletes by query at once: W1–W7, in 0.3.10.
 [X. Stored documents, compressed](docs/ROADMAP-ARCHIVE.md#x-stored-documents-compressed--done) (archived), filed and closed 2026-11-13, stores a document row LZ4-compressed against a dictionary the index's own first documents fill: X1, in 0.3.10, and the first change to the storage format since 0.3.9; X2, 2026-11-14, adds zstd as a node's choice beside LZ4.
 What 0.3.10 carries is set under [The 0.3.10 scope](#the-0310-scope-2026-11-09).
+[Y. Indexing posture](#y-indexing-posture--code-substrings-regex-and-json--partial), opened 2026-11-28, is what makes the
+engine fit source code and other structured text: Y1 (the `code` analyzers) is done, and Y2–Y7 with
+[P5](#p5--native-json-fields-paths-typed-values-ranges) are the target of 0.3.11, set under
+[The 0.3.11 scope](#the-0311-scope-2026-11-28).
 
 ## How to read this file
 
@@ -83,6 +87,7 @@ on one.
 | V — Cluster HA | ◐ Partial | V1–V13, opened 2026-11-08; V1 (a node bringing new shards refused) and V13 (a node moved to another machine) done 2026-11-09, with OB26, O4 and N17's cluster items, in 0.3.10. A cluster is partitioned (`replication_factor = 1`, today's behaviour, for systems that are not critical or whose HA is in the hardware) or replicated; two nodes are partitioned or a mirror. Phase 1, HA: the mirror — document versions, the change stream, the copy operation (V2–V5), with the schema round working with a peer down (OB26's bootstrap is done); no shard placement needed. Phase 2, a robust partitioned cluster: N11, then cluster metadata on a quorum of voters with a single-key compare-and-set, no Raft log, and shards owned by the cluster (V6–V8). Phase 3: move, drain, rebalance (V10) and replication with fewer copies than nodes (V9). Phase 4: online reindex and splitting (V11, V12) |
 | U — Post-0.3.9 features | ✅ Done, unreleased (0.3.10) | U3, `raw_fold` — a whole value matched in any case, diacritics folded — done 2026-11-09, in 0.3.10. U1, CJK analyzers — `cjk` (characters and character pairs, so Chinese, Japanese and Korean are searchable by word) and `cjk_fold` (traditional Chinese folded to simplified first, so a query in either script finds both) — done 2026-11-06. U2, Japanese and Korean folds — `cjk_ja_fold` (old-style kanji to new) and `cjk_ko_fold` (Hanja to Hangul, with the initial-sound rule) — done 2026-11-06 |
 | X — Stored documents, compressed | ✅ Done, unreleased (0.3.10) | X1 done 2026-11-13: a document row in a shard's `store.redb` is LZ4-compressed against a 64 KB dictionary of the index's first documents, append-only so every row stays readable as it fills. Text rows take 29–61% of their bytes, bulk ingest +20%, search and single writes unchanged; `cameodb compact --rewrite` compresses what a node wrote before. 0.3.9 cannot read what 0.3.10 then writes. X2 done 2026-11-14: `[storage] document_compression = "lz4"` (default) or `"zstd"` (level 1), per node, for writes only — rows of both kinds are always read; prose rows 45% of their bytes against LZ4's 61%; dictionary size, level, frame and trained dictionaries measured |
+| Y — Indexing posture: code, substrings, regex and JSON | ◐ Partial | Y1, the `code`, `code_ident` and `code_stem` analyzers, done 2026-11-28, unreleased. Y2–Y7 are the 0.3.11 target, with P5: `trigram` and `default_fold`, ghost functions, leading wildcards answered from ghosts, term regex, grep over stored text, and the code index loader |
 | W — Mixed-workload review | ✅ Done, unreleased (0.3.10) | W1–W7 done 2026-11-13: a review of one node taking searches, bulk and single writes and deletes by query together. One bug (an index lost its idle commit when its shard's writer thread was replaced), one cadence regression (the operation backstop committed ahead of the interval under bulk), a delete by query that paid a store lookup per match on any index under ingestion, unserialized reader reloads, admission at the door that let one kind of request take every permit, and a worker that stopped serving reads behind its limit of set-aside writes |
 
 ## Reconciliation, 2026-08-26
@@ -351,6 +356,34 @@ in their old version (V1). After the runs the suite gained a min/max check merge
 
 # Active work
 
+## The 0.3.11 scope, 2026-11-28
+
+Agreed 2026-11-28, after 0.3.10 was released on 2026-11-15: 0.3.11 widens what an index can be
+asked — source code and other structured text, substrings and regular expressions, and the inside
+of a json value — with no change to the storage format. Every item is a new name or an opt-in
+declaration, so no existing index changes until its schema asks for something new.
+
+- **Already built, in `[Unreleased]`:** [Y1](docs/ROADMAP-ARCHIVE.md#y1--code-analyzers-identifiers-read-in-any-naming-convention),
+  the `code`, `code_ident` and `code_stem` analyzers.
+- **Analyzers:** [Y2](#y2--trigram-and-default_fold), `trigram` and `default_fold`.
+- **Ghost fields:** [Y3](#y3--ghost-functions-a-value-transformed-before-it-is-analysed), a short list
+  of functions applied to a ghost's value before it is analysed, and
+  [Y4](#y4--leading-wildcards-answered-from-ghosts), `*suffix` and `*infix*` answered from the
+  ghosts that make them cheap.
+- **Regular expressions:** [Y5](#y5--term-regex), `field:/pattern/` over a field's terms, and
+  [Y6](#y6--grep-a-regex-over-stored-text), a regex over the stored text with the matching lines
+  returned — the search code is mostly asked for.
+- **JSON:** [P5](#p5--native-json-fields-paths-typed-values-ranges), as decided 2026-10-21: paths,
+  typed values, dates and ranges at a path. [J2](#j2--a-json-field-should-mean-subfield-addressing)
+  is the problem P5 solves and closes with it; [J3](#j3--the-flattening-lane-and-the-reference-that-describes-neither-lane-correctly)'s
+  reference rewrite is done in the same pass.
+- **Tooling:** [Y7](#y7--the-code-index-loader), the code index loader, with C and C++ — checked
+  against a large C++ codebase, millions of lines, before the cut.
+
+The order: Y2 first, because Y4 and Y6 build on `trigram`; then Y3 and Y4; Y5 before Y6, which
+shares its query-side plumbing; P5 on its own track; Y7 alongside, as each piece lands in the
+engine.
+
 ## The order of work
 
 Ordered by what the work costs rather than by what it is worth, agreed 2026-08-15: each item
@@ -454,6 +487,13 @@ first written down here, so the chronology stays visible under the cost ordering
 | [V11](#v11--online-reindex-and-index-aliases) | Online reindex, and index aliases | 15 | 2026-11-08 | 📋 |
 | [V12](#v12--splitting-a-shard) | Splitting a shard | 15 | 2026-11-08 | 📋 |
 | [V13](docs/ROADMAP-ARCHIVE.md#v13--a-node-whose-disks-move-to-another-machine-rejoins-as-itself) | A node whose disks move to another machine rejoins as itself — the recovery a partitioned cluster relies on when its HA is in the hardware — rehearsed by `cluster.sh` 2026-11-09, nothing needed fixing | 15 | 2026-11-09 | ✅ |
+| [Y1](docs/ROADMAP-ARCHIVE.md#y1--code-analyzers-identifiers-read-in-any-naming-convention) | `code` analyzers — identifiers read in any naming convention: `code`, `code_ident`, `code_stem` | — | 2026-11-28 | ✅ |
+| [Y2](#y2--trigram-and-default_fold) | `trigram` and `default_fold` — exact substrings as phrases of trigrams, words folded without a language | — | 2026-11-28 | 📋 |
+| [Y3](#y3--ghost-functions-a-value-transformed-before-it-is-analysed) | Ghost functions — a ghost's value transformed before it is analysed: `reverse`, path parts, host | — | 2026-11-28 | 📋 |
+| [Y4](#y4--leading-wildcards-answered-from-ghosts) | Leading wildcards answered from ghosts — `*suffix` from a `reverse` ghost, `*infix*` from a `trigram` ghost | — | 2026-11-28 | 📋 |
+| [Y5](#y5--term-regex) | Term regex — `field:/pattern/` over a field's terms | — | 2026-11-28 | 📋 |
+| [Y6](#y6--grep-a-regex-over-stored-text) | Grep — a regex over stored text: trigram candidates, verified, matching lines returned | — | 2026-11-28 | 📋 |
+| [Y7](#y7--the-code-index-loader) | The code index loader — a repository's tracked files, a row per code element, rebuildable byte for byte | — | 2026-11-28 | 📋 |
 
 ---
 
@@ -3317,6 +3357,187 @@ search latencies are those of a read pool set to half its default width, is reco
 
 X1 and X2 are done; see [X. Stored documents, compressed](docs/ROADMAP-ARCHIVE.md#x-stored-documents-compressed--done). What it left alone —
 a second dictionary for an index whose documents drift, compression in parallel across a bulk batch — is recorded there.
+
+---
+
+## Y. Indexing posture — code, substrings, regex and JSON ◐ Partial
+
+Opened 2026-11-28, from indexing a repository's own code into a node: one row per code element
+(a function, a struct, an impl head, an imports block, the `}` that closes a block), every byte of
+a tracked file in exactly one row, so a file is its rows in order. Searching it showed what the
+engine lacked for code and for structured text generally: identifiers in their naming conventions
+(Y1, done), substrings and suffixes (Y2–Y4), regular expressions (Y5, Y6), and paths into a json
+value (P5). The target is 0.3.11 ([scope](#the-0311-scope-2026-11-28)).
+
+- ✅ [**Y1 — `code` analyzers: identifiers read in any naming convention**](docs/ROADMAP-ARCHIVE.md#y1--code-analyzers-identifiers-read-in-any-naming-convention)
+
+### Y2 — `trigram` and `default_fold`
+
+📋 **Planned.** Two analyzers every search engine of this kind offers and this one does not.
+
+**`trigram`.** Every three-character window of the lowercased text, spaces and punctuation
+included, each at the next position. Because the windows of a string overlap and stand at
+consecutive positions, a substring is exactly a phrase of its trigrams: `reload` is `rel elo loa
+oad`, and that phrase matches only where those six characters stand together — inside
+`KeyReloader`, across `fn spawn(`, wherever. So a substring of three characters or more is
+found exactly, with no verification step, in any case. Tantivy's `NgramTokenizer` puts every gram
+at position 0, which makes a query an unordered bag of grams; this one is written for positions.
+Its cost is about one term occurrence per character with positions — several times the text in
+postings — so it belongs on a ghost declared where substring search is wanted, never on a field
+by default. Precedent: Zoekt and GitHub's code search index trigrams; Elasticsearch has `ngram`.
+
+**`default_fold`.** `default` with diacritics folded and no language: `zupanija` finds `Županija`
+in a field that is not in one language — names, mixed text, comments in code. `raw_fold` does this
+for whole values; nothing does it by word. Precedent: Lucene's `asciifolding`.
+
+**Not filed: `edge_ngram`.** Prefix grams for type-ahead. `field:pre*` already matches every term
+starting with a prefix, from the term dictionary, at no index cost, which is what an edge n-gram
+column exists to make cheap elsewhere; its one gain, prefix matches scored as whole terms, has not
+been asked for.
+
+**Tests.** A substring found as a phrase inside a word and across punctuation and spaces, and not
+found when its characters stand apart; one and two characters, which have no trigram, refused with
+a note rather than matching nothing; offsets for highlighting; `default_fold` against `default` and
+`raw_fold`.
+
+### Y3 — Ghost functions: a value transformed before it is analysed
+
+📋 **Planned.** A ghost today feeds its column the source's value as it is. Some columns need the
+value changed first — reversed, cut to the part of a path, reduced to the host of a URL — and no
+analyzer is the right place: each change would multiply the analyzers (`raw_reverse`,
+`raw_fold_reverse`, `code_ident_reverse` …), when it is one change composed with any of them.
+
+**Shape.** A ghost names its functions, applied in order, then its tokenizer analyses the result:
+
+```json
+"name_rev":  {"type": "text", "tokenizer": "raw_fold", "ghost": {"source": "name", "fn": "reverse"}},
+"path_dir":  {"type": "text", "tokenizer": "raw",      "ghost": {"source": "path", "fn": "dirname"}},
+"url_host":  {"type": "text", "tokenizer": "raw_fold", "ghost": {"source": "url",  "fn": "host"}}
+```
+
+**The first list**, each one pass over the value, borrowing it where nothing changes:
+
+| Function | Value | For |
+|---|---|---|
+| `reverse` | The characters in reverse order | Suffix search (Y4) |
+| `basename` · `dirname` · `extension` | The last part of a `/` or `\` path, everything before it, the part after its last `.` | File paths: `path_ext:rs`, a directory as one value |
+| `host` | The host of a URL, or the domain of an email address, lowercased | Links, senders, indicators: `url_host:example.com` |
+
+Later, when asked for: `regex_extract` and `regex_replace` (a pattern compiled once per schema),
+`json_path` (after P5), `registered_domain` (needs the public suffix list).
+
+**Where it runs.** At write only, in the one place a ghost is filled
+(`IndexFields::document`, shared by the write and the WAL replay, so a replay indexes as the write
+did) and in the array-match probe (`matched.rs`). The functions are parsed into an enum when the
+schema is loaded, so a write pays one match and one pass per value; an array is transformed per
+element. A query value is written in the function's output — `path_ext:rs` — except under
+`reverse`, which Y4 handles so that no caller writes reversed text.
+
+**Rules.** The functions are part of the column, as the tokenizer is: in the thumbprint, reported
+by `GET /_config`, and a change refused with `409` on a populated index. `reverse` is accepted only
+with an analyzer whose word boundaries read the same in both directions (`raw`, `raw_fold`,
+`default`, `default_fold`, `whitespace`, `code_ident`) and refused with the rest — a stemmer or the
+`code` split read backwards produces terms that mean nothing. An unknown function is refused with
+`400` naming it and listing the known ones. On a cluster, a schema with functions is refused while
+any node runs a build that does not know them, as ghosts were.
+
+**Tests.** Each function on its edge cases (a path with no directory, a URL with a port, user
+information or none, an address with no `@`); arrays; a replay indexing as the write did; the
+`409` on a change; `reverse` refused with `code` and `en_stem`.
+
+### Y4 — Leading wildcards answered from ghosts
+
+📋 **Planned.** `field:*suffix` and `field:*infix*` are dropped today and reported: a leading
+wildcard would walk the whole term dictionary. With Y2 and Y3 the index can hold what makes them
+cheap, and the query should use it without the caller naming it:
+
+- **`field:*suffix`** is answered as a prefix on a `reverse` ghost of the field with the suffix
+  reversed: `name:*Reloader` runs as `name_rev:redaoler*`. Precedent: Solr's
+  `ReversedWildcardFilterFactory`, which does the same rewrite.
+- **`field:*infix*`** is answered as a phrase on a `trigram` ghost of the field: `name:*load*` runs
+  as `name_tri:"load"`. Three characters or more.
+- Either one written on the ghost itself means the same thing.
+- **With no such ghost**, the clause is still dropped and reported, and the note names the ghost to
+  declare — the same shape as the note a query on an unindexed ghost source gets now.
+
+The rewrite is chosen from the schema before the query reaches a shard, so `validate_query` shows
+it in `normalized_query`, and the MCP syntax reference moves `field:*suffix` from *not supported*
+to *supported where the index declares a ghost for it*.
+
+**Tests.** Each rewrite through the parser and against an index; the analyzer of the ghost applied
+to the reversed suffix (`raw_fold` folds it); a source with both ghosts; neither, and the note.
+
+### Y5 — Term regex
+
+📋 **Planned.** `field:/pattern/` over a field's terms. Tantivy's `RegexQuery` runs a regex as an
+automaton over the term dictionary; its query parser has it behind `allow_regexes()`, and the
+engine leaves it off, so the clause is dropped and reported. What a term regex means depends on
+the field's analyzer, and is useful on exactly the fields where a term is a whole thing:
+
+- a `string` field, or `raw` / `raw_fold`: the whole value — `path:/crates\/[a-z]+\/tests\/.*/`;
+- `code_ident`: an identifier — `text_ident:/.*_reload(er)?/`;
+- any other text field: one analysed term, lowercased — stated in the reference, not hidden.
+
+**Needed with it.** A cap on the pattern (length, and the automaton size the `tantivy-fst` regex
+builder already bounds), answered with `400` when exceeded; the trap
+[J3](#j3--the-flattening-lane-and-the-reference-that-describes-neither-lane-correctly) records — a
+path-shaped value `f:/a/b` read as a regex — resolved by the grammar: a regex literal ends where
+the clause ends (a space, `)` or the end of the query), so in `f:/electronics/phones` the closing
+slash is followed by more value, the clause is not a regex, and it is reported as today; the regex
+clause refused in delete by query, as now (`delete_query.rs`: a regex matches patterns, not
+values); the MCP syntax reference and `validate_query`.
+
+**Tests.** A regex on a string field, on `code_ident`, on a stemmed field; an anchored and an
+unanchored pattern (a term regex is anchored at both ends, as in Lucene — said in the reference);
+the cap; the path-shaped value.
+
+### Y6 — Grep: a regex over stored text
+
+📋 **Planned.** What searching code mostly is: `fn\s+\w+_reload\(` across a repository, with the
+lines that match. A term regex cannot do it — the pattern spans punctuation and words — and running
+a regex over every stored document is a scan. The design every code search engine uses:
+
+1. **Literals.** The regex is parsed with `regex-syntax` (already in the tree, under `regex`), and
+   its required literals extracted — the fragments every match must contain, as an AND of ORs
+   (`fn`, `_reload(` for the example; `(foo|bar)baz` → (`foo` OR `bar`) AND `baz`).
+2. **Candidates.** Each literal of three characters or more is a phrase on the field's `trigram`
+   ghost (Y2), combined as the extraction says, and ANDed with the rest of the query. A regex with
+   no literal of three characters is refused with `400`, unless the rest of the query narrows it
+   below the candidate cap.
+3. **Verification.** On each shard, the candidates' stored text is read and the real regex run on
+   it — Rust's `regex`, linear in the text, so a pattern cannot blow up. A document whose text
+   does not match is dropped before ranking, so `total_hits` counts real matches.
+4. **Lines.** A hit carries its matching lines — number, text, and the byte ranges of each match —
+   capped per hit, with the cut reported as an array cut is.
+
+**Surface.** A `grep` on the request — field, pattern, case sensitivity (insensitive by default, as
+the trigrams are) — and its inline form, on HTTP, MCP `search_index` and the SDK. The field must
+have a `trigram` ghost, which the refusal names. A node cap on candidates verified per shard
+(`[search] grep_max_candidates`), past which the search answers what it verified and says the
+result is partial, as a short page does.
+
+**Measured before the cut,** on this repository's code index and on a large C++ codebase: the
+candidate count against the true count for a set of real patterns, the verification cost per
+candidate, and the trigram column's size against the stored text.
+
+**Tests.** Literal extraction (alternation, classes, repetition, a pattern with none); a match
+across punctuation and line ends; case; the candidate cap; a hit's lines and ranges; a cluster
+merge counting only verified hits.
+
+### Y7 — The code index loader
+
+📋 **Planned.** `tools/code-index`, built with Y1 on 2026-11-28 and so far outside the tree: a
+repository's git-tracked files (ignored and untracked files never), one row per element with
+`unit_type`, `parent_id`, `seq`, `symbol`, `signature`, `doc`, `calls`, `refs` and `uses`, every
+file rebuilt byte for byte by its rows in `seq` order (`verify`), and `sync` reloading only the
+files whose content changed. Rust, Python and shell are parsed by tree-sitter; markdown by heading,
+TOML by table, anything else by chunk.
+
+**Left:** C and C++ (namespaces and classes as containers, templates, `#include` as imports, a
+header's declarations beside a source file's definitions); the Y2–Y6 ghosts in its schema as they
+land; the index name — `code` on a node inside a repository, the repository's name on a node
+holding many; and a check against a large C++ codebase, millions of lines, for row counts, load
+time and `verify`.
 
 ---
 
