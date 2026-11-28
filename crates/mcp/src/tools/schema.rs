@@ -200,11 +200,11 @@ pub(crate) struct GetCatalogStatsArgs {}
 fn sort_schema() -> JsonValue {
     json!({
         "type": "object",
-        "description": "Sort results by a field. Exact on a numeric or date field carrying a fast column, approximate on a text or string field without one, and refused with a 400 naming the field for any other type or an unknown name.",
+        "description": "Sort results by a field. Exact on a field carrying a fast column, and on a path inside a json field that `describe_index` reports `paths_sortable` (`cells.amount`); approximate on a text or string field without one; refused with a 400 naming the field for any other type or an unknown name.",
         "properties": {
             "field": {
                 "type": "string",
-                "description": "Field name to sort by. `describe_index` reports which fields carry a fast column as `sortable`."
+                "description": "Field name to sort by, or a path inside a json field: `cells.amount`. `describe_index` reports which fields carry a fast column as `sortable`, and a json field whose paths sort as `paths_sortable`."
             },
             "order": {
                 "type": "string",
