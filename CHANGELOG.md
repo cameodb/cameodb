@@ -47,6 +47,12 @@ need every node of a cluster upgraded first:
   field without paths or without columns is refused with `400` naming the declaration to change.
   `validate_query` checks a sort field as it checks a clause: a path the index does not hold is
   named with the nearest, and one holding several kinds says how they order.
+- **A wide json field listed a part at a time** (ROADMAP Y8). A listing cut at 200 paths — a field
+  whose keys are data, such as dependency names — names the field's top-level keys as
+  `paths_seen_top`, and `GET /_config?paths_under=data.package` (MCP `describe_index` with
+  `paths_under`) lists one part in full: that path and every path beneath it. `validate_query`
+  lists the part a path sits in for each path a query or sort names, so a misspelled path in a wide
+  field is still named with the nearest rather than passed unchecked.
 
 - **`code`, `code_ident` and `code_stem` tokenizers, for source code in any programming
   language.** `code` cuts each identifier into its words at `_` and at changes of case and

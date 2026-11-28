@@ -48,8 +48,12 @@ impl McpBackend for AppState {
         search::search_across_indexes(self.clone(), indexes, query, bounds)
     }
 
-    fn describe_index(&self, index: String) -> BoxFuture<'_, Result<JsonValue, ToolError>> {
-        discovery::describe_index(self.clone(), index)
+    fn describe_index(
+        &self,
+        index: String,
+        paths_under: Option<String>,
+    ) -> BoxFuture<'_, Result<JsonValue, ToolError>> {
+        discovery::describe_index(self.clone(), index, paths_under)
     }
 
     fn list_indexes(&self, authz: McpAuthzRef) -> BoxFuture<'_, Result<JsonValue, ToolError>> {

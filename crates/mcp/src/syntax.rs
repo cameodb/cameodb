@@ -524,7 +524,8 @@ pub const SORT_RULES: &[&str] = &[
     "A json field is never `sortable` itself, but a path inside it sorts exactly when \
      `describe_index` reports the field `paths_sortable`: `sort cells.amount:desc`, and a key \
      holding a dot escaped, `sort cells.k8s\\.node`. `paths_seen` lists the paths and what they \
-     hold. A path may hold values of several kinds; they come kind by kind, in this order \
+     hold; a listing cut at 200 names the field's top-level keys in `paths_seen_top`, and \
+     `describe_index` with `paths_under` lists one of them in full. A path may hold values of several kinds; they come kind by kind, in this order \
      whichever way the sort goes — numbers, then dates, then text, then booleans — each kind in \
      the order asked, and hits with no value at the path last. A page holding several kinds \
      carries `_sort_kinds` naming them. A path no document holds sorts every hit as missing, \

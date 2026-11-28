@@ -504,3 +504,63 @@ fn a_sort_on_a_path_without_columns_is_refused() {
         .expect_err("no column, no sort");
     assert!(refused.to_string().contains("FAST"), "{refused}");
 }
+
+/// A field too wide for one listing is still in view: a cut listing names its top-level keys, and
+/// the paths under any one path are listed on their own — that path, everything beneath it, and
+/// nothing that merely starts with the same characters.
+#[test]
+fn a_wide_field_is_listed_a_part_at_a_time() {
+    let mut deps = serde_json::Map::new();
+    for n in 0..250 {
+        deps.insert(format!("k{n:03}"), json!("1.0"));
+    }
+    let body = json!({"cells": {
+        "deps": deps,
+        "package": {"name": "x", "version": "0.1", "sdist": {"size": 12}},
+        "packaged": true,
+        "profile": {"release": {"lto": true}},
+        "k8s.node": "n1",
+    }});
+    let temp = TempDir::new().unwrap();
+    let store = store_with(&temp, self::cells(true), &[("w", body)]);
+
+    let whole = &store.json_paths("t")["cells"];
+    assert!(whole.truncated);
+    assert_eq!(
+        whole.top.iter().map(String::as_str).collect::<Vec<_>>(),
+        ["deps", r"k8s\.node", "package", "packaged", "profile"]
+    );
+
+    let under = |path: &str| {
+        store
+            .json_paths_under("t", Some(("cells", path)))
+            .remove("cells")
+    };
+    let package = under("package").expect("package holds paths");
+    assert_eq!(
+        package.paths.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["package.name", "package.sdist.size", "package.version"]
+    );
+    assert!(!package.truncated && package.top.is_empty());
+    assert_eq!(
+        under("package.sdist.size")
+            .unwrap()
+            .paths
+            .keys()
+            .collect::<Vec<_>>(),
+        ["package.sdist.size"]
+    );
+    assert_eq!(
+        under(r"k8s\.node")
+            .unwrap()
+            .paths
+            .keys()
+            .collect::<Vec<_>>(),
+        [r"k8s\.node"]
+    );
+    assert!(under("pack").is_none(), "a part of a key is no path");
+    assert!(under("package.sdist.siz").is_none());
+    assert!(under("deps").unwrap().truncated, "250 keys under one path");
+    // Another field, or none named, is not listed.
+    assert!(store.json_paths_under("t", Some(("tag", ""))).is_empty());
+}

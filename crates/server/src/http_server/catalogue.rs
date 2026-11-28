@@ -68,6 +68,15 @@ pub struct SchemaUpdatePayload {
     pub default_fields: Option<Vec<String>>,
 }
 
+/// Query parameters for `GET /api/{index}/_config`.
+#[derive(Debug, Deserialize, Default)]
+pub struct GetConfigQuery {
+    /// A json field, or a path inside one, whose paths the read lists in place of the capped
+    /// listing of every json field: `?paths_under=data.package`.
+    #[serde(default)]
+    pub paths_under: Option<String>,
+}
+
 /// Query parameters for the list indexes endpoint
 #[derive(Debug, Deserialize, Default)]
 pub struct ListIndexesQuery {
@@ -169,11 +178,15 @@ pub(super) async fn create_config_handler(
 /// Handler for retrieving index configuration/schema
 pub(super) async fn get_config_handler(
     Path(index): Path<String>,
+    Query(params): Query<GetConfigQuery>,
     State(state): State<AppState>,
 ) -> Result<Json<JsonValue>, AppError> {
     info!("Get config request - index: {}", index);
 
-    let client_op = ClientOp::GetConfig { index };
+    let client_op = ClientOp::GetConfig {
+        index,
+        paths_under: params.paths_under,
+    };
 
     let result = state
         .router

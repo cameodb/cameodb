@@ -1494,7 +1494,15 @@ pub enum ClientOp {
     /// [`storage::SchemaRecord`]. Nodes compare them when they connect.
     SchemaRecords,
     /// Get index configuration/schema
-    GetConfig { index: String },
+    GetConfig {
+        index: String,
+        /// A json field, or a path inside one, whose paths the read lists in place of every json
+        /// field's capped listing: `data.package` lists that path and every path beneath it — see
+        /// [`storage::HybridStore::json_paths_under`]. Defaulted, so a peer that does not send it
+        /// asks for the plain read.
+        #[serde(default)]
+        paths_under: Option<String>,
+    },
     /// This node's stored schema for an index, serialised whole, or `null` if it holds none.
     ///
     /// Internal to the cluster: no HTTP route reaches it, and it exists because `GetConfig` —

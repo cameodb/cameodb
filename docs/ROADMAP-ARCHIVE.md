@@ -7116,6 +7116,31 @@ found when its characters stand apart; one and two characters, which have no tri
 a note rather than matching nothing; offsets for highlighting; `default_fold` against `default` and
 `raw_fold`.
 
+### Y8 — A wide json field listed a part at a time
+
+✅ **Done** 2026-11-28, unreleased (0.3.11). Filed and built the same day, from testing the code
+index with a json field holding each TOML table parsed: Cargo manifests key dependencies by crate
+name, so the field held more than the 200 paths a schema read lists, in path order — every
+`dependencies.*` path, and none of `package.*`, `profile.*` or `workspace.*`. With the listing cut,
+`validate_query` rightly claimed nothing, so a misspelled path or sort field there passed unchecked.
+
+**What landed.** `HybridStore::json_paths_under` lists one field's paths under one of its paths —
+the path and everything beneath it, from one seek to the first key past it, capped as before —
+and a listing cut on a whole field also lists the field's top-level keys (`list_json_keys`, one
+seek per key). `GetConfig` carries `paths_under` (serde-defaulted, so a peer that does not send it
+asks for the plain read), `GET /api/{index}/_config?paths_under=data.package` answers with that part
+in place of every json field's capped listing and names it as `paths_seen_under`, and a cut
+listing reports `paths_seen_top`. MCP `describe_index` takes `paths_under`. `validate_query` lists,
+for each path a query or sort names in a cut listing, the part under the path itself or its
+nearest parent that holds anything, else the field's top-level keys, and checks the path against
+it (`FieldInfo::listing_covers`).
+
+**Tests.** Storage: top-level keys of a cut listing, a part listed in full, an exact path, an
+escaped key, a part of a key that is no path, a part itself cut. Server: the HTTP read with and
+without `paths_under` and its refusal, the parents of a path, a cut listing checked once its part
+is listed. **Docs:** `docs/API_REFERENCE.md`, the MCP sorting rule, guidance and `describe_index`
+argument, `CHANGELOG.md`.
+
 ## Phases 1–9 — Foundations through advanced architecture ✅ Done
 
 **Phase 1**: Storage Durability & WAL Recovery ✅ Done

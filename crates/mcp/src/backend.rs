@@ -210,7 +210,12 @@ pub trait McpBackend: Clone + Send + Sync + 'static {
         bounds: McpSearchBounds,
     ) -> BoxFuture<'_, Result<JsonValue, ToolError>>;
 
-    fn describe_index(&self, index: String) -> BoxFuture<'_, Result<JsonValue, ToolError>>;
+    /// `paths_under` lists one part of a json field's paths in full — see `DescribeIndexArgs`.
+    fn describe_index(
+        &self,
+        index: String,
+        paths_under: Option<String>,
+    ) -> BoxFuture<'_, Result<JsonValue, ToolError>>;
 
     fn list_indexes(&self, authz: McpAuthzRef) -> BoxFuture<'_, Result<JsonValue, ToolError>>;
 
@@ -469,7 +474,11 @@ pub(crate) mod testing {
             self.outcome()
         }
 
-        fn describe_index(&self, _index: String) -> BoxFuture<'_, Result<JsonValue, ToolError>> {
+        fn describe_index(
+            &self,
+            _index: String,
+            _paths_under: Option<String>,
+        ) -> BoxFuture<'_, Result<JsonValue, ToolError>> {
             self.outcome()
         }
 

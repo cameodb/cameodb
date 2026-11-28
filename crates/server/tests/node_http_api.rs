@@ -1907,6 +1907,83 @@ async fn a_sort_on_a_json_path_orders_every_shard_kind_by_kind() {
     }
 }
 
+/// A json field too wide for one listing: the read names its top-level keys, and
+/// `?paths_under=` lists one part of it in full — a path and everything beneath it.
+#[tokio::test]
+async fn a_wide_json_field_is_listed_a_part_at_a_time() {
+    let node = TestNode::start("").await;
+    let (status, body) = put_config(
+        &node,
+        "manifests",
+        &json!({"fields": {"id": {"field_type": "text"}, "data": {"field_type": "json"}}}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    // 240 paths over eight documents, 30 each: spread over the shards, no shard's own listing is
+    // cut, and the merged one is.
+    let client = node.client();
+    for doc in 0..8 {
+        let mut deps = serde_json::Map::new();
+        for n in 0..30 {
+            deps.insert(format!("crate{doc}{n:02}"), json!({"version": "1"}));
+        }
+        let mut data = json!({"dependencies": deps});
+        if doc == 0 {
+            data["package"] = json!({"name": "x", "sdist": {"size": 12}});
+        }
+        client
+            .write_document(
+                "manifests",
+                &format!("m{doc}"),
+                &json!({"data": data}),
+                None,
+            )
+            .await
+            .expect("write");
+    }
+    client
+        .admin_index_commit("manifests")
+        .await
+        .expect("commit");
+
+    let whole = get_json(&node, "/api/manifests/_config").await;
+    let data = config_field(&whole, "data");
+    assert_eq!(data["paths_seen_truncated"], true, "{data}");
+    assert_eq!(
+        data["paths_seen_top"],
+        json!(["dependencies", "package"]),
+        "{data}"
+    );
+
+    let part = get_json(&node, "/api/manifests/_config?paths_under=data.package").await;
+    let data = config_field(&part, "data");
+    assert_eq!(
+        data["paths_seen"],
+        json!({"package.name": ["text"], "package.sdist.size": ["i64"]}),
+        "{data}"
+    );
+    assert_eq!(data["paths_seen_under"], "data.package", "{data}");
+    assert!(data.get("paths_seen_truncated").is_none(), "{data}");
+
+    let (status, body) = get_status_json(&node, "/api/manifests/_config?paths_under=id").await;
+    assert_eq!(status, 400, "{body}");
+}
+
+/// A GET that may be refused, with its status.
+async fn get_status_json(node: &TestNode, path: &str) -> (u16, serde_json::Value) {
+    with_tls_provider();
+    let response = reqwest::Client::new()
+        .get(format!("{}{}", node.url, path))
+        .send()
+        .await
+        .expect("request");
+    let status = response.status().as_u16();
+    (
+        status,
+        response.json().await.unwrap_or(serde_json::Value::Null),
+    )
+}
+
 /// A schema read from the node is a schema the node takes back, unchanged.
 ///
 /// The index holds documents, so anything the read lost would be refused as a change to the

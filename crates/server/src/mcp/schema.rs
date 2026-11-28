@@ -22,6 +22,7 @@ pub(super) async fn index_schema(state: &AppState, index: &str) -> JsonValue {
         .router
         .handle_client_op(ClientOp::GetConfig {
             index: index.to_string(),
+            paths_under: None,
         })
         .await
         .unwrap_or(JsonValue::Null)
@@ -39,6 +40,7 @@ pub(super) async fn absent_index_reason(state: &AppState, index: &str) -> Option
         .router
         .handle_client_op(ClientOp::GetConfig {
             index: index.to_string(),
+            paths_under: None,
         })
         .await
     {
@@ -84,6 +86,25 @@ pub(super) struct FieldInfo {
     pub(super) mixed_paths: Vec<(String, Vec<&'static str>)>,
     /// A json field whose paths a sort can order on: it indexes paths and has their columns.
     pub(super) paths_sortable: bool,
+    /// A cut listing's top-level keys (`paths_seen_top`), each of which lists in full apart.
+    pub(super) paths_top: Option<Vec<String>>,
+    /// Paths under which `paths_seen` is known whole although the field's listing was cut: each
+    /// listed again in full for a query naming a path there — see `complete_json_listings`.
+    pub(super) complete_under: Vec<String>,
+}
+
+impl FieldInfo {
+    /// Whether `paths_seen` holds every path the index has at `path` and beneath it, so a path
+    /// missing from it is one no document holds.
+    pub(super) fn listing_covers(&self, path: &str) -> bool {
+        !self.paths_seen_truncated
+            || self.complete_under.iter().any(|prefix| {
+                path == prefix
+                    || path
+                        .strip_prefix(prefix.as_str())
+                        .is_some_and(|rest| rest.starts_with('.'))
+            })
+    }
 }
 
 /// The kinds a sort on a json path tells apart, from the types `paths_seen` lists there, in the
@@ -188,6 +209,15 @@ pub(super) fn extract_field_info(value: &JsonValue) -> Vec<FieldInfo> {
                         .get("paths_sortable")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false),
+                    paths_top: def
+                        .get("paths_seen_top")
+                        .and_then(|v| v.as_array())
+                        .map(|keys| {
+                            keys.iter()
+                                .filter_map(|key| key.as_str().map(str::to_string))
+                                .collect()
+                        }),
+                    complete_under: Vec::new(),
                 })
                 .filter(|info| !info.name.is_empty())
                 .collect()

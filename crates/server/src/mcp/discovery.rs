@@ -17,6 +17,7 @@ use crate::state::AppState;
 pub(super) fn describe_index(
     state: AppState,
     index: String,
+    paths_under: Option<String>,
 ) -> BoxFuture<'static, Result<JsonValue, ToolError>> {
     Box::pin(async move {
         let listing = state
@@ -41,6 +42,23 @@ pub(super) fn describe_index(
             })
             .cloned()
             .ok_or_else(|| ToolError::caller(format!("Index '{index}' not found")))?;
+
+        // One part of a json field listed in full, in place of the capped listing the entry
+        // carries for it.
+        let entry = match paths_under {
+            Some(under) => {
+                let read = state
+                    .router
+                    .handle_client_op(ClientOp::GetConfig {
+                        index: index.clone(),
+                        paths_under: Some(under),
+                    })
+                    .await
+                    .map_err(tool_error)?;
+                with_listing_under(entry, &read)
+            }
+            None => entry,
+        };
 
         Ok(enrich_index_entry(entry))
     })
@@ -117,10 +135,15 @@ pub(super) fn validate_query(
             None
         };
 
-        let field_infos = index_details
+        let mut field_infos = index_details
             .as_ref()
             .map(extract_field_info)
             .unwrap_or_default();
+        // A json field too wide for one listing is listed again around each path the query
+        // names, so a path can still be checked against what the index holds.
+        if let (Some(index_name), Some(query_text)) = (index.as_ref(), query.as_ref()) {
+            complete_json_listings(&state, index_name, query_text, &mut field_infos).await;
+        }
 
         // Field suggestions from partial input
         let field_suggestions = partial_field
@@ -278,7 +301,7 @@ pub(super) fn index_stats(
 ) -> BoxFuture<'static, Result<JsonValue, ToolError>> {
     Box::pin(async move {
         if let Some(index_name) = index {
-            let details = describe_index(state.clone(), index_name.clone()).await?;
+            let details = describe_index(state.clone(), index_name.clone(), None).await?;
             let field_names = extract_field_names(&details);
 
             return Ok(serde_json::json!({
@@ -348,4 +371,180 @@ pub(super) fn index_stats(
             "indexes": indexes,
         }))
     })
+}
+
+/// `entry` with the json field a `paths_under` read lists carrying that listing: its
+/// `paths_seen`, `paths_seen_truncated` and `paths_seen_under`, in place of what it had.
+fn with_listing_under(mut entry: JsonValue, read: &JsonValue) -> JsonValue {
+    const LISTING: [&str; 4] = [
+        "paths_seen",
+        "paths_seen_truncated",
+        "paths_seen_top",
+        "paths_seen_under",
+    ];
+    let Some(listed) = read
+        .get("fields")
+        .and_then(JsonValue::as_array)
+        .and_then(|fields| {
+            fields
+                .iter()
+                .find(|field| field.get("paths_seen_under").is_some())
+        })
+    else {
+        return entry;
+    };
+    let name = listed.get("name").cloned();
+    if let Some(field) = entry
+        .get_mut("fields")
+        .and_then(JsonValue::as_array_mut)
+        .and_then(|fields| {
+            fields
+                .iter_mut()
+                .find(|field| field.get("name") == name.as_ref())
+        })
+        .and_then(JsonValue::as_object_mut)
+    {
+        for key in LISTING {
+            field.remove(key);
+            if let Some(value) = listed.get(key) {
+                field.insert(key.to_string(), value.clone());
+            }
+        }
+        // Nothing beneath the path: an empty listing says so, where no key would read as a
+        // field with no listing at all.
+        field
+            .entry("paths_seen")
+            .or_insert_with(|| serde_json::json!({}));
+    }
+    entry
+}
+
+/// For each path the query names inside a json field whose listing was cut and does not hold it,
+/// the listing under that path, else under its nearest parent that holds anything, merged into
+/// the field's `paths_seen` and marked complete there when it was not cut itself. With nothing
+/// under any parent, the field's top-level keys stand in, which settles that the path's first key
+/// is not among them.
+async fn complete_json_listings(
+    state: &AppState,
+    index: &str,
+    query: &str,
+    field_infos: &mut [crate::mcp::schema::FieldInfo],
+) {
+    for name in crate::mcp::diagnostics::fields_named_with_sort(query) {
+        let Some(info) = field_infos.iter_mut().find(|info| {
+            info.field_type == "json"
+                && name
+                    .strip_prefix(info.name.as_str())
+                    .is_some_and(|rest| rest.starts_with('.'))
+        }) else {
+            continue;
+        };
+        let path = name[info.name.len() + 1..].to_string();
+        if info.listing_covers(&path)
+            || info
+                .paths_seen
+                .as_ref()
+                .is_some_and(|seen| seen.contains(&path))
+        {
+            continue;
+        }
+        let mut found = false;
+        for prefix in json_path_and_parents(&path) {
+            let read = state
+                .router
+                .handle_client_op(ClientOp::GetConfig {
+                    index: index.to_string(),
+                    paths_under: Some(format!("{}.{prefix}", info.name)),
+                })
+                .await;
+            let Ok(read) = read else {
+                break;
+            };
+            let Some(listed) =
+                read.get("fields")
+                    .and_then(JsonValue::as_array)
+                    .and_then(|fields| {
+                        fields.iter().find(|field| {
+                            field.get("name").and_then(JsonValue::as_str)
+                                == Some(info.name.as_str())
+                        })
+                    })
+            else {
+                continue;
+            };
+            let Some(paths) = listed.get("paths_seen").and_then(JsonValue::as_object) else {
+                continue;
+            };
+            if paths.is_empty() {
+                continue;
+            }
+            let seen = info.paths_seen.get_or_insert_with(Vec::new);
+            for known in paths.keys() {
+                if !seen.contains(known) {
+                    seen.push(known.clone());
+                }
+            }
+            let cut = listed
+                .get("paths_seen_truncated")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false);
+            if !cut {
+                info.complete_under.push(prefix.to_string());
+            }
+            found = true;
+            break;
+        }
+        // Nothing under any parent: the path's first key is not one the field holds, if the keys
+        // the field holds are all listed.
+        if !found
+            && let Some(top) = info.paths_top.clone()
+            && top.len() < storage::MAX_JSON_PATHS_LISTED
+        {
+            let seen = info.paths_seen.get_or_insert_with(Vec::new);
+            for key in top {
+                if !seen.contains(&key) {
+                    seen.push(key);
+                }
+            }
+            info.complete_under.push(path);
+        }
+    }
+}
+
+/// A path written as a query writes it, then each of its parents, deepest first: `a.b\.c.d` is
+/// `a.b\.c.d`, `a.b\.c`, `a`. A dot escaped inside a key is no boundary.
+fn json_path_and_parents(path: &str) -> Vec<&str> {
+    let mut cuts: Vec<usize> = Vec::new();
+    let mut escaped = false;
+    for (at, ch) in path.char_indices() {
+        match ch {
+            '\\' if !escaped => escaped = true,
+            '.' if !escaped => cuts.push(at),
+            _ => escaped = false,
+        }
+        if ch != '\\' {
+            escaped = false;
+        }
+    }
+    let mut prefixes = vec![path];
+    prefixes.extend(cuts.iter().rev().map(|&at| &path[..at]));
+    prefixes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::json_path_and_parents;
+
+    #[test]
+    fn a_path_and_its_parents_deepest_first() {
+        assert_eq!(
+            json_path_and_parents("package.sdist.size"),
+            ["package.sdist.size", "package.sdist", "package"]
+        );
+        assert_eq!(
+            json_path_and_parents(r"k8s\.node.name"),
+            [r"k8s\.node.name", r"k8s\.node"]
+        );
+        assert_eq!(json_path_and_parents("deps"), ["deps"]);
+    }
 }

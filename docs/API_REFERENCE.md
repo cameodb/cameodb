@@ -1114,7 +1114,13 @@ json field's postings, and with `fast` a column for each distinct path — cheap
 such as a table row, large for a wide or irregular one; `fast: false` keeps the paths and declines
 the columns. `cameodb client schema detect --report` lists the paths a source's objects hold, how
 often each is filled and what it holds, before anything is loaded; `GET /_config` lists the paths
-an index holds as `paths_seen`.
+an index holds as `paths_seen`, at most 200 per field. A field with more — one whose keys are data,
+such as dependency names or one key per host — is cut at 200 in path order with
+`paths_seen_truncated: true`, and its top-level keys listed as `paths_seen_top`, so none of it is
+out of sight; `GET /_config?paths_under=data.package` lists one part in full, that path and every
+path beneath it, and MCP `describe_index` takes the same `paths_under`. `validate_query` does this
+itself for each path a query or sort names in a cut listing, so a misspelled path there is still
+named with the nearest.
 
 A JSON value sent to a `text` field is the other way to make a blob searchable without declaring
 its shape: it is serialized and indexed as prose, keys alongside values, so `blob:color` matches
@@ -1234,6 +1240,10 @@ GET /api/{index}/_config
 curl -s http://localhost:9480/api/books/_config
 ```
 
+`?paths_under=FIELD.PATH` — a json field, or a path inside one — lists that part of the field's
+paths in full in place of every json field's capped listing, and names it on the field as
+`paths_seen_under`; a name that is neither is refused with `400`. See **JSON fields**.
+
 **Response:**
 ```json
 {
@@ -1290,7 +1300,7 @@ The per-field keys:
 | `paths` | On a `json` field: whether each value is indexed under its path and by its own type beside the words of the whole value. `true` unless declared `false`; `false` on a field of an index created before paths existed |
 | `expand_dots` | On a `json` field with `paths`: whether a key holding a dot is read as nested keys. `false` unless declared |
 | `paths_sortable` | On a `json` field: whether a sort can order on a path inside it — the field indexes `paths` and has their columns. The field itself always reports `sortable: false`. Read-only, ignored when the read is written back |
-| `paths_seen` | On a `json` field with `paths` that holds documents: each path the index holds, as a query writes it, to the types of the values found there — `{"amount": ["f64", "i64"], "lines.sku": ["text"]}`. At most 200; `paths_seen_truncated: true` when there are more. Read-only, ignored when the read is written back |
+| `paths_seen` | On a `json` field with `paths` that holds documents: each path the index holds, as a query writes it, to the types of the values found there — `{"amount": ["f64", "i64"], "lines.sku": ["text"]}`. At most 200; `paths_seen_truncated: true` when there are more, with `paths_seen_top` the field's top-level keys. Under `?paths_under=`, the paths of that part alone, named by `paths_seen_under`. Read-only, ignored when the read is written back |
 | `shadow` | The field carries the identifier under its original name; queried through `id` |
 | `returned_as` | Present on `id` alone, and only on an index that has a shadow field: names the field hits carry the identifier under instead, since no hit on such an index carries an `id` |
 | `stored` | Kept in the search index as well as the document store |

@@ -788,15 +788,8 @@ pub(super) fn analyze_query(query_text: &str, field_infos: &[FieldInfo]) -> Json
         );
     }
 
-    // Read from the query with its modifiers off, then the sort field added: left on, `sort
-    // year:desc` read as a clause on `year` and `sort year` read as nothing at all.
     let modifiers = parse_query_keywords(query_text);
-    let mut referenced_fields = referenced_field_names(&modifiers.query);
-    if let Some(sort) = &modifiers.sort
-        && !referenced_fields.contains(&sort.field)
-    {
-        referenced_fields.push(sort.field.clone());
-    }
+    let referenced_fields = fields_named_with_sort(query_text);
 
     // A sort on a json path holding values of several kinds orders them kind by kind.
     if let Some(sort) = &modifiers.sort
@@ -896,7 +889,7 @@ pub(super) fn analyze_query(query_text: &str, field_infos: &[FieldInfo]) -> Json
             let path = &field_name[json.name.len() + 1..];
             if let Some(seen) = &json.paths_seen
                 && !seen.iter().any(|known| known == path)
-                && !json.paths_seen_truncated
+                && json.listing_covers(path)
             {
                 let under: Vec<&String> = seen
                     .iter()
@@ -974,6 +967,21 @@ pub(super) fn analyze_query(query_text: &str, field_infos: &[FieldInfo]) -> Json
 /// Ordering and dedup over [`storage::field_references`], deliberately the same scanner the
 /// engine reads a query with: this tool is where an agent is sent when it doubts a query, so a
 /// verdict it reaches by its own reading could tell the agent a working query is wrong.
+/// The fields a query names, its sort field included.
+///
+/// Read from the query with its modifiers off, then the sort field added: left on, `sort
+/// year:desc` read as a clause on `year` and `sort year` read as nothing at all.
+pub(super) fn fields_named_with_sort(query: &str) -> Vec<String> {
+    let modifiers = parse_query_keywords(query);
+    let mut names = referenced_field_names(&modifiers.query);
+    if let Some(sort) = modifiers.sort
+        && !names.contains(&sort.field)
+    {
+        names.push(sort.field);
+    }
+    names
+}
+
 fn referenced_field_names(query: &str) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
     for reference in storage::field_references(query) {
@@ -1146,6 +1154,8 @@ mod search_error_interception_tests {
             paths_seen_truncated: false,
             mixed_paths: Vec::new(),
             paths_sortable: false,
+            paths_top: None,
+            complete_under: Vec::new(),
         }
     }
 
@@ -1296,6 +1306,8 @@ mod field_suggestion_tests {
             paths_seen_truncated: false,
             mixed_paths: Vec::new(),
             paths_sortable: false,
+            paths_top: None,
+            complete_under: Vec::new(),
         }
     }
 
@@ -1549,6 +1561,38 @@ mod field_suggestion_tests {
         assert!(
             analysis["suggestions"].as_array().unwrap().is_empty(),
             "{analysis}"
+        );
+    }
+
+    /// A cut listing proves nothing absent, until the part of it a path sits in has been listed in
+    /// full: then a path missing from that part is named with the nearest there.
+    #[test]
+    fn a_cut_listing_checks_a_path_once_its_part_is_listed_whole() {
+        let mut data = info("data", "json");
+        data.paths_seen = Some(
+            ["dependencies.a", "dependencies.b"]
+                .map(String::from)
+                .to_vec(),
+        );
+        data.paths_seen_truncated = true;
+        let query = "toml sort data.package.sdist.siz:desc";
+        let said = |data: &FieldInfo| {
+            let analysis = analyze_query(query, std::slice::from_ref(data));
+            analysis["suggestions"].to_string() + &analysis["warnings"].to_string()
+        };
+        assert!(!said(&data).contains("Did you mean"), "{}", said(&data));
+
+        // What `complete_json_listings` adds after listing under `package` in full.
+        let seen = data.paths_seen.as_mut().unwrap();
+        seen.extend(["package.name", "package.sdist.size"].map(String::from));
+        data.complete_under.push("package".to_string());
+        assert!(data.listing_covers("package.sdist.siz"));
+        assert!(!data.listing_covers("packaged"));
+        assert!(!data.listing_covers("dependencies.c"));
+        assert!(
+            said(&data).contains("Did you mean: data.package.sdist.size"),
+            "{}",
+            said(&data)
         );
     }
 

@@ -196,7 +196,7 @@ where
         "describe_index" => {
             let args: DescribeIndexArgs = decode_args("describe_index", params.arguments)?;
             check_index(authz, &args.index, required)?;
-            backend.describe_index(args.index).await
+            backend.describe_index(args.index, args.paths_under).await
         }
         "list_indexes" => {
             let ListIndexesArgs {} = decode_args("list_indexes", params.arguments)?;

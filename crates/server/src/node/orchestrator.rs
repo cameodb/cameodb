@@ -1719,6 +1719,30 @@ pub(super) async fn peer_config_response(
     Ok(response)
 }
 
+/// The json field and the path in it a `paths_under` read lists: `data.package` is `package` in
+/// `data`, and `data` alone the whole field. Refused when the name is no json field with paths, nor
+/// a path inside one.
+fn json_listing_target(
+    schema: &IndexSchema,
+    name: &str,
+) -> Result<(String, String), OrchestratorError> {
+    let target = match schema.fields.get(name) {
+        Some(field) => field
+            .indexes_paths()
+            .then(|| (name.to_string(), String::new())),
+        None => schema
+            .json_path_root(name)
+            .filter(|(_, field, _)| field.indexes_paths())
+            .map(|(root, _, path)| (root.to_string(), path.to_string())),
+    };
+    target.ok_or_else(|| {
+        OrchestratorError::Validation(format!(
+            "paths_under names '{name}', which is neither a json field with paths nor a path \
+             inside one"
+        ))
+    })
+}
+
 /// What a mailbox op produced: its answer, or the rest of the work, to finish off the mailbox.
 ///
 /// `Later` is how an op that must wait on a peer gives the mailbox back first. The actor does
@@ -3185,11 +3209,14 @@ impl OrchestratorEngine {
             // shards, or a declaration was sent to it. Answered from this node alone, a load
             // through a node that held none heard "no schema" and declared its own, at version
             // 1, beside the one its peers hold.
-            ClientOp::GetConfig { index } => {
+            ClientOp::GetConfig { index, paths_under } => {
                 let shards = self.shards.load();
                 match self.schema_cache.durable(&shards, &index).await {
                     Ok(Some(held)) if held.state != storage::SchemaState::Dropped => {
-                        WorkerOutcome::UseActor(Box::new(ClientOp::GetConfig { index }))
+                        WorkerOutcome::UseActor(Box::new(ClientOp::GetConfig {
+                            index,
+                            paths_under,
+                        }))
                     }
                     Ok(record) => {
                         let dropped_here = drop_record_version(record.as_deref());
@@ -4410,6 +4437,7 @@ impl NodeOrchestrator {
     pub(super) async fn field_capabilities_across_shards(
         &self,
         index: &str,
+        under: Option<(&str, &str)>,
     ) -> (
         HashSet<String>,
         HashSet<String>,
@@ -4424,13 +4452,21 @@ impl NodeOrchestrator {
         let mut searchable = HashSet::new();
         let mut sortable = HashSet::new();
         let mut json_paths: BTreeMap<String, storage::JsonPaths> = BTreeMap::new();
+        let under: Option<(String, String)> =
+            under.map(|(field, path)| (field.to_string(), path.to_string()));
         for store in stores {
             let idx = index.to_string();
+            let under = under.clone();
             if let Ok((found, sorted, paths)) = tokio::task::spawn_blocking(move || {
                 (
                     store.searchable_fields(&idx),
                     store.sortable_fields(&idx),
-                    store.json_paths(&idx),
+                    store.json_paths_under(
+                        &idx,
+                        under
+                            .as_ref()
+                            .map(|(field, path)| (field.as_str(), path.as_str())),
+                    ),
                 )
             })
             .await
@@ -4447,11 +4483,14 @@ impl NodeOrchestrator {
 
     /// Each json field's paths as this node's shards hold them, on the field's entry of a schema
     /// read: `paths_seen`, path to the types found there, and `paths_seen_truncated` when the
-    /// listing was cut. Read-only, like `searchable`: a read written back ignores them. Only a
-    /// field with paths and at least one document has a listing.
+    /// listing was cut, with `paths_seen_top`, its top-level keys, when the cut listing is of the
+    /// whole field. Read-only, like `searchable`: a read written back ignores them. Only a field
+    /// with paths and at least one document has a listing. A read for `paths_under` lists that
+    /// part of one field alone, and names it on the field as `paths_seen_under`.
     pub(super) fn insert_json_paths(
         response: &mut JsonValue,
         mut json_paths: BTreeMap<String, storage::JsonPaths>,
+        paths_under: Option<&str>,
     ) {
         let Some(fields) = response.get_mut("fields").and_then(JsonValue::as_array_mut) else {
             return;
@@ -4469,6 +4508,15 @@ impl NodeOrchestrator {
             entry.insert("paths_seen".to_string(), serde_json::json!(listed.paths));
             if listed.truncated {
                 entry.insert("paths_seen_truncated".to_string(), JsonValue::Bool(true));
+            }
+            if listed.truncated && !listed.top.is_empty() {
+                entry.insert("paths_seen_top".to_string(), serde_json::json!(listed.top));
+            }
+            if let Some(under) = paths_under {
+                entry.insert(
+                    "paths_seen_under".to_string(),
+                    JsonValue::String(under.to_string()),
+                );
             }
         }
     }
@@ -5558,7 +5606,9 @@ impl NodeOrchestrator {
                 self.orch_finish_drop(&index, dropped_at).await
             }
             ClientOp::SchemaRecords => self.orch_schema_records().await,
-            ClientOp::GetConfig { index } => self.orch_get_config(&index).await,
+            ClientOp::GetConfig { index, paths_under } => {
+                self.orch_get_config(&index, paths_under.as_deref()).await
+            }
             ClientOp::GetRawSchema { index, minting_by } => {
                 self.raw_schema_for_peer(index, minting_by).await
             }
@@ -6622,6 +6672,7 @@ impl NodeOrchestrator {
     pub(super) async fn orch_get_config(
         &self,
         index: &str,
+        paths_under: Option<&str>,
     ) -> Result<JsonValue, OrchestratorError> {
         // IMPORTANT: Always get fresh schema from storage layer
         // The storage layer maintains the authoritative schema derived from Tantivy
@@ -6664,8 +6715,17 @@ impl NodeOrchestrator {
                         num_fields = s.fields.len(),
                         "Schema found in shard"
                     );
-                    let (searchable, sortable, json_paths) =
-                        self.field_capabilities_across_shards(index).await;
+                    let under = paths_under
+                        .map(|name| json_listing_target(&s, name))
+                        .transpose()?;
+                    let (searchable, sortable, json_paths) = self
+                        .field_capabilities_across_shards(
+                            index,
+                            under
+                                .as_ref()
+                                .map(|(field, path)| (field.as_str(), path.as_str())),
+                        )
+                        .await;
                     let mut response = Self::schema_response(
                         index,
                         &s,
@@ -6673,7 +6733,7 @@ impl NodeOrchestrator {
                         &sortable,
                         store.query_policy().max_default_fields,
                     );
-                    Self::insert_json_paths(&mut response, json_paths);
+                    Self::insert_json_paths(&mut response, json_paths, paths_under);
                     return Ok(response);
                 }
             }

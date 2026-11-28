@@ -2091,9 +2091,23 @@ impl HybridStore {
     /// and the value: one seek per path and type skips every value, so the cost is the number of
     /// distinct paths, not of terms. The words of the whole value sit at the empty path and are
     /// skipped the same way. At most [`MAX_JSON_PATHS_LISTED`] paths per field; a field with
-    /// more says so with `truncated`. Empty for an index with no built directory or no json field
+    /// more says so with `truncated`; the field's top-level keys are listed as `top` either way,
+    /// so a listing cut only once shards' listings merge still names the whole of it. Empty for an index with no built directory or no json field
     /// with paths.
     pub fn json_paths(&self, index: &str) -> BTreeMap<String, JsonPaths> {
+        self.json_paths_under(index, None)
+    }
+
+    /// [`Self::json_paths`] for one json field's paths under one of its paths, when `under` names
+    /// a field and a path in it, `("data", "package.sdist")`: that path and every path beneath it,
+    /// capped as the whole listing is. A field too wide to list in one read is listed a part at a
+    /// time this way. The path is written as a query writes it, a dot inside a key escaped; an
+    /// empty path is the whole field.
+    pub fn json_paths_under(
+        &self,
+        index: &str,
+        under: Option<(&str, &str)>,
+    ) -> BTreeMap<String, JsonPaths> {
         let mut listed = BTreeMap::new();
         let Ok(Some(schema)) = self.get_schema_cached(index) else {
             return listed;
@@ -2102,8 +2116,12 @@ impl HybridStore {
             .fields
             .iter()
             .filter(|(_, field)| field.indexed && field.indexes_paths())
+            .filter(|(name, _)| under.is_none_or(|(field, _)| field == String::as_str(name)))
             .map(|(name, _)| name)
             .collect();
+        let prefix = under
+            .map(|(_, path)| encode_json_path(path))
+            .unwrap_or_default();
         if fields.is_empty() {
             return listed;
         }
@@ -2135,8 +2153,22 @@ impl HybridStore {
                 let Ok(inverted) = segment.inverted_index(field) else {
                     continue;
                 };
-                if !list_json_paths(inverted.terms(), &mut paths) {
+                if !list_json_paths(inverted.terms(), &prefix, &mut paths) {
                     break;
+                }
+            }
+            // The field's top-level keys, one seek each, so a listing cut short still names the
+            // part of it not listed, which can be listed under its own key. Read whether or not
+            // this shard's listing was cut: one cut only once shards' listings merge has no shard
+            // that saw the cut, and the read reports the keys only when the merged listing is.
+            if prefix.is_empty() {
+                for segment in searcher.segment_readers() {
+                    let Ok(inverted) = segment.inverted_index(field) else {
+                        continue;
+                    };
+                    if !list_json_keys(inverted.terms(), &mut paths) {
+                        break;
+                    }
                 }
             }
             if !paths.paths.is_empty() {
@@ -2533,12 +2565,22 @@ pub struct JsonPaths {
     /// More paths than [`MAX_JSON_PATHS_LISTED`] exist; the listing holds the first in order.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub truncated: bool,
+    /// On a listing of a whole field, its top-level keys as a query writes them, at most
+    /// [`MAX_JSON_PATHS_LISTED`]; each can be listed in full on its own. A read reports them only
+    /// when the listing is `truncated`.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub top: BTreeSet<String>,
 }
 
 impl JsonPaths {
     /// Fold another shard's listing in: every path and type of either, capped again.
     pub fn merge(&mut self, other: JsonPaths) {
         self.truncated |= other.truncated;
+        for key in other.top {
+            if self.top.len() < MAX_JSON_PATHS_LISTED {
+                self.top.insert(key);
+            }
+        }
         for (path, types) in other.paths {
             if !self.paths.contains_key(&path) && self.paths.len() >= MAX_JSON_PATHS_LISTED {
                 self.truncated = true;
@@ -2549,14 +2591,49 @@ impl JsonPaths {
     }
 }
 
-/// Walk one segment's json terms path by path into `paths`. `false` once the cap is reached, so
+// tantivy's json term layout (`tantivy_common::json_path_writer`), part of its index format: the
+// path's segments joined by 1, then 0, then the value's type byte and the value.
+const JSON_PATH_SEGMENT_SEP: u8 = 1;
+const JSON_END_OF_PATH: u8 = 0;
+
+/// A path as a query writes it, `package.sdist` or `k8s\.node`, as the term dictionary keeps it:
+/// its segments joined by the separator, an escaped dot kept inside its segment.
+fn encode_json_path(path: &str) -> Vec<u8> {
+    let mut encoded = Vec::with_capacity(path.len());
+    let mut chars = path.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' if chars.peek() == Some(&'.') => {
+                chars.next();
+                encoded.push(b'.');
+            }
+            '.' => encoded.push(JSON_PATH_SEGMENT_SEP),
+            ch => {
+                let mut buffer = [0u8; 4];
+                encoded.extend_from_slice(ch.encode_utf8(&mut buffer).as_bytes());
+            }
+        }
+    }
+    encoded
+}
+
+/// A term-dictionary path as a query writes it: segments joined by dots, a dot inside one escaped.
+fn written_json_path(path: &[u8]) -> String {
+    path.split(|byte| *byte == JSON_PATH_SEGMENT_SEP)
+        .map(|segment| String::from_utf8_lossy(segment).replace('.', "\\."))
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+/// Walk one segment's json terms path by path into `paths`, from `prefix` — an encoded path, or
+/// empty for the whole field — to the last path beneath it. `false` once the cap is reached, so
 /// the caller stops reading further segments.
-fn list_json_paths(terms: &tantivy::termdict::TermDictionary, paths: &mut JsonPaths) -> bool {
-    // tantivy's json term layout (`tantivy_common::json_path_writer`), part of its index format:
-    // the path's segments joined by 1, then 0, then the value's type byte and the value.
-    const JSON_PATH_SEGMENT_SEP: u8 = 1;
-    const JSON_END_OF_PATH: u8 = 0;
-    let mut from: Vec<u8> = Vec::new();
+fn list_json_paths(
+    terms: &tantivy::termdict::TermDictionary,
+    prefix: &[u8],
+    paths: &mut JsonPaths,
+) -> bool {
+    let mut from: Vec<u8> = prefix.to_vec();
     loop {
         let Ok(mut stream) = terms.range().ge(&from).into_stream() else {
             return true;
@@ -2565,6 +2642,17 @@ fn list_json_paths(terms: &tantivy::termdict::TermDictionary, paths: &mut JsonPa
             return true;
         }
         let key = stream.key();
+        // Past the prefix: the path itself ends in 0 and a path beneath it continues with the
+        // separator, and both sort before any other key the prefix starts.
+        if !prefix.is_empty()
+            && !(key.starts_with(prefix)
+                && matches!(
+                    key.get(prefix.len()),
+                    Some(&JSON_END_OF_PATH | &JSON_PATH_SEGMENT_SEP)
+                ))
+        {
+            return true;
+        }
         let Some(end) = key.iter().position(|byte| *byte == JSON_END_OF_PATH) else {
             return true;
         };
@@ -2573,11 +2661,7 @@ fn list_json_paths(terms: &tantivy::termdict::TermDictionary, paths: &mut JsonPa
         };
         let path = &key[..end];
         if !path.is_empty() {
-            let written = path
-                .split(|byte| *byte == JSON_PATH_SEGMENT_SEP)
-                .map(|segment| String::from_utf8_lossy(segment).replace('.', "\\."))
-                .collect::<Vec<_>>()
-                .join(".");
+            let written = written_json_path(path);
             if !paths.paths.contains_key(&written) && paths.paths.len() >= MAX_JSON_PATHS_LISTED {
                 paths.truncated = true;
                 return false;
@@ -2606,5 +2690,38 @@ fn list_json_paths(terms: &tantivy::termdict::TermDictionary, paths: &mut JsonPa
         from.clear();
         from.extend_from_slice(&key[..=end]);
         from.push(code + 1);
+    }
+}
+
+/// Walk one segment's json terms top-level key by top-level key into `paths.top`, one seek each:
+/// past every path under a key is the first one under the next. `false` once the cap is reached.
+fn list_json_keys(terms: &tantivy::termdict::TermDictionary, paths: &mut JsonPaths) -> bool {
+    let mut from: Vec<u8> = Vec::new();
+    loop {
+        let Ok(mut stream) = terms.range().ge(&from).into_stream() else {
+            return true;
+        };
+        if !stream.advance() {
+            return true;
+        }
+        let key = stream.key();
+        let Some(end) = key
+            .iter()
+            .position(|byte| matches!(*byte, JSON_END_OF_PATH | JSON_PATH_SEGMENT_SEP))
+        else {
+            return true;
+        };
+        // The words of the whole value sit at the empty path, which is no key.
+        if end > 0 {
+            let written = written_json_path(&key[..end]);
+            if !paths.top.contains(&written) && paths.top.len() >= MAX_JSON_PATHS_LISTED {
+                return false;
+            }
+            paths.top.insert(written);
+        }
+        // The key's own values end in 0 and its paths continue with 1: 2 is past both.
+        from.clear();
+        from.extend_from_slice(&key[..end]);
+        from.push(JSON_PATH_SEGMENT_SEP + 1);
     }
 }

@@ -922,11 +922,12 @@ async fn a_config_this_node_does_not_hold_is_asked_of_its_peers() {
     match engine
         .execute(ClientOp::GetConfig {
             index: "books".to_string(),
+            paths_under: None,
         })
         .await
     {
         WorkerOutcome::UseActor(op) => {
-            assert!(matches!(*op, ClientOp::GetConfig { ref index } if index == "books"));
+            assert!(matches!(*op, ClientOp::GetConfig { ref index, .. } if index == "books"));
         }
         WorkerOutcome::Done(result) => panic!("a held schema is the actor's, got {result:?}"),
     }
@@ -939,6 +940,7 @@ async fn a_config_this_node_does_not_hold_is_asked_of_its_peers() {
         match engine
             .execute(ClientOp::GetConfig {
                 index: index.to_string(),
+                paths_under: None,
             })
             .await
         {
@@ -3186,7 +3188,8 @@ fn a_fan_out_reads_the_page_off_the_operation() {
     assert_eq!(
         search_window_for(
             &ClientOp::GetConfig {
-                index: "books".to_string()
+                index: "books".to_string(),
+                paths_under: None,
             },
             7
         ),
@@ -4580,7 +4583,10 @@ fn only_what_a_worker_can_serve_leaves_the_mailbox() {
         },
         // Asks the peers when the schema is not held here; see
         // `a_config_this_node_does_not_hold_is_asked_of_its_peers`.
-        ClientOp::GetConfig { index: index() },
+        ClientOp::GetConfig {
+            index: index(),
+            paths_under: None,
+        },
     ] {
         assert!(worker_eligible(&op), "a worker must serve {op:?}");
     }

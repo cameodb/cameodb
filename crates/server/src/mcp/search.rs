@@ -400,6 +400,7 @@ pub(super) fn search_index(
                         .router
                         .handle_client_op(ClientOp::GetConfig {
                             index: index_name.clone(),
+                            paths_under: None,
                         })
                         .await
                 {
@@ -561,6 +562,7 @@ pub(super) fn search_across_indexes(
                             .router
                             .handle_client_op(ClientOp::GetConfig {
                                 index: index_name.clone(),
+                                paths_under: None,
                             })
                             .await
                     {

@@ -97,7 +97,7 @@ pub(super) fn read_resource(
             // This asked for a `schema` key that `describe_index` had already removed, so the
             // resource answered `null` for every index while still paying for the lookup. The
             // description carries the fields directly now, and the schema is what they are.
-            let details = describe_index(state.clone(), index_name.to_string()).await?;
+            let details = describe_index(state.clone(), index_name.to_string(), None).await?;
             return Ok(serde_json::json!({
                 "name": details.get("name").cloned().unwrap_or(JsonValue::Null),
                 "description": details.get("description").cloned().unwrap_or(JsonValue::Null),
@@ -114,6 +114,6 @@ pub(super) fn read_resource(
             return index_stats(state.clone(), Some(index_name.to_string()), authz).await;
         }
 
-        describe_index(state.clone(), resource.to_string()).await
+        describe_index(state.clone(), resource.to_string(), None).await
     })
 }

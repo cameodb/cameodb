@@ -163,6 +163,8 @@ pub(crate) struct SearchAcrossIndexesArgs {
 #[serde(deny_unknown_fields)]
 pub(crate) struct DescribeIndexArgs {
     pub(crate) index: String,
+    #[serde(default)]
+    pub(crate) paths_under: Option<String>,
 }
 
 /// `list_indexes` takes nothing, and says so by refusing everything.
@@ -380,6 +382,10 @@ pub(crate) fn describe_index_input_schema() -> JsonValue {
             "index": {
                 "type": "string",
                 "description": "Name of the CameoDB index."
+            },
+            "paths_under": {
+                "type": "string",
+                "description": "A json field, or a path inside one — `data` or `data.package` — whose paths to list in full: that path and every path beneath it, with the types found at each, as `paths_seen` on the field. For a json field whose listing came back `paths_seen_truncated`; its `paths_seen_top` names the top-level keys to list this way."
             }
         },
         "required": ["index"],
