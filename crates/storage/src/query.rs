@@ -1666,13 +1666,31 @@ pub(crate) fn describe_discarded_all(
         from_schema.iter().any(|(name, _)| *name == field)
     };
 
+    // `field IN [a b]` is refused in the words a presence test gets, which sends a caller
+    // looking for a `field:*` it never wrote. Said as what it is, with the fix, instead.
+    let colonless = sets_missing_their_colon(query);
+    let mut out: Vec<String> = colonless
+        .iter()
+        .map(|field| {
+            format!(
+                "`{field} IN [...]` was dropped: a set names its field with a colon, \
+                 `{field}: IN [...]`"
+            )
+        })
+        .collect();
+
     // Beside the clauses the parser dropped, its "only excluding terms" is its own bookkeeping —
     // see [`match_all_substituted`]; alone, it is the reason, and is kept.
     let substituted = match_all_substituted(errors);
-    let mut out: Vec<String> = Vec::new();
     for err in errors {
         use tantivy::query::QueryParserError as E;
         if is_recovered_ambiguity(err) || (substituted && matches!(err, E::AllButQueryForbidden)) {
+            continue;
+        }
+        if !colonless.is_empty()
+            && matches!(err, E::UnsupportedQuery(detail)
+                if detail.contains("Range query need to target a specific field"))
+        {
             continue;
         }
         if matches!(err, E::FieldDoesNotExist(field) | E::FieldNotIndexed(field) if claimed(field))
@@ -1697,6 +1715,31 @@ pub(crate) fn describe_discarded_all(
         }
     }
     out
+}
+
+/// The fields of `field IN [a b]` clauses written without the colon a set takes: `trait IN
+/// [Query Weight]` where `trait: IN [Query Weight]` was meant.
+///
+/// The parser reads such a clause as the bare term `trait` and a set naming no field, which it
+/// refuses with the text it gives a presence test. Only a name in the place of a clause's start
+/// counts — the query's start, after a space, `(`, `+` or `-` — so `title:rust IN [...]`, a
+/// fielded value followed by a stray set, is not taken for one, and the boolean keywords are not
+/// names.
+fn sets_missing_their_colon(query: &str) -> Vec<String> {
+    static PATTERN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?:^|[\s(+\-])([A-Za-z_][A-Za-z0-9_.]*)\s+IN\s*\[")
+            .expect("valid pattern")
+    });
+    let mut fields: Vec<String> = Vec::new();
+    for captures in PATTERN.captures_iter(query) {
+        let field = &captures[1];
+        if !matches!(field, "AND" | "OR" | "NOT" | "TO" | "IN")
+            && !fields.iter().any(|f| f == field)
+        {
+            fields.push(field.to_string());
+        }
+    }
+    fields
 }
 
 /// Byte offset of the first `:` not preceded by a backslash.

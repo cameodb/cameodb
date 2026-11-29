@@ -226,6 +226,32 @@ fn a_discarded_clause_is_described_in_terms_the_caller_can_act_on() {
         !note.contains("Range query need to target"),
         "tantivy's misleading wording must not reach the caller, got: {note}"
     );
+
+    // A set written without its colon is refused in the same words, and is not a presence test:
+    // the note names the clause and the fix.
+    let colonless = store
+        .search_documents("describe", "tag IN [active archived] AND year:>0", 10, None)
+        .unwrap();
+    let note = colonless.discarded.join(" | ");
+    assert!(
+        note.contains("`tag: IN [...]`"),
+        "a set without its colon must say how to write it, got: {note}"
+    );
+    assert!(
+        !note.contains("field-presence"),
+        "a set is not a presence test, got: {note}"
+    );
+
+    // With the colon it is an ordinary set, and nothing is reported.
+    let fielded = store
+        .search_documents(
+            "describe",
+            "tag: IN [active archived] AND year:>0",
+            10,
+            None,
+        )
+        .unwrap();
+    assert!(fielded.discarded.is_empty(), "{:?}", fielded.discarded);
 }
 
 /// A drop is not one-directional. Dropping a branch of a disjunction removes the matches that
