@@ -607,6 +607,14 @@ fn similar_fields<'a>(unknown: &str, candidates: &[&'a FieldInfo]) -> Vec<&'a Fi
         .collect()
 }
 
+/// [`similar_fields`] as names, for a message that only lists them.
+pub(super) fn similar_field_names(unknown: &str, candidates: &[&FieldInfo]) -> Vec<String> {
+    similar_fields(unknown, candidates)
+        .into_iter()
+        .map(|info| info.name.clone())
+        .collect()
+}
+
 /// The paths of a json field nearest an unknown one, scored as field names are.
 fn similar_paths<'a>(unknown: &str, known: &'a [String]) -> Vec<&'a String> {
     let input_tokens = name_tokens(unknown);

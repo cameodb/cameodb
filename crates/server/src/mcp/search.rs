@@ -47,9 +47,12 @@ const MAX_CONCURRENT_INDEX_SEARCHES: usize = 8;
 /// the result narrows its query; one that does not reports what it read as though it were all
 /// there was.
 ///
-/// `total_hits` is left alone: it counts what matched, which trimming does not change. What
-/// changes is `hits_returned`, and `_omitted_hits` says how many were dropped here — dropped
-/// from the end, so what remains is still the front of the same order.
+/// `total_hits` is left alone: it counts what matched, which trimming does not change.
+/// `_omitted_hits` says how many were dropped here — dropped from the end, so what remains is
+/// still the front of the same order.
+///
+/// The hits are under `rows` when the response is a table ([`shape_for_agent`]) and under `hits`
+/// when it is not; either is trimmed the same way.
 ///
 /// One hit always survives, even one larger than the whole allowance. A response trimmed to
 /// nothing reads exactly like a query that matched nothing, and the two must not look alike.
@@ -57,7 +60,12 @@ fn cap_response_bytes(response: &mut JsonValue, max_bytes: usize) {
     let Some(object) = response.as_object_mut() else {
         return;
     };
-    let Some(JsonValue::Array(hits)) = object.remove("hits") else {
+    let key = if object.contains_key("rows") {
+        "rows"
+    } else {
+        "hits"
+    };
+    let Some(JsonValue::Array(hits)) = object.remove(key) else {
         return;
     };
 
@@ -82,8 +90,7 @@ fn cap_response_bytes(response: &mut JsonValue, max_bytes: usize) {
     let omitted = hits.len() - kept;
     let mut hits = hits;
     hits.truncate(kept);
-    object.insert("hits".to_string(), JsonValue::Array(hits));
-    object.insert("hits_returned".to_string(), JsonValue::from(kept));
+    object.insert(key.to_string(), JsonValue::Array(hits));
 
     if omitted > 0 {
         object.insert("_truncated".to_string(), JsonValue::Bool(true));
@@ -101,6 +108,185 @@ fn cap_response_bytes(response: &mut JsonValue, max_bytes: usize) {
             )),
         );
     }
+}
+
+/// Keys of a search answer that tell an agent nothing it can act on, removed before it is
+/// returned.
+///
+/// `stats` is the engine's account of itself — per-stage timings, the schema thumbprint, shard
+/// counts — and `took_ms` the same in one number: for an operator reading a slow query, which the
+/// HTTP API still answers in full. A shard that could not be read is not among them: that is
+/// `errors`, which stays. `hits_returned` is the length of what follows it. Together they were a
+/// tenth of a typical code-search answer.
+///
+/// `limit` and `offset` stay, though they look like echoes: they are the window as it was
+/// honoured — an inline clause or the node's default where no argument was given — and a caller
+/// that cannot see which page it was given cannot tell a right answer from page 1 twice.
+const ENGINE_ACCOUNT_KEYS: &[&str] = &["stats", "took_ms", "hits_returned"];
+
+/// How a search answer is shaped for the agent reading it.
+struct AgentShape {
+    /// The fields the caller projected, in the order asked: hits become a table — `columns` once,
+    /// then `rows` — since every hit then holds the same fields. `None` keeps whole documents as
+    /// `hits`, which differ in what they hold.
+    projected: Option<Vec<String>>,
+    /// `_score` was named among the fields. Otherwise it is dropped: the order of the hits is
+    /// their rank, and a sixteen-digit float on every hit is what an agent reads instead.
+    keep_score: bool,
+    /// `limit 0`: a count, so there are no hits to shape and no empty table to show.
+    count_only: bool,
+    /// A column that leads every row when hits carry it: `_index_source` on a federated search.
+    lead: Option<&'static str>,
+}
+
+/// A relevance score to three significant digits: `4.249905586242676` is `4.25`, `0.00312` stays
+/// `0.00312`. Enough to see how far apart two hits rank, which is all a score tells an agent.
+fn round_score(score: f64) -> f64 {
+    if score == 0.0 || !score.is_finite() {
+        return score;
+    }
+    let magnitude = score.abs().log10().floor() as i32;
+    let scale = 10f64.powi(2 - magnitude);
+    (score * scale).round() / scale
+}
+
+/// A hit's `_grep` as its lines alone: `[[line, text], …]`, the element's position third when the
+/// field is an array, under `{lines, lines_total}` when the lines were cut at their cap.
+///
+/// The field is the one the caller named, and `ranges` — byte offsets of each match within its
+/// line — serve a renderer highlighting it; an agent reads the line. The HTTP API keeps both.
+fn compact_grep(grep: &mut JsonValue) {
+    let Some(object) = grep.as_object() else {
+        return;
+    };
+    let lines: Vec<JsonValue> = object
+        .get("lines")
+        .and_then(|lines| lines.as_array())
+        .map(|lines| {
+            lines
+                .iter()
+                .map(|line| {
+                    let mut entry = vec![
+                        line.get("line").cloned().unwrap_or(JsonValue::Null),
+                        line.get("text").cloned().unwrap_or(JsonValue::Null),
+                    ];
+                    if let Some(element) = line.get("element") {
+                        entry.push(element.clone());
+                    }
+                    JsonValue::Array(entry)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    *grep = match object.get("lines_total") {
+        Some(total) => serde_json::json!({ "lines": lines, "lines_total": total }),
+        None => JsonValue::Array(lines),
+    };
+}
+
+/// Shape a search answer for an agent: what it acts on, once.
+///
+/// The engine's own account goes ([`ENGINE_ACCOUNT_KEYS`]), `_score` stays only when named, and
+/// `_grep` comes as its lines. With a projection the hits
+/// become `columns` and `rows` — the field names once instead of on every hit, which on a page of
+/// short code-search hits was over a third of the text. The columns are the keys in the order the
+/// hits carry them, which is the order the fields were asked in, then the metadata a hit gained
+/// (`_grep`, `_truncated_arrays`, `_matched_elements`); a hit without one holds `null` there.
+/// Everything that explains the answer — `total_hits`, `errors`, `grep`, `metrics`, `_warning`,
+/// `schema_divergence` — is left as it was.
+///
+/// Run after [`annotate_search_response`], which reads `hits_returned`, and before
+/// [`cap_response_bytes`], so the cap measures what is sent.
+fn shape_for_agent(response: &mut JsonValue, shape: &AgentShape) {
+    let Some(object) = response.as_object_mut() else {
+        return;
+    };
+    for key in ENGINE_ACCOUNT_KEYS {
+        object.remove(*key);
+    }
+    let mut hits = match object.remove("hits") {
+        Some(JsonValue::Array(hits)) => hits,
+        Some(other) => {
+            object.insert("hits".to_string(), other);
+            return;
+        }
+        None => return,
+    };
+    if shape.count_only {
+        return;
+    }
+
+    for hit in &mut hits {
+        let Some(hit) = hit.as_object_mut() else {
+            continue;
+        };
+        if shape.keep_score {
+            if let Some(score) = hit.get_mut("_score")
+                && let Some(value) = score.as_f64()
+            {
+                *score = serde_json::Number::from_f64(round_score(value))
+                    .map(JsonValue::Number)
+                    .unwrap_or(JsonValue::Null);
+            }
+        } else {
+            hit.remove("_score");
+        }
+        if let Some(grep) = hit.get_mut("_grep") {
+            compact_grep(grep);
+        }
+    }
+
+    let Some(projected) = &shape.projected else {
+        object.insert("hits".to_string(), JsonValue::Array(hits));
+        return;
+    };
+
+    let mut columns: Vec<String> = Vec::new();
+    if let Some(lead) = shape.lead
+        && hits.iter().any(|hit| hit.get(lead).is_some())
+    {
+        columns.push(lead.to_string());
+    }
+    for hit in &hits {
+        if let Some(hit) = hit.as_object() {
+            for key in hit.keys() {
+                if !columns.contains(key) {
+                    columns.push(key.clone());
+                }
+            }
+        }
+    }
+    // No hit to read the keys from: the fields asked for, so an empty page still says what its
+    // rows would have held.
+    if hits.is_empty() {
+        columns = shape.lead.map(str::to_string).into_iter().collect();
+        for field in projected {
+            if !columns.contains(field) {
+                columns.push(field.clone());
+            }
+        }
+    }
+
+    let rows: Vec<JsonValue> = hits
+        .into_iter()
+        .map(|hit| {
+            let mut hit = match hit {
+                JsonValue::Object(hit) => hit,
+                _ => serde_json::Map::new(),
+            };
+            JsonValue::Array(
+                columns
+                    .iter()
+                    .map(|column| hit.remove(column).unwrap_or(JsonValue::Null))
+                    .collect(),
+            )
+        })
+        .collect();
+    object.insert(
+        "columns".to_string(),
+        JsonValue::Array(columns.into_iter().map(JsonValue::String).collect()),
+    );
+    object.insert("rows".to_string(), JsonValue::Array(rows));
 }
 
 /// The MCP sort request's spelling of a sort as the storage one.
@@ -326,6 +512,14 @@ pub(super) fn search_index(
         let array_limit = effective_array_limit(&state, bounds.array.or(inline.array))?;
         let match_elements = state.match_elements(bounds.matches.or(inline.matches));
         let final_fields = index.fields.or(inline.fields);
+        let shape = AgentShape {
+            keep_score: final_fields
+                .as_ref()
+                .is_some_and(|fields| fields.iter().any(|field| field == "_score")),
+            projected: final_fields.clone(),
+            count_only: window.limit == 0,
+            lead: None,
+        };
         // The argument wins over an inline `sort` clause, as `limit` and `fields` do: a caller
         // that passed a structured sort chose it deliberately, where the clause may be part of
         // a query string it copied.
@@ -396,6 +590,7 @@ pub(super) fn search_index(
                     total_hits as usize,
                     why_empty.into_iter().collect(),
                 );
+                shape_for_agent(&mut response, &shape);
                 cap_response_bytes(&mut response, state.max_response_bytes);
                 Ok(response)
             }
@@ -487,6 +682,35 @@ pub(super) fn search_across_indexes(
         // Read before the requests move into the futures below, for the "did anything at
         // all answer" test after the merge.
         let index_count = indexes.len();
+
+        // A table only when every index searched is projected: one without a projection returns
+        // whole documents, and its rows beside the others' would be columns of nulls.
+        let projections: Vec<Option<&Vec<String>>> = indexes
+            .iter()
+            .map(|req| req.fields.as_ref().or(parsed_fields.as_ref()))
+            .collect();
+        let projected = projections.iter().all(Option::is_some).then(|| {
+            let mut union: Vec<String> = Vec::new();
+            for field in projections
+                .iter()
+                .flatten()
+                .flat_map(|fields| fields.iter())
+            {
+                if !union.contains(field) {
+                    union.push(field.clone());
+                }
+            }
+            union
+        });
+        let shape = AgentShape {
+            keep_score: projections
+                .iter()
+                .flatten()
+                .any(|fields| fields.iter().any(|field| field == "_score")),
+            projected,
+            count_only: window.limit == 0,
+            lead: Some("_index_source"),
+        };
 
         // Each index is searched concurrently with the others, up to
         // `MAX_CONCURRENT_INDEX_SEARCHES` at a time — the rest start as those finish.
@@ -742,6 +966,7 @@ pub(super) fn search_across_indexes(
             why_empty,
         );
 
+        shape_for_agent(&mut response, &shape);
         cap_response_bytes(&mut response, state.max_response_bytes);
         Ok(response)
     })
@@ -786,7 +1011,6 @@ mod tests {
 
         let kept = response["hits"].as_array().expect("hits").len();
         assert!(kept > 0 && kept < 50, "kept {kept} of 50");
-        assert_eq!(response["hits_returned"].as_u64(), Some(kept as u64));
         assert_eq!(response["_truncated"], json!(true));
         assert_eq!(response["_omitted_hits"].as_u64(), Some((50 - kept) as u64));
         // `total_hits` counts what matched, which trimming does not change.
@@ -845,6 +1069,171 @@ mod tests {
         let mut response = response_with(0);
         cap_response_bytes(&mut response, 1);
         assert!(response.get("_truncated").is_none());
-        assert_eq!(response["hits_returned"].as_u64(), Some(0));
+        assert_eq!(response["hits"], json!([]));
+    }
+
+    /// A table is trimmed as hits are: from the end, under `rows`, and said.
+    #[test]
+    fn a_table_is_trimmed_by_its_rows() {
+        let mut response = response_with(50);
+        shape_for_agent(&mut response, &shape(Some(&["id", "body"]), false));
+        cap_response_bytes(&mut response, 1_000);
+        let rows = response["rows"].as_array().expect("rows");
+        assert!(!rows.is_empty() && rows.len() < 50, "kept {}", rows.len());
+        assert_eq!(rows[0][0], json!("d000"));
+        assert_eq!(response["_truncated"], json!(true));
+        assert_eq!(
+            response["_omitted_hits"].as_u64(),
+            Some((50 - rows.len()) as u64)
+        );
+    }
+
+    fn shape(fields: Option<&[&str]>, keep_score: bool) -> AgentShape {
+        AgentShape {
+            projected: fields.map(|f| f.iter().map(|s| s.to_string()).collect()),
+            keep_score,
+            count_only: false,
+            lead: None,
+        }
+    }
+
+    /// An engine answer as the router returns it, for the shaping tests.
+    fn engine_answer(hits: Vec<JsonValue>) -> JsonValue {
+        json!({
+            "hits": hits,
+            "hits_returned": 2,
+            "total_hits": 7,
+            "limit": 2,
+            "offset": 0,
+            "took_ms": 3,
+            "stats": {"shards": {"total": 4, "responded": 4, "failed": 0},
+                      "timings_ms": {"parse": 0}, "fetched_docs": 2},
+        })
+    }
+
+    /// With a projection: the field names once, then one array per hit in the order asked; the
+    /// engine's account of itself gone, and what explains the answer kept.
+    #[test]
+    fn a_projected_answer_is_a_table_without_the_engine_account() {
+        let mut response = engine_answer(vec![
+            json!({"path": "a.rs", "line_from": 3, "_score": 4.249905586242676}),
+            json!({"path": "b.rs", "line_from": 9, "_score": 1.1}),
+        ]);
+        response["errors"] = json!(["Shard 1: unreachable"]);
+        shape_for_agent(&mut response, &shape(Some(&["path", "line_from"]), false));
+        assert_eq!(
+            response,
+            json!({
+                "total_hits": 7,
+                "limit": 2,
+                "offset": 0,
+                "errors": ["Shard 1: unreachable"],
+                "columns": ["path", "line_from"],
+                "rows": [["a.rs", 3], ["b.rs", 9]],
+            })
+        );
+    }
+
+    /// `_score` named among the fields stays, at three significant digits, in the place asked.
+    #[test]
+    fn a_score_asked_for_is_a_rounded_column() {
+        let mut response = engine_answer(vec![
+            json!({"path": "a.rs", "_score": 4.249905586242676}),
+            json!({"path": "b.rs", "_score": 0.0031234}),
+        ]);
+        shape_for_agent(&mut response, &shape(Some(&["path", "_score"]), true));
+        assert_eq!(response["columns"], json!(["path", "_score"]));
+        assert_eq!(response["rows"], json!([["a.rs", 4.25], ["b.rs", 0.00312]]));
+    }
+
+    #[test]
+    fn a_score_rounds_to_three_significant_digits() {
+        for (score, rounded) in [
+            (4.249905586242676, 4.25),
+            (0.6125780344009399, 0.613),
+            (23.38597869873047, 23.4),
+            (1.0, 1.0),
+            (0.0, 0.0),
+            (0.00031234, 0.000312),
+        ] {
+            assert_eq!(round_score(score), rounded, "{score}");
+        }
+    }
+
+    /// Whole documents stay objects — they differ in what they hold — and still lose `_score`
+    /// and the engine's account.
+    #[test]
+    fn an_unprojected_answer_keeps_its_documents() {
+        let mut response = engine_answer(vec![
+            json!({"id": "1", "title": "x", "_score": 2.0}),
+            json!({"id": "2", "body": "y", "_score": 1.0}),
+        ]);
+        shape_for_agent(&mut response, &shape(None, false));
+        assert_eq!(
+            response,
+            json!({"total_hits": 7, "limit": 2, "offset": 0,
+                   "hits": [{"id": "1", "title": "x"}, {"id": "2", "body": "y"}]})
+        );
+    }
+
+    /// Metadata a hit gained follows the fields asked for, and a hit without it holds `null`.
+    /// A grep's lines come as `[line, text]`, the element third where the field is an array.
+    #[test]
+    fn metadata_is_a_column_and_grep_lines_are_pairs() {
+        let mut response = engine_answer(vec![
+            json!({"path": "a.rs", "_grep": {"field": "text", "lines": [
+                {"line": 4, "text": "fn spawn(", "ranges": [[3, 8]]}]}}),
+            json!({"path": "b.rs", "_grep": {"field": "text", "lines": [
+                {"line": 1, "text": "x", "ranges": [[0, 1]], "element": 2}], "lines_total": 31}}),
+            json!({"path": "c.rs", "_truncated_arrays": {"calls": 900}}),
+        ]);
+        shape_for_agent(&mut response, &shape(Some(&["path"]), false));
+        assert_eq!(
+            response["columns"],
+            json!(["path", "_grep", "_truncated_arrays"])
+        );
+        assert_eq!(
+            response["rows"],
+            json!([
+                ["a.rs", [[4, "fn spawn("]], null],
+                ["b.rs", {"lines": [[1, "x", 2]], "lines_total": 31}, null],
+                ["c.rs", null, {"calls": 900}],
+            ])
+        );
+    }
+
+    /// The window stays as it was honoured; an empty page still names its columns; a count has no
+    /// hits to shape at all.
+    #[test]
+    fn windows_empty_pages_and_counts() {
+        let mut paged = engine_answer(vec![]);
+        paged["offset"] = json!(20);
+        shape_for_agent(&mut paged, &shape(Some(&["path", "_score"]), true));
+        assert_eq!(
+            paged,
+            json!({"total_hits": 7, "limit": 2, "offset": 20,
+                   "columns": ["path", "_score"], "rows": []})
+        );
+
+        let mut counted = engine_answer(vec![]);
+        counted["limit"] = json!(0);
+        let mut count_only = shape(Some(&["path"]), false);
+        count_only.count_only = true;
+        shape_for_agent(&mut counted, &count_only);
+        assert_eq!(counted, json!({"total_hits": 7, "limit": 0, "offset": 0}));
+    }
+
+    /// A federated table leads with the index each row came from.
+    #[test]
+    fn a_federated_table_leads_with_the_source_index() {
+        let mut response = engine_answer(vec![
+            json!({"title": "x", "_index_source": "books"}),
+            json!({"title": "y", "_index_source": "papers"}),
+        ]);
+        let mut federated = shape(Some(&["title"]), false);
+        federated.lead = Some("_index_source");
+        shape_for_agent(&mut response, &federated);
+        assert_eq!(response["columns"], json!(["_index_source", "title"]));
+        assert_eq!(response["rows"], json!([["books", "x"], ["papers", "y"]]));
     }
 }

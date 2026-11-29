@@ -258,15 +258,74 @@ const FIELD_KEY_ORDER: &[&str] = &[
     "returned_as",
 ];
 
+/// The value each flag a described field carries has on most fields, said once on the entry as
+/// `field_defaults` and left off a field that agrees with it.
+///
+/// Written on every field, these five were a fifth of a wide index's description — `"searchable":
+/// true, "sortable": false, "returned": true, "default_search": false, "shadow": false` fifty
+/// times over — and the one field that differed was the one a reader had to find among them.
+/// Stated once, an omission is still an answer: a field without the key has the default.
+pub(super) const FIELD_DEFAULTS: &[(&str, bool)] = &[
+    ("searchable", true),
+    ("sortable", false),
+    ("returned", true),
+    ("default_search", false),
+    ("shadow", false),
+];
+
+/// Keep only the named fields of an index's entry, for a `describe_index` that asked for some.
+///
+/// The hints are built afterwards from what remains, so they cover the types and tokenizers of the
+/// fields asked about and no others. A name the index does not have is refused with the names it
+/// resembles: answering with the fields that were found would read as a description of all of
+/// them, and an agent would query the missing one as if it existed.
+pub(super) fn select_fields(mut entry: JsonValue, names: &[String]) -> Result<JsonValue, String> {
+    let infos = extract_field_info(&entry);
+    let unknown: Vec<&String> = names
+        .iter()
+        .filter(|name| !infos.iter().any(|info| &info.name == *name))
+        .collect();
+    if !unknown.is_empty() {
+        let index = entry.get("name").and_then(|v| v.as_str()).unwrap_or("?");
+        let all: Vec<&FieldInfo> = infos.iter().collect();
+        let lines: Vec<String> = unknown
+            .iter()
+            .map(|name| {
+                let near = super::diagnostics::similar_field_names(name, &all);
+                if near.is_empty() {
+                    format!("'{name}'")
+                } else {
+                    format!("'{name}' (similar: {})", near.join(", "))
+                }
+            })
+            .collect();
+        return Err(format!(
+            "index '{index}' has no field {}. Call describe_index without `fields` for all of them.",
+            lines.join(", ")
+        ));
+    }
+    // `field_count` stays the index's: it says how many there are, which a selection does not
+    // change, and a count of the ones asked for would read as a small index.
+    if let Some(fields) = entry.get_mut("fields").and_then(JsonValue::as_array_mut) {
+        fields.retain(|field| {
+            field
+                .get("name")
+                .and_then(|v| v.as_str())
+                .is_some_and(|name| names.iter().any(|asked| asked == name))
+        });
+    }
+    Ok(entry)
+}
+
 /// Turn an index's schema block into the entry `describe_index` returns: the block as
 /// `GET /_config` reports it, each field described by what a query can do with it rather than
-/// by what its schema declares, with one `query_hint` per field type present and one
+/// by what its schema declares, with the query hints for the field types present and one
 /// `tokenizer_hint` per tokenizer.
 ///
 /// Per field: `searchable` and `sortable` from the built index, `returned` — whether a hit
 /// carries it, false for a ghost alone — and the declaration keys removed
-/// ([`DECLARATION_KEYS`]). `shadow` and `default_search` stay on every field, so a `false` is
-/// an answer rather than an omission.
+/// ([`DECLARATION_KEYS`]). A flag is written only where it differs from [`FIELD_DEFAULTS`],
+/// which the entry carries as `field_defaults`.
 /// [`enrich_index_entry`] for an entry held by reference.
 pub(super) fn enrich_index_entry_owned(entry: &JsonValue) -> JsonValue {
     enrich_index_entry(entry.clone())
@@ -291,7 +350,12 @@ pub(super) fn enrich_index_entry(mut entry: JsonValue) -> JsonValue {
             let mut ordered = serde_json::Map::new();
             for key in FIELD_KEY_ORDER {
                 if let Some(value) = source.remove(*key) {
-                    ordered.insert(key.to_string(), value);
+                    let at_default = FIELD_DEFAULTS
+                        .iter()
+                        .any(|(flag, default)| flag == key && value.as_bool() == Some(*default));
+                    if !at_default {
+                        ordered.insert(key.to_string(), value);
+                    }
                 }
             }
             ordered.extend(source);
@@ -299,25 +363,13 @@ pub(super) fn enrich_index_entry(mut entry: JsonValue) -> JsonValue {
         }
     }
 
-    // One hint per distinct type rather than per field: the hint depends on nothing else, so on
-    // a wide index repeating it per field is the same paragraph a dozen times.
-    let mut seen: Vec<String> = Vec::new();
-    for info in &field_infos {
-        if !seen.contains(&info.field_type) {
-            seen.push(info.field_type.clone());
-        }
-    }
-    seen.sort();
-
-    let query_hints: Vec<JsonValue> = seen
+    // The hints depend on the types present and nothing else, so they are built from the set of
+    // them: per type the forms it supports, and per form its caveats once.
+    let types: Vec<&str> = field_infos
         .iter()
-        .map(|field_type| {
-            serde_json::json!({
-                "type": field_type,
-                "query_hint": field_type_query_hint(field_type),
-            })
-        })
+        .map(|info| info.field_type.as_str())
         .collect();
+    let query_hints = cameodb_mcp::syntax::query_hints_for(&types);
 
     // The same economy for tokenizers: the name on each field, the rule once. A string field
     // reports `raw`, so the whole-value rule is here whenever a string field is.
@@ -341,11 +393,27 @@ pub(super) fn enrich_index_entry(mut entry: JsonValue) -> JsonValue {
         .collect();
 
     if let Some(obj) = entry.as_object_mut() {
-        obj.insert("query_hints".to_string(), JsonValue::Array(query_hints));
-        obj.insert(
+        // Placed just before `fields`, which it is the key to.
+        let defaults: serde_json::Map<String, JsonValue> = FIELD_DEFAULTS
+            .iter()
+            .map(|(flag, default)| (flag.to_string(), JsonValue::Bool(*default)))
+            .collect();
+        let mut ordered = serde_json::Map::new();
+        for (key, value) in std::mem::take(obj) {
+            if key == "fields" {
+                ordered.insert(
+                    "field_defaults".to_string(),
+                    JsonValue::Object(defaults.clone()),
+                );
+            }
+            ordered.insert(key, value);
+        }
+        ordered.insert("query_hints".to_string(), query_hints);
+        ordered.insert(
             "tokenizer_hints".to_string(),
             JsonValue::Array(tokenizer_hints),
         );
+        *obj = ordered;
     }
 
     entry
@@ -468,45 +536,60 @@ mod tests {
                 assert!(f.get(*key).is_none(), "{f}");
             }
         }
-        assert_eq!(field("title")["returned"], true);
+        // A flag is written where it differs from the defaults, which the entry states once,
+        // just before the fields.
+        assert_eq!(
+            described["field_defaults"],
+            serde_json::json!({"searchable": true, "sortable": false, "returned": true,
+                               "default_search": false, "shadow": false})
+        );
+        let keys = |f: &JsonValue| f.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+        let entry_keys = keys(&described);
+        let at = |key: &str| entry_keys.iter().position(|k| k == key).unwrap();
+        assert_eq!(at("field_defaults") + 1, at("fields"), "{entry_keys:?}");
+
+        assert!(
+            field("authors").get("shadow").is_none(),
+            "at the default: {}",
+            field("authors")
+        );
         assert_eq!(
             field("text_hr")["returned"],
             false,
             "a ghost is searched, never returned"
         );
         assert_eq!(field("year")["sortable"], true);
-        assert_eq!(
-            field("authors")["shadow"],
-            false,
-            "false is an answer, so it stays"
-        );
+        assert_eq!(field("title")["default_search"], true);
         // Every field's keys in one order.
-        let keys = |f: &JsonValue| f.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
-        assert_eq!(
-            keys(field("year")),
-            [
-                "name",
-                "type",
-                "searchable",
-                "sortable",
-                "returned",
-                "default_search",
-                "shadow"
-            ]
-        );
+        assert_eq!(keys(field("year")), ["name", "type", "sortable"]);
+        assert_eq!(keys(field("authors")), ["name", "type", "tokenizer"]);
         assert_eq!(
             keys(field("text_hr")),
             [
                 "name",
                 "type",
                 "tokenizer",
-                "searchable",
-                "sortable",
                 "returned",
                 "default_search",
-                "shadow",
                 "ghost"
             ]
+        );
+
+        // Hints for the types present: what each supports, and each caveat once.
+        let hints = &described["query_hints"];
+        let types: Vec<&String> = hints["types"].as_object().unwrap().keys().collect();
+        assert_eq!(types, ["i64", "string", "text"]);
+        assert!(
+            hints["types"]["string"]["supports"]
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::json!("field:/regex/"))
+        );
+        let regex = hints["caveats"]["field:/regex/"].as_str().unwrap();
+        assert_eq!(
+            regex.matches("Anchored at both ends").count(),
+            1,
+            "said once for string and text: {regex}"
         );
 
         let tokenizers: Vec<&str> = described["tokenizer_hints"]
@@ -518,5 +601,56 @@ mod tests {
         assert_eq!(tokenizers, ["en_stem", "hr_stem_fold", "raw"]);
         let raw = &described["tokenizer_hints"][2]["matching"];
         assert!(raw.as_str().unwrap().contains("case"), "{raw}");
+    }
+
+    fn papers() -> JsonValue {
+        serde_json::json!({
+            "name": "papers",
+            "field_count": 3,
+            "fields": [
+                {"name": "title", "type": "text", "tokenizer": "en_stem", "searchable": true},
+                {"name": "venue", "type": "string", "tokenizer": "raw", "searchable": true},
+                {"name": "year", "type": "i64", "searchable": true, "sortable": true},
+            ]
+        })
+    }
+
+    /// Some fields only, and the hints for their types and tokenizers only; the index's own
+    /// field count stays what it is.
+    #[test]
+    fn a_selection_describes_the_named_fields_and_their_hints() {
+        let described = enrich_index_entry(
+            select_fields(papers(), &["year".to_string(), "venue".to_string()]).unwrap(),
+        );
+        let names: Vec<&str> = described["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["venue", "year"]);
+        assert_eq!(described["field_count"], 3);
+        let types: Vec<&String> = described["query_hints"]["types"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .collect();
+        assert_eq!(types, ["i64", "string"]);
+        let tokenizers: Vec<&str> = described["tokenizer_hints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| h["tokenizer"].as_str().unwrap())
+            .collect();
+        assert_eq!(tokenizers, ["raw"], "no en_stem: title was not asked for");
+    }
+
+    /// A name the index does not have is refused, with the names it resembles, rather than
+    /// answered with the ones that were found.
+    #[test]
+    fn a_selection_naming_an_unknown_field_is_refused() {
+        let err = select_fields(papers(), &["year".to_string(), "titel".to_string()]).unwrap_err();
+        assert!(err.contains("'titel'"), "{err}");
+        assert!(err.contains("title"), "should suggest the near name: {err}");
     }
 }

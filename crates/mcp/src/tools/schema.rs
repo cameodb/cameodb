@@ -168,6 +168,9 @@ pub(crate) struct DescribeIndexArgs {
     pub(crate) index: String,
     #[serde(default)]
     pub(crate) paths_under: Option<String>,
+    /// Describe only these fields, with the hints their types and tokenizers need.
+    #[serde(default)]
+    pub(crate) fields: Option<Vec<String>>,
 }
 
 /// `list_indexes` takes nothing, and says so by refusing everything.
@@ -246,7 +249,7 @@ fn metrics_schema() -> JsonValue {
 fn grep_schema() -> JsonValue {
     json!({
         "type": "object",
-        "description": "A regular expression over one field's stored text — what searching code mostly is: `fn\\s+\\w+_reload\\(` across a repository. The hits are the query's documents whose text the pattern matches; each carries `_grep`: `{field, lines: [{line, text, ranges}]}`, `line` counted from 1 in the field's text and `ranges` byte ranges of the matches within `text`, at most 20 lines with `lines_total` past them. The answer's `grep` says how many candidates were found and verified, and `partial: true` when more were found than a search verifies — then the hits and `total_hits` are of the verified ones; narrow the query. The field needs a trigram column (`describe_index` shows a `trigram` ghost of it); a pattern needs a literal of three characters or more, unless the rest of the query is narrow. Rust regex syntax, matched anywhere in the text, `^` and `$` at line ends.",
+        "description": "A regular expression over one field's stored text — what searching code mostly is: `fn\\s+\\w+_reload\\(` across a repository. The hits are the query's documents whose text the pattern matches; each carries `_grep`, its matching lines as `[line, text]` — `line` counted from 1 in the field's text, not in any file it came from (where a document records the line its text starts at, L, the file line is L + line - 1); the element's position third when the field is an array — at most 20, and past them `{lines, lines_total}`. The answer's `grep` says how many candidates were found and verified, and `partial: true` when more were found than a search verifies — then the hits and `total_hits` are of the verified ones; narrow the query. The field needs a trigram column (`describe_index` shows a `trigram` ghost of it); a pattern needs a literal of three characters or more, unless the rest of the query is narrow. Rust regex syntax, matched anywhere in the text, `^` and `$` at line ends.",
         "properties": {
             "field": { "type": "string", "description": "The field whose stored text is searched." },
             "pattern": { "type": "string", "description": "The regular expression." },
@@ -306,13 +309,13 @@ pub(crate) fn search_index_input_schema(limits: ToolLimits) -> JsonValue {
                 "type": "integer",
                 "minimum": 0,
                 "description": format!(
-                    "How many hits to skip before the first one returned. With `limit` as the page size, page N is `offset = N * limit`. There are more results when `offset + hits_returned < total_hits`, and an offset at or past `total_hits` returns an empty page with a `_warning` saying so rather than an error. The engine fetches offset + limit hits, so `offset + limit` must not exceed {max_search_limit} — a deep page costs what a large limit costs. Sorting is what makes a page mean anything: without a `sort` the order is by relevance, which is stable for one query against unchanged data but not across writes. Defaults to 0."
+                    "How many hits to skip before the first one returned. With `limit` as the page size, page N is `offset = N * limit`. There are more results when `offset` plus the hits returned is below `total_hits`, and an offset at or past `total_hits` returns an empty page with a `_warning` saying so rather than an error. The engine fetches offset + limit hits, so `offset + limit` must not exceed {max_search_limit} — a deep page costs what a large limit costs. Sorting is what makes a page mean anything: without a `sort` the order is by relevance, which is stable for one query against unchanged data but not across writes. Defaults to 0."
                 )
             },
             "fields": {
                 "type": "array",
                 "items": { "type": "string" },
-                "description": "Field names to include in results (field projection). Fields are returned in the exact order specified. Metadata fields (like '_score') are always included automatically."
+                "description": "Field names to include in results (field projection), returned as `columns` and `rows` in the exact order specified. Name `_score` for the relevance score; metadata such as `_grep` and `_truncated_arrays` is added as a column whenever a hit carries it."
             },
             "array": array_schema(max_array_limit),
             "matches": matches_schema(),
@@ -357,7 +360,7 @@ pub(crate) fn search_across_indexes_input_schema(limits: ToolLimits) -> JsonValu
                                 "fields": {
                                     "type": "array",
                                     "items": { "type": "string" },
-                                    "description": "Fields to include from this index. Fields are returned in the exact order specified. Metadata fields (like '_score') are always included automatically."
+                                    "description": "Fields to include from this index, in the exact order specified. Name `_score` for the relevance score. When every index has fields, the answer is one table: `columns`, then `rows`."
                                 },
                                 "sort": sort_schema()
                             },
@@ -405,6 +408,11 @@ pub(crate) fn describe_index_input_schema() -> JsonValue {
             "paths_under": {
                 "type": "string",
                 "description": "A json field, or a path inside one — `data` or `data.package` — whose paths to list in full: that path and every path beneath it, with the types found at each, as `paths_seen` on the field. For a json field whose listing came back `paths_seen_truncated`; its `paths_seen_top` names the top-level keys to list this way."
+            },
+            "fields": {
+                "type": "array",
+                "items": { "type": "string" },
+                "description": "Describe only these fields, as `list_indexes` names them, with the query and tokenizer hints their types need: a fraction of the whole description on a wide index. A name the index does not have is refused with the names it resembles. Omit for every field."
             }
         },
         "required": ["index"],

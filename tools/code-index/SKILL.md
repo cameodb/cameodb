@@ -77,14 +77,17 @@ with the element, its path and its exact line range; you then read only those li
 2. Freshness: if files changed since the last load (yours or the developer's), run `sync` —
    seconds on an ordinary repository. After you edit files, line numbers in the index are stale
    until the next `sync`.
-3. The fields below are described in the index itself; `describe_index` shows them.
+3. Skip a full `describe_index`: the recipes below cover the fields, and the whole description
+   is about 4,500 tokens. For a field they do not cover, describe just it:
+   `describe_index` with `fields: ["macros"]`.
 4. If `search_index` does not list a `grep` argument, the MCP session predates the node's
    current build: the inline form below works regardless, and reconnecting refreshes the tools.
 
 ### The workflow
 
 1. **Locate** with a narrow query and a projection — never fetch `text` to look around:
-   `fields: ["path","unit_type","symbol","line_from","line_to","signature"]`.
+   `fields: ["path","unit_type","symbol","line_from","line_to","signature"]`. A projected answer
+   is a table: `columns` once, then one array per hit in `rows`, in that order.
 2. **Read** only the range: `Read(path, offset=line_from, limit=line_to-line_from+1)`, or ask
    for `text` on the one hit you need (`id:"path#00012"` is the fastest lookup).
 3. **Expand** along links — callers, references, members — one query each, instead of opening
@@ -102,17 +105,18 @@ Add `AND repo:<name>` only if an index holds several repositories (normally it h
 | Declaration vs definition (C/C++, Rust traits) | add `AND is_declaration:true` / `false` — same `symbol`, header and source file |
 | Outline of a file | `path:"src/auth.rs" AND depth:1`, sort `seq` asc (`seq,unit_type,name,line_from,line_to,signature`) |
 | Methods / members of a type | `owner:Db AND unit_type:fn`; the type's own row lists them in `members` |
-| Who calls `spawn`? | `calls:spawn` (bare name) or `calls:"key_watch::spawn"` (path as written) |
+| Who calls `spawn`? | `calls:spawn` (bare name) or `calls:"key_watch::spawn"` (path as written). A call inside a macro's arguments (`assert_eq!(spawn(…))`) is not in `calls`: add `OR text_ident:spawn` to catch those |
+| The exact call lines | `calls:spawn` with `grep: {"field": "text", "pattern": "spawn\\("}`: a function row can span hundreds of lines, and the grep gives the lines themselves |
 | Who mentions a type or identifier in code? | `refs:KeyReloader` (comments and strings excluded) |
 | Who imports it? | `uses:"crate::auth::KeyReloader"`; C/C++ `uses:"Interpreters/Context.h"` |
 | Implementations of a trait | `trait:Display` (Rust impl rows) |
 | Subclasses | `bases:IStorage AND is_declaration:false` (C++ and Python) |
-| Tests touching something | `is_test:true AND calls:reload`; production code only: `test_code:false` |
+| Tests touching something | `test_code:true AND calls:reload` — `test_code` covers helpers inside `mod tests` too, `is_test` only `#[test]` functions; production code only: `test_code:false` |
 | Name by its words, any convention | `name_parts:reload` → `KeyReloader`, `reload_keys`, `reloading` |
 | Name by suffix / any piece | `name:*Reloader`, `name_sub:eload` (3+ chars, any case) |
 | Files by path | `path:crates/server/*`, `path:*.rs`, `path:*/tests/*`, `path_ext:hpp`, `path_text:auth` |
 | A literal in source (grep) | `text_sub:"fn spawn("` — any case, 3+ chars, across punctuation; quote it |
-| A pattern in source (regex) | `search_index` with `grep: {"field": "text", "pattern": "fn\\s+\\w+_reload\\("}`, or inline `* grep text:/fn\s+\w+_reload\(/` (no spaces: `\s`); each hit's `_grep.lines` has `line` within the row — the file line is `line_from + line - 1` |
+| A pattern in source (regex) | `search_index` with `grep: {"field": "text", "pattern": "fn\\s+\\w+_reload\\("}`, or inline `* grep text:/fn\s+\w+_reload\(/` (no spaces: `\s`); each hit's `_grep` is `[[line, text], …]` with `line` within the row — project `line_from`, and the file line is `line_from + line - 1` |
 | Names by pattern | `name:/.*[Rr]eload.*/`, `symbol:/storage::query::screen_.*/` — a regex over the whole value, case included, anchored at both ends; `path` alike |
 | An exact identifier anywhere in code | `text_ident:key_reloader` (whole identifier, any case) |
 | Concept / purpose | `doc:reload AND unit_type:fn` (doc comments, stemmed); or bare words (default fields) |

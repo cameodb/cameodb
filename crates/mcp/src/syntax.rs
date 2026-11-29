@@ -590,7 +590,7 @@ pub const SORT_RULES: &[&str] = &[
      works for text, string, ip, json with paths and the numeric and date types. It does nothing \
      on a boolean, bytes or facet field: no column is built for those, so `fast` on one reads \
      back as `false`.",
-    "Under a numeric or date sort every hit carries `_score` of 1.0, because no relevance score is \
+    "Under a numeric or date sort `_score` is 1.0 on every hit, because no relevance score is \
      computed. Do not read it as a ranking.",
     "Ascending unless `desc` is given.",
 ];
@@ -935,6 +935,81 @@ pub fn hint_for_type(field_type: &str) -> String {
     hint
 }
 
+/// The query hints `describe_index` gives for the field types an index holds.
+///
+/// Two parts. `types` says, per type, what it is and the forms it supports — a list of forms,
+/// which is all a caller needs to pick one. `caveats` says, per form, what changes its result,
+/// once: the string and text hints used to carry the same paragraphs on `/regex/`, `pre*`,
+/// `*suffix` and `*infix*` each, which on an index holding both was most of what it read. A caveat
+/// true of only some of the index's types that support the form names them, so nothing
+/// [`hint_for_type`] says is lost, only its repetition.
+pub fn query_hints_for(field_types: &[&str]) -> JsonValue {
+    let mut present: Vec<&str> = field_types.to_vec();
+    present.sort_unstable();
+    present.dedup();
+
+    let mut types = serde_json::Map::new();
+    for field_type in &present {
+        let normalized = normalize_type(field_type);
+        let forms = operators_for(normalized);
+        let entry = if forms.is_empty() {
+            json!({
+                "about": format!(
+                    "Unrecognised field type '{field_type}'. Use `field:value` and check the index schema."
+                )
+            })
+        } else {
+            let about = FIELD_TYPES
+                .iter()
+                .find(|(name, _)| *name == normalized)
+                .map(|(_, summary)| *summary)
+                .unwrap_or("");
+            json!({
+                "about": about,
+                "supports": forms.iter().map(|op| op.syntax).collect::<Vec<_>>(),
+            })
+        };
+        types.insert((*field_type).to_string(), entry);
+    }
+
+    let normalized: Vec<&str> = present.iter().map(|t| normalize_type(t)).collect();
+    let mut caveats = serde_json::Map::new();
+    for op in OPERATORS {
+        let holders: Vec<&str> = op
+            .types
+            .iter()
+            .copied()
+            .filter(|t| normalized.contains(t))
+            .collect();
+        if holders.is_empty() {
+            continue;
+        }
+        let parts: Vec<String> = op
+            .caveats
+            .iter()
+            .filter_map(|caveat| {
+                let on: Vec<&str> = holders
+                    .iter()
+                    .copied()
+                    .filter(|t| caveat.applies_to(t))
+                    .collect();
+                if on.is_empty() {
+                    None
+                } else if on.len() == holders.len() {
+                    Some(caveat.text.to_string())
+                } else {
+                    Some(format!("On {}: {}", on.join(" and "), caveat.text))
+                }
+            })
+            .collect();
+        if !parts.is_empty() {
+            caveats.insert(op.syntax.to_string(), JsonValue::String(parts.join(" ")));
+        }
+    }
+
+    json!({ "types": types, "caveats": caveats })
+}
+
 /// The full reference, as `validate_query` returns it.
 pub fn reference_json() -> JsonValue {
     let operators: Vec<JsonValue> = OPERATORS
@@ -1154,6 +1229,45 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Every caveat [`hint_for_type`] gives a type is in [`query_hints_for`] once, and one true of
+    /// only some of the types holding its form names them.
+    #[test]
+    fn grouped_hints_say_each_caveat_once_and_lose_none() {
+        let types = [TYPE_STRING, TYPE_TEXT, TYPE_I64];
+        let hints = query_hints_for(&types);
+        let caveats: Vec<&str> = hints["caveats"]
+            .as_object()
+            .unwrap()
+            .values()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        let all = caveats.join(" ");
+        for t in types {
+            for op in operators_for(t) {
+                for caveat in op.caveats.iter().filter(|c| c.applies_to(t)) {
+                    assert_eq!(
+                        all.matches(caveat.text).count(),
+                        1,
+                        "{} on {t}: {}",
+                        op.syntax,
+                        caveat.text
+                    );
+                }
+            }
+            let supports = hints["types"][t]["supports"].as_array().unwrap();
+            assert_eq!(supports.len(), operators_for(t).len(), "{t}");
+        }
+        // The prefix caveat about stemming is true of text alone, and says so.
+        let prefix = hints["caveats"]["field:pre*"].as_str().unwrap();
+        assert!(prefix.contains("On text: "), "{prefix}");
+        assert!(
+            query_hints_for(&["something_else"])["types"]["something_else"]["about"]
+                .as_str()
+                .unwrap()
+                .contains("Unrecognised")
+        );
     }
 
     /// `exact` is what a schema may call a string field; a hint for it must not be the fallback.

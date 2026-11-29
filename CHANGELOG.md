@@ -121,6 +121,26 @@ things need every node of a cluster upgraded first:
   field unless `default_fields` names it. `default_fold` is `default` with diacritics folded and no
   language: `zupanija` finds `Županija`, word by word, where `raw_fold` keeps the whole value.
 
+### Changed
+
+- **MCP search answers are shaped for the agent reading them.** With `fields`, `search_index`
+  and `search_across_indexes` answer with a table: `columns` names the fields once, in the order
+  asked, then any metadata a hit carries (`_grep`, `_truncated_arrays`, `_matched_elements`), and
+  `rows` holds one array per hit. Without `fields` the hits stay whole documents. The engine's
+  account of itself — `stats`, `took_ms`, `hits_returned` — is left off; `total_hits`, `limit`,
+  `offset`, `errors`, `grep` and `_warning` stay. `_score` comes back only when named in
+  `fields`, to three significant digits, and a grep's lines come as `[line, text]`. On a set of
+  nine code-navigation tasks the answers are 58% of their former size, and the tokens an agent
+  spends on them fell from 6,349 to 4,080 — against 7,868 for the same tasks done with `rg`. The
+  HTTP API is unchanged and still returns all of it.
+- **`describe_index` states each flag's default once.** A field carries `searchable`,
+  `sortable`, `returned`, `default_search` and `shadow` only where it differs from
+  `field_defaults`, and `query_hints` lists per type the forms it supports (`types`) and per form
+  what changes its result (`caveats`), once instead of under every type sharing the form. Nothing
+  is dropped; a code index's description fell from 25.6 KB to 18.0 KB. `describe_index` takes
+  `fields` to describe some fields only, with the hints their types need, and refuses a name the
+  index does not have with the ones it resembles.
+
 ### Performance
 
 Measured 2026-11-29 with `cameodb-bench` on one node: Apple M5 Pro (15 cores), 4 shards, default

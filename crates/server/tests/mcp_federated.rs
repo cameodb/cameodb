@@ -300,6 +300,29 @@ impl Drop for TestNode {
     }
 }
 
+/// The hits of a search tool's answer as objects, whichever shape it came in: `hits` as they are,
+/// or a table's `rows` keyed by its `columns`, `null` cells left out as a hit without the field.
+fn hits_of(result: &Value) -> Vec<Value> {
+    if let (Some(columns), Some(rows)) = (result["columns"].as_array(), result["rows"].as_array()) {
+        return rows
+            .iter()
+            .map(|row| {
+                let mut hit = serde_json::Map::new();
+                for (column, cell) in columns.iter().zip(row.as_array().into_iter().flatten()) {
+                    if !cell.is_null() {
+                        hit.insert(
+                            column.as_str().unwrap_or_default().to_string(),
+                            cell.clone(),
+                        );
+                    }
+                }
+                Value::Object(hit)
+            })
+            .collect();
+    }
+    result["hits"].as_array().cloned().unwrap_or_default()
+}
+
 fn http() -> reqwest::Client {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
@@ -875,8 +898,10 @@ async fn the_discovery_tools_describe_the_fields_an_index_has() {
                 "'{declaration}' is a declaration an agent reads as an answer: {field}"
             );
         }
-        assert_eq!(field["returned"].as_bool(), Some(true), "{field}");
+        // Every field here is returned, which is the default: said once, not on each field.
+        assert!(field.get("returned").is_none(), "{field}");
     }
+    assert_eq!(described["field_defaults"]["returned"], json!(true));
 
     // And how each tokenizer matches, once per tokenizer the fields use.
     let tokenizer_hints = described["tokenizer_hints"]
@@ -890,17 +915,26 @@ async fn the_discovery_tools_describe_the_fields_an_index_has() {
     );
 
     // The per-type hints are the mechanism the whole guidance design rests on.
-    let hints = described["query_hints"].as_array().expect("query_hints");
+    let hints = described["query_hints"]["types"]
+        .as_object()
+        .expect("query_hints.types");
     assert!(
-        hints.iter().any(|h| h["type"] == "date") && hints.iter().any(|h| h["type"] == "text"),
+        hints.contains_key("date") && hints.contains_key("text"),
         "no hint for the types this index actually has: {described}"
     );
     assert!(
-        hints.iter().all(|h| !h["query_hint"]
+        hints.values().all(|h| !h["about"]
             .as_str()
             .unwrap_or_default()
-            .contains("Unrecognised")),
+            .contains("Unrecognised")
+            && h["supports"].as_array().is_some_and(|s| !s.is_empty())),
         "a hint that does not recognise its own field type is worse than none: {described}"
+    );
+    assert!(
+        described["query_hints"]["caveats"]
+            .as_object()
+            .is_some_and(|c| !c.is_empty()),
+        "{described}"
     );
 
     // The catalogue tool the prompt names as the first discovery step names the fields too,
@@ -1038,10 +1072,16 @@ async fn a_shadow_field_is_described_as_the_queryable_alias_of_id() {
         "nothing in the description distinguishes the identifier's own name from a dead field: \
          {described}"
     );
+    // Elsewhere the flag is at its default, which the description states once: an omission
+    // that is still an answer.
+    assert!(
+        field("title").get("shadow").is_none(),
+        "only a field that differs carries the flag: {described}"
+    );
     assert_eq!(
-        field("title")["shadow"].as_bool(),
-        Some(false),
-        "the flag has to be present on every field to be readable as an answer: {described}"
+        described["field_defaults"]["shadow"],
+        json!(false),
+        "{described}"
     );
 
     // And `validate_query`, which is where an agent goes when it doubts a query, must not send
@@ -1137,7 +1177,10 @@ async fn a_shadow_index_returns_its_identifier_under_the_shadow_name() {
             json!({"index": "files", "query": "title:record", "fields": ["id"]}),
         )
         .await;
-    let hit = &projected["hits"][0];
+    // A projection is a table, and its column is the name the hits carry.
+    assert_eq!(projected["columns"], json!(["sha1"]), "{projected}");
+    let hits = hits_of(&projected);
+    let hit = &hits[0];
     assert_eq!(
         hit["sha1"].as_str(),
         Some("deadbeef01"),
@@ -1988,11 +2031,6 @@ max_response_bytes = 900
             Some((12 - kept) as u64),
             "{tool} did not account for what it left out: {result}"
         );
-        assert_eq!(
-            result["hits_returned"].as_u64(),
-            Some(kept as u64),
-            "{tool} reported a count it did not return: {result}"
-        );
         // What matched is unchanged by what was returned.
         assert_eq!(
             result["total_hits"].as_u64(),
@@ -2133,11 +2171,15 @@ async fn a_tool_result_has_one_shape_whatever_revision_the_client_speaks() {
             parsed["hits"].is_array(),
             "{tool}: 'hits' is not an array: {parsed}"
         );
-        for key in ["hits_returned", "total_hits"] {
+        for key in ["total_hits", "limit", "offset"] {
             assert!(
                 parsed[key].is_u64(),
                 "{tool}: '{key}' is not an integer: {parsed}"
             );
+        }
+        // The engine's account of itself is for the HTTP API; an agent reads the hits.
+        for key in ["stats", "took_ms", "hits_returned"] {
+            assert!(parsed.get(key).is_none(), "{tool}: '{key}' in {parsed}");
         }
     }
 }
@@ -2198,21 +2240,33 @@ async fn a_hit_carries_no_internal_shard_identity() {
             "search_across_indexes",
             json!({"indexes": [{"index": "alpha"}, {"index": "beta"}], "query": "title:record", "limit": 10}),
         ),
+        (
+            "scored",
+            "search_index",
+            json!({"index": "alpha", "query": "title:record", "limit": 10, "fields": ["title", "_score"]}),
+        ),
     ] {
         let (is_error, result) = node.call_tool(tool, arguments).await;
         assert!(!is_error, "{label}: {result}");
-        let hits = result["hits"].as_array().expect("hits");
+        let hits = hits_of(&result);
         assert!(!hits.is_empty(), "{label} returned nothing: {result}");
-        for hit in hits {
+        for hit in &hits {
             assert!(
                 hit.get("shard_id").is_none(),
                 "{label}: a hit carries the shard that served it: {hit}"
             );
-            // The metadata that is useful is still there, under the convention that marks it.
-            assert!(
-                hit.get("_score").is_some(),
-                "{label}: a hit lost its score: {hit}"
-            );
+            // The score comes when it is asked for, rounded; the order ranks the hits otherwise.
+            match label {
+                "scored" => {
+                    let score = hit["_score"].as_f64().expect("a score asked for");
+                    let three_digits: f64 = format!("{score:.2e}").parse().expect("a number");
+                    assert_eq!(score, three_digits, "{label}: not rounded: {hit}");
+                }
+                _ => assert!(
+                    hit.get("_score").is_none(),
+                    "{label}: a score nobody asked for: {hit}"
+                ),
+            }
         }
     }
 
@@ -2457,9 +2511,7 @@ async fn every_advertised_tool_arrives_annotated() {
 
 /// Every id of a result, in the order returned.
 fn ids_of(result: &Value) -> Vec<String> {
-    result["hits"]
-        .as_array()
-        .expect("hits array")
+    hits_of(result)
         .iter()
         .map(|hit| hit["id"].as_str().unwrap_or("<missing>").to_string())
         .collect()
@@ -2569,7 +2621,7 @@ async fn a_page_past_the_end_says_so_rather_than_blaming_the_query() {
         .await;
     assert!(!is_error, "a page past the end is answered: {result}");
 
-    assert_eq!(result["hits_returned"], json!(0));
+    assert_eq!(result["hits"], json!([]));
     assert_eq!(
         result["total_hits"],
         json!(3),

@@ -9,7 +9,7 @@ use crate::authz::retain_visible_indexes;
 use crate::mcp::diagnostics::{analyze_query, cameodb_syntax_reference, tool_error};
 use crate::mcp::schema::{
     absent_index_reason, catalogue_entry, enrich_index_entry, enrich_index_entry_owned,
-    extract_field_info, extract_field_names, index_schema,
+    extract_field_info, extract_field_names, index_schema, select_fields,
 };
 use crate::node::ClientOp;
 use crate::state::AppState;
@@ -18,6 +18,7 @@ pub(super) fn describe_index(
     state: AppState,
     index: String,
     paths_under: Option<String>,
+    fields: Option<Vec<String>>,
 ) -> BoxFuture<'static, Result<JsonValue, ToolError>> {
     Box::pin(async move {
         let listing = state
@@ -58,6 +59,15 @@ pub(super) fn describe_index(
                 with_listing_under(entry, &read)
             }
             None => entry,
+        };
+
+        // Some fields only, with the hints their types and tokenizers need: on a wide index that
+        // is a fraction of the whole description, for a caller that knows what it is looking for.
+        let entry = match fields {
+            Some(names) if !names.is_empty() => {
+                select_fields(entry, &names).map_err(ToolError::caller)?
+            }
+            _ => entry,
         };
 
         Ok(enrich_index_entry(entry))
@@ -301,7 +311,7 @@ pub(super) fn index_stats(
 ) -> BoxFuture<'static, Result<JsonValue, ToolError>> {
     Box::pin(async move {
         if let Some(index_name) = index {
-            let details = describe_index(state.clone(), index_name.clone(), None).await?;
+            let details = describe_index(state.clone(), index_name.clone(), None, None).await?;
             let field_names = extract_field_names(&details);
 
             return Ok(serde_json::json!({

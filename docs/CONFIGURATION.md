@@ -1289,7 +1289,7 @@ everything will report it as everything.
 - Set it explicitly only to go **below** the message size, which is worth doing when the
   callers are agents whose context is smaller than what the node can send. To go above it,
   raise `limits.max_record_size_mb` and every limit moves together.
-- `total_hits` still counts what matched. `hits_returned` counts what came back.
+- `total_hits` still counts what matched; the `rows` (or `hits`) left are what came back.
 - One hit always survives, even one larger than the whole allowance: a response trimmed to
   nothing is indistinguishable from a query that matched nothing.
 - Applies to the MCP search tools, like `max_search_limit`, and for the same reason.

@@ -52,8 +52,9 @@ impl McpBackend for AppState {
         &self,
         index: String,
         paths_under: Option<String>,
+        fields: Option<Vec<String>>,
     ) -> BoxFuture<'_, Result<JsonValue, ToolError>> {
-        discovery::describe_index(self.clone(), index, paths_under)
+        discovery::describe_index(self.clone(), index, paths_under, fields)
     }
 
     fn list_indexes(&self, authz: McpAuthzRef) -> BoxFuture<'_, Result<JsonValue, ToolError>> {

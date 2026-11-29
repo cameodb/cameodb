@@ -197,7 +197,9 @@ where
         "describe_index" => {
             let args: DescribeIndexArgs = decode_args("describe_index", params.arguments)?;
             check_index(authz, &args.index, required)?;
-            backend.describe_index(args.index, args.paths_under).await
+            backend
+                .describe_index(args.index, args.paths_under, args.fields)
+                .await
         }
         "list_indexes" => {
             let ListIndexesArgs {} = decode_args("list_indexes", params.arguments)?;
@@ -315,10 +317,13 @@ fn check_index(authz: &McpAuthzRef, index: &str, required: McpCapability) -> Res
 fn search_index_description() -> String {
     format!(
         "Full-text search over one CameoDB index.\n\n\
-         Results carry `_score` and, when a projection was requested, only the named fields in \
-         the order given. Each array in a hit keeps at most `array` elements; a hit that lost \
-         elements names them in `_truncated_arrays` with their original lengths, and a cut array \
-         leads with the elements the query matched, their stored positions in \
+         `total_hits` counts every match. With `fields`, the hits come as a table: `columns` names \
+         the fields in the order given, then any metadata a hit carries, and `rows` holds one array \
+         per hit in that order, `null` where a hit lacks one. Without `fields`, `hits` holds whole \
+         documents. Hits are in rank order; `_score` comes back only when named in `fields`, to \
+         three significant digits. Each array in a hit keeps at most `array` elements; a hit that \
+         lost elements names them in `_truncated_arrays` with their original lengths, and a cut \
+         array leads with the elements the query matched, their stored positions in \
          `_matched_elements`. A query the engine cannot fully interpret fails rather than returning \
          partial results, and the error names the clause it could not use.\n\n\
          Call `describe_index` for an index's fields and their types before constructing a query \
@@ -330,7 +335,8 @@ fn search_index_description() -> String {
 /// What `search_across_indexes` adds over `search_index`. The syntax is identical, so it is not repeated.
 fn search_across_indexes_description() -> String {
     "Full-text search over several CameoDB indexes at once, executed concurrently and merged.\n\n\
-     Each hit carries `_index_source` naming the index it came from. Per-index `fields` and \
+     Each hit carries `_index_source` naming the index it came from — the first column when \
+     every index is given `fields`, and the answer is then one table across them. Per-index `fields` and \
      `sort` parameters override the equivalent inline modifiers, as they do on `search_index`. \
      One query string is applied to every index, so a field that exists in only some of them \
      will not match in the rest.\n\n     Query syntax is the same as `search_index`; see that tool's description, or call \
@@ -342,7 +348,7 @@ fn search_across_indexes_description() -> String {
 ///
 /// Constants so that the catalogue below reads as a list of tools rather than as a wall
 /// of text with six tools hidden in it.
-const DESCRIBE_INDEX_DESCRIPTION: &str = "Describe one CameoDB index: its schema, its statistics, and how to query it. Its document count is the count in the search index as of its last commit, so a document deleted since then is still counted. Returns a 'fields' array giving each field's type, tokenizer, 'description' where one was written, and what a query can do with it: 'searchable', 'sortable' (exact order), 'returned' (whether hits carry it) and 'shadow', with a 'ghost' object on a ghost field; a 'query_hints' array naming the operators (phrases, ranges, IN set, boost, slop) each type present supports; and a 'tokenizer_hints' array saying how each tokenizer matches a value — a string field's 'raw' matches the whole value, case included. A ghost field is a search column filled from another field, the 'source' its 'ghost' object names, for every document or those its 'when' condition selects, and transformed first by its 'fn' where it names one (`extension` of a path, `host` of a URL): query it like any text field, with the value the function makes, but no hit carries it, so project, sort and pivot on the source. Call this before constructing a query against unfamiliar data.\n\nORCHESTRATION TIP: Review the returned fields to identify potential pivot fields (like foreign keys, user IDs, or hashes) before running your search.";
+const DESCRIBE_INDEX_DESCRIPTION: &str = "Describe one CameoDB index: its schema, its statistics, and how to query it. Its document count is the count in the search index as of its last commit, so a document deleted since then is still counted. Returns a 'fields' array giving each field's type, tokenizer, 'description' where one was written, and what a query can do with it: 'searchable', 'sortable' (exact order), 'returned' (whether hits carry it), 'default_search' and 'shadow', each written only where it differs from 'field_defaults', with a 'ghost' object on a ghost field; 'query_hints', whose 'types' names the operators (phrases, ranges, IN set, boost, slop) each type present supports and whose 'caveats' says once per operator what changes its result; and a 'tokenizer_hints' array saying how each tokenizer matches a value — a string field's 'raw' matches the whole value, case included. A ghost field is a search column filled from another field, the 'source' its 'ghost' object names, for every document or those its 'when' condition selects, and transformed first by its 'fn' where it names one (`extension` of a path, `host` of a URL): query it like any text field, with the value the function makes, but no hit carries it, so project, sort and pivot on the source. Call this before constructing a query against unfamiliar data; `fields` describes only the ones named.\n\nORCHESTRATION TIP: Review the returned fields to identify potential pivot fields (like foreign keys, user IDs, or hashes) before running your search.";
 
 const LIST_INDEXES_DESCRIPTION: &str = "List every CameoDB index this key can see. Each entry carries the index name, its 'description' where an operator wrote one, its document count, and its 'field_names' — enough to choose which index holds the answer. A document count is as of the index's last commit, so it can be ahead of what a search can retrieve. Field types, the 'searchable'/'sortable'/'returned'/'shadow' flags and the query and tokenizer hints come from `describe_index` on the one you pick. Use this as the first discovery step: a new index appears here with no configuration.";
 

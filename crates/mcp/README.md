@@ -39,7 +39,8 @@ CameoDB is designed as a self-contained document store where indexed fields, sch
 Schema and field structures are optimized to return only relevant information for AI clients to build effective queries. The schema is delivered once, by the discovery tools; the operational tools (`validate_query`, `search_index`) describe only the fields a query names. Responses focus on:
 - `field_names` (from `list_indexes`): Every field name, for choosing an index
 - `fields` (from `describe_index`): Per-field type, tokenizer, and what a query can do with it
-- `query_hints` (from `describe_index`): One entry per field type present, naming the operators it supports
+- `field_defaults` (from `describe_index`): The value each per-field flag takes unless a field says otherwise; a field carries a flag only where it differs
+- `query_hints` (from `describe_index`): `types`, per field type present the operators it supports, and `caveats`, per operator what changes its result, once
 - `tokenizer_hints` (from `describe_index`): One entry per tokenizer present, saying how it matches a value — case, stemming, diacritics
 - Essential statistics and metadata (for context)
 
@@ -50,7 +51,7 @@ Schema and field structures are optimized to return only relevant information fo
 3. **`search_index`** → Construct queries using the field names and operators learned from the schema
 4. **`validate_query`** *(optional)* → Parse a query with the same parser a search uses: whether it parses, where it fails, the form the engine will actually run, and which clauses can never match. Also "did you mean?" corrections for unknown fields, and the full syntax reference when called with no arguments
 
-Each `fields` entry from `describe_index` carries the `searchable`, `sortable`, `returned` and `shadow` flags that decide whether a field can be queried, sorted and projected, `query_hints` names the operators each type supports, and `tokenizer_hints` says how each tokenizer matches. The hints are rendered from [`src/syntax.rs`](src/syntax.rs), so they cannot disagree with the reference.
+Each `fields` entry from `describe_index` carries the `searchable`, `sortable`, `returned`, `default_search` and `shadow` flags that decide whether a field can be queried, sorted and projected — written only where they differ from `field_defaults`, since on a wide index the same five values on every field were a fifth of the description — `query_hints` names the operators each type supports, and `tokenizer_hints` says how each tokenizer matches. `describe_index` with `fields` describes only the ones named, with the hints their types need. The hints are rendered from [`src/syntax.rs`](src/syntax.rs), so they cannot disagree with the reference.
 
 This means an agent can go from zero knowledge to well-formed queries in **two tool calls** (`list_indexes` → `search_index`), with the schema metadata providing all the guidance needed for operator selection.
 
@@ -74,7 +75,7 @@ A successful call returns its result as the serialized JSON of a single text blo
     "content": [
       {
         "type": "text",
-        "text": "{\"hits\":[ ... ],\"hits_returned\":2,\"total_hits\":3,\"limit\":2}"
+        "text": "{\"total_hits\":3,\"limit\":2,\"offset\":0,\"columns\":[\"title\",\"year\"],\"rows\":[[\"…\",2021],[\"…\",2019]]}"
       }
     ],
     "isError": false
@@ -140,15 +141,26 @@ Execute full-text search on a single CameoDB index.
 
   **Dropped clauses**: a clause the engine cannot interpret is dropped and whatever is left runs, which widens a conjunction, narrows a disjunction, disables a negation, and matches nothing at all when the dropped clause was the only one. This tool fails rather than returning those results, naming the clause it could not use.
 - `limit` (integer, optional): Maximum number of results to return, up to the node's configured ceiling (`[security.limits] max_search_limit`, 10000 by default). The tool's own `inputSchema` carries that number as its `maximum`, so read it there rather than assuming the default. Pass `0` for count-only mode (returns `total_hits` without document data). If omitted, defaults to 10. A larger value is refused, whether it arrives as this argument or as an inline `limit` modifier in the query.
-- `offset` (integer, optional): How many hits to skip before the first one returned. With `limit` as the page size, page N is `offset = N * limit`; there are more results when `offset + hits_returned < total_hits`. Defaults to 0. **The ceiling applies to `offset + limit`**, not to either alone: the engine fetches the whole window from the front of every shard and takes the page after merging them, so a deep page costs what a large limit costs and is refused the same way. An offset at or past `total_hits` is answered with an empty page and a `_warning` saying so, rather than an error — see [Paging](#paging).
-- `fields` (array of strings, optional): Field names to include in results (field projection)
+- `offset` (integer, optional): How many hits to skip before the first one returned. With `limit` as the page size, page N is `offset = N * limit`; there are more results when `offset` plus the hits returned is below `total_hits`. Defaults to 0. **The ceiling applies to `offset + limit`**, not to either alone: the engine fetches the whole window from the front of every shard and takes the page after merging them, so a deep page costs what a large limit costs and is refused the same way. An offset at or past `total_hits` is answered with an empty page and a `_warning` saying so, rather than an error — see [Paging](#paging).
+- `fields` (array of strings, optional): Field names to include in results (field projection), which makes the answer a table — see **Returns**. Name `_score` to get the relevance score.
 - `array` (integer, optional): Most elements kept of each array in a hit — the first ones, in stored order, at any depth, unless `matches` leads a cut array with the elements the query matched. If omitted, the node's `[search] default_array_limit` applies (1000 by default); a value past `[security.limits] max_array_limit` (100000 by default, advertised as the schema's `maximum`) is refused, as this argument or as an inline `array` modifier. A hit that lost elements carries `_truncated_arrays`, naming each shortened array by its path with the length it had. `0` returns the lengths without the elements.
 - `matches` (boolean, optional): Whether an array that `array` cuts leads with the elements the query matched — those first, in stored order, then the rest of the cap from the others. The hit then carries `_matched_elements`, naming each such array by its path with the stored positions of the elements that lead it; with `array` 0, the positions alone. An array that is not cut keeps its stored order. If omitted, the node's `[search] match_elements_first` applies, which is on by default; `false`, or an inline `matches off`, keeps every array's head.
 - `sort` (object, optional): Sort results by a field — the same object `search_across_indexes` takes per index. Takes precedence over an inline `sort` clause in the query.
   - `field` (string, required): Field name to sort by (u64, i64, f64, date, or text/string for alphabetic sort)
   - `order` (string, optional): `asc` or `desc` (defaults to `asc`)
 
-**Returns:** JSON array of matching documents with relevance scores.
+**Returns:** `total_hits`, the count of everything that matched, and the hits in rank order. With `fields` they come as a table — `columns` naming the fields in the order asked, then any metadata a hit carries (`_grep`, `_truncated_arrays`, `_matched_elements`), and `rows`, one array per hit in that order, `null` where a hit lacks a column:
+
+```json
+{"total_hits": 5, "limit": 10, "offset": 0,
+ "columns": ["path", "symbol", "line_from"],
+ "rows": [["crates/storage/src/search.rs", "storage::search::HybridStore::walk_keys", 870],
+          ["crates/server/src/node/shard.rs", "server::node::shard::MicroshardActor::handle_fetch_docs", 2141]]}
+```
+
+Without `fields`, `hits` holds the whole documents, which differ in the fields they hold. `limit` and `offset` are the window as it was honoured — an inline clause or the node's default where no argument was given; `grep`, `metrics`, `errors` (shards that could not be read) and `_warning` appear when they apply. `_score` is returned only when named in `fields`, rounded to three significant digits: the order already ranks the hits. A grep's matching lines come as `_grep: [[line, text], …]`.
+
+This is the agent's shape of the HTTP answer, cut to what an agent acts on: the names of the fields once rather than on every hit, and none of the engine's own account — per-stage timings, the schema thumbprint, shard counts, `took_ms`, `hits_returned` — which `POST /api/{index}/_search` still returns in full. On code-search answers the table and the cut together are 57% of the size of the same answer with every key on every hit.
 
 A hit can be large on its own: one field of a threat-intelligence record may hold hundreds of thousands of addresses. Each array is capped at `array` elements before the hit leaves the shard, so `_truncated_arrays` — `{"string_ipv4": 312455}` — is the signal that a field is longer than what came back. A cut array leads with the elements the query matched, and `_matched_elements` — `{"string_ipv4": [250000]}` — gives their stored positions, so the evidence for a hit is in the hit however long the field. Ask again with a larger `array` for more, or project the field away with `fields` if it is not needed.
 
@@ -191,7 +203,7 @@ Execute federated search across multiple CameoDB indexes with optional per-index
 - `array` (integer, optional): Most elements kept of each array in a hit, the same for every index — see `search_index` above.
 - `matches` (boolean, optional): Whether a cut array leads with the elements the query matched, the same for every index — see `search_index` above.
 
-**Returns:** Combined results merged by relevance score (or by the sort field if specified). Each hit includes an `_index_source` field indicating its origin index. The response contains only the merged `hits` array — per-index results are not duplicated, keeping token usage proportional to the limit.
+**Returns:** Combined results merged by relevance score (or by the sort field if specified). Each hit includes an `_index_source` field indicating its origin index. When every index named has `fields` (its own, or an inline `return`), the answer is one table as on `search_index`, `_index_source` its first column; otherwise the merged `hits` are whole documents. Per-index results are not duplicated, keeping token usage proportional to the limit.
 
 **Example:**
 ```json
@@ -214,6 +226,8 @@ Retrieve schema and statistics for a single CameoDB index.
 
 **Parameters:**
 - `index` (string, required): Name of the CameoDB index
+- `paths_under` (string, optional): A json field, or a path inside one, whose paths to list in full
+- `fields` (array of strings, optional): Describe only these fields, with the hints their types and tokenizers need. A name the index does not have is refused with the names it resembles. On a wide index this is a fraction of the whole description — four fields of the 52 in a code index are about 2 KB against 18 KB.
 
 **Returns:** Complete field definitions, types, document count, size, metadata, and a `fields` array with per-field details, plus a `query_hints` section showing which operators work with each field type and a `tokenizer_hints` section saying how each tokenizer present matches a value.
 
@@ -228,8 +242,14 @@ document store, so every field is returned except a ghost, which is a search col
 schema's own declarations — `indexed`, `stored`, `fast`, `index_record_option` — are left out:
 `stored: false` read as "hits do not carry this field" when they do, and the other two are what
 `searchable` and `sortable` answer. `GET /api/{index}/_config` still reports them, since that is
-the shape a schema is written back in. `shadow` and `default_search` are on every field, so a
-`false` is an answer rather than an omission.
+the shape a schema is written back in. A flag is written on a field only where it differs from
+`field_defaults` — `searchable: true`, `sortable: false`, `returned: true`, `default_search: false`,
+`shadow: false` — so a missing flag is still an answer: the default.
+
+`query_hints` has two parts. `types` gives, per field type present, what it is and the forms it
+supports. `caveats` gives, per form, what changes its result — once, rather than under every type
+that supports the form; a caveat true of only some of those types starts by naming them (`On text:
+…`).
 
 `tokenizer` names the field's analyzer (a `string` field reports `raw`), and `tokenizer_hints`
 carries each one's rule once: whether case counts, whether a word finds its other forms, whether an
@@ -253,49 +273,48 @@ A field marked `shadow` is the document identifier under the name the source dat
 ```json
 {
   "description": "Peer-reviewed papers, one document per paper.",
+  "field_defaults": {
+    "searchable": true,
+    "sortable": false,
+    "returned": true,
+    "default_search": false,
+    "shadow": false
+  },
   "fields": [
     {
       "name": "id",
       "type": "text",
-      "tokenizer": "raw",
-      "searchable": true,
-      "sortable": false,
-      "returned": true,
-      "shadow": false,
-      "default_search": false
+      "tokenizer": "raw"
     },
     {
       "name": "venue",
       "type": "string",
       "tokenizer": "raw",
-      "searchable": true,
-      "sortable": false,
-      "returned": true,
-      "shadow": false,
-      "default_search": false,
       "description": "Venue as printed: NeurIPS, ICML, ACL ..."
     },
     {
       "name": "year",
       "type": "i64",
-      "searchable": true,
-      "sortable": true,
-      "returned": true,
-      "shadow": false,
-      "default_search": false,
-      "description": "Year of publication, not of submission."
+      "description": "Year of publication, not of submission.",
+      "sortable": true
     }
   ],
-  "query_hints": [
-    {
-      "type": "i64",
-      "query_hint": "Signed 64-bit integer. Supports: field:value, field:value^N, field:[low TO high] ..."
+  "query_hints": {
+    "types": {
+      "i64": {
+        "about": "Signed 64-bit integer.",
+        "supports": ["field:value", "field:value^N", "field:[low TO high]", "..."]
+      },
+      "string": {
+        "about": "The whole value is one term, matched exactly: case, spaces and punctuation count ...",
+        "supports": ["field:value", "field:/regex/", "field:pre*", "..."]
+      }
     },
-    {
-      "type": "string",
-      "query_hint": "The whole value is one term, matched exactly: case, spaces and punctuation count ..."
+    "caveats": {
+      "field:value^N": "Affects ranking only, never which documents match.",
+      "field:/regex/": "Anchored at both ends, as in Lucene ..."
     }
-  ],
+  },
   "tokenizer_hints": [
     {
       "tokenizer": "raw",
@@ -311,7 +330,7 @@ List every CameoDB index this key can see, with enough about each to choose betw
 
 **Parameters:** None
 
-**Returns:** One entry per index carrying `index`, its `description` where an operator wrote one, `document_count`, `field_count` and `field_names`. Enough to choose which index holds the answer; the field types, the `indexed`/`fast`/`shadow` flags and the per-type `query_hints` come from `describe_index` on the one you pick. A listing that repeated `describe_index` for every index would spend most of an agent's context before it had chosen an index — on five indexes of fourteen fields it was 13.5 KB against 1.3 KB.
+**Returns:** One entry per index carrying `index`, its `description` where an operator wrote one, `document_count`, `field_count` and `field_names`. Enough to choose which index holds the answer; the field types, the `searchable`/`sortable`/`shadow` flags and the per-type `query_hints` come from `describe_index` on the one you pick. A listing that repeated `describe_index` for every index would spend most of an agent's context before it had chosen an index — on five indexes of fourteen fields it was 13.5 KB against 1.3 KB.
 
 **Example:**
 ```json
@@ -567,7 +586,7 @@ schema, and the table below, which is generated and checked against the tables b
 - A json field is never `sortable` itself, but a path inside it sorts exactly when `describe_index` reports the field `paths_sortable`: `sort cells.amount:desc`, and a key holding a dot escaped, `sort cells.k8s\.node`. `paths_seen` lists the paths and what they hold; a listing cut at 200 names the field's top-level keys in `paths_seen_top`, and `describe_index` with `paths_under` lists one of them in full. A path may hold values of several kinds; they come kind by kind, in this order whichever way the sort goes — numbers, then dates, then text, then booleans — each kind in the order asked, and hits with no value at the path last. A page holding several kinds carries `_sort_kinds` naming them. A path no document holds sorts every hit as missing, so check it against `paths_seen`.
 - An approximate sort collects the top `2 × limit` matches by relevance and orders those alphabetically, so the result is not the alphabetically first documents in the index and paging through it re-orders a different sample on each page. The response says so: it carries `_approximate_sort` naming the field, and a `_warning`.
 - A field's fast column is written when the index is built, so `sortable` cannot be turned on for an index that already has data. Declare the field `fast` before writing to it — which works for text, string, ip, json with paths and the numeric and date types. It does nothing on a boolean, bytes or facet field: no column is built for those, so `fast` on one reads back as `false`.
-- Under a numeric or date sort every hit carries `_score` of 1.0, because no relevance score is computed. Do not read it as a ranking.
+- Under a numeric or date sort `_score` is 1.0 on every hit, because no relevance score is computed. Do not read it as a ranking.
 - Ascending unless `desc` is given.
 
 **Min and max**

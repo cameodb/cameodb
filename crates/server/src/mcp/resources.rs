@@ -97,16 +97,19 @@ pub(super) fn read_resource(
             // This asked for a `schema` key that `describe_index` had already removed, so the
             // resource answered `null` for every index while still paying for the lookup. The
             // description carries the fields directly now, and the schema is what they are.
-            let details = describe_index(state.clone(), index_name.to_string(), None).await?;
+            let details = describe_index(state.clone(), index_name.to_string(), None, None).await?;
+            // `field_defaults` travels with `fields`: a field leaves off a flag at its default,
+            // so the fields alone would read as having no flags at all.
             return Ok(serde_json::json!({
                 "name": details.get("name").cloned().unwrap_or(JsonValue::Null),
                 "description": details.get("description").cloned().unwrap_or(JsonValue::Null),
                 "field_count": details.get("field_count").cloned().unwrap_or(JsonValue::Null),
+                "field_defaults": details.get("field_defaults").cloned().unwrap_or(JsonValue::Null),
                 "fields": details.get("fields").cloned().unwrap_or(JsonValue::Array(Vec::new())),
                 "query_hints": details
                     .get("query_hints")
                     .cloned()
-                    .unwrap_or(JsonValue::Array(Vec::new())),
+                    .unwrap_or(JsonValue::Null),
             }));
         }
 
@@ -114,6 +117,6 @@ pub(super) fn read_resource(
             return index_stats(state.clone(), Some(index_name.to_string()), authz).await;
         }
 
-        describe_index(state.clone(), resource.to_string(), None).await
+        describe_index(state.clone(), resource.to_string(), None, None).await
     })
 }
