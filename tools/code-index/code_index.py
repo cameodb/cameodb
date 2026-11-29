@@ -163,6 +163,18 @@ class Db:
             raise SystemExit(f'search {query!r}: dropped {r["_discarded_clauses"]}')
         return r
 
+    def scan(self, query, fields, page=10000):
+        """Every hit of a query, in id order, a page at a time: a search answers at most
+        max_search_limit hits, so each page starts past the last id of the one before."""
+        last = None
+        while True:
+            q = query if last is None else f'({query}) AND id:{{{quote(last)} TO *]'
+            hits = self.search(q, fields=['id', *fields], limit=page, sort='id')['hits']
+            yield from hits
+            if len(hits) < page:
+                return
+            last = hits[-1]['id']
+
     def write(self, rows):
         batch, size = [], 0
         for row in rows:
@@ -1270,8 +1282,8 @@ def quote(v):
 
 
 def fetch_file(db, repo, path):
-    r = db.search(f'repo:{quote(repo)} AND path:{quote(path)}', fields=['seq', 'text', 'unit_type', 'content'], sort='seq')
-    return r.get('hits', [])
+    # ids are path#seq in five digits, so id order is seq order
+    return list(db.scan(f'repo:{quote(repo)} AND path:{quote(path)}', ['seq', 'text', 'unit_type', 'content']))
 
 
 def cmd_verify(db, root, repo, files):
@@ -1377,8 +1389,7 @@ def main():
         return
 
     if a.command == 'sync':
-        r = db.search(f'repo:{quote(repo)} AND unit_type:file', fields=['path', 'blob'])
-        held = {h['path']: h.get('blob') for h in r['hits']}
+        held = {h['path']: h.get('blob') for h in db.scan(f'repo:{quote(repo)} AND unit_type:file', ['path', 'blob'])}
         crates, h_lang = rust_crates(root, files), header_lang(files)
         commit = git(root, 'rev-parse', '--short=12', 'HEAD').decode().strip()
         changed, rows = [], []
