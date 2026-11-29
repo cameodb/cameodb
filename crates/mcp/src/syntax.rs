@@ -159,6 +159,31 @@ pub const OPERATORS: &[Operator] = &[
         caveats: &[],
     },
     Operator {
+        syntax: "field:/regex/",
+        summary: "A regular expression over the field's terms. A term is a whole thing on a \
+                  `string` field (its value), on `raw` and on `code_ident` (an identifier); on \
+                  any other text field it is one analysed term, lowercased and perhaps stemmed.",
+        examples: &[
+            "path:/crates\\/[a-z]+\\/tests\\/.*/",
+            "ident:/.*_reload(er)?/",
+        ],
+        types: &[TYPE_TEXT, TYPE_STRING],
+        caveats: &[
+            Caveat::all(
+                "Anchored at both ends, as in Lucene: `/load/` matches the term `load`, not \
+                 `reloader` — write `/.*load.*/`. The pattern ends where its clause does, so a \
+                 `/` followed by more value, `path:/a/b`, is not a regex: it is dropped and \
+                 reported, and a path stored as text is quoted, `path:\"/a/b\"`. A `/` inside the \
+                 pattern is written `\\/`.",
+            ),
+            Caveat::all(
+                "A pattern over 1024 characters, or one whose automaton is too large, is refused \
+                 with `400`. Lazy repetition, `^`, `$` and `\\b` are not available. A regex names \
+                 its field, and on a `trigram` field is dropped and reported.",
+            ),
+        ],
+    },
+    Operator {
         syntax: "field:pre*",
         summary: "Match every term starting with `pre`. One term, and the field is required.",
         examples: &["title:data*", "tag:urn:cve*"],
@@ -439,12 +464,6 @@ pub const NOT_SUPPORTED: &[NotSupported] = &[
                  existed — the field is indexed as the words of its value alone, so a clause on \
                  a path is dropped and reported. `field:value` matches any key or value inside \
                  it.",
-    },
-    NotSupported {
-        syntax: "field:/regex/",
-        detail: "Regular expressions are disabled. A value starting with `/` on a text or string \
-                 field is read as one and dropped: quote a path stored as text, \
-                 `location:\"/electronics/phones\"`.",
     },
 ];
 

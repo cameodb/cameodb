@@ -1097,6 +1097,23 @@ rebuild), and when the suffix is under the node's `min_prefix_length`, is more t
 the ghost's tokenizer, or the infix is under three characters. A delete by query never expands
 one.
 
+**Term regular expressions.** `field:/pattern/` runs a regular expression over the terms of one
+field, as an automaton over its term dictionary. What a term is depends on the field: the whole
+value on a `string` field and under `raw` or `raw_fold`, an identifier under `code_ident`, one
+analysed term — lowercased, stemmed where the analyzer stems — on any other text field. The match
+is anchored at both ends, as in Lucene: `title:/run/` matches the term `run`, not `running`; write
+`/run.*/`. Examples: `path:/crates\/[a-z]+\/tests\/.*/`, `ident:/.*_reload(er)?/`. A `/` inside the
+pattern is written `\/`.
+
+A regex literal ends where its clause ends — the closing slash is followed by whitespace, a `)` or
+the end of the query. So `location:/electronics/phones` is not a regex: it is dropped and reported
+with a note asking for quotes, `location:"/electronics/phones"`, as it always was; a facet field's
+path is its own value and is not affected. A pattern of more than 1024 characters, or one whose
+automaton is too large to build, is refused with `400`; an invalid one, and lazy repetition, `^`,
+`$` and `\b`, are dropped and reported. A regex must name its field, is dropped on a `trigram`
+field, and is refused by a delete by query, which matches values. A hit does not report the array
+elements a regex matched.
+
 **IP addresses.** An `ip` field takes an IPv4 or IPv6 address as a string — `"10.1.2.3"`,
 `"2001:db8::1"`, `"::ffff:10.1.2.3"` — or a list of them. Each is held as IPv6, an IPv4 address in
 its mapped form, so `10.1.2.3` and `::ffff:10.1.2.3` are one value; the document keeps the address as

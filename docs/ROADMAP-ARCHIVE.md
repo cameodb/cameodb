@@ -7220,6 +7220,45 @@ to *supported where the index declares a ghost for it*.
 **Tests.** Each rewrite through the parser and against an index; the analyzer of the ghost applied
 to the reversed suffix (`raw_fold` folds it); a source with both ghosts; neither, and the note.
 
+### Y5 — Term regex
+
+✅ **Done** 2026-11-29, unreleased (0.3.11), as filed below.
+
+**What landed.** `storage/src/term_regex.rs`. The parser is built with `allow_regexes()`. Before the
+grammar reads the query, a pass finds each `field:/…` value that is not a regex literal — the
+closing slash followed by more value, or none — and replaces it with a placeholder word the screen
+drops, noting it and asking for quotes; the lenient parse would otherwise run it as a regex plus a
+stray term. A facet field's path is left alone. `check_patterns` refuses with `400` a pattern over
+1024 characters or one whose automaton `tantivy_fst::Regex` reports too big; an invalid pattern is
+left to the parser's own dropped-clause report. The screen drops a regex naming no field, and one on
+a `trigram` field, with a note. A delete by query already refused a regex. The MCP syntax reference
+lists `field:/regex/` as an operator, and the API reference has a *Term regular expressions*
+section.
+
+**As filed.**
+
+📋 **Planned.** `field:/pattern/` over a field's terms. Tantivy's `RegexQuery` runs a regex as an
+automaton over the term dictionary; its query parser has it behind `allow_regexes()`, and the
+engine leaves it off, so the clause is dropped and reported. What a term regex means depends on
+the field's analyzer, and is useful on exactly the fields where a term is a whole thing:
+
+- a `string` field, or `raw` / `raw_fold`: the whole value — `path:/crates\/[a-z]+\/tests\/.*/`;
+- `code_ident`: an identifier — `text_ident:/.*_reload(er)?/`;
+- any other text field: one analysed term, lowercased — stated in the reference, not hidden.
+
+**Needed with it.** A cap on the pattern (length, and the automaton size the `tantivy-fst` regex
+builder already bounds), answered with `400` when exceeded; the trap
+[J3](docs/ROADMAP-ARCHIVE.md#j3--the-flattening-lane-and-the-reference-that-describes-neither-lane-correctly) records — a
+path-shaped value `f:/a/b` read as a regex — resolved by the grammar: a regex literal ends where
+the clause ends (a space, `)` or the end of the query), so in `f:/electronics/phones` the closing
+slash is followed by more value, the clause is not a regex, and it is reported as today; the regex
+clause refused in delete by query, as now (`delete_query.rs`: a regex matches patterns, not
+values); the MCP syntax reference and `validate_query`.
+
+**Tests.** A regex on a string field, on `code_ident`, on a stemmed field; an anchored and an
+unanchored pattern (a term regex is anchored at both ends, as in Lucene — said in the reference);
+the cap; the path-shaped value.
+
 ### Y8 — A wide json field listed a part at a time
 
 ✅ **Done** 2026-11-28, unreleased (0.3.11). Filed and built the same day, from testing the code

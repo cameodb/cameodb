@@ -68,6 +68,13 @@ things need every node of a cluster upgraded first:
   populated index is named as waiting for a rebuild. The node's `min_prefix_length` applies to a
   suffix as to a prefix, an infix needs three characters, and a delete by query refuses either.
   The MCP syntax reference lists both forms as supported where the index declares the ghost.
+- **Term regular expressions** (ROADMAP Y5). `field:/pattern/` runs a regex over a field's terms:
+  a whole value on a `string` field, an identifier on `code_ident`, one lowercased term on other
+  text fields, anchored at both ends. A pattern ends where its clause does, so a path-shaped value
+  such as `location:/electronics/phones` is still dropped and reported, with a note asking for
+  quotes, and no longer leaves a stray term behind. A pattern over 1024 characters or with too
+  large an automaton is refused with `400`; a regex with no field, or on a `trigram` field, is
+  dropped and reported. A delete by query still refuses a regex.
 - **A wide json field listed a part at a time** (ROADMAP Y8). A listing cut at 200 paths — a field
   whose keys are data, such as dependency names — names the field's top-level keys as
   `paths_seen_top`, and `GET /_config?paths_under=data.package` (MCP `describe_index` with

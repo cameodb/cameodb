@@ -48,6 +48,7 @@ mod query;
 mod schema;
 mod search;
 mod store;
+mod term_regex;
 
 #[cfg(test)]
 mod tests;

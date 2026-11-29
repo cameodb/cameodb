@@ -473,6 +473,7 @@ schema, and the table below, which is generated and checked against the tables b
 | `field:"a b"` | Exact phrase, terms in order. Text fields only. | text |
 | `field:"a b"~N` | Phrase allowing N extra words between terms. | text |
 | `"a b pre"*` | Phrase whose last term is a prefix. Two or more terms. | text |
+| `field:/regex/` | A regular expression over the field's terms. A term is a whole thing on a `string` field (its value), on `raw` and on `code_ident` (an identifier); on any other text field it is one analysed term, lowercased and perhaps stemmed. | text, string |
 | `field:pre*` | Match every term starting with `pre`. One term, and the field is required. | text, string |
 | `field:*suffix` | Match values ending with `suffix`, from a `reverse` ghost of the field. | text, string |
 | `field:*infix*` | Match values containing `infix`, from a `trigram` ghost of the field. | text, string |
@@ -497,7 +498,6 @@ schema, and the table below, which is generated and checked against the tables b
 - `pre*` — A prefix with no field name searches the default fields, unless the node has turned `expand_unqualified_prefix` off; then the `*` is dropped, `pre` is matched as a whole term, and reported. Naming the field always works.
 - `field:pre*fix` — An inner wildcard is not supported. The `*` is dropped, the rest is matched as written, and reported. A trailing `*` is a prefix, and a leading one a suffix or an infix where the index declares the ghost for it.
 - `field.subfield:value` — On a json field whose `paths` is false — declared so, or stored before paths existed — the field is indexed as the words of its value alone, so a clause on a path is dropped and reported. `field:value` matches any key or value inside it.
-- `field:/regex/` — Regular expressions are disabled. A value starting with `/` on a text or string field is read as one and dropped: quote a path stored as text, `location:"/electronics/phones"`.
 
 **Inline modifiers**, in one run at the end of the query
 

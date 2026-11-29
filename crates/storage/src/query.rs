@@ -653,6 +653,14 @@ pub(crate) fn prepare_query_parser(
         crate::leading_wildcard::answer_leading_wildcards(&query, schema, tantivy_index, policy);
     let query = wildcards.text;
 
+    // A value opening with `/` that is not a regex literal (ROADMAP Y5), taken out before the
+    // grammar reads it as a regex and a stray term; then the patterns that are regexes, capped.
+    let paths = crate::term_regex::separate_path_values(&query, schema);
+    let query = paths.text;
+    crate::term_regex::check_patterns(&query)?;
+    let mut wildcards_dropped = wildcards.dropped;
+    wildcards_dropped.extend(paths.dropped);
+
     // Only text and JSON fields are default search fields, so an unqualified term is never
     // attempted against a numeric or date field — which the parser reports as a type error
     // rather than as a non-match. Computed first, because an unqualified prefix is expanded
@@ -695,8 +703,7 @@ pub(crate) fn prepare_query_parser(
 
     // Normalize date literals against the schema so naive inputs match indexed Date fields,
     // then facets, then rewrite single-term prefixes into ranges.
-    let noted: HashSet<(Option<String>, String)> = wildcards
-        .dropped
+    let noted: HashSet<(Option<String>, String)> = wildcards_dropped
         .iter()
         .map(|(field, value)| (Some(field.clone()), value.clone()))
         .collect();
@@ -708,6 +715,7 @@ pub(crate) fn prepare_query_parser(
         noted,
     );
     let mut notes = wildcards.notes;
+    notes.extend(paths.notes);
     notes.extend(prefix_notes);
 
     // Last, so every pass above has seen the ranges it rewrites — a date range's quoted bounds
@@ -762,7 +770,9 @@ pub(crate) fn prepare_query_parser(
         )
         .map(|(name, _)| name.clone())
         .collect();
-    let parser = tantivy::query::QueryParser::for_index(tantivy_index, default_query_fields);
+    let mut parser = tantivy::query::QueryParser::for_index(tantivy_index, default_query_fields);
+    // `field:/pattern/` over a field's terms; what the grammar and the screen leave of it.
+    parser.allow_regexes();
     Ok(PreparedQuery {
         named: query,
         text,
@@ -773,7 +783,8 @@ pub(crate) fn prepare_query_parser(
         json_fields,
         ip_fields,
         trigram_fields,
-        dropped_wildcards: wildcards.dropped,
+        dropped_wildcards: wildcards_dropped,
+        path_values: paths.written,
         default_fields: selected,
     })
 }
@@ -801,6 +812,9 @@ pub(crate) struct PreparedQuery {
     /// The leading wildcards no ghost answered, `(field, value)`, already noted — see
     /// [`crate::leading_wildcard`].
     dropped_wildcards: HashSet<(String, String)>,
+    /// `(placeholder, written)` for each path-shaped value taken out of the text — see
+    /// [`crate::term_regex`].
+    path_values: Vec<(String, String)>,
     /// The fields a clause naming none searches, as the parser was given them.
     pub(crate) default_fields: Vec<String>,
 }
@@ -859,9 +873,14 @@ impl PreparedQuery {
 
     /// The normalized query as it reads, held ranges written back.
     pub(crate) fn shown(&self) -> String {
-        self.held.iter().fold(self.text.clone(), |text, held| {
+        let text = self.held.iter().fold(self.text.clone(), |text, held| {
             text.replacen(&held.placeholder, &held.written, 1)
-        })
+        });
+        self.path_values
+            .iter()
+            .fold(text, |text, (placeholder, written)| {
+                text.replacen(placeholder, written, 1)
+            })
     }
 }
 
@@ -1123,6 +1142,26 @@ fn screen_clause(
                     .dropped_wildcards
                     .contains(&(field.replace('\\', ""), literal.phrase.clone()))
             {
+                return None;
+            }
+            if let UserInputLeaf::Regex { field, pattern } = leaf.as_ref() {
+                match field.as_deref() {
+                    None => push_note(
+                        notes,
+                        format!(
+                            "the regex `/{pattern}/` names no field, so the clause was dropped; \
+                             a regex runs over one field's terms, `field:/{pattern}/`"
+                        ),
+                    ),
+                    Some(name) if fields.trigram.iter().any(|t| t == name) => push_note(
+                        notes,
+                        format!(
+                            "a trigram field holds windows of three characters, so a regex on \
+                             `{name}` could match one window only; the clause was dropped"
+                        ),
+                    ),
+                    Some(_) => return Some(UserInputAst::Leaf(leaf)),
+                }
                 return None;
             }
             let json = fields.json;
