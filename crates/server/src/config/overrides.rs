@@ -171,6 +171,11 @@ pub(crate) const OVERRIDES: &[Override] = &[
         apply: |c, v| { c.search.reclaim_deleted_ratio = v.parse()?; Ok(()) },
     },
     Override {
+        flag: "--grep-max-candidates", env: "CAMEODB_GREP_MAX_CANDIDATES", kind: FlagKind::Value,
+        placeholder: "<N>", help: "Most candidates a grep verifies per shard (0: all)",
+        apply: |c, v| { c.search.grep_max_candidates = v.parse()?; Ok(()) },
+    },
+    Override {
         flag: "--node-label", env: "CAMEODB_NODE_LABEL", kind: FlagKind::Value,
         placeholder: "<NAME>", help: "Human-readable name for this node",
         apply: |c, v| { c.node.label = Some(v.to_string()); Ok(()) },

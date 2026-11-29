@@ -10,7 +10,9 @@
 use storage::{MetricsSpec, SortOrder, SortSpec};
 
 /// The keywords that open an inline modifier clause.
-const MODIFIER_KEYWORDS: [&str; 6] = ["return", "limit", "offset", "sort", "array", "matches"];
+const MODIFIER_KEYWORDS: [&str; 7] = [
+    "return", "limit", "offset", "sort", "array", "matches", "grep",
+];
 
 /// Whether a token opens a modifier clause — one of the keywords, or a `min(`/`max(` metric
 /// clause, which is one clause spanning as few tokens as `min(price)` and as many as
@@ -130,6 +132,21 @@ pub(crate) struct QueryModifiers {
     /// The fields `min(...)`/`max(...)` clauses measure over every match; `None` when the run
     /// held none. Repeatable — `min(a) min(b)` names both.
     pub metrics: Option<MetricsSpec>,
+    /// `grep field:/pattern/`: a regex over the field's stored text (ROADMAP Y6). One token, so
+    /// the pattern holds no space — `\s` or `\x20` stand for one — and case is ignored unless
+    /// the pattern opens with `(?-i)`.
+    pub grep: Option<storage::grep::GrepSpec>,
+}
+
+/// `field:/pattern/` as the inline grep writes it.
+fn parse_grep_clause(token: &str) -> Option<storage::grep::GrepSpec> {
+    let (field, rest) = token.split_once(':')?;
+    let pattern = rest.strip_prefix('/')?.strip_suffix('/')?;
+    (is_field_name(field) && !pattern.is_empty()).then(|| storage::grep::GrepSpec {
+        field: field.to_string(),
+        pattern: pattern.to_string(),
+        case_sensitive: false,
+    })
 }
 
 /// Parse `tokens` as an unbroken run of modifier clauses, in any order and at most one of each.
@@ -150,6 +167,10 @@ fn parse_modifier_run(tokens: &[&str]) -> Option<QueryModifiers> {
             // way `limit -5` does.
             "offset" if run.offset.is_none() => {
                 run.offset = Some(tokens.get(idx + 1)?.parse().ok()?);
+                idx += 2;
+            }
+            "grep" if run.grep.is_none() => {
+                run.grep = Some(parse_grep_clause(tokens.get(idx + 1)?)?);
                 idx += 2;
             }
             "array" if run.array.is_none() => {
@@ -870,6 +891,28 @@ mod tests {
             let m = parse_query_keywords(query);
             assert_eq!(m.query, query, "{query}");
             assert_eq!(m.matches, None, "{query}");
+        }
+    }
+
+    #[test]
+    fn a_grep_clause_names_a_field_and_a_pattern() {
+        let m = parse_query_keywords(r"path:src* grep text:/fn\s+\w+_reload\(/ limit 5");
+        assert_eq!(m.query, "path:src*");
+        assert_eq!(m.limit, Some(5));
+        let grep = m.grep.expect("grep");
+        assert_eq!(grep.field, "text");
+        assert_eq!(grep.pattern, r"fn\s+\w+_reload\(");
+        assert!(!grep.case_sensitive);
+        // Not a clause: the words stay query text.
+        for query in [
+            "how to grep logs",
+            "x grep text:/a",
+            "x grep text:abc",
+            "x grep :/a/",
+        ] {
+            let m = parse_query_keywords(query);
+            assert!(m.grep.is_none(), "{query}");
+            assert_eq!(m.query, query);
         }
     }
 

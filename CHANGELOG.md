@@ -68,6 +68,17 @@ things need every node of a cluster upgraded first:
   populated index is named as waiting for a rebuild. The node's `min_prefix_length` applies to a
   suffix as to a prefix, an infix needs three characters, and a delete by query refuses either.
   The MCP syntax reference lists both forms as supported where the index declares the ghost.
+- **Grep: a regular expression over stored text** (ROADMAP Y6). `grep: {field, pattern,
+  case_sensitive}` on a search, and the inline `grep field:/pattern/`, run a regex over a field's
+  stored text: the pattern's required literals are found as phrases on the field's trigram column,
+  each candidate's text is read and the pattern run on it, and the query runs restricted to the
+  verified documents — so `total_hits`, sorting and `metrics` see real matches only. Each hit carries
+  `_grep` with its matching lines, numbers and byte ranges, capped at 20 lines; the answer carries
+  `grep` with the candidates found and verified, summed across shards and nodes. `[search]
+  grep_max_candidates` (default 50,000 per shard) caps the verification, past which the answer says
+  `partial: true`. A field with no trigram column, a pattern that does not compile or holds no
+  three-character literal on a wide query is refused with `400`. MCP `search_index` and the SDK's
+  `SearchRequest` take `grep`.
 - **Term regular expressions** (ROADMAP Y5). `field:/pattern/` runs a regex over a field's terms:
   a whole value on a `string` field, an identifier on `code_ident`, one lowercased term on other
   text fields, anchored at both ends. A pattern ends where its clause does, so a path-shaped value

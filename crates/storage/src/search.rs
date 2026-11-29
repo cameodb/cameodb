@@ -46,6 +46,10 @@ pub struct SearchOptions<'a> {
     /// Fields whose lowest and highest value over the matching documents the answer carries —
     /// see [`crate::MetricsSpec`]. `None` measures nothing.
     pub metrics: Option<&'a crate::MetricsSpec>,
+    /// A regex over one field's stored text (ROADMAP Y6): the matches are the query's
+    /// documents whose text the pattern matches, and each hit carries its matching lines —
+    /// see [`crate::grep`]. `None` greps nothing.
+    pub grep: Option<&'a crate::grep::GrepSpec>,
 }
 
 /// For each array of `doc` the cap will cut and `matcher` tests, the positions it matched.
@@ -802,6 +806,7 @@ impl HybridStore {
             opts.fields,
             opts.array_limit,
             opts.match_query,
+            opts.grep,
             opts.deadline.as_ref(),
         )?;
         let fetched_count = fetch.docs.len();
@@ -828,6 +833,7 @@ impl HybridStore {
             approximate_sort: key_outcome.approximate_sort,
             narrowed_default_fields: key_outcome.narrowed_default_fields,
             emptied: key_outcome.emptied,
+            grep: key_outcome.grep,
             timings,
         })
     }
@@ -908,7 +914,9 @@ impl HybridStore {
         // Counts without collecting a page, and skips all redb lookups.
         if limit == 0 {
             // For exact ID queries, we can short-circuit: total_hits is 0 or 1
-            if let Some((id_value, _)) = parse_exact_id_query(query, &schema) {
+            if let Some((id_value, _)) =
+                parse_exact_id_query(query, &schema).filter(|_| opts.grep.is_none())
+            {
                 let fetch_start = Instant::now();
                 let exists = self.get_batch_by_keys(index, &[id_value])?.len();
                 timings.fetch_ms = fetch_start.elapsed().as_millis() as u64;
@@ -962,6 +970,16 @@ impl HybridStore {
             } else {
                 parsed_query
             };
+            let (parsed_query, grep) = self.grep_restrict(
+                index,
+                &searcher,
+                &schema,
+                fields.id,
+                parsed_query,
+                emptied,
+                opts,
+                &mut timings,
+            )?;
             let countable = counted_by_the_index(parsed_query.as_ref());
             let parsed_query = with_deadline(parsed_query, opts.deadline.as_ref());
             let walk_start = Instant::now();
@@ -988,12 +1006,15 @@ impl HybridStore {
                 emptied,
                 timings,
                 metrics: measured(extremes),
+                grep,
                 ..Default::default()
             });
         }
 
         // Check if this is an exact ID lookup (id:field or shadow field) that can bypass Tantivy
-        if let Some((id_value, _is_exact_id_query)) = parse_exact_id_query(query, &schema) {
+        if let Some((id_value, _is_exact_id_query)) =
+            parse_exact_id_query(query, &schema).filter(|_| opts.grep.is_none())
+        {
             debug!(
                 index = %index,
                 id_value = %id_value,
@@ -1076,6 +1097,16 @@ impl HybridStore {
         } else {
             parsed_query
         };
+        let (parsed_query, grep) = self.grep_restrict(
+            index,
+            &searcher,
+            &schema,
+            fields.id,
+            parsed_query,
+            emptied,
+            opts,
+            &mut timings,
+        )?;
         let countable = counted_by_the_index(parsed_query.as_ref());
         // The deadline rides on the query from here on: every collector path below —
         // scored, sorted, count-only — walks segments through it.
@@ -1427,6 +1458,7 @@ impl HybridStore {
                 emptied,
                 timings,
                 metrics,
+                grep,
                 ..Default::default()
             });
         }
@@ -1621,6 +1653,8 @@ impl HybridStore {
                 None,
                 // Uncapped, so nothing is cut and nothing to lead with.
                 None,
+                // The sort reads one field; no lines.
+                None,
                 opts.deadline.as_ref(),
             )?;
             timings.fetch_ms += fetch.fetch_ms;
@@ -1681,7 +1715,148 @@ impl HybridStore {
             emptied,
             timings,
             metrics,
+            grep,
         })
+    }
+
+    /// `query` restricted to the documents whose stored text `opts.grep` matches (ROADMAP Y6),
+    /// with what the grep did; `query` as it is when no grep was asked.
+    ///
+    /// The candidates are `query` ANDed with the pattern's required literals as phrases on the
+    /// field's trigram column; each one's stored row is read and the pattern run on its text, up
+    /// to the node's `grep_max_candidates`. The query returned matches the verified documents
+    /// alone and scores them as `query` does, so every walk after it — page, sort, count,
+    /// metrics — sees only real matches.
+    #[allow(clippy::too_many_arguments)]
+    fn grep_restrict(
+        &self,
+        index: &str,
+        searcher: &tantivy::Searcher,
+        schema: &IndexSchema,
+        id_field: tantivy::schema::Field,
+        query: Box<dyn tantivy::query::Query>,
+        emptied: bool,
+        opts: &SearchOptions<'_>,
+        timings: &mut SearchTimings,
+    ) -> Result<
+        (
+            Box<dyn tantivy::query::Query>,
+            Option<crate::grep::GrepReport>,
+        ),
+        StoreError,
+    > {
+        use crate::grep::{
+            GrepReport, VerifiedDocs, candidate_query, compile, matches, required_literals,
+            trigram_column,
+        };
+        use tantivy::query::{BooleanQuery, ConstScoreQuery, Occur};
+        let Some(spec) = opts.grep else {
+            return Ok((query, None));
+        };
+        let refused = |message: String| {
+            StoreError::QueryParser(tantivy::query::QueryParserError::SyntaxError(message))
+        };
+        let regex = compile(spec)?;
+        let column_name = trigram_column(schema, &spec.field)?;
+        if emptied {
+            return Ok((query, Some(GrepReport::default())));
+        }
+        let tantivy_index = searcher.index();
+        let column = tantivy_index
+            .schema()
+            .get_field(&column_name)
+            .map_err(|_| {
+                refused(format!(
+                    "the trigram column '{column_name}' of '{}' is declared but not built yet; \
+                 rebuild the index",
+                    spec.field
+                ))
+            })?;
+        let literals = required_literals(&spec.pattern)?;
+        // `0` is the library default: no cap.
+        let cap = match self.config.query.grep_max_candidates {
+            0 => usize::MAX,
+            cap => cap,
+        };
+        let walk_start = Instant::now();
+        let candidates: Box<dyn tantivy::query::Query> =
+            match candidate_query(tantivy_index, column, &literals)? {
+                Some(trigrams) => Box::new(BooleanQuery::new(vec![
+                    (Occur::Must, query.box_clone()),
+                    (Occur::Must, Box::new(ConstScoreQuery::new(trigrams, 0.0))),
+                ])),
+                None => query.box_clone(),
+            };
+        let candidates = with_deadline(candidates, opts.deadline.as_ref());
+        let found = deadline_or(
+            searcher.search(candidates.as_ref(), &tantivy::collector::DocSetCollector),
+            opts.deadline.as_ref(),
+        )?;
+        timings.walk_ms += walk_start.elapsed().as_millis() as u64;
+        if literals.is_empty() && found.len() > cap {
+            return Err(refused(format!(
+                "the grep pattern `{}` holds no literal of three characters to find candidates \
+                 by, and the rest of the query leaves {} documents on a shard, past the {cap} a \
+                 search verifies; put a literal in the pattern or narrow the query",
+                spec.pattern,
+                found.len()
+            )));
+        }
+        let mut addresses: Vec<tantivy::DocAddress> = found.into_iter().collect();
+        addresses.sort_unstable_by_key(|address| (address.segment_ord, address.doc_id));
+        let mut report = GrepReport {
+            candidates: addresses.len(),
+            verified: 0,
+            partial: addresses.len() > cap,
+        };
+        addresses.truncate(cap);
+
+        let fetch_start = Instant::now();
+        let data_table_name = format!("data_{index}");
+        let data_table_def = TableDefinition::<&str, &[u8]>::new(&data_table_name);
+        let read_txn = self.kv.begin_read()?;
+        let data_table = match read_txn.open_table(data_table_def) {
+            Ok(table) => Some(table),
+            Err(redb::TableError::TableDoesNotExist(_)) => None,
+            Err(err) => return Err(err.into()),
+        };
+        let mut doc_dict = None;
+        let mut verified: HashMap<tantivy::index::SegmentId, Vec<tantivy::DocId>> = HashMap::new();
+        let segments = searcher.segment_readers();
+        for (position, address) in addresses.iter().enumerate() {
+            if position.is_multiple_of(256)
+                && let Some(deadline) = opts.deadline.as_ref()
+            {
+                deadline.check()?;
+            }
+            let Some(table) = data_table.as_ref() else {
+                break;
+            };
+            report.verified += 1;
+            let doc: tantivy::TantivyDocument = searcher.doc(*address)?;
+            let Some(id) = doc.get_first(id_field).and_then(|value| value.as_str()) else {
+                continue;
+            };
+            let Some(row) = table.get(id)? else {
+                continue;
+            };
+            let bytes = self.decode_row(index, row.value(), &mut doc_dict)?;
+            let stored: StoredDocOwned = serde_json::from_slice(&bytes)
+                .map_err(|e| StoreError::Serialization(e.to_string()))?;
+            if stored
+                .json_blob
+                .as_ref()
+                .is_some_and(|body| matches(&regex, body, &spec.field))
+            {
+                verified
+                    .entry(segments[address.segment_ord as usize].segment_id())
+                    .or_default()
+                    .push(address.doc_id);
+            }
+        }
+        timings.fetch_ms += fetch_start.elapsed().as_millis() as u64;
+        timings.fetched_docs += report.verified;
+        Ok((VerifiedDocs::new(verified).restrict(query), Some(report)))
     }
 
     /// The extremes `spec` asks for over the documents `query` matches (ROADMAP K1).
@@ -1741,6 +1916,7 @@ impl HybridStore {
     /// and the hit names their positions — see [`cap_document_arrays_leading`]. The query is
     /// the one the key phase ran, parsed again here once for the batch: on a cluster this runs
     /// on the owning shard, which is handed only the query text.
+    #[allow(clippy::too_many_arguments)]
     pub fn fetch_documents(
         &self,
         index: &str,
@@ -1748,11 +1924,16 @@ impl HybridStore {
         fields: Option<&[String]>,
         array_limit: Option<usize>,
         match_query: Option<&str>,
+        grep: Option<&crate::grep::GrepSpec>,
         deadline: Option<&SearchDeadline>,
     ) -> Result<FetchOutcome, StoreError> {
         if let Some(deadline) = deadline {
             deadline.check()?;
         }
+        // The pattern the key phase verified with, compiled once for the batch's lines.
+        let grep = grep
+            .map(|spec| crate::grep::compile(spec).map(|regex| (spec, regex)))
+            .transpose()?;
         let fetch_start = Instant::now();
         let redb_docs = self.get_batch_by_keys_with(index, ids, deadline)?;
         let fetch_ms = fetch_start.elapsed().as_millis() as u64;
@@ -1808,6 +1989,10 @@ impl HybridStore {
                 (Some(matcher), Some(max)) => matched_positions(matcher, &doc, fields, max),
                 _ => HashMap::new(),
             };
+            // From the whole record too: the grep field need not be projected to be grepped.
+            let lines = grep
+                .as_ref()
+                .map(|(spec, regex)| crate::grep::grep_lines(regex, &doc, &spec.field));
             // The projection is the last thing before the answer leaves: shadow
             // reconstruction — and anything else reading the full document — works on
             // the whole record.
@@ -1817,6 +2002,10 @@ impl HybridStore {
             // After the projection, so only the arrays the caller will see are walked.
             if let Some(max) = array_limit {
                 cap_document_arrays_leading(&mut doc, max, &leading);
+            }
+            // After the cap, which counts its own lines: `lines_total` says what it cut.
+            if let (Some(lines), JsonValue::Object(map)) = (lines, &mut doc) {
+                map.insert("_grep".to_string(), lines);
             }
             docs.push((doc_id.clone(), doc));
         }

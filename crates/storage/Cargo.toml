@@ -27,6 +27,10 @@ tantivy-fst = "0.5"
 # The Snowball stemmers tantivy itself depends on, same version: the Italian analyzer runs one
 # directly, as it needs the word before stemming too.
 rust-stemmers = "1.2"
+# Grep (ROADMAP Y6): the pattern run on stored text, and its syntax read for required literals.
+# Both already in the lock, through the server and tracing-subscriber.
+regex = "1.13"
+regex-syntax = "0.8"
 tracing = { workspace = true }
 chrono = { version = "0.4.44", features = ["serde"] }
 walkdir = "2.5"

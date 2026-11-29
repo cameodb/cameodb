@@ -552,7 +552,10 @@ async fn run(args: Vec<String>) -> Result<()> {
         clustered: node_clustered,
         implicit_index_creation: cameodb_config.security.implicit_index_creation,
         tenant_quotas: keyring.tenant_limits(),
-        query_policy: cameodb_config.security.limits.query_policy(),
+        query_policy: storage::QueryPolicy {
+            grep_max_candidates: cameodb_config.search.grep_max_candidates,
+            ..cameodb_config.security.limits.query_policy()
+        },
     };
 
     // Create the NodeOrchestrator actor

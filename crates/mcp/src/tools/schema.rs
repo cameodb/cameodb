@@ -139,6 +139,9 @@ pub(crate) struct SearchIndexArgs {
     /// Fields whose lowest and highest value over the matches the answer carries as `metrics`.
     #[serde(default)]
     pub(crate) metrics: Option<crate::backend::McpMetrics>,
+    /// A regex over one field's stored text; the hits carry their matching lines.
+    #[serde(default)]
+    pub(crate) grep: Option<crate::backend::McpGrep>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -239,6 +242,21 @@ fn metrics_schema() -> JsonValue {
     })
 }
 
+/// The `grep` property of `search_index`: a regex over one field's stored text (ROADMAP Y6).
+fn grep_schema() -> JsonValue {
+    json!({
+        "type": "object",
+        "description": "A regular expression over one field's stored text — what searching code mostly is: `fn\\s+\\w+_reload\\(` across a repository. The hits are the query's documents whose text the pattern matches; each carries `_grep`: `{field, lines: [{line, text, ranges}]}`, `line` counted from 1 in the field's text and `ranges` byte ranges of the matches within `text`, at most 20 lines with `lines_total` past them. The answer's `grep` says how many candidates were found and verified, and `partial: true` when more were found than a search verifies — then the hits and `total_hits` are of the verified ones; narrow the query. The field needs a trigram column (`describe_index` shows a `trigram` ghost of it); a pattern needs a literal of three characters or more, unless the rest of the query is narrow. Rust regex syntax, matched anywhere in the text, `^` and `$` at line ends.",
+        "properties": {
+            "field": { "type": "string", "description": "The field whose stored text is searched." },
+            "pattern": { "type": "string", "description": "The regular expression." },
+            "case_sensitive": { "type": "boolean", "description": "Defaults to false: case is ignored." }
+        },
+        "required": ["field", "pattern"],
+        "additionalProperties": false
+    })
+}
+
 /// The `array` property both search schemas carry, bounded by the host's maximum.
 fn array_schema(max_array_limit: usize) -> JsonValue {
     json!({
@@ -274,7 +292,7 @@ pub(crate) fn search_index_input_schema(limits: ToolLimits) -> JsonValue {
             },
             "query": {
                 "type": "string",
-                "description": "Search query string. Supports field:value, phrases, AND/OR/NOT, ranges, and inline 'return'/'limit'/'offset'/'sort'/'array'/'matches' modifiers. Use 'limit 0' for count-only queries. Inline sort: 'sort field:asc' or 'sort field:desc'; inline paging: 'limit 10 offset 20'. An argument wins over the same modifier written inline."
+                "description": "Search query string. Supports field:value, phrases, AND/OR/NOT, ranges, and inline 'return'/'limit'/'offset'/'sort'/'array'/'matches'/'grep' modifiers. Use 'limit 0' for count-only queries. Inline sort: 'sort field:asc' or 'sort field:desc'; inline paging: 'limit 10 offset 20'. An argument wins over the same modifier written inline."
             },
             "limit": {
                 "type": "integer",
@@ -299,7 +317,8 @@ pub(crate) fn search_index_input_schema(limits: ToolLimits) -> JsonValue {
             "array": array_schema(max_array_limit),
             "matches": matches_schema(),
             "sort": sort_schema(),
-            "metrics": metrics_schema()
+            "metrics": metrics_schema(),
+            "grep": grep_schema()
         },
         "required": ["index", "query"],
         "additionalProperties": false

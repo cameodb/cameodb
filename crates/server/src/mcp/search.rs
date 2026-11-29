@@ -256,6 +256,7 @@ async fn clause_matches_nothing(state: &AppState, index: &str, clause: &str) -> 
                 array_limit: None,
                 match_elements: false,
                 metrics: None,
+                grep: None,
             },
             None,
             OperationType::Read,
@@ -338,6 +339,15 @@ pub(super) fn search_index(
                 max: asked.max,
             })
             .or(inline.metrics);
+        // The argument wins over an inline `grep field:/pattern/`, as `metrics` does.
+        let grep = index
+            .grep
+            .map(|asked| storage::grep::GrepSpec {
+                field: asked.field,
+                pattern: asked.pattern,
+                case_sensitive: asked.case_sensitive,
+            })
+            .or(inline.grep);
 
         let result = state
             .router
@@ -354,6 +364,7 @@ pub(super) fn search_index(
                     array_limit: Some(array_limit),
                     match_elements,
                     metrics,
+                    grep,
                 },
                 None,
                 OperationType::Read,
@@ -440,6 +451,13 @@ pub(super) fn search_across_indexes(
                  come from different indexes. Call search_index on one index for '{query}'."
             )));
         }
+        // A grep names one index's field and its trigram column, so it is one index's search.
+        if inline.grep.is_some() {
+            return Err(ToolError::caller(format!(
+                "search_across_indexes does not take a grep clause: it names one index's field. \
+                 Call search_index on each index for '{query}'."
+            )));
+        }
         let parsed_fields = inline.fields;
         let parsed_sort = inline.sort;
 
@@ -481,6 +499,7 @@ pub(super) fn search_across_indexes(
                     fields,
                     sort,
                     metrics: _,
+                    grep: _,
                 } = index_request;
                 let index_name = index.clone();
                 let state = state.clone();
@@ -518,6 +537,7 @@ pub(super) fn search_across_indexes(
                                 array_limit: Some(array_limit),
                                 match_elements,
                                 metrics: None,
+                                grep: None,
                             },
                             None,
                             OperationType::Read,

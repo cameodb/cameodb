@@ -132,6 +132,7 @@ pub(super) fn widen_broadcast_op(op: ClientOp, window: SearchWindow) -> ClientOp
             array_limit,
             match_elements,
             metrics,
+            grep,
             ..
         } => ClientOp::Search {
             spent_ms: None,
@@ -145,6 +146,7 @@ pub(super) fn widen_broadcast_op(op: ClientOp, window: SearchWindow) -> ClientOp
             array_limit,
             match_elements,
             metrics,
+            grep,
         },
         other => other,
     }
@@ -217,6 +219,12 @@ pub(super) fn push_hits(
         match stats.metrics.as_mut() {
             Some(merged) => storage::merge_metrics_json(merged, metrics),
             None => stats.metrics = Some(metrics.clone()),
+        }
+    }
+    if let Some(grep) = value.get("grep") {
+        match stats.grep.as_mut() {
+            Some(merged) => storage::grep::merge_report_json(merged, grep),
+            None => stats.grep = Some(grep.clone()),
         }
     }
     stats.nodes_contacted += 1;
@@ -1029,6 +1037,7 @@ impl RouterActor {
                 approximate_sort: None,
                 narrowed_default_fields: None,
                 metrics: None,
+                grep: None,
             };
 
             // The local node is rank 0, then each peer in the order it was dispatched to.
@@ -1108,6 +1117,9 @@ impl RouterActor {
             attach_narrowed_default_fields(&mut response, stats.narrowed_default_fields);
             if let Some(metrics) = stats.metrics {
                 response["metrics"] = metrics;
+            }
+            if let Some(grep) = stats.grep {
+                response["grep"] = grep;
             }
             if attach_searched_schema(&mut response, &searched) {
                 self.schemas_diverged(index, &searched);
@@ -1452,11 +1464,19 @@ impl RouterActor {
                 // Lowest low, highest high across the sources that answered (ROADMAP K2). A source that
                 // failed is in `errors`, so a metric over fewer nodes than the cluster has says so.
                 let mut metrics: Option<JsonValue> = None;
+                // The nodes' grep reports, summed, beside them.
+                let mut grep: Option<JsonValue> = None;
                 let mut take_metrics = |val: &JsonValue| {
                     if let Some(theirs) = val.get("metrics") {
                         match metrics.as_mut() {
                             Some(merged) => storage::merge_metrics_json(merged, theirs),
                             None => metrics = Some(theirs.clone()),
+                        }
+                    }
+                    if let Some(theirs) = val.get("grep") {
+                        match grep.as_mut() {
+                            Some(merged) => storage::grep::merge_report_json(merged, theirs),
+                            None => grep = Some(theirs.clone()),
                         }
                     }
                 };
@@ -1582,6 +1602,9 @@ impl RouterActor {
                 });
                 if let Some(metrics) = metrics {
                     response["metrics"] = metrics;
+                }
+                if let Some(grep) = grep {
+                    response["grep"] = grep;
                 }
                 attach_shard_errors(&mut response, errors);
                 if attach_searched_schema(&mut response, &searched) {

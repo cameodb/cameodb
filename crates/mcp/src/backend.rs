@@ -28,6 +28,16 @@ pub struct McpMetrics {
     pub max: Vec<String>,
 }
 
+/// A regex over one field's stored text, as `search_index` takes it (ROADMAP Y6).
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct McpGrep {
+    pub field: String,
+    pub pattern: String,
+    #[serde(default)]
+    pub case_sensitive: bool,
+}
+
 /// Sort order direction
 #[derive(Debug, Clone, Copy, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -55,6 +65,8 @@ pub struct McpIndexSearchRequest {
     /// The extremes `search_index` was asked for. Not taken per index by `search_across_indexes`,
     /// whose rows come from different indexes: always `None` there.
     pub metrics: Option<McpMetrics>,
+    /// The grep `search_index` was asked for; `None` on `search_across_indexes`, as `metrics`.
+    pub grep: Option<McpGrep>,
 }
 
 /// Written by hand rather than derived from an untagged enum.
@@ -93,6 +105,7 @@ impl<'de> Deserialize<'de> for McpIndexSearchRequest {
                     fields: None,
                     sort: None,
                     metrics: None,
+                    grep: None,
                 })
             }
 
@@ -106,6 +119,7 @@ impl<'de> Deserialize<'de> for McpIndexSearchRequest {
                     fields: named.fields,
                     sort: named.sort,
                     metrics: None,
+                    grep: None,
                 })
             }
         }

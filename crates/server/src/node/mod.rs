@@ -1179,6 +1179,10 @@ pub struct SearchKeysRequest {
     /// build that predates the field ignores it and answers without them.
     #[serde(default)]
     pub metrics: Option<storage::MetricsSpec>,
+    /// The grep the matches are verified against (ROADMAP Y6). A shard on a build that predates
+    /// the field ignores it and answers the query alone.
+    #[serde(default)]
+    pub grep: Option<storage::grep::GrepSpec>,
 }
 
 /// What a shard's key phase answered: the matches as keys, plus the same
@@ -1206,6 +1210,9 @@ pub struct SearchKeysReply {
     /// The extremes the request asked for, over this shard's matches; `None` when none were.
     #[serde(default)]
     pub metrics: Option<storage::FieldMetrics>,
+    /// What the grep did on this shard; `None` when none was asked.
+    #[serde(default)]
+    pub grep: Option<storage::grep::GrepReport>,
 }
 
 /// Phase 2 of a two-phase search: the documents behind a set of keys, in key order.
@@ -1226,6 +1233,9 @@ pub struct FetchDocsRequest {
     /// array's head. A shard on a build that predates the field ignores it and sends the head.
     #[serde(default)]
     pub match_query: Option<String>,
+    /// The grep whose matching lines each document carries (ROADMAP Y6); `None` carries none.
+    #[serde(default)]
+    pub grep: Option<storage::grep::GrepSpec>,
 }
 
 /// What a shard's fetch phase answered: the documents it holds, in request order.
@@ -1276,6 +1286,11 @@ pub enum ClientOp {
         /// metrics, and nothing else changes.
         #[serde(default)]
         metrics: Option<storage::MetricsSpec>,
+        /// A regex over one field's stored text (ROADMAP Y6): the matches are the query's
+        /// documents whose text it matches, each hit with its matching lines. `None` from a peer
+        /// on a build that predates the field: no grep.
+        #[serde(default)]
+        grep: Option<storage::grep::GrepSpec>,
         /// How much of its request's time budget was already spent when a peer sent this op
         /// (ROADMAP O4). The receiving node starts its request clock that far back, so its
         /// deadline checks judge the op against the budget the client is still waiting on, not a
@@ -1626,6 +1641,7 @@ impl ClientOp {
                 array_limit: None,
                 match_elements: false,
                 metrics: None,
+                grep: None,
             },
             other => other,
         }

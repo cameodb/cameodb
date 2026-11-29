@@ -1114,6 +1114,45 @@ automaton is too large to build, is refused with `400`; an invalid one, and lazy
 field, and is refused by a delete by query, which matches values. A hit does not report the array
 elements a regex matched.
 
+**Grep — a regular expression over stored text.** `grep` on a search runs a regular expression over
+one field's stored text and answers the query's documents whose text it matches, with the matching
+lines:
+
+```json
+{"query": "path:src*", "limit": 20,
+ "grep": {"field": "text", "pattern": "fn\\s+\\w+_reload\\(", "case_sensitive": false}}
+```
+
+Inline, as a modifier: `path:src* grep text:/fn\s+\w+_reload\(/` — one token, so the pattern holds
+no space (`\s` stands for one), and case is ignored unless the pattern opens with `(?-i)`. The
+body's `grep` wins over the inline one. The pattern is Rust `regex` syntax, matched anywhere in the
+text, with `^` and `$` at line ends; it is linear in the text, so no pattern can blow up.
+
+The field must have a trigram column — be a `trigram` field, or the source of a `trigram` ghost with
+no `fn` and no `when` — or the search is refused with `400` naming the declaration to add. The
+pattern's required literals (`_reload(` above; `(foo|bar)baz` needs `foobaz` or `barbaz`) are found
+as phrases on that column, ANDed with the query, and each candidate's stored text is read and the
+pattern run on it; what does not match is dropped before the search ranks, sorts, counts or measures,
+so `total_hits` counts real matches. A pattern with no literal of three characters is refused with
+`400` unless the rest of the query leaves fewer documents on a shard than the node verifies. A
+pattern longer than 1024 characters, too large to compile, or that does not parse is refused with
+`400`.
+
+Each hit carries `_grep`:
+
+```json
+{"field": "text", "lines": [{"line": 4, "text": "    keys.reload();", "ranges": [[9, 16]]}]}
+```
+
+`line` counts from 1 within the field's text (with `element` naming the element of a list), `ranges`
+are byte ranges of the matches within `text`, and a match across a line end marks each line it
+touches. At most 20 lines are listed, with `lines_total` past them; a line is cut at 1024 bytes. The
+field need not be projected to be grepped. The answer carries `grep`: `{"candidates", "verified",
+"partial"}`, summed over shards and nodes. A node verifies at most `[search] grep_max_candidates`
+candidates per shard (50,000 by default); past it the hits and `total_hits` are of the verified ones
+and `partial` is `true` — narrow the query. MCP `search_index` takes the same `grep` argument;
+`search_across_indexes` refuses a grep, which names one index's field.
+
 **IP addresses.** An `ip` field takes an IPv4 or IPv6 address as a string — `"10.1.2.3"`,
 `"2001:db8::1"`, `"::ffff:10.1.2.3"` — or a list of them. Each is held as IPv6, an IPv4 address in
 its mapped form, so `10.1.2.3` and `::ffff:10.1.2.3` are one value; the document keeps the address as

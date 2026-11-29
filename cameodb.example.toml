@@ -307,6 +307,10 @@ supervisor_timeout_secs = 3
 # Deleted share past which a segment is rewritten on its own, giving its disk back without
 # `POST /_admin/index/{index}/merge` (0: off, the default; 0.3 is a start for bulk deletes).
 reclaim_deleted_ratio = 0
+# Most candidates a grep (a regex over stored text) verifies on one shard: each is a stored row
+# read and the pattern run on it. Past it the search answers from the verified ones and says
+# `partial: true` (0: verify all).
+grep_max_candidates = 50000
 default_search_limit = 10
 # Elements kept of each array in a hit when a search names no `array`; a hit that lost elements
 # carries `_truncated_arrays`. At most security.limits.max_array_limit.

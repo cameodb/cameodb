@@ -153,6 +153,7 @@ where
                         fields: args.fields,
                         sort: args.sort,
                         metrics: args.metrics,
+                        grep: args.grep,
                     },
                     args.query,
                     McpSearchBounds {

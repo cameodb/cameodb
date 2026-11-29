@@ -7035,7 +7035,7 @@ describes the procedure, beside the existing "restore it whole" rule.
 
 ## Y. Indexing posture — delivered items
 
-Y5–Y7 stand in [ROADMAP.md](../ROADMAP.md#y-indexing-posture--code-substrings-regex-and-json--partial).
+Y5–Y7 stand in [ROADMAP.md](../ROADMAP.md#y-indexing-posture--code-substrings-regex-and-json--done).
 
 ### Y1 — `code` analyzers: identifiers read in any naming convention
 
@@ -7258,6 +7258,86 @@ values); the MCP syntax reference and `validate_query`.
 **Tests.** A regex on a string field, on `code_ident`, on a stemmed field; an anchored and an
 unanchored pattern (a term regex is anchored at both ends, as in Lucene — said in the reference);
 the cap; the path-shaped value.
+
+### Y6 — Grep: a regex over stored text
+
+✅ **Done** 2026-11-29, unreleased (0.3.11), as filed below.
+
+**What landed.** `storage/src/grep.rs`: `GrepSpec {field, pattern, case_sensitive}`; `compile` (Rust
+`regex`, case-insensitive unless asked, multi-line, 1 MiB program cap, 1024 characters);
+`trigram_column` (the field if it is a trigram field, else its trigram ghost with no `fn` and no
+`when`, else `400` naming the declaration); `required_literals`, an AND of ORs read off the
+`regex-syntax` HIR — literals, small classes multiplied out (case-folded classes are one letter),
+repetitions of one or more keeping what their part requires, alternations ORing each branch's best
+clause, any OR holding a string under three characters dropped; `candidate_query`, each literal a
+phrase of the column's trigrams. `HybridStore::grep_restrict` (`search.rs`) runs in the key phase on
+both the page and count paths: candidates = query AND literals, collected per shard, cut at `[search]
+grep_max_candidates` (50,000 by default; `QueryPolicy.grep_max_candidates`, `0` = all) with
+`partial` set past it, each candidate's id read from the doc store, its row from redb and the pattern
+run on the field's text; the query then runs as itself AND `VerifiedDocs` (a const-score doc set per
+segment), so pages, sorts, counts and metrics see verified matches only. A pattern with no
+three-character literal is refused with `400` when the rest of the query leaves more than the cap on
+a shard. The fetch phase adds `_grep` (`grep_lines`: line, text, byte ranges, 20 lines then
+`lines_total`) after the array cap. `GrepReport {candidates, verified, partial}` rides `KeyOutcome`,
+`SearchKeysReply`, the gather (summed) and the cross-node merges (`merge_report_json`) to the
+answer's `grep`. Surfaces: HTTP `grep` body field and inline `grep field:/pattern/` (one token;
+`(?-i)` for case), MCP `search_index` `grep` argument and syntax reference, SDK `SearchRequest.grep`;
+`search_across_indexes` refuses a grep. The gather refuses a bad pattern or a field with no trigram
+column before any shard runs. The code-index skill lists the recipe.
+
+**Measured** 2026-11-29 on the dev node (4 shards, Apple M-series, warm), `limit 0`, no narrowing
+query:
+
+| Index | Pattern | Candidates | Matches | Took |
+|---|---|---:|---:|---:|
+| cameodb (10,167 rows) | `fn\s+\w+_reload\(` | 8 | 1 | 0 ms |
+| cameodb | `impl\s+\w+\s+for\s+\w+` | 499 | 115 | 2 ms |
+| cameodb | `pub\(crate\)\s+fn\s+\w+` | 724 | 417 | 2 ms |
+| clickhouse (496,867 rows, 13.7 M lines) | `std::make_shared<\w+>` | 7,225 | 6,111 | 25 ms |
+| clickhouse | `throw\s+Exception\(ErrorCodes::\w+` | 9,248 | 9,037 | 33 ms |
+| clickhouse | `class\s+\w+\s*:\s*public\s+IStorage` | 165 | 22 | 2 ms |
+| clickhouse | `ReadBufferFromFile\w*\(` | 1,212 | 112 | 5 ms |
+| clickhouse | `return\s+nullptr;` | 2,960 | 1,288 | 13 ms |
+| clickhouse | `for\s*\(\s*size_t\s+i\s*=\s*0` | 17,845 | 5,220 | 59 ms |
+
+Verification costs about 10–17 µs per candidate (a doc-store id read, a redb row, the regex). The
+candidate set is 1.0–1.3× the true count where the literals are distinctive, and up to 11× where
+the pattern's only literals are common words (`for`, `size_t`, a class name with a long tail). The
+trigram ghost is 59% of a clickhouse shard's index (286 of 484 MB, positions 212 MB of it): about
+1.3 GB over the four shards against 901 MB of tracked text.
+
+**As filed.**
+
+📋 **Planned.** What searching code mostly is: `fn\s+\w+_reload\(` across a repository, with the
+lines that match. A term regex cannot do it — the pattern spans punctuation and words — and running
+a regex over every stored document is a scan. The design every code search engine uses:
+
+1. **Literals.** The regex is parsed with `regex-syntax` (already in the tree, under `regex`), and
+   its required literals extracted — the fragments every match must contain, as an AND of ORs
+   (`fn`, `_reload(` for the example; `(foo|bar)baz` → (`foo` OR `bar`) AND `baz`).
+2. **Candidates.** Each literal of three characters or more is a phrase on the field's `trigram`
+   ghost (Y2), combined as the extraction says, and ANDed with the rest of the query. A regex with
+   no literal of three characters is refused with `400`, unless the rest of the query narrows it
+   below the candidate cap.
+3. **Verification.** On each shard, the candidates' stored text is read and the real regex run on
+   it — Rust's `regex`, linear in the text, so a pattern cannot blow up. A document whose text
+   does not match is dropped before ranking, so `total_hits` counts real matches.
+4. **Lines.** A hit carries its matching lines — number, text, and the byte ranges of each match —
+   capped per hit, with the cut reported as an array cut is.
+
+**Surface.** A `grep` on the request — field, pattern, case sensitivity (insensitive by default, as
+the trigrams are) — and its inline form, on HTTP, MCP `search_index` and the SDK. The field must
+have a `trigram` ghost, which the refusal names. A node cap on candidates verified per shard
+(`[search] grep_max_candidates`), past which the search answers what it verified and says the
+result is partial, as a short page does.
+
+**Measured before the cut,** on this repository's code index and on a large C++ codebase: the
+candidate count against the true count for a set of real patterns, the verification cost per
+candidate, and the trigram column's size against the stored text.
+
+**Tests.** Literal extraction (alternation, classes, repetition, a pattern with none); a match
+across punctuation and line ends; case; the candidate cap; a hit's lines and ranges; a cluster
+merge counting only verified hits.
 
 ### Y8 — A wide json field listed a part at a time
 

@@ -179,6 +179,17 @@ mod tests {
     /// Off unless set, so a node that does not ask merges as it always has; set, it is a share
     /// strictly between nothing and everything.
     #[test]
+    fn grep_max_candidates_defaults_and_reads_from_search() {
+        assert_eq!(
+            CameoDbConfig::default().search.grep_max_candidates,
+            storage::grep::DEFAULT_GREP_MAX_CANDIDATES
+        );
+        let config: CameoDbConfig =
+            toml::from_str("[search]\ngrep_max_candidates = 500\n").expect("partial config");
+        assert_eq!(config.search.grep_max_candidates, 500);
+    }
+
+    #[test]
     fn reclaim_deleted_ratio_is_off_by_default_and_a_share_below_one() {
         assert_eq!(CameoDbConfig::default().search.reclaim_deleted_ratio, 0.0);
         let config: CameoDbConfig = toml::from_str(
@@ -894,6 +905,7 @@ max_response_bytes = 16777216
                 min_prefix_length: 2,
                 expand_unqualified_prefix: true,
                 max_default_fields: 64,
+                grep_max_candidates: storage::grep::DEFAULT_GREP_MAX_CANDIDATES,
             }
         );
         assert_eq!(

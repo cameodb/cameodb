@@ -870,6 +870,14 @@ pub struct SearchConfig {
     #[serde(default)]
     pub reclaim_deleted_ratio: f32,
 
+    /// Most candidates a grep verifies on one shard (default: 50,000; 0 verifies all).
+    ///
+    /// A grep (ROADMAP Y6) finds candidates by the pattern's literals on a trigram column, then
+    /// reads each one's stored text and runs the pattern on it — a row read per candidate. Past
+    /// the cap the search answers from the candidates it verified, and says it is partial.
+    #[serde(default = "default_grep_max_candidates")]
+    pub grep_max_candidates: usize,
+
     /// Moved to `[limits] total_memory_limit_mb`. Read from here until 0.4.0.
     #[serde(default)]
     pub total_memory_limit_mb: Option<usize>,
@@ -1780,6 +1788,7 @@ impl Default for SearchConfig {
             indexer_num_threads: default_indexer_num_threads(),
             merge_num_threads: default_merge_num_threads(),
             reclaim_deleted_ratio: 0.0,
+            grep_max_candidates: default_grep_max_candidates(),
             total_memory_limit_mb: None,
         }
     }
@@ -1990,6 +1999,7 @@ config_defaults! {
     default_delete_max_docs -> usize = 100_000;
     default_indexer_num_threads -> usize = 1;
     default_merge_num_threads -> usize = 2;
+    default_grep_max_candidates -> usize = storage::grep::DEFAULT_GREP_MAX_CANDIDATES;
     default_supervisor_timeout_secs -> u64 = 3;
     default_commit_interval_ms -> u64 = 2000;
     default_cluster_enabled -> bool = false;

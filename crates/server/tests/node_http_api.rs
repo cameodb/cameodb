@@ -6073,3 +6073,99 @@ async fn a_ghost_change_on_a_populated_index_applies_to_new_writes() {
         "{body}"
     );
 }
+
+/// Grep over HTTP (ROADMAP Y6): the candidates the trigram column proposes, verified against the
+/// stored text on every shard, so `total_hits` counts real matches across them; each hit with its
+/// matching lines; the inline form; the cap reported as partial; and a field with no trigram
+/// column refused before any shard runs.
+#[tokio::test]
+async fn a_grep_counts_only_verified_matches_across_shards() {
+    let node = TestNode::start("grep_max_candidates = 12\n").await;
+    let declaration = json!({"fields": {
+        "id": {"field_type": "text"},
+        "text": {"field_type": "text"},
+        "plain": {"field_type": "text"},
+        "text_sub": {"field_type": "text", "tokenizer": "trigram",
+                     "ghost": {"source": "text"}},
+    }});
+    let (status, body) = put_config(&node, "code", &declaration).await;
+    assert_eq!(status, 200, "{body}");
+    let client = node.client();
+    let docs: Vec<serde_json::Value> = (0..30)
+        .map(|n| {
+            // A third define a reload function; the rest only mention `_reload(`.
+            let text = if n % 3 == 0 {
+                format!("use x;\npub fn key{n}_reload() {{}}\n")
+            } else {
+                format!("// calls a _reload( somewhere {n}\n")
+            };
+            json!({"id": format!("f{n}"), "doc": {"text": text, "plain": text}})
+        })
+        .collect();
+    client.bulk_index("code", &docs).await.expect("bulk write");
+    client.admin_index_commit("code").await.expect("commit");
+
+    let pattern = r"fn\s+\w+_reload\(";
+    let grep = json!({"field": "text", "pattern": pattern});
+    // Narrowed under the cap: every candidate verified, on every shard.
+    let (status, body) = post_json(
+        &node,
+        "/api/code/search",
+        json!({"query": "text:pub", "limit": 20, "grep": grep}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let report = &body["grep"];
+    assert_eq!(
+        body["total_hits"], 10,
+        "the defining documents alone: {body}"
+    );
+    assert_eq!(body["hits"].as_array().map(Vec::len), Some(10), "{body}");
+    for hit in body["hits"].as_array().unwrap() {
+        assert_eq!(hit["_grep"]["lines"][0]["line"], 2, "{hit}");
+        assert_eq!(hit["_grep"]["lines"][0]["ranges"][0][0], 4, "{hit}");
+    }
+    assert_eq!(
+        report,
+        &json!({"candidates": 10, "verified": 10, "partial": false}),
+        "{body}"
+    );
+
+    // The inline form, counted alone.
+    let (status, body) = post_json(
+        &node,
+        "/api/code/search",
+        json!({"query": format!("text:pub grep text:/{pattern}/"), "limit": 0}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["total_hits"], 10, "{body}");
+    assert_eq!(body["grep"]["candidates"], 10, "{body}");
+
+    // Past the cap on a shard — 30 candidates over two shards, one holds more than 12 — the
+    // answer is partial and counts what was verified.
+    let (status, body) = post_json(
+        &node,
+        "/api/code/search",
+        json!({"query": "*", "limit": 10, "grep": {"field": "text", "pattern": "_reload"}}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["grep"]["candidates"], 30, "{body}");
+    assert_eq!(body["grep"]["partial"], true, "{body}");
+    assert_eq!(body["total_hits"], body["grep"]["verified"], "{body}");
+
+    // A field with no trigram column, and a pattern that does not parse: refused.
+    for grep in [
+        json!({"field": "plain", "pattern": "reload"}),
+        json!({"field": "text", "pattern": "(unclosed"}),
+    ] {
+        let (status, body) = post_json(
+            &node,
+            "/api/code/search",
+            json!({"query": "*", "grep": grep}),
+        )
+        .await;
+        assert_eq!(status, 400, "{grep}: {body}");
+    }
+}

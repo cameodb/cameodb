@@ -117,7 +117,7 @@ fn documents_are_stored_compressed_and_read_back_as_written() {
     let ids: Vec<String> = (0..1_000).map(|n| format!("doc-{n}")).collect();
     assert_eq!(store.get_batch_by_keys(INDEX, &ids).unwrap().len(), 1_000);
     let fetched = store
-        .fetch_documents(INDEX, &ids[..20], None, None, None, None)
+        .fetch_documents(INDEX, &ids[..20], None, None, None, None, None)
         .unwrap();
     assert_eq!(fetched.docs.len(), 20);
 

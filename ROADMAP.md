@@ -31,8 +31,8 @@ and T, and R's R1 and R2, were released in 0.3.9 on 2026-11-05.
 [W. Mixed-workload review](docs/ROADMAP-ARCHIVE.md#w-mixed-workload-review--done) (archived), filed and closed 2026-11-13, is a review of a node taking searches, bulk and single writes and deletes by query at once: W1–W7, in 0.3.10.
 [X. Stored documents, compressed](docs/ROADMAP-ARCHIVE.md#x-stored-documents-compressed--done) (archived), filed and closed 2026-11-13, stores a document row LZ4-compressed against a dictionary the index's own first documents fill: X1, in 0.3.10, and the first change to the storage format since 0.3.9; X2, 2026-11-14, adds zstd as a node's choice beside LZ4.
 What 0.3.10 carries is set under [The 0.3.10 scope](#the-0310-scope-2026-11-09).
-[Y. Indexing posture](#y-indexing-posture--code-substrings-regex-and-json--partial), opened 2026-11-28, is what makes the
-engine fit source code and other structured text: Y1 (the `code` analyzers), Y2 (`trigram`, `default_fold`), Y3 (ghost functions), Y4 (leading wildcards) and Y5 (term regex) and Y7 (the code index loader) are done, and Y6 with
+[Y. Indexing posture](#y-indexing-posture--code-substrings-regex-and-json--done), opened 2026-11-28, is what makes the
+engine fit source code and other structured text: Y1 (the `code` analyzers), Y2 (`trigram`, `default_fold`), Y3 (ghost functions), Y4 (leading wildcards), Y5 (term regex), Y6 (grep), Y7 (the code index loader) and Y8 are done — the whole group, built 2026-11-28 and 29 — and with
 [P5](docs/ROADMAP-ARCHIVE.md#p5--native-json-fields-paths-typed-values-ranges) are the target of 0.3.11, set under
 [The 0.3.11 scope](#the-0311-scope-2026-11-28).
 
@@ -87,7 +87,7 @@ on one.
 | V — Cluster HA | ◐ Partial | V1–V13, opened 2026-11-08; V1 (a node bringing new shards refused) and V13 (a node moved to another machine) done 2026-11-09, with OB26, O4 and N17's cluster items, in 0.3.10. A cluster is partitioned (`replication_factor = 1`, today's behaviour, for systems that are not critical or whose HA is in the hardware) or replicated; two nodes are partitioned or a mirror. Phase 1, HA: the mirror — document versions, the change stream, the copy operation (V2–V5), with the schema round working with a peer down (OB26's bootstrap is done); no shard placement needed. Phase 2, a robust partitioned cluster: N11, then cluster metadata on a quorum of voters with a single-key compare-and-set, no Raft log, and shards owned by the cluster (V6–V8). Phase 3: move, drain, rebalance (V10) and replication with fewer copies than nodes (V9). Phase 4: online reindex and splitting (V11, V12) |
 | U — Post-0.3.9 features | ✅ Done, unreleased (0.3.10) | U3, `raw_fold` — a whole value matched in any case, diacritics folded — done 2026-11-09, in 0.3.10. U1, CJK analyzers — `cjk` (characters and character pairs, so Chinese, Japanese and Korean are searchable by word) and `cjk_fold` (traditional Chinese folded to simplified first, so a query in either script finds both) — done 2026-11-06. U2, Japanese and Korean folds — `cjk_ja_fold` (old-style kanji to new) and `cjk_ko_fold` (Hanja to Hangul, with the initial-sound rule) — done 2026-11-06 |
 | X — Stored documents, compressed | ✅ Done, unreleased (0.3.10) | X1 done 2026-11-13: a document row in a shard's `store.redb` is LZ4-compressed against a 64 KB dictionary of the index's first documents, append-only so every row stays readable as it fills. Text rows take 29–61% of their bytes, bulk ingest +20%, search and single writes unchanged; `cameodb compact --rewrite` compresses what a node wrote before. 0.3.9 cannot read what 0.3.10 then writes. X2 done 2026-11-14: `[storage] document_compression = "lz4"` (default) or `"zstd"` (level 1), per node, for writes only — rows of both kinds are always read; prose rows 45% of their bytes against LZ4's 61%; dictionary size, level, frame and trained dictionaries measured |
-| Y — Indexing posture: code, substrings, regex and JSON | ◐ Partial | Y1, the `code`, `code_ident` and `code_stem` analyzers, done 2026-11-28, unreleased. Y2, the `trigram` and `default_fold` analyzers, done 2026-11-28, unreleased. Y3, ghost functions — `reverse`, `basename`, `dirname`, `extension`, `host` — done 2026-11-28, unreleased. Y4, leading wildcards answered from ghosts, done 2026-11-28, unreleased. Y5, term regex, done 2026-11-29, unreleased. Y8, a wide json field listed a part at a time, done 2026-11-28, unreleased. Y7, the code index loader with C and C++, done 2026-11-29, unreleased. Y6 is the 0.3.11 target: grep over stored text |
+| Y — Indexing posture: code, substrings, regex and JSON | ✅ Done | Y1, the `code`, `code_ident` and `code_stem` analyzers, done 2026-11-28, unreleased. Y2, the `trigram` and `default_fold` analyzers, done 2026-11-28, unreleased. Y3, ghost functions — `reverse`, `basename`, `dirname`, `extension`, `host` — done 2026-11-28, unreleased. Y4, leading wildcards answered from ghosts, done 2026-11-28, unreleased. Y5, term regex, and Y6, grep over stored text, done 2026-11-29, unreleased. Y8, a wide json field listed a part at a time, done 2026-11-28, unreleased. Y7, the code index loader with C and C++, done 2026-11-29, unreleased. |
 | W — Mixed-workload review | ✅ Done, unreleased (0.3.10) | W1–W7 done 2026-11-13: a review of one node taking searches, bulk and single writes and deletes by query together. One bug (an index lost its idle commit when its shard's writer thread was replaced), one cadence regression (the operation backstop committed ahead of the interval under bulk), a delete by query that paid a store lookup per match on any index under ingestion, unserialized reader reloads, admission at the door that let one kind of request take every permit, and a worker that stopped serving reads behind its limit of set-aside writes |
 
 ## Reconciliation, 2026-08-26
@@ -371,8 +371,8 @@ declaration, so no existing index changes until its schema asks for something ne
   [Y4](docs/ROADMAP-ARCHIVE.md#y4--leading-wildcards-answered-from-ghosts), `*suffix` and `*infix*` answered from the
   ghosts that make them cheap — **done 2026-11-28**.
 - **Regular expressions:** ✅ [Y5](docs/ROADMAP-ARCHIVE.md#y5--term-regex), `field:/pattern/` over a field's terms — **done 2026-11-29** — and
-  [Y6](#y6--grep-a-regex-over-stored-text), a regex over the stored text with the matching lines
-  returned — the search code is mostly asked for.
+  ✅ [Y6](docs/ROADMAP-ARCHIVE.md#y6--grep-a-regex-over-stored-text), a regex over the stored text with the matching lines
+  returned — the search code is mostly asked for — **done 2026-11-29**.
 - **JSON:** ✅ [P5](docs/ROADMAP-ARCHIVE.md#p5--native-json-fields-paths-typed-values-ranges), as decided 2026-10-21 —
   paths, typed values, dates and ranges at a path, and the paths an index holds listed — **done
   2026-11-28**. [J2](docs/ROADMAP-ARCHIVE.md#j2--a-json-field-should-mean-subfield-addressing)
@@ -495,7 +495,7 @@ first written down here, so the chronology stays visible under the cost ordering
 | [Y3](docs/ROADMAP-ARCHIVE.md#y3--ghost-functions-a-value-transformed-before-it-is-analysed) | Ghost functions — a ghost's value transformed before it is analysed: `reverse`, path parts, host; done 2026-11-28 | — | 2026-11-28 | ✅ |
 | [Y4](docs/ROADMAP-ARCHIVE.md#y4--leading-wildcards-answered-from-ghosts) | Leading wildcards answered from ghosts — `*suffix` from a `reverse` ghost, `*infix*` from a `trigram` ghost; done 2026-11-28 | — | 2026-11-28 | ✅ |
 | [Y5](docs/ROADMAP-ARCHIVE.md#y5--term-regex) | Term regex — `field:/pattern/` over a field's terms; done 2026-11-29 | — | 2026-11-28 | ✅ |
-| [Y6](#y6--grep-a-regex-over-stored-text) | Grep — a regex over stored text: trigram candidates, verified, matching lines returned | — | 2026-11-28 | 📋 |
+| [Y6](docs/ROADMAP-ARCHIVE.md#y6--grep-a-regex-over-stored-text) | Grep — a regex over stored text: trigram candidates, verified, matching lines returned; done 2026-11-29 | — | 2026-11-28 | ✅ |
 | [Y7](docs/ROADMAP-ARCHIVE.md#y7--the-code-index-loader) | The code index loader — a repository's tracked files, a row per code element, rebuildable byte for byte; C and C++, checked on 13.7 million lines; done 2026-11-29 | — | 2026-11-28 | ✅ |
 | [Y8](docs/ROADMAP-ARCHIVE.md#y8--a-wide-json-field-listed-a-part-at-a-time) | A wide json field listed a part at a time — `paths_seen_top` on a cut listing, `paths_under` on the schema read and `describe_index`, `validate_query` checking a path in the part it sits in; found testing the code index; done 2026-11-28 | — | 2026-11-28 | ✅ |
 
@@ -3082,7 +3082,7 @@ a second dictionary for an index whose documents drift, compression in parallel 
 
 ---
 
-## Y. Indexing posture — code, substrings, regex and JSON ◐ Partial
+## Y. Indexing posture — code, substrings, regex and JSON ✅ Done
 
 Opened 2026-11-28, from indexing a repository's own code into a node: one row per code element
 (a function, a struct, an impl head, an imports block, the `}` that closes a block), every byte of
@@ -3096,41 +3096,9 @@ value (P5). The target is 0.3.11 ([scope](#the-0311-scope-2026-11-28)).
 - ✅ [**Y3 — Ghost functions: a value transformed before it is analysed**](docs/ROADMAP-ARCHIVE.md#y3--ghost-functions-a-value-transformed-before-it-is-analysed)
 - ✅ [**Y4 — Leading wildcards answered from ghosts**](docs/ROADMAP-ARCHIVE.md#y4--leading-wildcards-answered-from-ghosts)
 - ✅ [**Y5 — Term regex**](docs/ROADMAP-ARCHIVE.md#y5--term-regex)
+- ✅ [**Y6 — Grep: a regex over stored text**](docs/ROADMAP-ARCHIVE.md#y6--grep-a-regex-over-stored-text)
 - ✅ [**Y7 — The code index loader**](docs/ROADMAP-ARCHIVE.md#y7--the-code-index-loader)
 - ✅ [**Y8 — A wide json field listed a part at a time**](docs/ROADMAP-ARCHIVE.md#y8--a-wide-json-field-listed-a-part-at-a-time)
-
-### Y6 — Grep: a regex over stored text
-
-📋 **Planned.** What searching code mostly is: `fn\s+\w+_reload\(` across a repository, with the
-lines that match. A term regex cannot do it — the pattern spans punctuation and words — and running
-a regex over every stored document is a scan. The design every code search engine uses:
-
-1. **Literals.** The regex is parsed with `regex-syntax` (already in the tree, under `regex`), and
-   its required literals extracted — the fragments every match must contain, as an AND of ORs
-   (`fn`, `_reload(` for the example; `(foo|bar)baz` → (`foo` OR `bar`) AND `baz`).
-2. **Candidates.** Each literal of three characters or more is a phrase on the field's `trigram`
-   ghost (Y2), combined as the extraction says, and ANDed with the rest of the query. A regex with
-   no literal of three characters is refused with `400`, unless the rest of the query narrows it
-   below the candidate cap.
-3. **Verification.** On each shard, the candidates' stored text is read and the real regex run on
-   it — Rust's `regex`, linear in the text, so a pattern cannot blow up. A document whose text
-   does not match is dropped before ranking, so `total_hits` counts real matches.
-4. **Lines.** A hit carries its matching lines — number, text, and the byte ranges of each match —
-   capped per hit, with the cut reported as an array cut is.
-
-**Surface.** A `grep` on the request — field, pattern, case sensitivity (insensitive by default, as
-the trigrams are) — and its inline form, on HTTP, MCP `search_index` and the SDK. The field must
-have a `trigram` ghost, which the refusal names. A node cap on candidates verified per shard
-(`[search] grep_max_candidates`), past which the search answers what it verified and says the
-result is partial, as a short page does.
-
-**Measured before the cut,** on this repository's code index and on a large C++ codebase: the
-candidate count against the true count for a set of real patterns, the verification cost per
-candidate, and the trigram column's size against the stored text.
-
-**Tests.** Literal extraction (alternation, classes, repetition, a pattern with none); a match
-across punctuation and line ends; case; the candidate cap; a hit's lines and ranges; a cluster
-merge counting only verified hits.
 
 ---
 

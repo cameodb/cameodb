@@ -279,6 +279,11 @@ pub struct SearchRequest {
     /// `metrics`; with `limit: Some(0)`, the count and the range alone.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metrics: Option<storage::MetricsSpec>,
+    /// A regex over one field's stored text (ROADMAP Y6): the hits are the query's documents
+    /// whose text matches, each with its matching lines under `_grep`, and the answer says what
+    /// was verified under `grep`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub grep: Option<storage::grep::GrepSpec>,
 }
 
 #[derive(Debug, Clone)]
@@ -464,6 +469,7 @@ impl CameoClient {
                 fields,
                 sort,
                 metrics: None,
+                grep: None,
             },
         )
         .await

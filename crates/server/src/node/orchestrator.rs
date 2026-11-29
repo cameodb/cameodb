@@ -1208,6 +1208,9 @@ pub(super) struct BroadcastStats {
     /// The `metrics` the nodes answered, merged: lowest low, highest high (ROADMAP K2). `None`
     /// until a node answers with them.
     pub(super) metrics: Option<JsonValue>,
+    /// The `grep` reports the nodes answered, summed (ROADMAP Y6). `None` until a node answers
+    /// with one.
+    pub(super) grep: Option<JsonValue>,
 }
 
 /// Whether a shard's failure is the request's fault rather than this node's.
@@ -3081,6 +3084,7 @@ impl OrchestratorEngine {
                 array_limit,
                 match_elements,
                 metrics,
+                grep,
             } => WorkerOutcome::Done(
                 self.engine_search(
                     &index,
@@ -3096,6 +3100,7 @@ impl OrchestratorEngine {
                         lead_with_matches: match_elements,
                     },
                     metrics.as_ref(),
+                    grep.as_ref(),
                 )
                 .await,
             ),
@@ -3459,6 +3464,7 @@ impl OrchestratorEngine {
         sort: Option<&SortSpec>,
         arrays: ArrayCut,
         metrics: Option<&storage::MetricsSpec>,
+        grep: Option<&storage::grep::GrepSpec>,
     ) -> Result<JsonValue, OrchestratorError> {
         let shards = self.shards.load();
         if shards.is_empty() {
@@ -3478,7 +3484,7 @@ impl OrchestratorEngine {
             schema: &schema,
             max_concurrent_shard_searches: self.max_concurrent_shard_searches,
         }
-        .gather(index, query, window, fields, sort, arrays, metrics)
+        .gather(index, query, window, fields, sort, arrays, metrics, grep)
         .await
     }
 }
@@ -5467,6 +5473,7 @@ impl NodeOrchestrator {
                 array_limit,
                 match_elements,
                 metrics,
+                grep,
             } => {
                 self.orch_search(
                     &index,
@@ -5482,6 +5489,7 @@ impl NodeOrchestrator {
                         lead_with_matches: match_elements,
                     },
                     metrics.as_ref(),
+                    grep.as_ref(),
                 )
                 .await
             }
@@ -6224,6 +6232,7 @@ impl NodeOrchestrator {
         sort: Option<&SortSpec>,
         arrays: ArrayCut,
         metrics: Option<&storage::MetricsSpec>,
+        grep: Option<&storage::grep::GrepSpec>,
     ) -> Result<JsonValue, OrchestratorError> {
         if self.shards.is_empty() {
             return Ok(
@@ -6242,7 +6251,7 @@ impl NodeOrchestrator {
             schema: &schema,
             max_concurrent_shard_searches: self.max_concurrent_shard_searches,
         }
-        .gather(index, query, window, fields, sort, arrays, metrics)
+        .gather(index, query, window, fields, sort, arrays, metrics, grep)
         .await
     }
 

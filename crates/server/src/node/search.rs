@@ -222,6 +222,7 @@ impl ScatterCtx<'_> {
         sort: Option<&SortSpec>,
         arrays: ArrayCut,
         metrics: Option<&storage::MetricsSpec>,
+        grep: Option<&storage::grep::GrepSpec>,
     ) -> Result<JsonValue, OrchestratorError> {
         let start = std::time::Instant::now();
         let schema = self.schema;
@@ -251,6 +252,12 @@ impl ScatterCtx<'_> {
         if let Some(refusal) = unmeasurable_metric_field(schema, metrics) {
             return Err(refusal);
         }
+        // And for a grep: a pattern that does not compile, or a field with no trigram column.
+        if let Some(spec) = grep {
+            storage::grep::compile(spec)
+                .and_then(|_| storage::grep::trigram_column(schema, &spec.field))
+                .map_err(OrchestratorError::Storage)?;
+        }
 
         // The search runs in two phases: every shard answers keys only — score, sort
         // key and document id — the merge windows those, and phase two asks the owning
@@ -272,6 +279,7 @@ impl ScatterCtx<'_> {
                     limit: Some(window.fetch_count()),
                     sort: sort.cloned(),
                     metrics: metrics.cloned(),
+                    grep: grep.cloned(),
                 };
                 async move { (shard_id, shard.handle_search_keys(req).await) }
             }))
@@ -307,10 +315,16 @@ impl ScatterCtx<'_> {
         // so a metric over fewer shards than the index has is never silently narrowed.
         let mut merged_metrics: Option<storage::FieldMetrics> =
             metrics.map(storage::FieldMetrics::nothing);
+        // The shards' grep reports, summed: a partial shard makes the answer partial.
+        let mut grep_report: Option<storage::grep::GrepReport> =
+            grep.map(|_| storage::grep::GrepReport::default());
         let mut timings = storage::SearchTimings::default();
         for (shard_id, result) in shard_results {
             match result {
                 Ok(r) => {
+                    if let (Some(into), Some(from)) = (grep_report.as_mut(), r.grep.as_ref()) {
+                        into.merge(from);
+                    }
                     if let (Some(into), Some(from)) = (merged_metrics.as_mut(), r.metrics.as_ref())
                     {
                         into.merge(from);
@@ -399,6 +413,7 @@ impl ScatterCtx<'_> {
                     fields: fields.map(|list| list.to_vec()),
                     array_limit: arrays.limit,
                     match_query: arrays.lead_with_matches.then(|| query.to_string()),
+                    grep: grep.cloned(),
                 };
                 let shard = self.shards[&shard_id].clone();
                 async move { (shard_id, shard.handle_fetch_docs(req).await) }
@@ -516,6 +531,9 @@ impl ScatterCtx<'_> {
         attach_narrowed_default_fields(&mut response, narrowed_default_fields);
         if let Some(merged) = merged_metrics {
             response["metrics"] = merged.to_json();
+        }
+        if let Some(report) = grep_report {
+            response["grep"] = serde_json::to_value(report).unwrap_or_default();
         }
         Ok(response)
     }

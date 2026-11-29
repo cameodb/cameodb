@@ -38,6 +38,7 @@ mod delete_query;
 mod directory;
 pub mod doc_codec;
 mod ghost_fn;
+pub mod grep;
 mod json_sort;
 mod leading_wildcard;
 mod matched;
@@ -242,6 +243,12 @@ pub struct QueryPolicy {
     /// `max_default_fields` are searched, by name, or by the index's declared `default_fields`
     /// order; see [`select_default_fields`].
     pub max_default_fields: usize,
+
+    /// Most candidates a grep verifies on one shard (ROADMAP Y6, `[search]
+    /// grep_max_candidates`). Each is a stored row read and the pattern run on its text; past
+    /// the cap the search answers from the ones verified and says the result is partial. `0`
+    /// verifies every candidate.
+    pub grep_max_candidates: usize,
 }
 
 /// The results of a search, and the clauses that did not survive parsing.
@@ -286,6 +293,8 @@ pub struct SearchOutcome {
     /// this says nothing about the data — read as "no document matches", it is a claim about a
     /// query that never ran.
     pub emptied: bool,
+    /// What a grep did — see [`KeyOutcome::grep`].
+    pub grep: Option<grep::GrepReport>,
     /// Where the search spent its wall time, per stage. See [`SearchTimings`].
     pub timings: SearchTimings,
 }
@@ -406,6 +415,8 @@ pub struct KeyOutcome {
     /// The extremes asked for with [`SearchOptions::metrics`], over the same matching documents;
     /// `None` when none were asked for.
     pub metrics: Option<FieldMetrics>,
+    /// What the grep asked with [`SearchOptions::grep`] did; `None` when none was asked.
+    pub grep: Option<grep::GrepReport>,
 }
 
 /// What `fetch_documents` answers: the documents behind a list of document keys, in

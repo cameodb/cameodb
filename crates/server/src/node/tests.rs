@@ -603,6 +603,7 @@ fn a_search_without_an_array_limit_reads_as_whole_arrays_and_one_with_it_keeps_i
         array_limit: Some(7),
         match_elements: true,
         metrics: None,
+        grep: None,
     };
     let widened = super::router::widen_broadcast_op(
         op,
@@ -970,6 +971,7 @@ fn placeholder_op() -> Box<ClientOp> {
         array_limit: None,
         match_elements: false,
         metrics: None,
+        grep: None,
     })
 }
 
@@ -3140,6 +3142,7 @@ fn a_fan_out_reads_the_page_off_the_operation() {
         array_limit: None,
         match_elements: false,
         metrics: None,
+        grep: None,
     };
 
     assert_eq!(
@@ -4058,6 +4061,7 @@ async fn a_peers_op_is_counted_where_the_door_looks() {
             array_limit: None,
             match_elements: false,
             metrics: None,
+            grep: None,
             spent_ms: Some(0),
             wait_ms: None,
         })
@@ -4580,6 +4584,7 @@ fn only_what_a_worker_can_serve_leaves_the_mailbox() {
             array_limit: None,
             match_elements: false,
             metrics: None,
+            grep: None,
         },
         // Asks the peers when the schema is not held here; see
         // `a_config_this_node_does_not_hold_is_asked_of_its_peers`.
@@ -4879,6 +4884,7 @@ fn a_broadcast_merges_each_nodes_metrics_into_one() {
         approximate_sort: None,
         narrowed_default_fields: None,
         metrics: None,
+        grep: None,
     };
     let mut blocks = Vec::new();
     for mut answer in [
@@ -4897,6 +4903,38 @@ fn a_broadcast_merges_each_nodes_metrics_into_one() {
     assert_eq!(
         stats.metrics,
         Some(json!({"min": {"rank": -7}, "max": {"seen": "2026-03-01T00:00:00Z"}}))
+    );
+}
+
+/// The nodes' grep reports are summed across a broadcast, and one partial node makes the answer
+/// partial (ROADMAP Y6).
+#[test]
+fn a_broadcast_sums_each_nodes_grep_report() {
+    let mut stats = BroadcastStats {
+        total_shards_queried: 0,
+        nodes_contacted: 0,
+        max_took_ms: None,
+        total_hits_sum: 0,
+        discarded: Vec::new(),
+        approximate_sort: None,
+        narrowed_default_fields: None,
+        metrics: None,
+        grep: None,
+    };
+    let mut blocks = Vec::new();
+    for mut answer in [
+        json!({"hits": [], "total_hits": 3,
+               "grep": {"candidates": 9, "verified": 9, "partial": false}}),
+        json!({"hits": [], "total_hits": 2,
+               "grep": {"candidates": 70, "verified": 50, "partial": true}}),
+        // A node on a build without grep answers without the key.
+        json!({"hits": [], "total_hits": 1}),
+    ] {
+        super::router::push_hits(&mut answer, &mut blocks, &mut stats);
+    }
+    assert_eq!(
+        stats.grep,
+        Some(json!({"candidates": 79, "verified": 59, "partial": true}))
     );
 }
 
@@ -5021,6 +5059,7 @@ fn only_a_search_share_carries_its_wait() {
         array_limit: None,
         match_elements: false,
         metrics: None,
+        grep: None,
         spent_ms: None,
         wait_ms: None,
     };

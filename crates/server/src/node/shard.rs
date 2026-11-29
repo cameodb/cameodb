@@ -2056,6 +2056,7 @@ impl MicroshardActor {
                         array_limit,
                         match_query: None,
                         metrics: None,
+                        grep: None,
                     },
                 )
             })
@@ -2098,6 +2099,7 @@ impl MicroshardActor {
         let index = request.index.clone();
         let sort = request.sort;
         let metrics = request.metrics;
+        let grep = request.grep;
 
         let deadline = self
             .read_budget
@@ -2115,6 +2117,7 @@ impl MicroshardActor {
                     &storage::SearchOptions {
                         deadline,
                         metrics: metrics.as_ref(),
+                        grep: grep.as_ref(),
                         ..Default::default()
                     },
                 )
@@ -2131,6 +2134,7 @@ impl MicroshardActor {
             emptied: outcome.emptied,
             timings: outcome.timings,
             metrics: outcome.metrics,
+            grep: outcome.grep,
         })
     }
 
@@ -2153,6 +2157,7 @@ impl MicroshardActor {
         let fields = request.fields;
         let array_limit = request.array_limit;
         let match_query = request.match_query;
+        let grep = request.grep;
 
         let deadline = self
             .read_budget
@@ -2166,6 +2171,7 @@ impl MicroshardActor {
                     fields.as_deref(),
                     array_limit,
                     match_query.as_deref(),
+                    grep.as_ref(),
                     deadline.as_ref(),
                 )
             })

@@ -43,6 +43,10 @@ pub struct SearchPayload {
     /// as `metrics`: `{"min": [...], "max": [...]}`. With `limit: 0`, the metrics and the count
     /// alone (ROADMAP K3).
     pub metrics: Option<storage::MetricsSpec>,
+    /// A regex over one field's stored text (ROADMAP Y6): `{"field", "pattern",
+    /// "case_sensitive"}`. The hits are the query's documents whose text matches, each with its
+    /// matching lines under `_grep`, and the answer says what was verified under `grep`.
+    pub grep: Option<storage::grep::GrepSpec>,
 }
 
 /// Handler for standard search operations
@@ -73,6 +77,7 @@ pub(super) async fn search_handler(
     let final_fields = payload.fields.or(inline.fields);
     let final_sort = payload.sort.or(inline.sort);
     let final_metrics = payload.metrics.or(inline.metrics);
+    let final_grep = payload.grep.or(inline.grep);
     let array_limit = state
         .checked_array_limit(payload.array.or(inline.array))
         .map_err(AppError::bad_request)?;
@@ -118,6 +123,7 @@ pub(super) async fn search_handler(
         array_limit: Some(array_limit),
         match_elements,
         metrics: final_metrics,
+        grep: final_grep,
     };
 
     let result = state
@@ -174,6 +180,7 @@ pub(super) async fn search_stream_handler(
     let final_fields = payload.fields.or(inline.fields);
     let final_sort = payload.sort.or(inline.sort);
     let final_metrics = payload.metrics.or(inline.metrics);
+    let final_grep = payload.grep.or(inline.grep);
     let array_limit = state
         .checked_array_limit(payload.array.or(inline.array))
         .map_err(AppError::bad_request)?;
@@ -220,6 +227,7 @@ pub(super) async fn search_stream_handler(
         array_limit: Some(array_limit),
         match_elements,
         metrics: final_metrics,
+        grep: final_grep,
     };
 
     // The search runs here, so a refusal answers with its own status; only the answer streams.

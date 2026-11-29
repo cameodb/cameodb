@@ -234,6 +234,8 @@ impl McpLimitsConfig {
             min_prefix_length: self.min_prefix_length,
             expand_unqualified_prefix: self.expand_unqualified_prefix,
             max_default_fields: self.max_default_fields,
+            // `[search] grep_max_candidates`, set over this where the node starts.
+            grep_max_candidates: storage::grep::DEFAULT_GREP_MAX_CANDIDATES,
         }
     }
 

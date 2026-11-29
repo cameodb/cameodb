@@ -657,6 +657,18 @@ pub const INLINE_MODIFIERS: &[(&str, &str, &str)] = &[
          the min and max rules. Repeatable and comma-listing: `min(a, b)`.",
         "title:rust min(price) max(year)",
     ),
+    (
+        "grep field:/regex/",
+        "A regular expression over the field's stored text, matched anywhere in it: the hits \
+         are the query's documents whose text matches, each with its matching lines under \
+         `_grep` — `{field, lines: [{line, text, ranges}]}`, `ranges` byte ranges within `text`. \
+         One token, so the pattern holds no space: `\\s` stands for one. Case is ignored unless \
+         it opens with `(?-i)`. The field needs a trigram column, and the pattern a literal of \
+         three characters or more unless the rest of the query is narrow. The answer's `grep` \
+         says what was verified, and `partial: true` that more candidates were found than a \
+         search verifies. `search_index` takes it as the `grep` argument too.",
+        "path:src* grep text:/fn\\s+\\w+_reload\\(/",
+    ),
 ];
 
 /// How the inline modifiers are told apart from query text.
