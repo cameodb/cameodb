@@ -105,7 +105,7 @@ Add `AND repo:<name>` only if an index holds several repositories (normally it h
 | Declaration vs definition (C/C++, Rust traits) | add `AND is_declaration:true` / `false` — same `symbol`, header and source file |
 | Outline of a file | `path:"src/auth.rs" AND depth:1`, sort `seq` asc (`seq,unit_type,name,line_from,line_to,signature`) |
 | Methods / members of a type | `owner:Db AND unit_type:fn`; the type's own row lists them in `members` |
-| Who calls `spawn`? | `calls:spawn` (bare name) or `calls:"key_watch::spawn"` (path as written). A call inside a macro's arguments (`assert_eq!(spawn(…))`) is not in `calls`: add `OR text_ident:spawn` to catch those |
+| Who calls `spawn`? | `calls:spawn` (bare name) or `calls:"key_watch::spawn"` (path as written), calls inside a macro's arguments (`assert_eq!(spawn(…))`) included |
 | The exact call lines | `calls:spawn` with `grep: {"field": "text", "pattern": "spawn\\("}`: a function row can span hundreds of lines, and the grep gives the lines themselves |
 | Who mentions a type or identifier in code? | `refs:KeyReloader` (comments and strings excluded) |
 | Who imports it? | `uses:"crate::auth::KeyReloader"`; C/C++ `uses:"Interpreters/Context.h"` |

@@ -483,10 +483,27 @@ class RustFile:
                 if mac is not None:
                     macros.add(self.t(mac).decode(errors='replace').split('::')[-1])
             elif ty == 'token_tree':
-                # macro arguments: identifiers only, and `name(` as a call
-                for c in x.named_children:
-                    if c.type == 'identifier':
-                        refs.add(self.t(c).decode(errors='replace'))
+                # Macro arguments are tokens, not a parsed expression: `assert_eq!(lits(p), v)` holds
+                # the identifier `lits` and then a token tree opening with `(`. Each identifier is a
+                # ref, and one directly followed by `(…)` is a call, recorded as the parsed path
+                # records one: `a::b(` as `a::b` and `b`, `x.b(` as `b`. A macro inside, `vec![…]`
+                # or `format!(…)`, has its `!` between, so it is not taken for a call.
+                kids = x.children
+                for i, c in enumerate(kids):
+                    if c.type != 'identifier':
+                        continue
+                    name = self.t(c).decode(errors='replace')
+                    refs.add(name)
+                    nxt = kids[i + 1] if i + 1 < len(kids) else None
+                    if nxt is None or nxt.type != 'token_tree' or not nxt.children or nxt.children[0].type != '(':
+                        continue
+                    calls.add(name)
+                    path, j = [name], i
+                    while j >= 2 and kids[j - 1].type == '::' and kids[j - 2].type in ('identifier', 'self', 'super', 'crate'):
+                        path.insert(0, self.t(kids[j - 2]).decode(errors='replace'))
+                        j -= 2
+                    if len(path) > 1:
+                        calls.add('::'.join(path))
             stack.extend(x.children)
 
 # ----------------------------------------------------------------------------------------- python
