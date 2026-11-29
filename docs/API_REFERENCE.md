@@ -204,7 +204,7 @@ curl -s -X POST http://localhost:9480/api/books/search \
 >
 > The JSON payload always wins over inline `return` clauses. Metadata keys (those starting with `_`, e.g. `_score`, `_id`, `shard_id`) are preserved automatically.
 >
-> A field list needs a comma between names, and the clause must sit in one run of `return`/`limit`/`offset`/`sort`/`array`/`matches` at the end of the query with query text in front of it. Anywhere else the keyword is searched for as a word, so `find tax return forms` is four terms. A `return` naming a field the index does not have is reported in `_discarded_clauses`.
+> A field list needs a comma between names, and the clause must sit in one run of `return`/`limit`/`offset`/`sort`/`array`/`chars`/`matches`/`grep` at the end of the query with query text in front of it. Anywhere else the keyword is searched for as a word, so `find tax return forms` is four terms. A `return` naming a field the index does not have is reported in `_discarded_clauses`.
 
 > **Array elements (`array`):** each array in a hit keeps at most `array` elements — the first
 > ones, in stored order, at any depth, including arrays inside objects and arrays of objects; a cut
@@ -254,6 +254,25 @@ curl -s -X POST http://localhost:9480/api/books/search \
 >   across two adjacent elements; that match has no single element to lead with.
 > - **On a cluster** the shard that holds the document does this. A node on an older build
 >   ignores it and sends the head.
+
+> **String characters (`chars`):** each string in a hit keeps at most `chars` characters — the
+> first ones, at any depth, including strings inside arrays and objects. The top-level `id` and
+> the `_`-prefixed metadata stay whole. Off by default: a search that names none returns every
+> string whole. Supply it in the payload — `"chars": 2000` — or inline, as
+> `"query": "name:spawn return path,text chars 2000"`; the payload wins. With a projection naming a
+> long text field, it returns short values whole and the head of long ones, so a page of hits can
+> carry their text without one of them filling the answer.
+>
+> A hit that lost characters says so, with the length in characters each string had, by the paths
+> `_truncated_arrays` uses:
+>
+> ```json
+> {"id": "src/a.rs#00012", "path": "src/a.rs", "text": "fn spawn(…", "_truncated_strings": {"text": 18234}}
+> ```
+>
+> The cut is made by the node answering the request, on the page it returns, after a `grep` has
+> read the whole text — so `_grep` lines are found in, and quote, the uncut text. `_search/stream`
+> refuses `chars` with `400`, as it refuses `offset`.
 
 > **Paging (`offset`):** `limit` is the page size and `offset` is where the page starts, so page N
 > is `offset = N * limit`. Supply it in the payload — `"offset": 20` — or inline, as

@@ -510,6 +510,7 @@ pub(super) fn search_index(
             bounds.offset.or(inline.offset),
         )?;
         let array_limit = effective_array_limit(&state, bounds.array.or(inline.array))?;
+        let chars = bounds.chars.or(inline.chars);
         let match_elements = state.match_elements(bounds.matches.or(inline.matches));
         let final_fields = index.fields.or(inline.fields);
         let shape = AgentShape {
@@ -590,8 +591,14 @@ pub(super) fn search_index(
                     total_hits as usize,
                     why_empty.into_iter().collect(),
                 );
+                if let Some(max) = chars {
+                    crate::query::cap_hit_strings(&mut response, max);
+                }
                 shape_for_agent(&mut response, &shape);
-                cap_response_bytes(&mut response, state.max_response_bytes);
+                cap_response_bytes(
+                    &mut response,
+                    bounds.byte_allowance(state.max_response_bytes),
+                );
                 Ok(response)
             }
             Err(err) => {
@@ -667,6 +674,7 @@ pub(super) fn search_across_indexes(
         // One cap for every index, as one window is: the argument, else the inline clause, else
         // this node's default.
         let array_limit = effective_array_limit(&state, bounds.array.or(inline.array))?;
+        let chars = bounds.chars.or(inline.chars);
         let match_elements = state.match_elements(bounds.matches.or(inline.matches));
         let requested_limit = window.limit;
         let requested_offset = window.offset;
@@ -966,8 +974,14 @@ pub(super) fn search_across_indexes(
             why_empty,
         );
 
+        if let Some(max) = chars {
+            crate::query::cap_hit_strings(&mut response, max);
+        }
         shape_for_agent(&mut response, &shape);
-        cap_response_bytes(&mut response, state.max_response_bytes);
+        cap_response_bytes(
+            &mut response,
+            bounds.byte_allowance(state.max_response_bytes),
+        );
         Ok(response)
     })
 }

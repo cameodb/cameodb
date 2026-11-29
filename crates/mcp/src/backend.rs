@@ -141,6 +141,19 @@ pub struct McpSearchBounds {
     pub offset: Option<usize>,
     pub array: Option<usize>,
     pub matches: Option<bool>,
+    /// Most characters kept of each string in a hit; `None` keeps them whole.
+    pub chars: Option<usize>,
+    /// How many searches share the one answer this search is part of — `search_index` with a
+    /// list of `queries` — so that together they stay within the bytes one answer may take.
+    /// `None` or 1 is a search answered alone.
+    pub batch: Option<usize>,
+}
+
+impl McpSearchBounds {
+    /// This search's share of `max_bytes`, the most one answer may take.
+    pub fn byte_allowance(&self, max_bytes: usize) -> usize {
+        max_bytes / self.batch.unwrap_or(1).max(1)
+    }
 }
 
 /// Why an operation failed, classified by whose problem it is.

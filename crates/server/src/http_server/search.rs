@@ -36,6 +36,9 @@ pub struct SearchPayload {
     /// Most elements kept of each array in a hit. Absent is the node's
     /// `[search] default_array_limit`; past `[security.limits] max_array_limit` is refused.
     pub array: Option<usize>,
+    /// Most characters kept of each string in a hit; a hit that lost some names them in
+    /// `_truncated_strings` with their original lengths. Absent keeps every string whole.
+    pub chars: Option<usize>,
     /// Whether an array `array` cuts leads with the elements the query matched. Absent is the
     /// node's `[search] match_elements_first`.
     pub matches: Option<bool>,
@@ -81,6 +84,7 @@ pub(super) async fn search_handler(
     let array_limit = state
         .checked_array_limit(payload.array.or(inline.array))
         .map_err(AppError::bad_request)?;
+    let chars = payload.chars.or(inline.chars);
     let match_elements = state.match_elements(payload.matches.or(inline.matches));
 
     // The ceiling is enforced here, not only on the MCP tools. `max_search_limit` is the node's
@@ -126,11 +130,14 @@ pub(super) async fn search_handler(
         grep: final_grep,
     };
 
-    let result = state
+    let mut result = state
         .router
         .route_and_handle(client_op, None, OperationType::Read)
         .await
         .map_err(AppError::from_route)?;
+    if let Some(max) = chars {
+        crate::query::cap_hit_strings(&mut result, max);
+    }
 
     // Handed to the auth middleware on the way out. It writes the request's single audit
     // record and cannot read a body — by the time it runs again this handler has consumed
@@ -185,6 +192,16 @@ pub(super) async fn search_stream_handler(
         .checked_array_limit(payload.array.or(inline.array))
         .map_err(AppError::bad_request)?;
     let match_elements = state.match_elements(payload.matches.or(inline.matches));
+
+    // Refused rather than ignored, as an offset is: the stream writes each hit as the shard
+    // built it, and a cap asked for and silently not applied is a larger answer than the
+    // caller planned for.
+    if payload.chars.or(inline.chars).is_some() {
+        return Err(AppError::bad_request(format!(
+            "chars cannot be used with a streaming search: the stream writes each hit as it is \
+             built. Use POST /api/{index}/search, or project the fields you need with `fields`."
+        )));
+    }
 
     if let Some(offset) = payload.offset.or(inline.offset).filter(|off| *off > 0) {
         return Err(AppError::bad_request(format!(

@@ -120,6 +120,25 @@ things need every node of a cluster upgraded first:
   nothing, `field:IN [a b]` is each value as a substring, and a bare term does not search the
   field unless `default_fields` names it. `default_fold` is `default` with diacritics folded and no
   language: `zupanija` finds `Županija`, word by word, where `raw_fold` keeps the whole value.
+- **`chars`: the head of each long string in a hit.** `"chars": N` on a search, or inline
+  `chars N`, keeps at most N characters of every string in each hit, at any depth; the top-level
+  `id` and `_`-prefixed metadata stay whole. A hit that lost characters names each string in
+  `_truncated_strings` with the length it had, by the paths `_truncated_arrays` uses. Off by
+  default, so nothing changes unless asked. Applied by the node answering, on the page it returns,
+  after a grep read the whole text; `_search/stream` refuses it with `400`. MCP `search_index` and
+  `search_across_indexes` take it. On a code index, projecting `text` with `chars` returns short
+  elements whole and the head of long ones in the same call that locates them, rather than a
+  separate file read per hit.
+- **Several searches in one MCP `search_index` call.** `queries` takes a query string, an object
+  with its own `query` and any of `index`, `limit`, `offset`, `fields`, `sort`, `array`, `chars`,
+  `matches`, `metrics` and `grep`, or a list of up to 20 of them. What an entry leaves out comes
+  from the call's own arguments. A list is answered as `results`, one answer per search in order,
+  each with its `query` first, and a failing search carries `error` in its place while the rest
+  still answer; a single entry answers as `query` does. Every entry is checked — window, array
+  bound, index scope — before any runs. The searches run concurrently, share the byte allowance of
+  one answer, and count against a rate limit as that many searches. Measured on a feature
+  investigation over a 13.7-million-line repository, an agent spent 37 turns where a shell agent
+  spent 22, one search per call; `queries` lets a survey of several questions be one turn.
 
 ### Changed
 

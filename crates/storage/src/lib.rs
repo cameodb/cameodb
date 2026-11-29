@@ -66,7 +66,8 @@ pub use merge::MergeStarted;
 pub use metrics::{FieldMetrics, MetricValue, MetricsSpec, merge_metrics_json};
 pub use projection::{
     MATCHED_ELEMENTS_FIELD, MATCHED_POSITIONS_WITHOUT_ELEMENTS, TRUNCATED_ARRAYS_FIELD,
-    apply_field_projection, cap_document_arrays, cap_document_arrays_leading,
+    TRUNCATED_STRINGS_FIELD, apply_field_projection, cap_document_arrays,
+    cap_document_arrays_leading, cap_document_strings,
 };
 pub use query::{FieldReference, field_references};
 pub use schema::{

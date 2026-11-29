@@ -135,7 +135,7 @@ Execute full-text search on a single CameoDB index.
 
 **Parameters:**
 - `index` (string, required): Name of the CameoDB index to search
-- `query` (string, required): Search query string. See [CameoDB Query Syntax Reference](#cameodb-query-syntax-reference); the tool's own description carries a summary, and `validate_query` returns the full reference.
+- `query` (string, required unless `queries` is given): Search query string. See [CameoDB Query Syntax Reference](#cameodb-query-syntax-reference); the tool's own description carries a summary, and `validate_query` returns the full reference.
 
   **Default search fields**: a query with no `field:` prefix searches only `text`, `string` and `json` fields. Numeric, date, boolean, ip and facet fields must be named explicitly.
 
@@ -145,11 +145,13 @@ Execute full-text search on a single CameoDB index.
 - `fields` (array of strings, optional): Field names to include in results (field projection), which makes the answer a table — see **Returns**. Name `_score` to get the relevance score.
 - `array` (integer, optional): Most elements kept of each array in a hit — the first ones, in stored order, at any depth, unless `matches` leads a cut array with the elements the query matched. If omitted, the node's `[search] default_array_limit` applies (1000 by default); a value past `[security.limits] max_array_limit` (100000 by default, advertised as the schema's `maximum`) is refused, as this argument or as an inline `array` modifier. A hit that lost elements carries `_truncated_arrays`, naming each shortened array by its path with the length it had. `0` returns the lengths without the elements.
 - `matches` (boolean, optional): Whether an array that `array` cuts leads with the elements the query matched — those first, in stored order, then the rest of the cap from the others. The hit then carries `_matched_elements`, naming each such array by its path with the stored positions of the elements that lead it; with `array` 0, the positions alone. An array that is not cut keeps its stored order. If omitted, the node's `[search] match_elements_first` applies, which is on by default; `false`, or an inline `matches off`, keeps every array's head.
+- `chars` (integer, optional): Most characters kept of each string in a hit — the first ones, at any depth; `id` and the `_`-prefixed metadata stay whole. A hit that lost characters carries `_truncated_strings`, naming each shortened string by its path with the length it had, as `_truncated_arrays` names arrays. Also inline as `chars N`. If omitted, strings are returned whole. With `fields` naming a long text field, `chars` returns short values whole and the head of long ones — on a code index, a function's text in the same call that finds it.
+- `queries` (string, object, or array of them; optional): Several searches in one call, at most 20, run concurrently. An entry is a query string, or an object with its own `query` and any of `index`, `limit`, `offset`, `fields`, `sort`, `array`, `chars`, `matches`, `metrics`, `grep`; what it leaves out is taken from the call's own arguments, so shared `fields` are written once. A list is answered as `results`, one answer per search in the order given, each as a single search would answer it with its `query` first; a search that fails has `{"query", "error"}` in its place and the others still answer. A single string or object, without a list, is answered as one search. The searches share the byte allowance of one answer, and each counts against a rate limit as one search. Give `query` or `queries`, not both.
 - `sort` (object, optional): Sort results by a field — the same object `search_across_indexes` takes per index. Takes precedence over an inline `sort` clause in the query.
   - `field` (string, required): Field name to sort by (u64, i64, f64, date, or text/string for alphabetic sort)
   - `order` (string, optional): `asc` or `desc` (defaults to `asc`)
 
-**Returns:** `total_hits`, the count of everything that matched, and the hits in rank order. With `fields` they come as a table — `columns` naming the fields in the order asked, then any metadata a hit carries (`_grep`, `_truncated_arrays`, `_matched_elements`), and `rows`, one array per hit in that order, `null` where a hit lacks a column:
+**Returns:** `total_hits`, the count of everything that matched, and the hits in rank order. With `fields` they come as a table — `columns` naming the fields in the order asked, then any metadata a hit carries (`_grep`, `_truncated_arrays`, `_truncated_strings`, `_matched_elements`), and `rows`, one array per hit in that order, `null` where a hit lacks a column:
 
 ```json
 {"total_hits": 5, "limit": 10, "offset": 0,
@@ -179,6 +181,23 @@ A response larger than the largest single message the node is configured to carr
 }
 ```
 
+Several searches in one call, sharing a projection and showing up to 2,000 characters of each element's text:
+```json
+{
+  "name": "search_index",
+  "arguments": {
+    "index": "clickhouse",
+    "fields": ["path", "name", "line_from", "text"],
+    "chars": 2000,
+    "queries": [
+      "name_parts:reverse AND path:src/Functions/* AND NOT unit_type:end",
+      {"query": "path:tests/queries/0_stateless/* AND path_text:reverse", "fields": ["path"], "limit": 20}
+    ]
+  }
+}
+```
+answers `{"results": [{"query": "name_parts:reverse …", "total_hits": 9, "columns": […], "rows": […]}, {"query": "path:tests/…", …}]}`.
+
 ### 2. `search_across_indexes`
 
 Execute federated search across multiple CameoDB indexes with optional per-index field projection. Searches execute **concurrently** across all specified indexes, and results are merged into a single ranked list.
@@ -201,6 +220,7 @@ Execute federated search across multiple CameoDB indexes with optional per-index
 - `limit` (integer, optional): Maximum total results across all indexes, up to the node's configured ceiling — see `search_index` above. Pass `0` for count-only mode (returns `total_hits` without document data). If omitted, defaults to 10.
 - `offset` (integer, optional): How many hits to skip, applied **once, to the merged order** — so page N of a federated search is page N of the combined result, not page N of each index. Each index is asked for `offset + limit` hits from the front and the skip happens after the merge; the same ceiling bounds the sum. Defaults to 0.
 - `array` (integer, optional): Most elements kept of each array in a hit, the same for every index — see `search_index` above.
+- `chars` (integer, optional): Most characters kept of each string in a hit, the same for every index — see `search_index` above.
 - `matches` (boolean, optional): Whether a cut array leads with the elements the query matched, the same for every index — see `search_index` above.
 
 **Returns:** Combined results merged by relevance score (or by the sort field if specified). Each hit includes an `_index_source` field indicating its origin index. When every index named has `fields` (its own, or an inline `return`), the answer is one table as on `search_index`, `_index_source` its first column; otherwise the merged `hits` are whole documents. Per-index results are not duplicated, keeping token usage proportional to the limit.
@@ -528,11 +548,12 @@ schema, and the table below, which is generated and checked against the tables b
 | `sort field:desc` | Order by a field; `sort field desc` is the same. See the sorting rules. | `title:rust sort year:desc` |
 | `array N` | Keep at most N elements of each array in a hit, the first ones in stored order, at any depth — a cut array leads with the elements the query matched unless `matches off`. A hit that lost elements carries `_truncated_arrays`, naming each shortened array by its path with the length it had; `array 0` is the lengths without the elements. Without it the node's default applies, and N is bounded by a maximum the way `limit` is. | `string_ipv4:10.0.0.1 array 50` |
 | `matches off` | Keep each cut array's head. By default an array that `array` cuts leads with the elements the query matched, in stored order, then the rest of the cap, and the hit names their stored positions in `_matched_elements`; an array that is not cut keeps its order. `matches on` asks for it where the node's default is off. | `string_ipv4:10.0.0.1 array 5 matches off` |
+| `chars N` | Keep at most N characters of each string in a hit, the first ones, at any depth; `id` and metadata stay whole. A hit that lost characters carries `_truncated_strings`, naming each shortened string by its path with the length it had. Without it strings are whole. With `return` naming a long text field, it returns short values whole and the head of long ones. | `name:spawn return path,text chars 2000` |
 | `min(f) max(f)` | The lowest and highest value of a field over every document the query matches — see the min and max rules. Repeatable and comma-listing: `min(a, b)`. | `title:rust min(price) max(year)` |
 | `grep field:/regex/` | A regular expression over the field's stored text, matched anywhere in it: the hits are the query's documents whose text matches, each with its matching lines under `_grep` — `{field, lines: [{line, text, ranges}]}`, `ranges` byte ranges within `text`. One token, so the pattern holds no space: `\s` stands for one. Case is ignored unless it opens with `(?-i)`. The field needs a trigram column, and the pattern a literal of three characters or more unless the rest of the query is narrow. The answer's `grep` says what was verified, and `partial: true` that more candidates were found than a search verifies. `search_index` takes it as the `grep` argument too. | `path:src* grep text:/fn\s+\w+_reload\(/` |
 
 - A modifier counts only where it opens an unbroken run of clauses reaching the end of the query, with query text left in front of it. Anything else is searched for, so `find tax return forms` is four terms and `* limit 10` is how to ask for a bare limit.
-- A field list needs a comma between names, a limit or an array needs a number, `matches` needs `on` or `off`, and a sort order must be exactly `asc` or `desc`, after a colon or a space. A clause that does not parse stays in the query rather than being applied in part.
+- A field list needs a comma between names, a limit, an array or chars needs a number, `matches` needs `on` or `off`, and a sort order must be exactly `asc` or `desc`, after a colon or a space. A clause that does not parse stays in the query rather than being applied in part.
 - A modifier naming a field the index does not have is reported as a dropped clause, since a projection would otherwise return documents with no fields.
 
 **Rules**

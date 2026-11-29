@@ -1,5 +1,5 @@
 //! The inline modifiers a query may carry after its text: `return`, `limit`, `offset`, `sort`,
-//! `array`, `matches` and the `min(field)`/`max(field)` metric clauses.
+//! `array`, `chars`, `matches`, `grep` and the `min(field)`/`max(field)` metric clauses.
 //!
 //! Shared by every surface — an HTTP search, an MCP tool call and the bundled client all accept
 //! the same query string, so they have to agree on where the query ends and the modifiers begin.
@@ -10,8 +10,8 @@
 use storage::{MetricsSpec, SortOrder, SortSpec};
 
 /// The keywords that open an inline modifier clause.
-const MODIFIER_KEYWORDS: [&str; 7] = [
-    "return", "limit", "offset", "sort", "array", "matches", "grep",
+const MODIFIER_KEYWORDS: [&str; 8] = [
+    "return", "limit", "offset", "sort", "array", "chars", "matches", "grep",
 ];
 
 /// Whether a token opens a modifier clause — one of the keywords, or a `min(`/`max(` metric
@@ -127,6 +127,8 @@ pub(crate) struct QueryModifiers {
     pub sort: Option<SortSpec>,
     /// Most elements kept of each array in a hit.
     pub array: Option<usize>,
+    /// Most characters kept of each string in a hit.
+    pub chars: Option<usize>,
     /// Whether a cut array leads with the elements the query matched.
     pub matches: Option<bool>,
     /// The fields `min(...)`/`max(...)` clauses measure over every match; `None` when the run
@@ -175,6 +177,10 @@ fn parse_modifier_run(tokens: &[&str]) -> Option<QueryModifiers> {
             }
             "array" if run.array.is_none() => {
                 run.array = Some(tokens.get(idx + 1)?.parse().ok()?);
+                idx += 2;
+            }
+            "chars" if run.chars.is_none() => {
+                run.chars = Some(tokens.get(idx + 1)?.parse().ok()?);
                 idx += 2;
             }
             // `on`/`off` or `true`/`false`; anything else leaves the run, and the words stay
@@ -237,7 +243,7 @@ fn parse_modifier_run(tokens: &[&str]) -> Option<QueryModifiers> {
 }
 
 /// Split a query from its trailing inline modifiers — `return`, `limit`, `offset`, `sort`,
-/// `array` and `matches`.
+/// `array`, `chars`, `matches`, `grep` and the metric clauses.
 ///
 /// A keyword counts only where it opens a run of clauses that reaches the end of the query and
 /// leaves at least one token in front of it. Everything else is query text, so a keyword used as a
@@ -263,6 +269,20 @@ pub(crate) fn parse_query_keywords(query: &str) -> QueryModifiers {
     QueryModifiers {
         query: query.to_string(),
         ..QueryModifiers::default()
+    }
+}
+
+/// Cut every string in a search response's hits to `max` characters, in place. See
+/// [`storage::cap_document_strings`].
+///
+/// Applied by the node that answers the caller, on the page it is about to return: the shards
+/// build whole documents, so a grep has run over whole text before anything is cut, and the
+/// window is already taken, so only the hits the caller receives are walked.
+pub(crate) fn cap_hit_strings(response: &mut serde_json::Value, max: usize) {
+    if let Some(hits) = response.get_mut("hits").and_then(|h| h.as_array_mut()) {
+        for hit in hits.iter_mut() {
+            storage::cap_document_strings(hit, max);
+        }
     }
 }
 
@@ -864,6 +884,20 @@ mod tests {
         let m = parse_query_keywords("title:rust array 5 array 6");
         assert_eq!(m.array, Some(6));
         assert_eq!(m.query, "title:rust array 5");
+    }
+
+    #[test]
+    fn a_chars_clause_caps_strings_and_stays_a_word_otherwise() {
+        let m = parse_query_keywords("name:spawn return path,text chars 4000 limit 3");
+        assert_eq!(m.query, "name:spawn");
+        assert_eq!(m.chars, Some(4000));
+        assert_eq!(m.fields, Some(vec!["path".to_string(), "text".to_string()]));
+        assert_eq!(m.limit, Some(3));
+        for query in ["count the chars", "chars 5", "x chars many"] {
+            let m = parse_query_keywords(query);
+            assert_eq!(m.query, query, "{query}");
+            assert_eq!(m.chars, None, "{query}");
+        }
     }
 
     #[test]

@@ -32,14 +32,29 @@ with the element, its path and its exact line range; you then read only those li
 
 ## The workflow
 
-1. **Locate** with a narrow query and a projection — never fetch `text` to look around:
+1. **Batch** what you already know to ask: `queries` takes up to 20 searches in one call — query
+   strings, or objects with their own `limit`, `fields`, `index` — sharing the call's other
+   arguments, and answers `results`, one per search in order, each with its `query`. One call per
+   survey step, not one per question: every call re-reads your whole context.
+2. **Locate** with a narrow query and a projection:
    `fields: ["path","unit_type","symbol","line_from","line_to","signature"]`. A projected answer
    is a table: `columns` once, then one array per hit in `rows`, in that order.
-2. **Read** only the range: `Read(path, offset=line_from, limit=line_to-line_from+1)`, or ask
-   for `text` on the one hit you need (`id:"path#00012"` is the fastest lookup).
-3. **Expand** along links — callers, references, members — one query each, instead of opening
-   files to follow them.
-4. **Count** with `limit: 0` before asking for a long list; one search returns at most 10,000.
+3. **Read** in the same call: add `text` to the fields with `chars: 3000`. A short element comes
+   back whole; a long one comes back cut and names its length in `_truncated_strings` — then
+   `Read(path, offset=line_from, limit=…)` only the part you need. The text has no line numbers:
+   its first line is `line_from`. Use `chars` with a small `limit`: never fetch whole `text` to
+   look around.
+4. **Expand** along links — callers, references, members — batched in one `queries` call,
+   instead of opening files to follow them.
+5. **Count** with `limit: 0` before asking for a long list; one search returns at most 10,000.
+
+```json
+{"index": "clickhouse", "fields": ["path","name","line_from","line_to"], "queries": [
+  "name_parts:reverse AND path:src/Functions/* AND NOT unit_type:end",
+  {"query": "symbol:\"DB::FunctionReverseBySeparator\"", "fields": ["path","line_from","text"], "chars": 3000},
+  {"query": "path:tests/queries/0_stateless/* AND path_text:reverse", "fields": ["path"], "limit": 20}
+]}
+```
 
 **Before writing something new, look for what already does nearly the same.** A new function,
 type or option usually has a relative that is the better template and may make it unnecessary.
@@ -75,6 +90,7 @@ Add `AND repo:<name>` only if an index holds several repositories (normally it h
 | A literal in source (grep) | `text_sub:"fn spawn("` — any case, 3+ chars, across punctuation; quote it |
 | A pattern in source (regex) | `search_index` with `grep: {"field": "text", "pattern": "fn\\s+\\w+_reload\\("}`, or inline `* grep text:/fn\s+\w+_reload\(/` (no spaces: `\s`); each hit's `_grep` is `[[line, text], …]` with `line` within the row — project `line_from`, and the file line is `line_from + line - 1` |
 | Names by pattern | `name:/.*[Rr]eload.*/`, `symbol:/storage::query::screen_.*/` — a regex over the whole value, case included, anchored at both ends; `path` alike |
+| An element's code with its place | add `text` to the fields with `chars: 3000` — whole if short, the head and `_truncated_strings` if long |
 | An exact identifier anywhere in code | `text_ident:key_reloader` (whole identifier, any case) |
 | Concept / purpose | `doc:reload AND unit_type:fn` (doc comments, stemmed); or bare words (default fields) |
 | Docs and markdown | `unit_type:section AND text_prose:"replication"` |

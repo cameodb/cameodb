@@ -652,6 +652,15 @@ pub const INLINE_MODIFIERS: &[(&str, &str, &str)] = &[
         "string_ipv4:10.0.0.1 array 5 matches off",
     ),
     (
+        "chars N",
+        "Keep at most N characters of each string in a hit, the first ones, at any depth; `id` \
+         and metadata stay whole. A hit that lost characters carries `_truncated_strings`, naming \
+         each shortened string by its path with the length it had. Without it strings are whole. \
+         With `return` naming a long text field, it returns short values whole and the head of \
+         long ones.",
+        "name:spawn return path,text chars 2000",
+    ),
+    (
         "min(f) max(f)",
         "The lowest and highest value of a field over every document the query matches — see \
          the min and max rules. Repeatable and comma-listing: `min(a, b)`.",
@@ -676,7 +685,7 @@ pub const MODIFIER_RULES: &[&str] = &[
     "A modifier counts only where it opens an unbroken run of clauses reaching the end of the \
      query, with query text left in front of it. Anything else is searched for, so `find tax \
      return forms` is four terms and `* limit 10` is how to ask for a bare limit.",
-    "A field list needs a comma between names, a limit or an array needs a number, `matches` \
+    "A field list needs a comma between names, a limit, an array or chars needs a number, `matches` \
      needs `on` or `off`, and a sort order must be exactly `asc` or `desc`, after a colon or a space. A clause that does not parse stays in the query rather than being \
      applied in part.",
     "A modifier naming a field the index does not have is reported as a dropped clause, since a \

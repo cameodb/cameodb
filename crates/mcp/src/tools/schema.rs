@@ -115,7 +115,17 @@ impl ToolLimits {
 #[serde(deny_unknown_fields)]
 pub(crate) struct SearchIndexArgs {
     pub(crate) index: String,
-    pub(crate) query: String,
+    /// One query string — or, leniently, what `queries` takes.
+    #[serde(default)]
+    pub(crate) query: Option<JsonValue>,
+    /// Several searches in one call: a query string, an entry object, or a list of either.
+    /// Decoded by hand in [`SearchIndexArgs::into_searches`], so that an entry's own error
+    /// (a misspelled argument) is reported with its position rather than as "matched no form".
+    #[serde(default)]
+    pub(crate) queries: Option<JsonValue>,
+    /// Most characters kept of each string in a hit.
+    #[serde(default)]
+    pub(crate) chars: Option<usize>,
     #[serde(default)]
     pub(crate) limit: Option<usize>,
     /// How many ordered hits to skip before the first one returned (paging offset).
@@ -144,6 +154,159 @@ pub(crate) struct SearchIndexArgs {
     pub(crate) grep: Option<crate::backend::McpGrep>,
 }
 
+/// The most searches one `search_index` call may carry in `queries`.
+///
+/// Each is a full search, run concurrently with the others, and they share the bytes one answer
+/// may take. Twenty, the bound a federated search has on how many indexes it names: both are
+/// one call fanning out into that many searches.
+pub const MAX_QUERIES: usize = 20;
+
+/// One entry of `queries`: a search with arguments of its own. Every argument but `query` falls
+/// back to the call's own.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SearchEntry {
+    #[serde(default)]
+    pub(crate) index: Option<String>,
+    pub(crate) query: String,
+    #[serde(default)]
+    pub(crate) limit: Option<usize>,
+    #[serde(default)]
+    pub(crate) offset: Option<usize>,
+    #[serde(default)]
+    pub(crate) fields: Option<Vec<String>>,
+    #[serde(default)]
+    pub(crate) array: Option<usize>,
+    #[serde(default)]
+    pub(crate) chars: Option<usize>,
+    #[serde(default)]
+    pub(crate) matches: Option<bool>,
+    #[serde(default)]
+    pub(crate) sort: Option<SortSpec>,
+    #[serde(default)]
+    pub(crate) metrics: Option<crate::backend::McpMetrics>,
+    #[serde(default)]
+    pub(crate) grep: Option<crate::backend::McpGrep>,
+}
+
+/// One search a `search_index` call resolved to, with the call's arguments filled in.
+#[derive(Debug)]
+pub(crate) struct ResolvedSearch {
+    pub(crate) query: String,
+    pub(crate) request: McpIndexSearchRequest,
+    pub(crate) bounds: crate::backend::McpSearchBounds,
+}
+
+/// What a `search_index` call asked for: one search, answered as before, or a list of them,
+/// answered as `results` in the same order.
+#[derive(Debug)]
+pub(crate) enum SearchCall {
+    One(Box<ResolvedSearch>),
+    Many(Vec<ResolvedSearch>),
+}
+
+impl SearchIndexArgs {
+    /// The searches this call asked for.
+    ///
+    /// `query` and `queries` are one argument written two ways, so exactly one of them must be
+    /// given. Either takes a query string, an entry object, or a list of them; a list is
+    /// answered as a list — even of one — and anything else as a single search.
+    pub(crate) fn into_searches(self) -> Result<SearchCall, String> {
+        let given = match (self.query, self.queries) {
+            (Some(_), Some(_)) => {
+                return Err("both `query` and `queries` were given; send one search as \
+                            `query` or several as `queries`, not both"
+                    .to_string());
+            }
+            (None, None) => return Err("missing `query` (or `queries` for several)".to_string()),
+            (Some(given), None) | (None, Some(given)) => given,
+        };
+        let defaults = SearchEntry {
+            index: Some(self.index),
+            query: String::new(),
+            limit: self.limit,
+            offset: self.offset,
+            fields: self.fields,
+            array: self.array,
+            chars: self.chars,
+            matches: self.matches,
+            sort: self.sort,
+            metrics: self.metrics,
+            grep: self.grep,
+        };
+        match given {
+            JsonValue::Array(entries) => {
+                if entries.is_empty() {
+                    return Err("`queries` is empty; name at least one search".to_string());
+                }
+                if entries.len() > MAX_QUERIES {
+                    return Err(format!(
+                        "{} searches in one call; at most {MAX_QUERIES} — send the rest in \
+                         another call",
+                        entries.len()
+                    ));
+                }
+                let batch = entries.len();
+                entries
+                    .into_iter()
+                    .enumerate()
+                    .map(|(position, entry)| {
+                        resolve_entry(entry, &defaults, batch)
+                            .map_err(|error| format!("queries[{position}]: {error}"))
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+                    .map(SearchCall::Many)
+            }
+            single => {
+                resolve_entry(single, &defaults, 1).map(|search| SearchCall::One(Box::new(search)))
+            }
+        }
+    }
+}
+
+/// One entry, a query string or an object, with what it leaves out taken from `defaults`.
+fn resolve_entry(
+    entry: JsonValue,
+    defaults: &SearchEntry,
+    batch: usize,
+) -> Result<ResolvedSearch, String> {
+    let own = match entry {
+        JsonValue::String(query) => SearchEntry {
+            query,
+            ..SearchEntry::default()
+        },
+        object @ JsonValue::Object(_) => {
+            serde_json::from_value::<SearchEntry>(object).map_err(|error| error.to_string())?
+        }
+        other => {
+            return Err(format!(
+                "a search is a query string or an object with a `query`, not {other}"
+            ));
+        }
+    };
+    Ok(ResolvedSearch {
+        query: own.query,
+        request: McpIndexSearchRequest {
+            index: own
+                .index
+                .or_else(|| defaults.index.clone())
+                .unwrap_or_default(),
+            fields: own.fields.or_else(|| defaults.fields.clone()),
+            sort: own.sort.or_else(|| defaults.sort.clone()),
+            metrics: own.metrics.or_else(|| defaults.metrics.clone()),
+            grep: own.grep.or_else(|| defaults.grep.clone()),
+        },
+        bounds: crate::backend::McpSearchBounds {
+            limit: own.limit.or(defaults.limit),
+            offset: own.offset.or(defaults.offset),
+            array: own.array.or(defaults.array),
+            matches: own.matches.or(defaults.matches),
+            chars: own.chars.or(defaults.chars),
+            batch: Some(batch),
+        },
+    })
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SearchAcrossIndexesArgs {
@@ -157,6 +320,9 @@ pub(crate) struct SearchAcrossIndexesArgs {
     /// Most elements kept of each array in a hit, the same for every index searched.
     #[serde(default)]
     pub(crate) array: Option<usize>,
+    /// Most characters kept of each string in a hit, the same for every index searched.
+    #[serde(default)]
+    pub(crate) chars: Option<usize>,
     /// Whether an array the cap cuts leads with the elements the query matched.
     #[serde(default)]
     pub(crate) matches: Option<bool>,
@@ -272,6 +438,50 @@ fn array_schema(max_array_limit: usize) -> JsonValue {
     })
 }
 
+/// The `chars` property both search schemas carry.
+fn chars_schema() -> JsonValue {
+    json!({
+        "type": "integer",
+        "minimum": 0,
+        "description": "Most characters kept of each string in a hit: the first ones. A hit that lost characters carries `_truncated_strings`, naming each shortened string by its path with the length it had. `id` and metadata stay whole. With `fields` naming a long text field, this returns short values whole and the head of long ones, which is how to read many hits' text in one call. If omitted, strings are returned whole."
+    })
+}
+
+/// The `queries` property of `search_index`: several searches in one call.
+fn queries_schema(max_search_limit: usize, max_array_limit: usize) -> JsonValue {
+    json!({
+        "type": "array",
+        "minItems": 1,
+        "maxItems": MAX_QUERIES,
+        "description": format!(
+            "Several searches in one call, at most {MAX_QUERIES}, run concurrently and answered as `results`, one answer per search in the order given, each as a single search answers with its `query` first; a search that fails has an `error` in its place and the others still answer. An entry is a query string, or an object with its own `query` and any of `index`, `limit`, `offset`, `fields`, `sort`, `array`, `chars`, `matches`, `metrics`, `grep`; what an entry leaves out is taken from this call's arguments, so shared `fields` are written once. The searches share the bytes of one answer. Give `query` or `queries`, not both."
+        ),
+        "items": {
+            "oneOf": [
+                { "type": "string", "description": "A query, with this call's other arguments." },
+                {
+                    "type": "object",
+                    "properties": {
+                        "index": { "type": "string", "description": "The index to search; defaults to this call's `index`." },
+                        "query": { "type": "string", "description": "The query." },
+                        "limit": { "type": "integer", "minimum": 0, "maximum": max_search_limit },
+                        "offset": { "type": "integer", "minimum": 0 },
+                        "fields": { "type": "array", "items": { "type": "string" } },
+                        "sort": sort_schema(),
+                        "array": { "type": "integer", "minimum": 0, "maximum": max_array_limit },
+                        "chars": { "type": "integer", "minimum": 0 },
+                        "matches": { "type": "boolean" },
+                        "metrics": metrics_schema(),
+                        "grep": grep_schema()
+                    },
+                    "required": ["query"],
+                    "additionalProperties": false
+                }
+            ]
+        }
+    })
+}
+
 /// The `matches` property both search schemas carry.
 fn matches_schema() -> JsonValue {
     json!({
@@ -295,8 +505,10 @@ pub(crate) fn search_index_input_schema(limits: ToolLimits) -> JsonValue {
             },
             "query": {
                 "type": "string",
-                "description": "Search query string. Supports field:value, phrases, AND/OR/NOT, ranges, and inline 'return'/'limit'/'offset'/'sort'/'array'/'matches'/'grep' modifiers. Use 'limit 0' for count-only queries. Inline sort: 'sort field:asc' or 'sort field:desc'; inline paging: 'limit 10 offset 20'. An argument wins over the same modifier written inline."
+                "description": "Search query string. Supports field:value, phrases, AND/OR/NOT, ranges, and inline 'return'/'limit'/'offset'/'sort'/'array'/'chars'/'matches'/'grep' modifiers. Use 'limit 0' for count-only queries. Inline sort: 'sort field:asc' or 'sort field:desc'; inline paging: 'limit 10 offset 20'. An argument wins over the same modifier written inline. For several searches at once, use `queries` instead."
             },
+            "queries": queries_schema(max_search_limit, max_array_limit),
+            "chars": chars_schema(),
             "limit": {
                 "type": "integer",
                 "minimum": 0,
@@ -323,7 +535,7 @@ pub(crate) fn search_index_input_schema(limits: ToolLimits) -> JsonValue {
             "metrics": metrics_schema(),
             "grep": grep_schema()
         },
-        "required": ["index", "query"],
+        "required": ["index"],
         "additionalProperties": false
     })
 }
@@ -390,6 +602,7 @@ pub(crate) fn search_across_indexes_input_schema(limits: ToolLimits) -> JsonValu
                 )
             },
             "array": array_schema(max_array_limit),
+            "chars": chars_schema(),
             "matches": matches_schema()
         },
         "required": ["indexes", "query"],
@@ -575,12 +788,15 @@ mod tests {
         // the object form is the half that has to agree with the struct.
         let per_index = federated["properties"]["indexes"]["items"]["oneOf"][1].clone();
         let sort = per_index["properties"]["sort"].clone();
+        let single = search_index_input_schema(ToolLimits::default());
+        let entry = single["properties"]["queries"]["items"]["oneOf"][1].clone();
 
         vec![
             contract::<SearchIndexArgs>(
                 "search_index",
                 search_index_input_schema(ToolLimits::default()),
             ),
+            contract::<SearchEntry>("search_index.queries[]", entry),
             contract::<SearchAcrossIndexesArgs>("search_across_indexes", federated),
             contract::<McpIndexSearchRequest>("search_across_indexes.indexes[]", per_index),
             contract::<SortSpec>("search_across_indexes.indexes[].sort", sort),
@@ -722,5 +938,84 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn call(arguments: JsonValue) -> Result<SearchCall, String> {
+        serde_json::from_value::<SearchIndexArgs>(arguments)
+            .map_err(|error| error.to_string())?
+            .into_searches()
+    }
+
+    #[test]
+    fn one_query_is_one_search_however_it_is_written() {
+        for arguments in [
+            json!({"index": "code", "query": "name:spawn", "limit": 3}),
+            json!({"index": "code", "queries": "name:spawn", "limit": 3}),
+            json!({"index": "code", "queries": {"query": "name:spawn", "limit": 3}}),
+        ] {
+            let Ok(SearchCall::One(search)) = call(arguments.clone()) else {
+                panic!("{arguments} is not one search");
+            };
+            assert_eq!(search.query, "name:spawn");
+            assert_eq!(search.request.index, "code");
+            assert_eq!(search.bounds.limit, Some(3));
+            assert_eq!(search.bounds.batch, Some(1));
+        }
+    }
+
+    #[test]
+    fn a_list_is_answered_as_a_list_and_entries_fall_back_to_the_call() {
+        let Ok(SearchCall::Many(searches)) = call(json!({
+            "index": "code",
+            "fields": ["path", "name"],
+            "chars": 4000,
+            "queries": [
+                "name:spawn",
+                {"query": "calls:spawn", "fields": ["path"], "limit": 0},
+                {"query": "x", "index": "other"}
+            ]
+        })) else {
+            panic!("not a list");
+        };
+        assert_eq!(searches.len(), 3);
+        assert_eq!(
+            searches[0].request.fields,
+            Some(vec!["path".to_string(), "name".to_string()])
+        );
+        assert_eq!(searches[0].bounds.chars, Some(4000));
+        assert_eq!(searches[1].request.fields, Some(vec!["path".to_string()]));
+        assert_eq!(searches[1].bounds.limit, Some(0));
+        assert_eq!(searches[2].request.index, "other");
+        assert!(searches.iter().all(|search| search.bounds.batch == Some(3)));
+        // A list of one is still a list, and so is a list given as `query`.
+        for (arguments, length) in [
+            (json!({"index": "code", "queries": ["a"]}), 1),
+            (json!({"index": "code", "query": ["a", "b"]}), 2),
+        ] {
+            match call(arguments.clone()) {
+                Ok(SearchCall::Many(list)) => assert_eq!(list.len(), length, "{arguments}"),
+                other => panic!("{arguments}: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_malformed_call_is_refused_naming_what_to_fix() {
+        let refused = |arguments: JsonValue| call(arguments).expect_err("refused");
+        assert!(refused(json!({"index": "code"})).contains("missing `query`"));
+        assert!(
+            refused(json!({"index": "code", "query": "a", "queries": ["b"]})).contains("not both")
+        );
+        assert!(refused(json!({"index": "code", "queries": []})).contains("empty"));
+        let too_many: Vec<String> = (0..=MAX_QUERIES).map(|n| format!("q{n}")).collect();
+        assert!(refused(json!({"index": "code", "queries": too_many})).contains("at most"));
+        // An entry's own error carries its position.
+        let misspelled =
+            refused(json!({"index": "code", "queries": ["a", {"query": "b", "feilds": []}]}));
+        assert!(
+            misspelled.starts_with("queries[1]: ") && misspelled.contains("feilds"),
+            "{misspelled}"
+        );
+        assert!(refused(json!({"index": "code", "queries": [7]})).starts_with("queries[0]: "));
     }
 }

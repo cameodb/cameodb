@@ -11,9 +11,9 @@ use crate::{
     backend::{McpBackend, McpIndexSearchRequest, McpSearchBounds, ToolError},
     tools::limits::{checked_array_limit, checked_search_window},
     tools::schema::{
-        DescribeIndexArgs, GetCatalogStatsArgs, ListIndexesArgs, SearchAcrossIndexesArgs,
-        SearchIndexArgs, ToolLimits, ValidateQueryArgs, describe_index_input_schema,
-        get_catalog_stats_input_schema, list_indexes_input_schema,
+        DescribeIndexArgs, GetCatalogStatsArgs, ListIndexesArgs, MAX_QUERIES, ResolvedSearch,
+        SearchAcrossIndexesArgs, SearchCall, SearchIndexArgs, ToolLimits, ValidateQueryArgs,
+        describe_index_input_schema, get_catalog_stats_input_schema, list_indexes_input_schema,
         search_across_indexes_input_schema, search_index_input_schema, validate_query_input_schema,
     },
 };
@@ -138,32 +138,33 @@ where
     match params.name.as_str() {
         "search_index" => {
             let args: SearchIndexArgs = decode_args("search_index", params.arguments)?;
-            check_window(
-                args.limit,
-                args.offset,
-                backend.default_search_limit(),
-                backend.max_search_limit(),
-            )?;
-            check_array(backend, args.array)?;
-            check_index(authz, &args.index, required)?;
-            backend
-                .search_index(
-                    McpIndexSearchRequest {
-                        index: args.index,
-                        fields: args.fields,
-                        sort: args.sort,
-                        metrics: args.metrics,
-                        grep: args.grep,
-                    },
-                    args.query,
-                    McpSearchBounds {
-                        limit: args.limit,
-                        offset: args.offset,
-                        array: args.array,
-                        matches: args.matches,
-                    },
-                )
-                .await
+            let call = args.into_searches().map_err(ToolError::caller)?;
+            // Every search is checked before any runs: a list with one refused entry is a
+            // call the caller has to correct, and running the rest first would spend the
+            // work and still fail it.
+            let searches = match &call {
+                SearchCall::One(search) => std::slice::from_ref(search.as_ref()),
+                SearchCall::Many(searches) => searches.as_slice(),
+            };
+            for search in searches {
+                check_window(
+                    search.bounds.limit,
+                    search.bounds.offset,
+                    backend.default_search_limit(),
+                    backend.max_search_limit(),
+                )?;
+                check_array(backend, search.bounds.array)?;
+                check_index(authz, &search.request.index, required)?;
+            }
+            match call {
+                SearchCall::One(search) => {
+                    let search = *search;
+                    backend
+                        .search_index(search.request, search.query, search.bounds)
+                        .await
+                }
+                SearchCall::Many(searches) => Ok(search_many(backend, searches).await),
+            }
         }
         "search_across_indexes" => {
             let args: SearchAcrossIndexesArgs =
@@ -190,6 +191,8 @@ where
                         offset: args.offset,
                         array: args.array,
                         matches: args.matches,
+                        chars: args.chars,
+                        batch: None,
                     },
                 )
                 .await
@@ -223,6 +226,46 @@ where
         // Unreachable: `tool_capability` above rejects anything not in this match.
         other => Err(ToolError::caller(format!("Unsupported MCP tool: {other}"))),
     }
+}
+
+/// The searches of one `search_index` call, run concurrently and answered as `results` in the
+/// order they were given.
+///
+/// Each answer is what the search alone would have returned, with its `query` first so an
+/// answer names the search it belongs to. A search that fails has `{query, error}` in its place
+/// rather than failing the call: the others ran, and their answers are what the caller asked
+/// for. An error on the host is masked as it is for a whole call.
+async fn search_many<S: McpBackend>(backend: &S, searches: Vec<ResolvedSearch>) -> JsonValue {
+    let answers = futures::future::join_all(searches.into_iter().map(|search| async move {
+        let query = search.query.clone();
+        let answer = backend
+            .search_index(search.request, search.query, search.bounds)
+            .await;
+        let mut entry = serde_json::Map::new();
+        entry.insert("query".to_string(), JsonValue::String(query));
+        match answer {
+            Ok(JsonValue::Object(fields)) => {
+                for (key, value) in fields {
+                    entry.entry(key).or_insert(value);
+                }
+            }
+            Ok(other) => {
+                entry.insert("result".to_string(), other);
+            }
+            Err(error) => {
+                if let ToolError::Internal(detail) = &error {
+                    tracing::warn!(error = %detail, "a search in a batched search_index call failed");
+                }
+                entry.insert(
+                    "error".to_string(),
+                    JsonValue::String(error.into_response_text()),
+                );
+            }
+        }
+        JsonValue::Object(entry)
+    }))
+    .await;
+    serde_json::json!({ "results": answers })
 }
 
 /// The tools this caller could actually call.
@@ -278,11 +321,20 @@ pub(crate) fn tool_subject(arguments: &JsonValue) -> Option<String> {
 ///
 /// Capped at the host's federated bound, because a longer list is refused when it is decoded:
 /// charging for fan-out that cannot happen would let a malformed call empty a caller's budget.
+///
+/// A `search_index` call carrying a list of `queries` is that many searches, charged the same
+/// way and capped at [`MAX_QUERIES`] for the same reason.
 pub(crate) fn tool_cost(arguments: &JsonValue, max_federated_indexes: usize) -> u32 {
-    let Some(entries) = arguments.get("indexes").and_then(JsonValue::as_array) else {
-        return 1;
-    };
-    entries.len().clamp(1, max_federated_indexes) as u32
+    if let Some(entries) = arguments.get("indexes").and_then(JsonValue::as_array) {
+        return entries.len().clamp(1, max_federated_indexes) as u32;
+    }
+    let batched = ["queries", "query"]
+        .iter()
+        .find_map(|name| arguments.get(*name).and_then(JsonValue::as_array));
+    match batched {
+        Some(entries) => entries.len().clamp(1, MAX_QUERIES) as u32,
+        None => 1,
+    }
 }
 
 /// Refuse a tool call that names an index the caller may not reach, or may not use this way.
@@ -324,8 +376,13 @@ fn search_index_description() -> String {
          three significant digits. Each array in a hit keeps at most `array` elements; a hit that \
          lost elements names them in `_truncated_arrays` with their original lengths, and a cut \
          array leads with the elements the query matched, their stored positions in \
-         `_matched_elements`. A query the engine cannot fully interpret fails rather than returning \
-         partial results, and the error names the clause it could not use.\n\n\
+         `_matched_elements`. `chars` keeps the head of each long string, and a hit that lost \
+         characters names them in `_truncated_strings`. A query the engine cannot fully interpret \
+         fails rather than returning partial results, and the error names the clause it could not \
+         use.\n\n\
+         Several searches, up to {MAX_QUERIES}, go in one call as `queries`, a list of query strings \
+         or of objects with their own arguments; the call's arguments are their defaults, and the \
+         answer is `results`, one answer per search in order, a failed one carrying `error`.\n\n\
          Call `describe_index` for an index's fields and their types before constructing a query \
          against unfamiliar data.\n\n{}",
         crate::syntax::compact_reference()
@@ -446,7 +503,8 @@ mod tests {
         McpAuthz, McpCapability,
         testing::{NoCapabilities, Scoped},
     };
-    use crate::backend::testing::StubBackend;
+    use crate::backend::INTERNAL_ERROR_TEXT;
+    use crate::backend::testing::{StubBackend, StubFailure};
     use crate::tools::schema::{DEFAULT_MAX_FEDERATED_INDEXES, DEFAULT_MAX_SEARCH_LIMIT};
 
     fn advertised_tool_names() -> Vec<String> {
@@ -778,6 +836,56 @@ mod tests {
                 "{tool}: the maximum itself was refused"
             );
         }
+    }
+
+    /// A list of `queries` is answered as `results`, one per search in order with its query
+    /// first; a failing search leaves an `error` in its place, masked when it is the host's.
+    /// Every entry is checked before any runs, so one refused entry refuses the call.
+    #[tokio::test]
+    async fn queries_are_answered_as_results_in_order() {
+        let authz: McpAuthzRef = Arc::new(Scoped("docs"));
+        let search = |arguments: JsonValue| ToolCallParams {
+            name: "search_index".to_string(),
+            arguments,
+        };
+        let answer = call_tool(
+            &StubBackend::default(),
+            search(json!({"index": "docs", "queries": ["a", {"query": "b"}]})),
+            &authz,
+        )
+        .await
+        .expect("answered");
+        assert_eq!(answer, json!({"results": [{"query": "a"}, {"query": "b"}]}));
+
+        for (failure, shown) in [
+            (StubFailure::Caller("bad clause"), "bad clause"),
+            (StubFailure::Internal("shard 3 down"), INTERNAL_ERROR_TEXT),
+        ] {
+            let answer = call_tool(
+                &StubBackend::failing(failure),
+                search(json!({"index": "docs", "queries": ["a"]})),
+                &authz,
+            )
+            .await
+            .expect("a failing search does not fail the call");
+            assert_eq!(answer, json!({"results": [{"query": "a", "error": shown}]}));
+        }
+
+        // An entry naming an index this key may not read refuses the whole call.
+        let err = call_tool(
+            &StubBackend::default(),
+            search(json!({"index": "docs", "queries": ["a", {"query": "b", "index": "secret"}]})),
+            &authz,
+        )
+        .await
+        .expect_err("an entry outside the key's scope was searched");
+        assert!(err.detail().contains("secret"), "{err}");
+
+        assert_eq!(
+            tool_cost(&json!({"index": "docs", "queries": ["a", "b", "c"]}), 20),
+            3
+        );
+        assert_eq!(tool_cost(&json!({"index": "docs", "query": "a"}), 20), 1);
     }
 
     /// A host that lowers the ceiling lowers both halves of it.

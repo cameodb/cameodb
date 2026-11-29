@@ -3425,3 +3425,115 @@ async fn an_empty_result_names_the_whole_value_clause_that_emptied_it() {
         "{result}"
     );
 }
+
+/// Several searches in one `search_index` call: answered as `results` in order, each as the
+/// search alone would answer with its query first, a failing one with an `error` in its place,
+/// and an entry free to name another index or arguments of its own.
+#[tokio::test]
+async fn queries_run_several_searches_in_one_call() {
+    let node = two_seeded_indexes().await;
+
+    let (is_error, result) = node
+        .call_tool(
+            "search_index",
+            json!({
+                "index": "alpha",
+                "fields": ["id"],
+                "queries": [
+                    "title:record sort created:asc limit 1",
+                    {"query": "title:record", "index": "beta", "limit": 0},
+                    {"query": "nosuchfield:x"}
+                ]
+            }),
+        )
+        .await;
+    assert!(!is_error, "a batched search failed as a whole: {result}");
+    let results = result["results"].as_array().expect("results");
+    assert_eq!(results.len(), 3, "{result}");
+
+    assert_eq!(
+        results[0]["query"],
+        json!("title:record sort created:asc limit 1")
+    );
+    let first = hits_of(&results[0]);
+    assert_eq!(first.len(), 1, "{result}");
+    assert_eq!(first[0]["id"], json!("a1"));
+
+    assert_eq!(results[1]["total_hits"], json!(3), "{result}");
+    assert!(hits_of(&results[1]).is_empty(), "{result}");
+
+    assert!(
+        results[2]["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("nosuchfield")),
+        "the failing search does not say why: {result}"
+    );
+
+    // A list of one is still a list; one search without a list answers as it always has.
+    let (_, listed) = node
+        .call_tool(
+            "search_index",
+            json!({"index": "alpha", "queries": ["title:record"], "fields": ["id"]}),
+        )
+        .await;
+    assert_eq!(
+        listed["results"].as_array().map(Vec::len),
+        Some(1),
+        "{listed}"
+    );
+    let (_, single) = node
+        .call_tool(
+            "search_index",
+            json!({"index": "alpha", "queries": "title:record", "fields": ["id"]}),
+        )
+        .await;
+    assert_eq!(single["total_hits"], json!(3), "{single}");
+}
+
+/// `chars` keeps the head of each string and names what it cut, on the tool and on the HTTP
+/// search alike; the id stays whole, and without `chars` nothing is cut.
+#[tokio::test]
+async fn chars_cuts_long_strings_and_says_so() {
+    let node = two_seeded_indexes().await;
+
+    let (is_error, result) = node
+        .call_tool(
+            "search_index",
+            json!({"index": "alpha", "query": "title:record sort created:asc", "fields": ["id", "title"], "chars": 9, "limit": 1}),
+        )
+        .await;
+    assert!(!is_error, "{result}");
+    let hit = &hits_of(&result)[0];
+    assert_eq!(hit["id"], json!("a1"));
+    assert_eq!(hit["title"], json!("quarterly"));
+    assert_eq!(hit["_truncated_strings"], json!({"title": 16}), "{result}");
+
+    // Inline, over HTTP.
+    let body: Value = http()
+        .post(format!("{}/api/alpha/search", node.url))
+        .json(&json!({"query": "title:record sort created:asc chars 2", "limit": 1}))
+        .send()
+        .await
+        .expect("search")
+        .json()
+        .await
+        .expect("json");
+    let hit = &body["hits"][0];
+    assert_eq!(hit["id"], json!("a1"), "{body}");
+    assert_eq!(hit["title"], json!("qu"), "{body}");
+    assert_eq!(hit["created"], json!("20"), "{body}");
+
+    let (_, whole) = node
+        .call_tool(
+            "search_index",
+            json!({"index": "alpha", "query": "title:record", "fields": ["title"], "limit": 1}),
+        )
+        .await;
+    assert_eq!(hits_of(&whole)[0]["title"], json!("quarterly record"));
+    assert!(
+        whole["columns"]
+            .as_array()
+            .is_some_and(|columns| !columns.contains(&json!("_truncated_strings"))),
+        "{whole}"
+    );
+}

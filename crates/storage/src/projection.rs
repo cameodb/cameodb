@@ -192,11 +192,114 @@ fn cap_value(value: &mut JsonValue, max: usize, path: &str, truncated: &mut Vec<
     }
 }
 
+/// The key a hit names its shortened strings under: for each, its path and the length in
+/// characters it had. See [`cap_document_strings`].
+pub const TRUNCATED_STRINGS_FIELD: &str = "_truncated_strings";
+
+/// Keep at most `max` characters of every string in a document, and say which were cut.
+///
+/// What [`cap_document_arrays`] does for an array's elements, done for a string's characters: a
+/// field holding a source file, a log or a page of prose is most of a hit, and a caller looking
+/// over many hits wants the head of each — enough to recognise it, or the whole of a short one.
+/// Characters, not bytes, so a cut never splits one.
+///
+/// Every string that lost characters is recorded under [`TRUNCATED_STRINGS_FIELD`] by its path,
+/// written as [`TRUNCATED_ARRAYS_FIELD`] writes one, with its original length in characters.
+/// Every `_`-prefixed key is metadata and left whole, and so is the top-level `id`: it is what a
+/// follow-up lookup is made with, and a cut one names no document. Idempotent, as the array cap
+/// is.
+pub fn cap_document_strings(doc: &mut JsonValue, max: usize) {
+    let JsonValue::Object(map) = doc else {
+        return;
+    };
+    let mut truncated: Vec<(String, usize)> = Vec::new();
+    for (key, value) in map.iter_mut() {
+        if key.starts_with('_') || key == "id" {
+            continue;
+        }
+        cap_strings(value, max, key, &mut truncated);
+    }
+    record(
+        map,
+        TRUNCATED_STRINGS_FIELD,
+        truncated.into_iter().map(|(p, n)| (p, JsonValue::from(n))),
+    );
+}
+
+fn cap_strings(
+    value: &mut JsonValue,
+    max: usize,
+    path: &str,
+    truncated: &mut Vec<(String, usize)>,
+) {
+    match value {
+        JsonValue::String(text) => {
+            // The byte offset of character `max`, found without counting the rest of a long text.
+            if let Some((cut, _)) = text.char_indices().nth(max) {
+                truncated.push((path.to_string(), max + text[cut..].chars().count()));
+                text.truncate(cut);
+            }
+        }
+        JsonValue::Array(items) => {
+            for (position, item) in items.iter_mut().enumerate() {
+                cap_strings(item, max, &format!("{path}[{position}]"), truncated);
+            }
+        }
+        JsonValue::Object(map) => {
+            for (key, item) in map.iter_mut() {
+                cap_strings(item, max, &format!("{path}.{key}"), truncated);
+            }
+        }
+        _ => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn a_string_past_the_cap_keeps_its_head_and_reports_its_length() {
+        let mut doc = json!({
+            "id": "a-very-long-identifier",
+            "text": "fn main() {}",
+            "name": "main",
+            "lines": ["čćžšđ ok", "x"],
+            "data": {"note": "abcdef"},
+            "_grep": [[1, "fn main() {}"]],
+            "n": 7
+        });
+        cap_document_strings(&mut doc, 5);
+        assert_eq!(doc["text"], json!("fn ma"));
+        assert_eq!(doc["name"], json!("main"));
+        // Characters, not bytes: five of them, each two bytes long.
+        assert_eq!(doc["lines"], json!(["čćžšđ", "x"]));
+        assert_eq!(doc["data"]["note"], json!("abcde"));
+        // The id and metadata stay whole.
+        assert_eq!(doc["id"], json!("a-very-long-identifier"));
+        assert_eq!(doc["_grep"], json!([[1, "fn main() {}"]]));
+        assert_eq!(
+            doc[TRUNCATED_STRINGS_FIELD],
+            json!({"text": 12, "lines[0]": 8, "data.note": 6})
+        );
+        // A second pass changes nothing and keeps the original lengths.
+        let once = doc.clone();
+        cap_document_strings(&mut doc, 5);
+        assert_eq!(doc, once);
+    }
+
+    #[test]
+    fn strings_within_the_cap_add_no_account() {
+        let mut doc = json!({"text": "short", "empty": ""});
+        cap_document_strings(&mut doc, 5);
+        assert_eq!(doc, json!({"text": "short", "empty": ""}));
+        // Zero keeps the lengths alone.
+        cap_document_strings(&mut doc, 0);
+        assert_eq!(doc["text"], json!(""));
+        assert_eq!(doc[TRUNCATED_STRINGS_FIELD], json!({"text": 5}));
+    }
 
     #[test]
     fn an_array_past_the_cap_keeps_its_head_and_reports_its_length() {
