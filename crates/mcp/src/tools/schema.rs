@@ -447,6 +447,24 @@ fn chars_schema() -> JsonValue {
     })
 }
 
+/// `schema` with its descriptions left out, pointing to the call's own `argument` instead.
+///
+/// A `queries` entry takes the same objects the call does. Their shape has to be repeated, so a
+/// client validates an entry as it validates the call, but their prose need not be: it is one
+/// screen up in the same schema, and a copy is a few thousand characters in every session's
+/// context saying nothing new.
+fn shape_of(mut schema: JsonValue, argument: &str) -> JsonValue {
+    fn strip(value: &mut JsonValue) {
+        if let JsonValue::Object(map) = value {
+            map.remove("description");
+            map.values_mut().for_each(strip);
+        }
+    }
+    strip(&mut schema);
+    schema["description"] = JsonValue::String(format!("As the call's `{argument}`."));
+    schema
+}
+
 /// The `queries` property of `search_index`: several searches in one call.
 fn queries_schema(max_search_limit: usize, max_array_limit: usize) -> JsonValue {
     json!({
@@ -467,12 +485,12 @@ fn queries_schema(max_search_limit: usize, max_array_limit: usize) -> JsonValue 
                         "limit": { "type": "integer", "minimum": 0, "maximum": max_search_limit },
                         "offset": { "type": "integer", "minimum": 0 },
                         "fields": { "type": "array", "items": { "type": "string" } },
-                        "sort": sort_schema(),
+                        "sort": shape_of(sort_schema(), "sort"),
                         "array": { "type": "integer", "minimum": 0, "maximum": max_array_limit },
                         "chars": { "type": "integer", "minimum": 0 },
                         "matches": { "type": "boolean" },
-                        "metrics": metrics_schema(),
-                        "grep": grep_schema()
+                        "metrics": shape_of(metrics_schema(), "metrics"),
+                        "grep": shape_of(grep_schema(), "grep")
                     },
                     "required": ["query"],
                     "additionalProperties": false

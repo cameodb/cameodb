@@ -380,9 +380,7 @@ fn search_index_description() -> String {
          characters names them in `_truncated_strings`. A query the engine cannot fully interpret \
          fails rather than returning partial results, and the error names the clause it could not \
          use.\n\n\
-         Several searches, up to {MAX_QUERIES}, go in one call as `queries`, a list of query strings \
-         or of objects with their own arguments; the call's arguments are their defaults, and the \
-         answer is `results`, one answer per search in order, a failed one carrying `error`.\n\n\
+         Several searches go in one call as `queries`, answered as `results`.\n\n\
          Call `describe_index` for an index's fields and their types before constructing a query \
          against unfamiliar data.\n\n{}",
         crate::syntax::compact_reference()
