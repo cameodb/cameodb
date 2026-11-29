@@ -1,6 +1,6 @@
 ---
 name: code-index
-description: Load a git repository into a CameoDB code index (one row per function, class, struct, imports block…, every file rebuildable byte for byte), keep it in sync, and use it to navigate the codebase — find a definition, its declaration, callers, references, importers, implementations, members, tests, a file's outline — and read only the lines that matter. Use when asked to index, load or sync a repository into CameoDB, and whenever you work in a repository that has a code index (an index named after the repository) before grepping or reading whole files.
+description: Load a git repository into a CameoDB code index (one row per function, class, struct, imports block…, every file rebuildable byte for byte), keep it in sync, and use it to navigate the codebase — find a definition, its declaration, callers, references, importers, implementations, members, tests, a file's outline, the lines matching a regular expression — and read only the lines that matter. Use when asked to index, load or sync a repository into CameoDB, and whenever you work in a repository that has a code index (an index named after the repository) before grepping or reading whole files.
 ---
 
 # Code index: load a repository, then navigate it surgically
@@ -16,38 +16,53 @@ structure (`parent_id`, `owner`, `depth`) and its links (`calls`, `refs`, `uses`
 Parsed: Rust, Python, C and C++ (a `.h` is C++ in a repository with C++ sources), shell;
 markdown by heading; TOML by table.
 
-`$CI` below is the directory holding this file, e.g. `~/Code/cameodb/tools/code-index`.
+## Where things are
+
+| Piece | Where |
+|---|---|
+| This tool | `$CI/code_index.py`, where `$CI` is the directory holding this file, e.g. `~/Code/cameodb/tools/code-index` |
+| The CameoDB node | `http://127.0.0.1:9480` by default, MCP at `/mcp` |
+| The repository | Your working directory: the tool acts on the git repository it is run inside |
+
+Your shell has no `code-index` alias: write the command in full, `uv run --project "$CI"
+"$CI/code_index.py" <command>`, run from inside the repository (any folder of it).
 
 ## Part 1 — Load and sync a repository
 
-Requirements: a CameoDB node (default `http://127.0.0.1:9480`; `--url` or `CAMEODB_URL` for
-another) and `uv`. Run from inside the repository; `--root` points elsewhere.
+**The node.** CameoDB is available on its default port, `http://127.0.0.1:9480`, or at
+`CAMEODB_URL` when that is set. If it does not answer there, ask the user for the host and port,
+and pass it to every command as `--url http://<host>:<port>` (your shell may not keep an
+`export`); the MCP server is at `<url>/mcp`.
+
+**Load** (requires `uv`; it installs Python and the parsers itself):
 
 ```bash
 cd /path/to/repo
-uv run --project $CI $CI/code_index.py schema    # create the index (name: the repo folder, lowercased)
-uv run --project $CI $CI/code_index.py load      # every tracked file; replaces the repo's rows
-uv run --project $CI $CI/code_index.py verify    # every file rebuilt from its rows; must say 0 failed
-uv run --project $CI $CI/code_index.py sync      # later: only files whose content changed, added or removed
+uv run --project "$CI" "$CI/code_index.py" schema    # create the index (name: the repo folder, lowercased)
+uv run --project "$CI" "$CI/code_index.py" load      # every tracked file; replaces the repo's rows
+uv run --project "$CI" "$CI/code_index.py" verify    # every file rebuilt from its rows; must say 0 failed
+uv run --project "$CI" "$CI/code_index.py" sync      # later: only files whose content changed, added or removed
 ```
 
 - `load` deletes the repository's rows first; `sync` compares each file's git blob id with the
   one stored and reloads only the difference. Both read the **working tree**, so uncommitted
-  edits are indexed too. Untracked and ignored files never are.
-- `--index NAME` overrides the name; `--repo NAME` sets the `repo` value (default: folder name).
-- `schema` again after the loader changes its fields. If it answers that columns are not built,
-  run `schema --reset` then `load`.
+  edits to tracked files are indexed too. Untracked and ignored files never are — a new file
+  needs `git add` before `sync` sees it.
+- `--root DIR` acts on another repository without `cd`; `--index NAME` overrides the index name;
+  `--repo NAME` sets the `repo` value (default: folder name).
+- `schema` again after the loader changes its fields. If it answers 409 or that columns are not
+  built, run `schema --reset` then `load`.
 - Report the counts the commands print (rows, files, seconds, `verify`'s failed count). A
   `verify` failure right after editing files only means the index is stale: `sync`, then verify.
 - Scale seen: 98,576 files, 13.7 M lines → 496,867 rows, load 69 s, verify 47 s, sync of an
   unchanged tree 10 s. A 400-file repository loads in a few seconds.
 
-Other commands:
+Other commands, from the repository too:
 
 ```bash
-uv run --project $CI $CI/code_index.py rebuild src/foo.rs           # print a file from its rows
-uv run --project $CI $CI/code_index.py rebuild 'DB::Storage::read'  # print an element (declaration and definition) by symbol
-uv run --project $CI $CI/code_index.py dump src/foo.rs              # rows as they would be written, nothing sent
+uv run --project "$CI" "$CI/code_index.py" rebuild src/foo.rs           # print a file from its rows (path from the repo root)
+uv run --project "$CI" "$CI/code_index.py" rebuild 'DB::Storage::read'  # print an element (declaration and definition) by symbol
+uv run --project "$CI" "$CI/code_index.py" dump src/foo.rs              # rows as they would be written, nothing sent
 ```
 
 ## Part 2 — Navigate a repository through its index
@@ -63,6 +78,8 @@ with the element, its path and its exact line range; you then read only those li
    seconds on an ordinary repository. After you edit files, line numbers in the index are stale
    until the next `sync`.
 3. The fields below are described in the index itself; `describe_index` shows them.
+4. If `search_index` does not list a `grep` argument, the MCP session predates the node's
+   current build: the inline form below works regardless, and reconnecting refreshes the tools.
 
 ### The workflow
 
@@ -95,6 +112,8 @@ Add `AND repo:<name>` only if an index holds several repositories (normally it h
 | Name by suffix / any piece | `name:*Reloader`, `name_sub:eload` (3+ chars, any case) |
 | Files by path | `path:crates/server/*`, `path:*.rs`, `path:*/tests/*`, `path_ext:hpp`, `path_text:auth` |
 | A literal in source (grep) | `text_sub:"fn spawn("` — any case, 3+ chars, across punctuation; quote it |
+| A pattern in source (regex) | `search_index` with `grep: {"field": "text", "pattern": "fn\\s+\\w+_reload\\("}`, or inline `* grep text:/fn\s+\w+_reload\(/` (no spaces: `\s`); each hit's `_grep.lines` has `line` within the row — the file line is `line_from + line - 1` |
+| Names by pattern | `name:/.*[Rr]eload.*/`, `symbol:/storage::query::screen_.*/` — a regex over the whole value, case included, anchored at both ends; `path` alike |
 | An exact identifier anywhere in code | `text_ident:key_reloader` (whole identifier, any case) |
 | Concept / purpose | `doc:reload AND unit_type:fn` (doc comments, stemmed); or bare words (default fields) |
 | Docs and markdown | `unit_type:section AND text_prose:"replication"` |
@@ -123,9 +142,10 @@ Add `AND repo:<name>` only if an index holds several repositories (normally it h
 
 ### When the index is not the tool
 
-- Regular expressions over text: not yet (planned); use grep for a pattern, `text_sub` for a
-  literal.
-- Untracked files, generated code, and code a macro writes are not in it.
+- A grep pattern needs a literal of three characters or more (`fn\s+\w+_reload\(` has
+  `_reload(`), or a narrow query beside it; the answer's `grep.partial: true` means more
+  candidates than a search verifies — narrow with `path:` or `lang:`.
+- Untracked files (until `git add`), generated code, and code a macro writes are not in it.
 - A result that contradicts what you just edited: the index is stale — `sync`.
 - To read a whole file in order, `Read` it; `rebuild` exists to prove the index, not to replace
   the file system.
