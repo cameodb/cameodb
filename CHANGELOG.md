@@ -121,6 +121,38 @@ things need every node of a cluster upgraded first:
   field unless `default_fields` names it. `default_fold` is `default` with diacritics folded and no
   language: `zupanija` finds `Županija`, word by word, where `raw_fold` keeps the whole value.
 
+### Performance
+
+Measured 2026-11-29 with `cameodb-bench` on one node: Apple M5 Pro (15 cores), 4 shards, default
+configuration (`wal_sync = true`, `quick_repair = true`), closed loop, 15 s after a 5 s warmup,
+client on the same machine. Operations per second, documents per second for bulk.
+
+| Workload | 0.3.6 | This release |
+|---|---|---|
+| Search, 4 concurrent | 16,698/s, p99 344 µs | 15,838/s, p99 352 µs |
+| Search, 12 concurrent | 26,900/s, p99 790 µs | 26,767/s, p99 690 µs |
+| Bulk, 500 documents per request, 16 concurrent | 125,724 docs/s | 124,000 docs/s |
+| Bulk, 5,000 documents per request, 32 concurrent | 340,402 docs/s | 324,000 docs/s |
+| Single writes, 16 concurrent | 591/s | 400–560/s |
+| Single writes, 64 concurrent | 2,011/s | 990–1,220/s; 1,980–2,000/s with `quick_repair = false` |
+
+Search and bulk hold their 0.3.6 numbers, with a lower tail on search. The new search features —
+term regex, grep, leading wildcards — run only when a query asks for them, and cost the others
+nothing. Durable single writes are lower since 0.3.7 because of `quick_repair`, on by default:
+
+- **What it is.** `[storage] quick_repair` records the store's allocator state on every commit,
+  so a node killed rather than shut down — a crash, an out-of-memory kill, a power loss — reopens
+  each shard in milliseconds. Without it, each shard's file is checked and repaired page by page
+  before it opens: seconds per gigabyte, minutes for a large shard.
+- **What it costs.** A second flush per durable commit. Large concurrent bulk spreads it over
+  many documents and does not show it (the table above); single writes and light bulk do. On
+  macOS, where every flush is a full-device `F_FULLFSYNC`, that is up to half of single writes at
+  64 concurrent and about 30% of bulk at 4; a Linux host with a fast disk pays less. It changes
+  nothing about what a crash keeps — that is `wal_sync`'s.
+- **When to turn it off.** On a node whose job is maximum durable write throughput and which can
+  afford a slow restart after a crash. Details and measurements:
+  [What `quick_repair` decides](docs/CONFIGURATION.md#what-quick_repair-decides).
+
 ## [0.3.10] - 2026-11-15
 
 **Upgrading from 0.3.9.** No config change is needed for a node to start, and every new setting
