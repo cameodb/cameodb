@@ -237,7 +237,7 @@ byte ranges of the matches. The line in the file is `line_from + line - 1`.
 | A literal in source | `text_sub:"fn spawn("` |
 | A pattern in source | `grep` as above, or inline: `lang:rust grep text:/fn\s+\w+_reload\(/` |
 
-[SKILL.md](SKILL.md) has every recipe, the fields, and the pitfalls.
+[SKILL.md](SKILL.md) has the recipes and the navigation workflow; each field is described in the index itself (`describe_index`).
 
 ## Using it from AI tools
 
@@ -245,7 +245,9 @@ Agents reach the node through its MCP server at `http://127.0.0.1:9480/mcp` (too
 `list_indexes`, `describe_index`, `search_index`, …), and learn how to use the index from
 [SKILL.md](SKILL.md), an agent skill (front matter `name: code-index`). The skill is about
 navigating; loading and syncing are in [LOADING.md](LOADING.md) beside it, which the skill sends an
-agent to only when it has to load or sync, so a navigating agent reads 9 KB rather than 11.
+agent to only when it has to load or sync. It leaves out what CameoDB already tells an agent — the
+query syntax in the tool descriptions, each field in the index's own descriptions — so a navigating
+agent reads 6 KB.
 
 **Claude Code**, from your repository:
 
