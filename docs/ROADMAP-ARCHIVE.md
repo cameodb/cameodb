@@ -7245,6 +7245,52 @@ without `paths_under` and its refusal, the parents of a path, a cut listing chec
 is listed. **Docs:** `docs/API_REFERENCE.md`, the MCP sorting rule, guidance and `describe_index`
 argument, `CHANGELOG.md`.
 
+### Y7 — The code index loader
+
+✅ **Done** 2026-11-29, unreleased (0.3.11), as filed below, with three fixes the large codebase
+found.
+
+**What landed.** `tools/code-index/code_index.py` parses C and C++ with tree-sitter; a `.h` is C++
+in a repository with C++ sources, else C. Namespaces, classes, structs, unions and `extern "C"`
+blocks are containers with an `end` row; a template is the element it declares; a run of
+`#include`, `using` and namespace aliases is an imports row whose `uses` names each header; a run
+of variables or data members is one row naming them all; `#if` blocks are read through. A function
+declared — a prototype, a method in its class — is a `fn` row with `is_declaration`, beside its
+definition in a source file, whose qualified name (`StorageMerge::read`) gives it its `owner` and
+`symbol`. `TEST` and `TEST_F` rows are tests named by the test and owned by the suite. Two new
+fields: `is_declaration`, also on a Rust trait method without a body, and `bases`, a class's base
+classes, also Python's superclasses. The index is named after the repository, lowercased —
+`cameodb`, `clickhouse` — whether the node holds one repository or many; `--index` names it
+outright. The Y2–Y4 ghosts are in the schema (`name_rev`, `name_sub`, `path_rev`,
+`path_sub`, `text_sub`); Y5 needs none, and Y6's grep runs on `text_sub`.
+
+The fixes: a file whose first element starts on its first byte keeps that element's row — it gave
+way to the file row, losing its `uses`, `name` or `symbol`, in every language, so most `#include`
+blocks were missing; a class defined as `Outer::Nested` outside its parent is named and owned as
+a method is; an export macro (`class Foundation_API Name : Base`) is blanked before parsing, so the
+class parses as one, with its members, rather than as a function.
+
+**Measured** on a large C++ codebase, 98,576 tracked files (1.1 GB, 13.7 million lines, 3.2 million
+of them C and C++ in 11,483 files): 496,867 rows loaded in 69 s, the loader peaking at 2.3 GB;
+`verify` in 47 s, 91,786 files rebuilt byte for byte, 6,790 binary or above the size limit, 0
+failed. The C and C++ files alone parse at 7 MB/s into 327,562 rows, 50 functions left without a
+name where a macro opens a namespace or writes what the parser cannot read. The files including one
+header and the direct subclasses of one class match grep exactly. Three other C and C++
+codebases, 46 MB in all, rebuild byte for byte too.
+
+**As filed.** `tools/code-index`, built with Y1 on 2026-11-28 and so far outside the tree: a
+repository's git-tracked files (ignored and untracked files never), one row per element with
+`unit_type`, `parent_id`, `seq`, `symbol`, `signature`, `doc`, `calls`, `refs` and `uses`, every
+file rebuilt byte for byte by its rows in `seq` order (`verify`), and `sync` reloading only the
+files whose content changed. Rust, Python and shell are parsed by tree-sitter; markdown by heading,
+TOML by table, anything else by chunk.
+
+**Left:** C and C++ (namespaces and classes as containers, templates, `#include` as imports, a
+header's declarations beside a source file's definitions); the Y2–Y6 ghosts in its schema as they
+land; the index name — `code` on a node inside a repository, the repository's name on a node
+holding many; and a check against a large C++ codebase, millions of lines, for row counts, load
+time and `verify`.
+
 ## Phases 1–9 — Foundations through advanced architecture ✅ Done
 
 **Phase 1**: Storage Durability & WAL Recovery ✅ Done

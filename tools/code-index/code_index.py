@@ -7,7 +7,7 @@ an imports block, a function, a struct, an impl head, the `}` that closes it —
 comment and attributes written above it, so search lands on the element and a rebuild needs
 nothing but the rows.
 
-    uv run python code_index.py schema                  # PUT the schema of index `code`
+    uv run python code_index.py schema                  # PUT the schema of the repository's index
     uv run python code_index.py load                    # every tracked file (empties the repo's rows first)
     uv run python code_index.py sync                    # only files whose content changed, added or removed
     uv run python code_index.py verify                  # rebuild every file from its rows, compare with disk
@@ -16,14 +16,17 @@ nothing but the rows.
     uv run python code_index.py dump crates/server/src/key_watch.rs   # the rows, as they would be written
 
 Only `git ls-files` is read, so ignored and untracked paths never get a row. Standard library plus
-tree-sitter. The index name defaults to `code` (one repository per local node); `--index` and
-`--repo` name it otherwise when one node holds many repositories.
+tree-sitter. The index is named after the repository, lowercased (`cameodb`, `clickhouse`), so one
+node holds as many repositories as it is given; `--index` names it outright.
+
+Parsed: Rust, Python, C and C++ (a `.h` is C++ in a repository with C++ sources), shell; markdown by
+heading, TOML by table; any other text file in chunks of 200 lines.
 """
 import argparse, hashlib, json, os, re, subprocess, sys, tomllib, urllib.error, urllib.request
 from pathlib import Path
 
 from tree_sitter import Language, Parser
-import tree_sitter_bash, tree_sitter_python, tree_sitter_rust
+import tree_sitter_bash, tree_sitter_c, tree_sitter_cpp, tree_sitter_python, tree_sitter_rust
 
 BASE_URL = os.environ.get('CAMEODB_URL', 'http://127.0.0.1:9480')
 MAX_TEXT_BYTES = 2_000_000          # a tracked text file above this gets a file row without its text
@@ -33,22 +36,31 @@ PARSERS = {
     'rust': Parser(Language(tree_sitter_rust.language())),
     'python': Parser(Language(tree_sitter_python.language())),
     'bash': Parser(Language(tree_sitter_bash.language())),
+    'c': Parser(Language(tree_sitter_c.language())),
+    'cpp': Parser(Language(tree_sitter_cpp.language())),
 }
+CPP_EXTS = {'.cpp', '.cc', '.cxx', '.c++', '.hpp', '.hh', '.hxx', '.h++', '.inl', '.ipp', '.tpp', '.tcc', '.ixx', '.cppm'}
 LANG_BY_EXT = {'.rs': 'rust', '.py': 'python', '.sh': 'bash', '.bash': 'bash', '.md': 'markdown',
                '.toml': 'toml', '.lock': 'toml', '.json': 'json', '.yml': 'yaml', '.yaml': 'yaml',
                '.ps1': 'powershell', '.tsv': 'tsv', '.csv': 'csv', '.txt': 'text', '.html': 'html',
-               '.js': 'javascript', '.ts': 'typescript', '.css': 'css', '.sql': 'sql'}
-LANG_BY_NAME = {'Dockerfile': 'dockerfile', 'Makefile': 'make', 'LICENSE': 'text'}
+               '.js': 'javascript', '.ts': 'typescript', '.css': 'css', '.sql': 'sql', '.c': 'c',
+               '.cmake': 'cmake', **{ext: 'cpp' for ext in CPP_EXTS}}
+# by file name first: CMakeLists.txt is not prose
+LANG_BY_NAME = {'Dockerfile': 'dockerfile', 'Makefile': 'make', 'LICENSE': 'text', 'CMakeLists.txt': 'cmake'}
 
 # ---------------------------------------------------------------------------------------- schema
 
 DESCRIPTION = ('Source code of git repositories, one row per structural element: file, imports, fn, '
                'struct, enum, trait, impl, mod, const, macro, end (closing brace), markdown section, '
-               'toml table. A file is its rows in order: path:<path> sort seq asc, concatenated text. '
-               'Find a definition by name or symbol; who calls or uses it by calls or refs.')
+               'toml table; in C and C++ also namespace, class, union, var, field and extern. A file is '
+               'its rows in order: path:<path> sort seq asc, concatenated text. Find a definition by '
+               'name or symbol (an end row, the closing brace, repeats its block\'s: -unit_type:end); who calls or '
+               'uses it by calls or refs.')
 
 # name: (type, tokenizer, description, extra)
 FIELDS = {
+    'id': ('text', 'raw', 'Row key, the path and seq in five digits: id:"crates/server/src/auth.rs#00000" is that file\'s row, answered from the key-value store; parent_id holds one',
+           {'fast': True}),
     'repo': ('string', None, 'Repository the row belongs to, e.g. cameodb'),
     'path': ('string', None, 'File path from the repository root, e.g. crates/server/src/auth.rs; path:crates/server/* for a subtree'),
     'path_text': ('text', 'default', 'The path split into words: path_text:auth finds crates/server/src/auth.rs', {'ghost': {'source': 'path'}}),
@@ -57,21 +69,21 @@ FIELDS = {
     'path_ext': ('text', 'raw_fold', 'Extension of the file, any case: path_ext:rs, path_ext:hpp', {'ghost': {'source': 'path', 'fn': 'extension'}}),
     'dir': ('string', None, 'Directory of the file, e.g. crates/server/src'),
     'file_name': ('string', None, 'File name, e.g. auth.rs'),
-    'lang': ('string', None, 'Language of the file: rust, python, bash, markdown, toml, json, yaml, text …'),
-    'crate': ('string', None, 'Rust crate (package name) the file belongs to, e.g. server, storage'),
+    'lang': ('string', None, 'Language of the file: rust, python, c, cpp, bash, markdown, toml, json, yaml, cmake, text …; a .h is cpp in a repository with C++ sources, else c'),
+    'crate': ('string', None, 'Rust crate (package name) the file belongs to, e.g. server, storage; for other languages search a directory with path:src/Storages/*'),
     'seq': ('u64', None, 'Order of the row within its file, from 0 (the file row). A file is its rows sorted by seq', {'fast': True}),
-    'unit_type': ('string', None, 'Kind of element: file, imports, fn, struct, enum, union, trait, impl, mod, const, static, type, macro, macro_call, end, section, table, script, chunk, item'),
-    'parent_id': ('string', None, 'id of the enclosing element: the impl, trait or mod a fn sits in, else the file row'),
-    'depth': ('i64', None, 'Nesting depth: 0 file, 1 top-level element, 2 inside an impl, trait or mod …; heading level for markdown'),
-    'owner': ('string', None, 'Type, trait or module the element sits in: the impl type for a method'),
-    'name': ('string', None, 'Name of the element as written: KeyReloader, spawn, tests'),
+    'unit_type': ('string', None, 'Kind of element: file, imports, fn, struct, enum, union, class, namespace, trait, impl, mod, const, static, var, field, type, macro, macro_call, extern, end, section, table, script, chunk, item'),
+    'parent_id': ('string', None, 'id of the enclosing element: the impl, trait, mod, namespace or class a fn sits in, else the file row'),
+    'depth': ('i64', None, 'Nesting depth: 0 file, 1 top-level element, 2 inside an impl, trait, mod, namespace or class …; heading level for markdown'),
+    'owner': ('string', None, 'Type, trait or module the element sits in: the impl type of a method; in C++ the class, for a method defined out of line too (StorageMerge::read), and the suite of TEST(Suite, Name)'),
+    'name': ('string', None, 'Name of the element as written: KeyReloader, spawn, tests, ~StorageMerge, operator==; a row of several C/C++ variables or data members lists each'),
     'name_text': ('text', 'code_ident', 'The name whole, in any case: name_text:key_reloader finds KEY_RELOADER, not KeyReloader', {'ghost': {'source': 'name'}}),
     'name_parts': ('text', 'code_stem', 'The words of the name, stemmed: name_parts:reload finds KeyReloader, reload_keys, reloading', {'ghost': {'source': 'name'}}),
     'name_sub': ('text', 'trigram', 'Any piece of the name, three characters or more, in any case: name_sub:eload finds KeyReloader; name:*eload* runs on it', {'ghost': {'source': 'name'}}),
     'name_rev': ('text', 'raw_fold', 'The name reversed, for a suffix in any case: name:*Reloader runs on it and finds KeyReloader', {'ghost': {'source': 'name', 'fn': 'reverse'}}),
-    'symbol': ('string', None, 'Qualified name: crate::module::Type::method in Rust, module.Class.method in Python'),
+    'symbol': ('string', None, 'Qualified name: crate::module::Type::method in Rust, module.Class.method in Python, namespace::Class::method in C++ (DB::StorageMerge::read, whether defined in the class or out of line)'),
     'signature': ('text', 'code', 'Declaration up to the body, whitespace collapsed, identifiers read as words: signature:"key reloader" finds Arc<KeyReloader>'),
-    'doc': ('text', 'en_stem', 'Doc comments (///, //!, docstrings) without the comment markers, stemmed: what the element is for'),
+    'doc': ('text', 'en_stem', 'Doc comments (///, //!, docstrings; in C and C++ every comment right above the element) without the comment markers, stemmed: what the element is for'),
     'text': ('text', 'default', 'Exact source text of the row, comments, attributes and trailing blank lines included; rows of a file concatenated in seq order are the file'),
     'text_words': ('text', 'code', 'The text of a code or config file with identifiers read as words: text_words:KeyReloader finds key_reloader and "key reloader" in a comment',
                    {'ghost': {'source': 'text', 'when': {'field': 'lang', 'not_in': ['markdown', 'text', 'tsv', 'csv']}}}),
@@ -84,18 +96,20 @@ FIELDS = {
                  {'ghost': {'source': 'text'}}),
     'data': ('json', None, 'Parsed content of a TOML table row or of a JSON file loaded as one row, by path and type: '
              'data.workspace.dependencies.tokio.version:1*, data.package.name:serde, data.package.edition:2024'),
-    'attrs': ('string', None, 'Attributes as written inside #[…]: test, tokio::test, cfg(test), derive(Debug, Clone)'),
+    'attrs': ('string', None, 'Attributes as written inside #[…]: test, tokio::test, cfg(test), derive(Debug, Clone); Python decorators; the macro of a C++ test (TEST, TEST_F)'),
     'derives': ('string', None, 'Traits derived: Debug, Clone, Serialize'),
-    'visibility': ('string', None, 'pub, pub(crate), pub(super) or private'),
+    'visibility': ('string', None, 'pub, pub(crate), pub(super) or private in Rust; public, protected or private for a C++ class member'),
     'trait': ('string', None, 'Trait an impl implements: impl Display for X has trait Display'),
+    'bases': ('string', None, 'Base classes of a C++ class or struct, without template arguments, qualified as written and by last name (DB::IStorage and IStorage); superclasses of a Python class'),
     'is_async': ('boolean', None, 'An async fn'),
-    'is_test': ('boolean', None, 'A test function (#[test], #[tokio::test], test_* in Python)'),
-    'test_code': ('boolean', None, 'The row is test code: a test, inside #[cfg(test)], or under a tests/ directory'),
-    'members': ('string', None, 'Names declared inside the element: fields and variants of a struct or enum, items of an impl, trait or mod'),
-    'calls': ('string', None, 'Functions and methods the element calls: bare names (spawn, reload) and paths as written (Arc::new)'),
+    'is_declaration': ('boolean', None, 'Declared without its body: a C/C++ prototype, a method declared in its class, a class declared ahead, a Rust trait method; the definition is another row with the same symbol'),
+    'is_test': ('boolean', None, 'A test function (#[test], #[tokio::test], test_* in Python, TEST(…) and TEST_F(…) in C++)'),
+    'test_code': ('boolean', None, 'The row is test code: a test, inside #[cfg(test)], under a tests/ or test/ directory, or in a gtest_*, test_* or *_test file'),
+    'members': ('string', None, 'Names declared inside the element: fields and variants of a struct or enum, items of an impl, trait or mod, members of a C++ class, names a namespace declares'),
+    'calls': ('string', None, 'Functions and methods the element calls: bare names (spawn, reload) and paths as written (Arc::new, std::make_shared), template arguments left out'),
     'refs': ('string', None, 'Identifiers and type names the element mentions in code, comments and strings left out'),
-    'macros': ('string', None, 'Macros the element invokes: info, warn, format, json'),
-    'uses': ('string', None, 'Imported paths of an imports row, expanded: std::sync::Arc, crate::auth::KeyReloader'),
+    'macros': ('string', None, 'Macros the element invokes: info, warn, format, json; in C and C++ the calls written in capitals (LOG_DEBUG, ASSERT_EQ)'),
+    'uses': ('string', None, 'Imported paths of an imports row, expanded: std::sync::Arc, crate::auth::KeyReloader; a C/C++ #include as its path (Common/Exception.h, vector) and a using as its name (std::string)'),
     'line_from': ('i64', None, 'First line of the row in its file, from 1'),
     'line_to': ('i64', None, 'Last line of the row in its file'),
     'lines': ('i64', None, 'Lines of the row; on the file row, of the whole file'),
@@ -106,22 +120,6 @@ FIELDS = {
     'content': ('string', None, 'File row only: text (rows hold the text), binary or omitted (text file above the size limit)'),
 }
 DEFAULT_FIELDS = ['name_parts', 'signature', 'doc', 'text_words', 'text_prose', 'path_text']
-
-
-HISTORY = Path(__file__).resolve().parent / 'history'
-
-
-def save_live(db):
-    """The live schema, unedited, as history/<index>.v<version>.<thumbprint>.json: a PUT replaces
-    the whole schema and the node keeps no history, so every apply records what it replaced."""
-    status, r = call('GET', f'{db.url}/api/{db.index}/_config')
-    if status != 200:
-        return None
-    HISTORY.mkdir(exist_ok=True)
-    path = HISTORY / f"{db.index}.v{r.get('version')}.{r.get('thumbprint')}.json"
-    path.write_text(json.dumps(r, ensure_ascii=False, indent=2) + '\n')
-    print(f'saved {path.relative_to(HISTORY.parent)}')
-    return path
 
 
 def schema_body():
@@ -417,6 +415,8 @@ class RustFile:
             value = n.child_by_field_name('value') or n.child_by_field_name('type')
             sig_end = n.end_byte if n.type == 'type_item' else (value.start_byte if value is not None else n.end_byte)
         m['signature'] = collapse(self.src[n.start_byte:sig_end].decode(errors='replace').rstrip(' ={'))
+        if n.type == 'function_signature_item':
+            m['is_declaration'] = True
         is_test = any(TEST_ATTRS.match(a) for a in attrs)
         if is_test:
             m['is_test'] = True
@@ -540,6 +540,10 @@ class PyFile:
                 m['signature'] = collapse(self.src[defn.start_byte:body.start_byte].decode(errors='replace').rstrip(' :'))
                 if n.type == 'decorated_definition':
                     m['attrs'] = [collapse(self.t(d).decode(errors='replace')[1:], 200) for d in n.named_children if d.type == 'decorator']
+                supers = defn.child_by_field_name('superclasses')
+                if ut == 'class' and supers is not None:
+                    m['bases'] = [self.t(c).decode(errors='replace') for c in supers.named_children
+                                  if c.type in ('identifier', 'attribute')]
                 if body.named_children and body.named_children[0].type == 'expression_statement' and body.named_children[0].named_children and body.named_children[0].named_children[0].type == 'string':
                     m['doc'] = self.docstring(body.named_children[0].named_children[0])
                 if b'async' in self.src[defn.start_byte:defn.start_byte + 6]:
@@ -582,6 +586,459 @@ class PyFile:
                     if '.' in full and len(full) < 80:
                         calls.add(full)
             stack.extend(x.children)
+
+# ----------------------------------------------------------------------------------------- c, c++
+
+C_TYPES = {'class_specifier': 'class', 'struct_specifier': 'struct', 'union_specifier': 'union', 'enum_specifier': 'enum'}
+C_CONTAINERS = {'namespace', 'class', 'struct', 'union', 'extern'}
+C_IMPORTS = {'preproc_include', 'using_declaration', 'namespace_alias_definition'}
+# conditional compilation and a parse error are walked through: what they hold are elements
+C_TRANSPARENT = {'preproc_if', 'preproc_ifdef', 'preproc_else', 'preproc_elif', 'preproc_elifdef', 'ERROR'}
+# a line that belongs to the element after it: `#pragma once`, `#undef X`, `public:`
+C_DIRECTIVES = {'preproc_call', 'access_specifier'}
+C_GROUPED = {'imports', 'var', 'field', 'item', 'macro_call'}    # a run of these is one row
+C_WRAPPERS = {'pointer_declarator', 'reference_declarator', 'array_declarator', 'init_declarator',
+              'parenthesized_declarator', 'attributed_declarator', 'function_declarator'}
+C_NO_SCAN = {'comment', 'string_literal', 'raw_string_literal', 'char_literal', 'system_lib_string', 'concatenated_string'}
+C_IDENTIFIERS = {'identifier', 'type_identifier', 'field_identifier', 'namespace_identifier'}
+C_KEYWORDS = {'if', 'while', 'for', 'switch', 'return', 'sizeof', 'alignof', 'decltype', 'defined', 'do',
+              'catch', 'static_assert', 'typeof', 'noexcept', 'throw', '__attribute__', '__declspec'}
+GTEST = re.compile(r'^(TEST|TEST_F|TEST_P|TYPED_TEST|TYPED_TEST_P)$')
+ALL_CAPS = re.compile(r'^[A-Z][A-Z0-9_]+$')
+
+
+OPERATOR = re.compile(r'(?:^|(?<=::))\s*operator(?!\w)')
+
+
+def split_operator(s):
+    """`A::operator<<` -> ('A::', 'operator<<'); `operator` only as a name of its own, not in `is_operator`."""
+    m = OPERATOR.search(s)
+    return (s[:m.start()], s[m.start():].strip()) if m else (s, '')
+
+
+def strip_template_args(s):
+    """`Cache<Key, Value>::get` -> `Cache::get`; an operator's own `<` is kept."""
+    head, op = split_operator(s)
+    while True:
+        cut = re.sub(r'<[^<>]*>', '', head)
+        if cut == head:
+            return head + op
+        head = cut
+
+
+def scope_parts(written):
+    """`DB::StorageMerge::~StorageMerge` -> ['DB', 'StorageMerge', '~StorageMerge'];
+    `A::operator new[]` -> ['A', 'operator new[]']."""
+    head, op = split_operator(collapse(written, cap=10**6))
+    parts = [p for p in strip_template_args(re.sub(r'\s+', '', head)).split('::') if p]
+    if op:
+        tail = re.sub(r'\s*([^\w\s])\s*', r'\1', op[len('operator'):]).strip()
+        parts.append('operator' + (' ' + tail if re.match(r'\w', tail) else tail))
+    return parts
+
+
+EXPORT_MACRO = re.compile(rb'\b(?:class|struct|union)\s+([A-Za-z_]\w*)\s+(?!final\b)[A-Za-z_]\w*(?:\s+final)?\s*'
+                          rb'(?:/[/*][^\n]*\n\s*)*(?::(?!:)|\{)')
+
+
+def mask_export_macros(src):
+    """`class Foundation_API Name : Base {`: the export macro, which the parser cannot expand and
+    reads as the class's name, turned into spaces, so the class parses as one; offsets do not move."""
+    spans = [m.span(1) for m in EXPORT_MACRO.finditer(src)]
+    if not spans:
+        return src
+    out = bytearray(src)
+    for a, b in spans:
+        out[a:b] = b' ' * (b - a)
+    return bytes(out)
+
+
+class CFile:
+    """C and C++. Namespaces, classes, structs, unions and `extern "C" { … }` blocks are containers
+    with an `end` row; a template is the element it declares, its `template <…>` in the signature;
+    a run of `#include` and `using` lines is an imports row; a run of variables or data members is
+    one row naming them all. A function declared (a prototype, a method in its class) is a `fn` row
+    with is_declaration, beside the definition in a source file, whose qualified name
+    (`StorageMerge::read`) gives its owner and symbol."""
+
+    def __init__(self, path, src, lang):
+        self.path, self.src, self.lang = path, src, lang
+        self.units = []
+        self.guards = set()     # node ids of an include guard's `#define`
+        name = Path(path).name
+        self.in_tests = (any(f'/{d}/' in '/' + path for d in ('tests', 'test', 'gtest'))
+                         or re.match(r'(gtest_|test_)|.*_test\.\w+$', name) is not None)
+
+    def t(self, n):
+        return self.src[n.start_byte:n.end_byte]
+
+    def s(self, n):
+        return self.t(n).decode(errors='replace')
+
+    def expand(self, n):
+        """What a conditional block or a parse error holds, its condition left out."""
+        out = [c for i, c in enumerate(n.children)
+               if c.is_named and n.field_name_for_child(i) not in ('condition', 'name')]
+        if n.type == 'preproc_ifdef' and self.t(n)[:7] == b'#ifndef':
+            guard = n.child_by_field_name('name')
+            first = next((c for c in out if c.type != 'comment'), None)
+            if (guard is not None and first is not None and first.type == 'preproc_def'
+                    and first.child_by_field_name('value') is None
+                    and self.t(first.child_by_field_name('name')) == self.t(guard)):
+                self.guards.add(first.id)
+        return out
+
+    def parse(self):
+        root = PARSERS[self.lang].parse(mask_export_macros(self.src)).root_node
+        nodes, i = list(root.named_children), 0
+        # the file's head: its leading comments, `#pragma once`, an include guard
+        while i < len(nodes):
+            n = nodes[i]
+            if n.type in C_TRANSPARENT and n.type != 'ERROR':
+                nodes[i:i + 1] = self.expand(n)
+            elif n.type in ('comment', 'preproc_call') or n.id in self.guards:
+                i += 1
+            else:
+                break
+        # a comment right above the first element, no blank line between, is that element's
+        while (i > 0 and nodes[i - 1].type == 'comment' and i < len(nodes) and nodes[i].type not in C_IMPORTS
+               and b'\n\n' not in self.src[nodes[i - 1].end_byte:nodes[i].start_byte]):
+            i -= 1
+        head = nodes[:i]
+        fu = Unit(0, {'unit_type': 'file', 'doc': doc_text([self.t(c) for c in head if c.type == 'comment'])}, 0, None)
+        self.units.append(fu)
+        self.walk(nodes[i:], 1, fu, [], None, self.in_tests, head[-1].end_byte if head else 0, None)
+        return self.units
+
+    def unwrap(self, n):
+        """The element a template, or an `extern "C"` without braces, declares."""
+        while True:
+            if n.type == 'template_declaration':
+                inner = [c for c in n.named_children if c.type not in ('template_parameter_list', 'requires_clause', 'comment')]
+                if not inner:
+                    return n
+                n = inner[-1]
+            elif n.type == 'linkage_specification':
+                body = n.child_by_field_name('body')
+                if body is None or body.type == 'declaration_list':
+                    return n
+                n = body
+            elif n.type == 'friend_declaration':
+                inner = next((c for c in n.named_children if c.type in ('declaration', 'function_definition')), None)
+                if inner is None:
+                    return n
+                n = inner
+            else:
+                return n
+
+    def function_declarator(self, e):
+        d = e.child_by_field_name('declarator')
+        while d is not None:
+            if d.type == 'function_declarator':
+                inner = d.child_by_field_name('declarator')
+                if inner is None or inner.type != 'parenthesized_declarator':
+                    return d
+                # `void (*f(void))(int)` is a function returning a function pointer, its own
+                # declarator inside the parentheses; `int (*callback)(int)` is a variable
+                d = inner
+                while d is not None and d.type in C_WRAPPERS and d.type != 'function_declarator':
+                    d = self.inner_declarator(d)
+                if d is None or d.type != 'function_declarator':
+                    return None
+                continue
+            if d.type not in C_WRAPPERS:
+                return None
+            d = self.inner_declarator(d)
+        return None
+
+    def inner_declarator(self, d):
+        """The declarator a wrapper holds: `&f()` holds `f()` with no field name."""
+        inner = d.child_by_field_name('declarator')
+        if inner is None:
+            inner = next((c for c in d.named_children if c.type not in ('attribute_declaration', 'type_qualifier', 'ms_pointer_modifier')), None)
+        return inner
+
+    def declarator_name(self, d):
+        while d is not None and d.type in C_WRAPPERS:
+            d = self.inner_declarator(d)
+        return d
+
+    def classify(self, n):
+        """(unit_type, the node that declares it)."""
+        e = self.unwrap(n)
+        ty = e.type
+        if ty == 'function_definition':
+            return 'fn', e
+        if ty in ('declaration', 'field_declaration'):
+            d = e.child_by_field_name('declarator')
+            while d is not None and d.type == 'qualified_identifier':
+                d = d.child_by_field_name('name')
+            if self.function_declarator(e) is not None or (d is not None and d.type == 'operator_cast'):
+                return 'fn', e
+            spec = e.child_by_field_name('type')
+            if spec is not None and spec.type in C_TYPES and e.child_by_field_name('declarator') is None:
+                return C_TYPES[spec.type], spec
+            return ('field' if ty == 'field_declaration' else 'var'), e
+        if ty in C_TYPES:
+            return C_TYPES[ty], e
+        if ty == 'namespace_definition':
+            return 'namespace', e
+        if ty == 'linkage_specification':
+            return 'extern', e
+        if ty in C_IMPORTS:
+            return 'imports', e
+        if ty in ('preproc_def', 'preproc_function_def'):
+            return 'macro', e
+        if ty in ('alias_declaration', 'type_definition', 'concept_definition'):
+            return 'type', e
+        if ty == 'expression_statement':
+            return 'macro_call', e
+        return 'item', e
+
+    def names_of(self, n):
+        """Names one node declares, for `name` and a container's `members`."""
+        ut, e = self.classify(n)
+        if ut == 'fn':
+            # `StorageMerge::read` defined in a namespace is a member of its class, and
+            # `TEST(…)` a macro's, not the namespace's
+            name = self.declarator_name(self.function_declarator(e) or e.child_by_field_name('declarator'))
+            parts = scope_parts(self.s(name)) if name is not None else []
+            if len(parts) != 1 or (e.child_by_field_name('type') is None and ALL_CAPS.match(parts[0])):
+                return []
+            return parts
+        if ut in ('var', 'field') or (ut == 'type' and e.type == 'type_definition'):
+            out = []
+            for d in e.children_by_field_name('declarator'):
+                name = self.declarator_name(d)
+                if name is not None and name.type in C_IDENTIFIERS | {'qualified_identifier'}:
+                    out += scope_parts(self.s(name))[-1:]
+            return out
+        if ut == 'macro_call':
+            call = next((c for c in e.named_children if c.type == 'call_expression'), None)
+            f = call.child_by_field_name('function') if call is not None else None
+            return [strip_template_args(self.s(f))] if f is not None and f.type in ('identifier', 'qualified_identifier') else []
+        name = e.child_by_field_name('name')
+        return scope_parts(self.s(name))[-1:] if name is not None and ut != 'item' else []
+
+    def body_names(self, body):
+        """Names a body declares, those inside `#if` blocks included: a container's `members`."""
+        out, stack = [], list(reversed(body.named_children))
+        while stack:
+            c = stack.pop()
+            if c.type in C_TRANSPARENT:
+                stack.extend(reversed(self.expand(c)))
+            elif c.type == 'enumerator':
+                name = c.child_by_field_name('name')
+                out += [self.s(name)] if name is not None else []
+            else:
+                out += self.names_of(c)
+        return out
+
+    def walk(self, nodes, depth, parent, quals, owner, in_test, prev_end, access):
+        """Rows for `nodes`, one level of a file or a container's body; returns where the last ends."""
+        nodes, pending, k = list(nodes), [], 0
+        while k < len(nodes):
+            n = nodes[k]
+            if n.type in C_TRANSPARENT:
+                nodes[k:k + 1] = self.expand(n)
+                continue
+            if n.type == 'comment':
+                if not pending and self.src[line_start(self.src, n.start_byte):n.start_byte].strip():
+                    # `}  // namespace DB`, `#endif // X`: a comment ending a line stays with it
+                    prev_end = max(prev_end, n.end_byte)
+                else:
+                    pending.append(n)
+                k += 1
+                continue
+            if n.type in C_DIRECTIVES or n.id in self.guards:
+                if n.type == 'access_specifier':
+                    access = self.s(n).strip()
+                pending.append(n)
+                k += 1
+                continue
+            ut, e = self.classify(n)
+            group = [n]
+            if ut in C_GROUPED:
+                # what the parser could not read, and macro calls, run together: one row
+                same = {'item', 'macro_call'} if ut in ('item', 'macro_call') else {ut}
+                while (k + 1 < len(nodes) and nodes[k + 1].type not in C_TRANSPARENT | C_DIRECTIVES | {'comment'}
+                       and nodes[k + 1].id not in self.guards and self.classify(nodes[k + 1])[0] in same):
+                    k += 1
+                    group.append(nodes[k])
+            first = pending[0] if pending else n
+            if line_start(self.src, first.start_byte) < prev_end:
+                # it starts on the line the previous row ends on: a row starts at a line, so it is
+                # part of that row (`int a; int b;`, the pieces of a line the parser could not read)
+                prev_end = max(prev_end, group[-1].end_byte)
+                pending = []
+                k += 1
+                continue
+            start = line_start(self.src, first.start_byte)
+            meta = self.meta(ut, n, e, group, pending, quals, owner, in_test, access)
+            unit = Unit(start, meta, depth, parent)
+            self.units.append(unit)
+            prev_end = group[-1].end_byte
+            body = e.child_by_field_name('body')
+            if (ut in C_CONTAINERS and body is not None and body.type in ('field_declaration_list', 'declaration_list')
+                    and body.children and body.children[-1].type == '}' and not body.children[-1].is_missing
+                    and b'\n' in self.t(body)):
+                name = meta.get('name')
+                if ut == 'namespace':
+                    sub_quals, sub_owner = quals + (scope_parts(name) if name else []), None
+                elif ut == 'extern':
+                    sub_quals, sub_owner = quals, owner
+                else:
+                    sym = meta.get('symbol')
+                    sub_quals = scope_parts(sym) if isinstance(sym, str) else quals + ([name] if name else [])
+                    sub_owner = name
+                sub_access = {'class': 'private', 'struct': 'public', 'union': 'public'}.get(ut)
+                opener, closer = body.children[0], body.children[-1]
+                inner_end = self.walk(body.named_children, depth + 1, unit, sub_quals, sub_owner,
+                                      meta.get('test_code', False), opener.end_byte, sub_access)
+                self.units.append(Unit(max(line_start(self.src, closer.start_byte), inner_end),
+                                       {'unit_type': 'end', **{f: meta[f] for f in ('name', 'owner', 'symbol', 'test_code') if f in meta}},
+                                       depth, unit))
+            pending = []
+            k += 1
+        return prev_end
+
+    def meta(self, ut, n, e, group, pending, quals, owner, in_test, access):
+        m = {'unit_type': ut}
+        docs = [self.t(c) for c in pending if c.type == 'comment']
+        if docs:
+            m['doc'] = doc_text(docs)
+        body = e.child_by_field_name('body')
+        names, extra, is_test = [], [], False
+        head_end = n.end_byte
+        if ut == 'imports':
+            uses = []
+            for g in group:
+                if g.type == 'preproc_include':
+                    path = g.child_by_field_name('path')
+                    uses.append(self.s(path).strip('"<>') if path is not None else collapse(self.s(g)))
+                else:
+                    uses.append(collapse(re.sub(r'^(using\s+(namespace\s+)?|namespace\s+\w+\s*=\s*)|;$', '', self.s(g).strip())))
+            m['uses'] = uses
+        elif ut == 'fn':
+            fd = self.function_declarator(e)
+            name_node = self.declarator_name(fd) if fd is not None else None
+            parts = scope_parts(self.s(name_node)) if name_node is not None else []
+            outer = e.child_by_field_name('declarator')
+            cast = outer
+            while cast is not None and cast.type == 'qualified_identifier':
+                cast = cast.child_by_field_name('name')
+            if fd is None and cast is not None and cast.type == 'operator_cast':
+                # `operator bool() const`, `X::operator String()`: a conversion
+                target = cast.child_by_field_name('type')
+                prefix = scope_parts(self.s(outer)[:cast.start_byte - outer.start_byte]) if cast is not outer else []
+                parts = prefix + scope_parts('operator ' + (self.s(target) if target is not None else '?'))
+            if parts:
+                names, extra = parts[-1:], parts[:-1]
+            if e.child_by_field_name('type') is None and parts and ALL_CAPS.match(parts[-1]) and fd is not None:
+                # TEST(Suite, Name), REGISTER_FUNCTION(Name): a definition a macro writes
+                macro = parts[-1]
+                m['macros'] = [macro]
+                args = re.findall(r'\w+', self.s(fd.child_by_field_name('parameters') or fd))
+                if GTEST.match(macro) and len(args) >= 2:
+                    names, extra, is_test = [args[1]], [args[0]], True
+                    m['attrs'] = [macro]
+            head_end = outer.end_byte if outer is not None else (body.start_byte if body is not None else n.end_byte)
+            m['is_declaration'] = e.type != 'function_definition'
+            if access:
+                m['visibility'] = access
+        elif ut in ('class', 'struct', 'union', 'enum'):
+            name_node = e.child_by_field_name('name')
+            parts = scope_parts(self.s(name_node)) if name_node is not None else []
+            names, extra = parts[-1:], parts[:-1]      # `class Outer::Nested { … }`, defined outside Outer
+            head_end = body.start_byte if body is not None else n.end_byte
+            m['is_declaration'] = body is None
+            bases = []
+            for c in e.named_children:
+                if c.type == 'base_class_clause':
+                    for b in c.named_children:
+                        if b.type in ('type_identifier', 'qualified_identifier', 'template_type'):
+                            full = strip_template_args(re.sub(r'\s+', '', self.s(b)))
+                            bases += [full] + ([full.split('::')[-1]] if '::' in full else [])
+            if bases:
+                m['bases'] = bases
+            if access:
+                m['visibility'] = access
+            if body is not None:
+                m['members'] = self.body_names(body)
+        elif ut == 'namespace':
+            name_node = e.child_by_field_name('name')
+            names = [re.sub(r'\s+', '', self.s(name_node))] if name_node is not None else []
+            head_end = body.start_byte if body is not None else n.end_byte
+            if body is not None:
+                m['members'] = self.body_names(body)
+        elif ut == 'extern':
+            head_end = body.start_byte if body is not None else n.end_byte
+        elif ut == 'macro':
+            names = [self.s(e.child_by_field_name('name'))]
+            quals = []          # the preprocessor knows no namespace
+            value = e.child_by_field_name('value')
+            head_end = value.start_byte if value is not None else e.end_byte
+        else:
+            names = [x for g in group for x in self.names_of(g)]
+            if ut in ('var', 'field') and access:
+                m['visibility'] = access
+        if extra and quals and extra[0] in quals:       # `DB::f` written inside namespace DB
+            quals = quals[:quals.index(extra[0])]
+        fn_owner = extra[-1] if extra else owner
+        if fn_owner:
+            m['owner'] = fn_owner
+        if names:
+            m['name'] = names[0] if len(names) == 1 else names
+            symbols = ['::'.join(quals + extra + [x]) for x in names]
+            m['symbol'] = symbols[0] if len(symbols) == 1 else symbols
+        if ut not in C_GROUPED:
+            m['signature'] = collapse(self.src[n.start_byte:max(head_end, n.start_byte)].decode(errors='replace').rstrip(' ;{'))
+        if is_test:
+            m['is_test'] = True
+        if in_test or is_test:
+            m['test_code'] = True
+        calls, refs, macros = set(), set(), set(m.get('macros', []))
+        for g in group:
+            self.scan(g, calls, refs, macros, skip=body if ut in C_CONTAINERS else None)
+        m['calls'], m['refs'], m['macros'] = sorted(calls), sorted(refs), sorted(macros)
+        return {k: v for k, v in m.items() if v not in ('', [], None)}
+
+    def scan(self, n, calls, refs, macros, skip=None):
+        stack = [n]
+        while stack:
+            x = stack.pop()
+            if (skip is not None and x.id == skip.id) or x.type in C_NO_SCAN:
+                continue
+            ty = x.type
+            if ty in C_IDENTIFIERS:
+                refs.add(self.s(x))
+            elif ty == 'call_expression':
+                f = x.child_by_field_name('function')
+                if f is not None:
+                    self.add_call(f, calls, macros)
+            elif ty == 'preproc_arg':      # a macro's body is text: its words, and `name(` as a call
+                text = re.sub(r'"(\\.|[^"\\])*"', '', self.s(x))
+                refs.update(re.findall(r'[A-Za-z_]\w*', text))
+                for c in re.findall(r'([A-Za-z_][\w:]*)\s*\(', text):
+                    if c not in C_KEYWORDS:
+                        calls.update({c, c.split('::')[-1]})
+            stack.extend(x.children)
+
+    def add_call(self, f, calls, macros):
+        if f.type == 'template_function':
+            f = f.child_by_field_name('name') or f
+        if f.type == 'field_expression':
+            f = f.child_by_field_name('field') or f
+            if f.type == 'template_method':
+                f = f.child_by_field_name('name') or f
+        if f.type in ('identifier', 'field_identifier', 'qualified_identifier', 'destructor_name'):
+            full = strip_template_args(re.sub(r'\s+', '', self.s(f)))
+            if len(full) > 120:
+                return
+            last = full.split('::')[-1]
+            calls.update({full, last})
+            if ALL_CAPS.match(last):
+                macros.add(last)
 
 # ------------------------------------------------------------------------------------------- bash
 
@@ -677,9 +1134,15 @@ def chunk_units(src, size=200):
 # ----------------------------------------------------------------------------------------- rows
 
 
-def file_rows(root, path, data, repo, commit, crates):
+def header_lang(files):
+    """A `.h` is C++ in a repository with C++ sources, else C."""
+    return 'cpp' if any(Path(f).suffix in CPP_EXTS for f in files) else 'c'
+
+
+def file_rows(root, path, data, repo, commit, crates, h_lang='cpp'):
     p = Path(path)
-    lang = LANG_BY_EXT.get(p.suffix, LANG_BY_NAME.get(p.name, p.suffix.lstrip('.') or 'text'))
+    lang = (h_lang if p.suffix == '.h' else
+            LANG_BY_NAME.get(p.name) or LANG_BY_EXT.get(p.suffix) or p.suffix.lstrip('.') or 'text')
     base = {'repo': repo, 'path': path, 'dir': str(p.parent) if str(p.parent) != '.' else '', 'file_name': p.name, 'lang': lang}
     crate, mods = module_path(path, crates)
     if crate:
@@ -700,6 +1163,8 @@ def file_rows(root, path, data, repo, commit, crates):
             units = RustFile(path, data, crate, mods).parse()
         elif lang == 'python':
             units = PyFile(path, data, [x for x in mods if x]).parse()
+        elif lang in ('c', 'cpp'):
+            units = CFile(path, data, lang).parse()
         elif lang == 'bash':
             units = bash_units(data)
         elif lang == 'markdown':
@@ -711,11 +1176,12 @@ def file_rows(root, path, data, repo, commit, crates):
     except Exception as e:      # a parser failure must not lose the file: keep it whole
         print(f'  {path}: {type(e).__name__}: {e}; loaded as one row', file=sys.stderr)
         units = [Unit(0, {'unit_type': 'file'}, 0, None)]
-    # starts must rise strictly; a unit that starts where another does gives way
+    # starts must rise strictly; a unit that starts where another does gives way, except the
+    # file row, which is left empty when the first element starts the file
     units.sort(key=lambda u: u.start)
     kept = [units[0]]
     for u in units[1:]:
-        if u.start > kept[-1].start:
+        if u.start > kept[-1].start or len(kept) == 1:
             kept.append(u)
     units = kept
     ids = {}
@@ -738,6 +1204,8 @@ def file_rows(root, path, data, repo, commit, crates):
         row['is_test'] = bool(row.get('is_test'))
         if row['unit_type'] == 'fn':
             row['is_async'] = bool(row.get('is_async'))
+        if row['unit_type'] in ('fn', 'class', 'struct', 'union', 'enum'):
+            row['is_declaration'] = bool(row.get('is_declaration'))
         if seq == 0:
             row.update(file_meta)
             row['content'] = 'text'
@@ -790,9 +1258,9 @@ def repo_files(root):
 
 def all_rows(root, repo, files):
     commit = git(root, 'rev-parse', '--short=12', 'HEAD').decode().strip()
-    crates = rust_crates(root, files)
+    crates, h_lang = rust_crates(root, files), header_lang(files)
     for f in files:
-        yield from file_rows(root, f, (root / f).read_bytes(), repo, commit, crates)
+        yield from file_rows(root, f, (root / f).read_bytes(), repo, commit, crates, h_lang)
 
 # ---------------------------------------------------------------------------------------- commands
 
@@ -831,17 +1299,18 @@ def main():
     ap.add_argument('command', choices=['schema', 'load', 'sync', 'verify', 'rebuild', 'dump'])
     ap.add_argument('target', nargs='?')
     ap.add_argument('--root', default='.', help='repository (default: the current directory)')
-    ap.add_argument('--index', default='code')
+    ap.add_argument('--index', help='index name (default: the repository\'s name, lowercased)')
     ap.add_argument('--repo', help='repository name (default: the root folder name)')
     ap.add_argument('--url', default=BASE_URL)
     ap.add_argument('--reset', action='store_true', help='schema: delete the documents when the change needs an empty index')
     a = ap.parse_args()
     root = Path(git(Path(a.root), 'rev-parse', '--show-toplevel').decode().strip())
     repo = a.repo or root.name
+    a.index = a.index or re.sub(r'[^a-z0-9_-]+', '-', repo.lower()).strip('-_') or 'code'
     db = Db(a.url, a.index)
 
     if a.command == 'schema':
-        save_live(db)
+        # the schema is FIELDS and DESCRIPTION above, its versions in git: no snapshots are kept
         status, r = call('PUT', f'{db.url}/api/{a.index}/_config', schema_body())
         if status == 409 and a.reset:
             # a change to built columns needs the index empty: drop the documents, keep the schema
@@ -863,13 +1332,12 @@ def main():
                   'run `schema --reset`, then `load`')
         if status == 409:
             print('the index holds documents this change acts against: run `schema --reset`, then `load`')
-        if status == 200:
-            save_live(db)
         sys.exit(status != 200)
 
     if a.command == 'dump':
-        crates = rust_crates(root, repo_files(root))
-        for row in file_rows(root, a.target, (root / a.target).read_bytes(), repo, 'HEAD', crates):
+        listed = repo_files(root)
+        for row in file_rows(root, a.target, (root / a.target).read_bytes(), repo, 'HEAD',
+                             rust_crates(root, listed), header_lang(listed)):
             t = row.pop('text', '')
             print(json.dumps({k: v for k, v in row.items() if k not in ('refs',)}, ensure_ascii=False))
             print('    | ' + t.replace('\n', '\n    | ')[:600])
@@ -885,7 +1353,7 @@ def main():
         for h in r['hits']:
             print(f"// {h['path']} seq {h['seq']} ({h['unit_type']})")
             text = h.get('text', '')
-            if h['unit_type'] in ('impl', 'trait', 'mod'):     # a container: its rows up to its end
+            if h['unit_type'] in ('impl', 'trait', 'mod', *C_CONTAINERS):     # a container: its rows up to its end
                 rows = fetch_file(db, repo, h['path'])
                 ids = {h['id']}
                 for row in rows[h['seq'] + 1:]:
@@ -911,14 +1379,14 @@ def main():
     if a.command == 'sync':
         r = db.search(f'repo:{quote(repo)} AND unit_type:file', fields=['path', 'blob'])
         held = {h['path']: h.get('blob') for h in r['hits']}
-        crates = rust_crates(root, files)
+        crates, h_lang = rust_crates(root, files), header_lang(files)
         commit = git(root, 'rev-parse', '--short=12', 'HEAD').decode().strip()
         changed, rows = [], []
         for f in files:
             data = (root / f).read_bytes()
             if held.get(f) != blob_id(data):
                 changed.append(f)
-                rows += file_rows(root, f, data, repo, commit, crates)
+                rows += file_rows(root, f, data, repo, commit, crates, h_lang)
         gone = sorted(set(held) - set(files))
         for f in changed + gone:
             if f in held:

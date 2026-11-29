@@ -74,6 +74,15 @@ things need every node of a cluster upgraded first:
   `paths_under`) lists one part in full: that path and every path beneath it. `validate_query`
   lists the part a path sits in for each path a query or sort names, so a misspelled path in a wide
   field is still named with the nearest rather than passed unchecked.
+- **The code index loader reads C and C++** (ROADMAP Y7). `tools/code-index` indexes namespaces,
+  classes, structs and `extern "C"` blocks as containers, a run of `#include` and `using` lines as
+  one imports row naming each header, and a function declared in a header beside its definition
+  in a source file: `is_declaration` tells them apart, and the qualified name
+  (`StorageMerge::read`) gives the definition its owner and symbol. Base classes are in `bases`;
+  tests written with `TEST` or `TEST_F` are named by test and suite. The index is named after the
+  repository, lowercased (`cameodb`), no longer `code`. A file whose first element starts on its first
+  byte no longer loses that element's row, in any language. Checked on a codebase of 13.7 million
+  lines: 496,867 rows in 69 s, every text file rebuilt byte for byte.
 
 - **`code`, `code_ident` and `code_stem` tokenizers, for source code in any programming
   language.** `code` cuts each identifier into its words at `_` and at changes of case and
