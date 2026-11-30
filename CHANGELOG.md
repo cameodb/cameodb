@@ -178,6 +178,16 @@ things need every node of a cluster upgraded first:
   `fields` to describe some fields only, with the hints their types need, and refuses a name the
   index does not have with the ones it resembles.
 
+### Fixed
+
+- **A string field the stored schema lacked read back as text.** When a field is in the built
+  index but not in the stored schema, its type is derived from the column, and the derivation took
+  every indexed string column for text. It now reads the column's tokenizer: the raw tokenizer
+  with basic postings is a string (ROADMAP N17).
+- **Listing an index's searchable and sortable fields opened it from disk on every call.** Both
+  now read the cached reader's schema when the index has one, and `meta.json` once otherwise
+  (ROADMAP N17).
+
 ### Performance
 
 Measured 2026-11-29 with `cameodb-bench` on one node: Apple M5 Pro (15 cores), 4 shards, default

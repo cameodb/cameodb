@@ -2213,27 +2213,15 @@ impl HybridStore {
             return names;
         }
 
-        let Ok(index_path) = self.index_dir(index) else {
-            return HashSet::new();
-        };
-        if !index_path.join("meta.json").exists() {
-            return HashSet::new();
-        }
-
-        // Opening reads `meta.json` for the schema; it does not take the writer lockfile, so this
-        // is safe against a live writer.
-        match open_tantivy_index(&index_path) {
-            Ok(opened) => opened
-                .schema()
-                .fields()
-                .map(|(_, entry)| entry.name().to_string())
-                .filter(|name| name != "_seq")
-                .collect(),
-            Err(err) => {
-                tracing::debug!(index = %index, error = %err, "Could not read searchable fields");
-                HashSet::new()
-            }
-        }
+        self.built_schema(index)
+            .map(|schema| {
+                schema
+                    .fields()
+                    .map(|(_, entry)| entry.name().to_string())
+                    .filter(|name| name != "_seq")
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// Field names the built Tantivy index has a *fast column* for, and can therefore sort
@@ -2250,26 +2238,40 @@ impl HybridStore {
     /// [`SchemaFields`] records which fields exist and not which carry a column. Empty for an
     /// index with no built directory, as above.
     pub fn sortable_fields(&self, index: &str) -> HashSet<String> {
-        let Ok(index_path) = self.index_dir(index) else {
-            return HashSet::new();
-        };
-        if !index_path.join("meta.json").exists() {
-            return HashSet::new();
-        }
+        self.built_schema(index)
+            .map(|schema| {
+                schema
+                    .fields()
+                    // A json field's column is one per path; the field itself has no value to
+                    // order by.
+                    .filter(|(_, entry)| entry.is_fast() && !entry.field_type().is_json())
+                    .map(|(_, entry)| entry.name().to_string())
+                    .filter(|name| name != "_seq")
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
 
+    /// The built index's Tantivy schema, or `None` when nothing is built yet (ROADMAP N17).
+    ///
+    /// From the cached reader when the index has one, which is free; otherwise one read of
+    /// `meta.json`. Never through [`Self::get_reader`], which would open and cache the index and
+    /// so churn the open-index cap for a listing, and never through the writer, whose lock a
+    /// write may hold. Opening from disk reads `meta.json` only and takes no writer lockfile, so
+    /// it is safe beside a live writer.
+    pub(crate) fn built_schema(&self, index: &str) -> Option<tantivy::schema::Schema> {
+        if let Some(reader) = self.readers.get(index) {
+            return Some(reader.value().searcher().schema().clone());
+        }
+        let index_path = self.index_dir(index).ok()?;
+        if !index_path.join("meta.json").exists() {
+            return None;
+        }
         match open_tantivy_index(&index_path) {
-            Ok(opened) => opened
-                .schema()
-                .fields()
-                // A json field's column is one per path; the field itself has no value to
-                // order by.
-                .filter(|(_, entry)| entry.is_fast() && !entry.field_type().is_json())
-                .map(|(_, entry)| entry.name().to_string())
-                .filter(|name| name != "_seq")
-                .collect(),
+            Ok(opened) => Some(opened.schema()),
             Err(err) => {
-                tracing::debug!(index = %index, error = %err, "Could not read sortable fields");
-                HashSet::new()
+                tracing::debug!(index = %index, error = %err, "Could not read the built schema");
+                None
             }
         }
     }

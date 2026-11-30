@@ -1764,17 +1764,24 @@ impl HybridStore {
             }
 
             let field_type = match field_entry.field_type() {
-                FieldType::Str(_) => {
-                    // Check if it's indexed with STRING flag (untokenized) or default TEXT
-                    // For simplicity, we'll check if it's stored but not indexed as a heuristic
-                    let is_indexed = field_entry.is_indexed();
-                    let is_stored = field_entry.is_stored();
-                    if is_stored && !is_indexed {
+                // A `string` field builds Tantivy's STRING: the raw tokenizer with basic
+                // postings, so that is what reads back as one. A `text` field declared with the
+                // same two builds the same column and reads back the same way, which is faithful:
+                // the two match alike. Reading it off `stored && !indexed` never matched what the
+                // builder makes — an indexed, unstored column — so every string read back as text.
+                // An unindexed column says nothing either way, and keeps the old reading.
+                FieldType::Str(options) => match options.get_indexing_options() {
+                    Some(indexing)
+                        if indexing.tokenizer() == "raw"
+                            && indexing.index_option()
+                                == tantivy::schema::IndexRecordOption::Basic =>
+                    {
                         TantivyFieldType::String
-                    } else {
-                        TantivyFieldType::Text
                     }
-                }
+                    Some(_) => TantivyFieldType::Text,
+                    None if field_entry.is_stored() => TantivyFieldType::String,
+                    None => TantivyFieldType::Text,
+                },
                 FieldType::U64(_) => TantivyFieldType::U64,
                 FieldType::I64(_) => TantivyFieldType::I64,
                 FieldType::F64(_) => TantivyFieldType::F64,

@@ -2209,12 +2209,13 @@ it should, or a defect with a small reach.
 - **Storage.** ✅ `gather_index_stats(false)` opened readers through `get_reader` and
   `admit_open_index`, which can close and evict an index, so a plain `ListIndexes` churned the
   open-index cap (`search.rs:250`) (**fixed 2026-11-09**: `listed_document_count` reads a cached
-  reader or, for a closed index, the redb data table). Still open: `searchable_fields` and
-  `sortable_fields` open each index from disk on every call (`:1219`, `:1254`): one
-  `built_schema(index)` that prefers the cached reader or writer. `derive_index_schema_from_tantivy`
-  decides String against Text by `is_stored && !is_indexed` (`store.rs:1537`), which never matches
-  the indexed, unstored column the builder makes, so a string field reads back as text — check the
-  tokenizer instead (**reported**). `parse_date_str_to_tantivy` (`schema.rs:781–882`) repeats the
+  reader or, for a closed index, the redb data table). ✅ `searchable_fields` and `sortable_fields` opened each
+  index from disk on every call (**fixed 2026-11-30**: one `built_schema(index)` from the cached
+  reader, else one `meta.json` read — never the writer, whose lock a write may hold). ✅
+  `derive_index_schema_from_tantivy` decided String against Text by `is_stored && !is_indexed`,
+  which never matches the indexed, unstored column the builder makes, so a string field read back
+  as text (**fixed 2026-11-30**: the raw tokenizer with basic postings is a string, pinned by a
+  test). `parse_date_str_to_tantivy` (`schema.rs:781–882`) repeats the
   clamp, `from_timestamp_secs` and the tuple six times.
 - **Client.** Two complete JSON reading paths — the push chunk parsers (`ingest.rs:1178–1503`)
   and the serde reader (`:1512–1640`) — where a blocking `Read` over the response stream would

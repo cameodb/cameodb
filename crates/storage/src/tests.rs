@@ -4359,3 +4359,37 @@ mod merge_reload_tests {
         );
     }
 }
+
+/// A field Tantivy holds and the stored schema lacks is read back by its column (ROADMAP N17).
+mod derived_schema {
+    use super::*;
+    use tantivy::schema::{STORED, STRING, TEXT};
+
+    /// A `string` field builds STRING — indexed, unstored, raw, basic postings — and read back as
+    /// `text` while the derivation went by `stored && !indexed`, which no column the builder makes
+    /// ever has.
+    #[test]
+    fn a_string_column_reads_back_as_a_string_and_a_text_column_as_text() {
+        let mut builder = Schema::builder();
+        builder.add_text_field("id", STRING | STORED);
+        builder.add_text_field("status", STRING);
+        builder.add_text_field("label", STRING | STORED | FAST);
+        builder.add_text_field("title", TEXT);
+        builder.add_text_field("body", TEXT | STORED);
+        builder.add_text_field("blob", STORED);
+        let index = Index::create_in_ram(builder.build());
+
+        let derived = HybridStore::derive_index_schema_from_tantivy(&index);
+        let type_of = |name: &str| derived.fields[name].field_type.clone();
+        assert_eq!(type_of("status"), TantivyFieldType::String);
+        assert_eq!(type_of("label"), TantivyFieldType::String);
+        assert_eq!(type_of("title"), TantivyFieldType::Text);
+        assert_eq!(type_of("body"), TantivyFieldType::Text);
+        assert_eq!(
+            type_of("blob"),
+            TantivyFieldType::String,
+            "an unindexed column keeps the old reading"
+        );
+        assert!(!derived.fields.contains_key("id"));
+    }
+}
