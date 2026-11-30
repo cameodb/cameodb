@@ -204,6 +204,22 @@ as soon as that node is upgraded.
   now read the cached reader's schema when the index has one, and `meta.json` once otherwise
   (ROADMAP N17).
 
+### Security
+
+- **url 2.5.8 → 2.5.9** (with form_urlencoded 1.2.3), for RUSTSEC-2026-0592. Four new advisories
+  in libp2p 0.56's tree are reviewed and excepted until kameo takes libp2p 0.57: RUSTSEC-2026-0549,
+  0550 and 0551 (hickory DNSSEC validation, which no enabled feature builds) and RUSTSEC-2026-0620
+  (curve25519-dalek's AVX-512 backend, compiled only on a nightly compiler). `chrono` is now
+  flagged unmaintained (RUSTSEC-2026-0543: no vulnerability, no fixed upgrade); it is excepted
+  until 0.4.x replaces it.
+- **The Docker Compose files run every container with no Linux capabilities.** Each node and the
+  single-node service drop them all (`cap_drop: [ALL]`) and set `no-new-privileges`; a node runs
+  as a non-root user on ports above 1024 and used none, so nothing it does changes. The cluster
+  file's load balancer is now `nginxinc/nginx-unprivileged`, which needs none either: it listens
+  on 8080 inside its container, and the cluster is still reached on host port 9480. The stock
+  `nginx:alpine` needed `CHOWN`, `SETUID`, `SETGID` and `NET_BIND_SERVICE`.
+- **`tools/hr-lexicon`'s review cache is JSON, not a pickle**, so reading it runs no code.
+
 ### Performance
 
 Measured 2026-11-29 with `cameodb-bench` on one node: Apple M5 Pro (15 cores), 4 shards, default

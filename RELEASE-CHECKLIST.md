@@ -126,9 +126,11 @@ These are accepted, not fixed. They belong in release notes as much as here.
   `[security.audit] enabled = false` a node keeps no record of who read what. Turned on, it
   is a file the node writes — nothing signs or chains the records, so ship it off the node if
   it needs to survive the node.
-- **Sixteen transitive advisories are ignored** (`deny.toml`), all via libp2p 0.56.0, which
-  kameo 0.22.2 pins (the hickory-proto and -resolver advisories, and RUSTSEC-2024-0436), review-by
-  2027-03-31.
+- **Twenty-one advisories are ignored** (`deny.toml`), review-by 2027-03-31. Twenty come through
+  libp2p 0.56.0, which kameo 0.22.2 pins: the hickory-proto and -resolver advisories,
+  curve25519-dalek's nightly-only AVX-512 backend, libp2p-gossipsub (in `Cargo.lock`, not built)
+  and RUSTSEC-2024-0436 (`paste`). The twenty-first is `chrono`, a direct dependency flagged
+  unmaintained with no vulnerability reported, replaced in 0.4.x (ROADMAP CH13).
 
 ---
 
@@ -161,6 +163,36 @@ Signed off by:
 ## History
 
 <!-- Newest first. Append a filled-in template per release. -->
+
+## v0.3.11 — in preparation
+
+Prepared on 2026-11-30 at `826af0c`. Scope and state: ROADMAP, "The 0.3.11 scope" — every item
+done. Done so far, on the host (macOS) tree:
+
+- `scripts/validate/deps.sh`: PASS, 28/28 (fmt, clippy, audit, deny). Advisory exceptions: 21,
+  all review-by 2027-03-31 — RUSTSEC-2026-0549, 0550, 0551 and 0620 added (libp2p 0.56's tree,
+  kameo 0.22.2 still the latest), and RUSTSEC-2026-0543 (`chrono` unmaintained, a direct
+  dependency, replaced by ROADMAP CH13 in 0.4.x). rustc 1.99.1 in the tree and both Dockerfiles.
+- `check-config --allow-unauthenticated`: OK on the root example, `crates/server/cameodb.toml` and
+  `crates/server/windows/cameodb.toml`, four accepted `internal` warnings each, at a release build
+  of `ed343fd` (code unchanged since).
+- `scripts/validate/cluster.sh`: 57/57 on an image built fresh at 13:09, from the code at
+  `826af0c`, with the nodes running under no Linux capabilities (`24fcd6b`); the cross-node
+  merges of `metrics.values`, grep, the json-path sort and term regex among them.
+- Docker Compose: both shipped files brought up with no capabilities in any container; a write and
+  a search through the unprivileged load balancer on the cluster file, and through the
+  single-node file.
+- `scripts/validate/all.sh` host suites, earlier the same day before `ed343fd`: unit, posture, auth,
+  provisioning, tls, remote-sources and artifact PASS. To run again at the release build.
+- Live on the dev node: a term regex with `\w` over 497k code rows 1 ms (855 ms before
+  `ed343fd`), with the same hits; `metrics.values`, its refusals, grep, term regex, leading
+  wildcards, json-path queries and sort, `cameodb://syntax`, `queries` and `chars` checked earlier
+  the same day.
+- Dependencies: `url` 2.5.9 (RUSTSEC-2026-0592).
+
+Left for the cut: the bump to 0.3.11 and the changelog's date, the build and SBOMs, `all.sh` on the
+release binary, `remote-sources` on musl, Windows on the Windows machine, signing and publishing,
+and the compatibility shard.
 
 ## v0.3.10 — 2026-11-15
 
@@ -221,7 +253,8 @@ killed process leaves it, was opened by `compat_fixture_test`: all three tests p
 re-checks opening 0.3.10-written (compressed) documents.
 Known gaps acknowledged: yes — the standing list above, with the ignored-advisory count updated to 16.
 
-Signed 2026-11-15 by goranc (every artifact has a `.bundle`). Published: TODO.
+Signed 2026-11-15 by goranc (every artifact has a `.bundle`). Published 2026-11-15, cameodb-web
+`c40a754`; the six artifacts there were checked against `dist/0.3.10/` on 2026-11-30, byte for byte.
 
 Signed off by: goranc
 
