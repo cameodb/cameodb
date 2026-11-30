@@ -389,7 +389,8 @@ declaration, so no existing index changes until its schema asks for something ne
 - **Added 2026-11-30:** ✅ [A10](docs/ROADMAP-ARCHIVE.md#a10--the-values-a-field-holds-counted-over-the-matches), a field's
   values counted over the matches — **done 2026-11-30**; with it ✅ A2's syntax resource, `cameodb://syntax`, ✅ N17's field-set
   and string read-back items, and ✅ a check of C2 against the shapes Y5, Y6 and A10 added — **all
-  done 2026-11-30**.
+  done 2026-11-30**. ✅ libp2p 0.56 → 0.57, with kameo from its repository at a pinned commit until
+  it releases the move: eighteen advisory exceptions retired, three left — **done 2026-11-30**.
 
 The order: Y2 first, because Y4 and Y6 build on `trigram`; then Y3 and Y4; Y5 before Y6, which
 shares its query-side plumbing; P5 on its own track; Y7 alongside, as each piece lands in the

@@ -126,11 +126,14 @@ These are accepted, not fixed. They belong in release notes as much as here.
   `[security.audit] enabled = false` a node keeps no record of who read what. Turned on, it
   is a file the node writes — nothing signs or chains the records, so ship it off the node if
   it needs to survive the node.
-- **Twenty-one advisories are ignored** (`deny.toml`), review-by 2027-03-31. Twenty come through
-  libp2p 0.56.0, which kameo 0.22.2 pins: the hickory-proto and -resolver advisories,
-  curve25519-dalek's nightly-only AVX-512 backend, libp2p-gossipsub (in `Cargo.lock`, not built)
-  and RUSTSEC-2024-0436 (`paste`). The twenty-first is `chrono`, a direct dependency flagged
-  unmaintained with no vulnerability reported, replaced in 0.4.x (ROADMAP CH13).
+- **Three advisories are ignored** (`deny.toml`), review-by 2027-03-31: curve25519-dalek 4.1.3's
+  AVX-512 backend (RUSTSEC-2026-0620, compiled only on nightly, through libp2p-noise's `snow`),
+  `paste` (RUSTSEC-2024-0436, a finished proc-macro, through libp2p's interface watcher) and
+  `chrono` (RUSTSEC-2026-0543, unmaintained with no vulnerability reported, replaced in 0.4.x by
+  ROADMAP CH13).
+- **kameo comes from its repository, not crates.io**, pinned to commit `1b6bffb`: its libp2p 0.57
+  move is not released. A build fetches it from GitHub, and `deny.toml` allows that one git
+  source. Back to crates.io when kameo releases it.
 
 ---
 
@@ -169,10 +172,16 @@ Signed off by:
 Prepared on 2026-11-30 at `826af0c`. Scope and state: ROADMAP, "The 0.3.11 scope" — every item
 done. Done so far, on the host (macOS) tree:
 
-- `scripts/validate/deps.sh`: PASS, 28/28 (fmt, clippy, audit, deny). Advisory exceptions: 21,
-  all review-by 2027-03-31 — RUSTSEC-2026-0549, 0550, 0551 and 0620 added (libp2p 0.56's tree,
-  kameo 0.22.2 still the latest), and RUSTSEC-2026-0543 (`chrono` unmaintained, a direct
-  dependency, replaced by ROADMAP CH13 in 0.4.x). rustc 1.99.1 in the tree and both Dockerfiles.
+- `scripts/validate/deps.sh`: PASS, 28/28 (fmt, clippy, audit, deny) at `826af0c`, with 21
+  advisory exceptions. rustc 1.99.1 in the tree and both Dockerfiles.
+- **libp2p 0.56 → 0.57**, with kameo from its repository at `1b6bffb`: 18 exceptions retired, 3
+  left (RUSTSEC-2026-0620, RUSTSEC-2024-0436, RUSTSEC-2026-0543), `cargo deny` and `cargo audit`
+  clean. Checked on that tree: `cargo test --workspace` 1,592 passed; `cluster.sh` 57/57 on an image
+  built from it; a mixed cluster of libp2p 0.56 and 0.57 nodes, two of one and one of the other,
+  both ways round, 24/24 (convergence, documents and metrics across nodes, 85k–97k requests in
+  20 s, none failed); `cluster.sh` on the 0.56 and 0.57 images back to back, nothing else running,
+  57/57 each with the same throughput within noise (single writes 2,964 and 3,043/s, searches
+  3,300 and 3,341/s); the SBOM naming kameo by its commit.
 - `check-config --allow-unauthenticated`: OK on the root example, `crates/server/cameodb.toml` and
   `crates/server/windows/cameodb.toml`, four accepted `internal` warnings each, at a release build
   of `ed343fd` (code unchanged since).

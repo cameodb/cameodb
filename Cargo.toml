@@ -23,8 +23,9 @@ axum = "0.8.9"
 # every TLS startup. One provider (ring), installed explicitly in `main`.
 axum-server = { version = "0.8", features = ["tls-rustls-no-provider"] }
 futures = "0.3.32"
-kameo = { version = "0.22", features = ["remote", "macros"] }
-libp2p = { version = "0.56.0", features = ["tcp", "dns", "quic", "noise", "yamux", "macros", "kad", "tokio", "serde", "request-response", "pnet", "ping"] }
+# kameo main at a pinned commit until it releases libp2p 0.57 (0.22.2 pins libp2p 0.56).
+kameo = { version = "0.22.2", git = "https://github.com/tqwewe/kameo", rev = "1b6bffb6d0fdc05492349c08cd3727621a810ed7", features = ["remote", "macros"] }
+libp2p = { version = "0.57.0", features = ["tcp", "dns", "quic", "noise", "yamux", "macros", "kad", "tokio", "serde", "request-response", "pnet", "ping"] }
 notify = "8.2.1"
 num_cpus = "1.17"
 redb = "4.4.0"

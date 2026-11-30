@@ -35,6 +35,10 @@ the index and peers read each other's requests by field name:
 `queries`, `chars` and the MCP answer shape are applied by the node answering the caller and work
 as soon as that node is upgraded.
 
+The cluster transport moves to libp2p 0.57 (see Security). Its wire protocols are unchanged, so
+0.3.10 and 0.3.11 nodes form one cluster, either way round, and a cluster can be upgraded a node at
+a time.
+
 ### Added
 
 - **Json fields indexed by path** (ROADMAP P5). Beside the words of the whole value, which
@@ -206,12 +210,20 @@ as soon as that node is upgraded.
 
 ### Security
 
-- **url 2.5.8 → 2.5.9** (with form_urlencoded 1.2.3), for RUSTSEC-2026-0592. Four new advisories
-  in libp2p 0.56's tree are reviewed and excepted until kameo takes libp2p 0.57: RUSTSEC-2026-0549,
-  0550 and 0551 (hickory DNSSEC validation, which no enabled feature builds) and RUSTSEC-2026-0620
-  (curve25519-dalek's AVX-512 backend, compiled only on a nightly compiler). `chrono` is now
-  flagged unmaintained (RUSTSEC-2026-0543: no vulnerability, no fixed upgrade); it is excepted
-  until 0.4.x replaces it.
+- **The cluster transport moves to libp2p 0.57**, which retires eighteen advisories the node
+  carried through libp2p 0.56: the seventeen in hickory-proto and -resolver 0.25 (now 0.26.4) —
+  among them RUSTSEC-2026-0491, a spoofed DNS or mDNS packet making the decoder reserve ~18 MB —
+  and libp2p-gossipsub's (now 0.50.1). kameo, the actor library, has not released its move to
+  libp2p 0.57, so it is taken from its repository at a pinned commit (`1b6bffb`, five commits past
+  0.22.2) until it does; the SBOMs name that commit. yamux moves from 0.12/0.13 to 0.14, and a
+  connection carries at most 4,096 concurrent streams, where it carried 8,192: the most yamux 0.14
+  takes at its connection window.
+- **url 2.5.8 → 2.5.9** (with form_urlencoded 1.2.3), for RUSTSEC-2026-0592.
+- **Three advisories remain excepted**, review-by 2027-03-31: RUSTSEC-2026-0620 (curve25519-dalek
+  4.1.3's AVX-512 backend, compiled only on a nightly compiler, still reached through libp2p-noise's
+  `snow`), RUSTSEC-2024-0436 (`paste`, a finished proc-macro, through libp2p's interface watcher on
+  Linux) and RUSTSEC-2026-0543 (`chrono` unmaintained: no vulnerability, no fixed upgrade, replaced
+  in 0.4.x).
 - **The Docker Compose files run every container with no Linux capabilities.** Each node and the
   single-node service drop them all (`cap_drop: [ALL]`) and set `no-new-privileges`; a node runs
   as a non-root user on ports above 1024 and used none, so nothing it does changes. The cluster

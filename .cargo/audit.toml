@@ -16,56 +16,12 @@
 # The two lists need no such check. deps.sh runs `cargo audit` and `cargo deny` against one
 # advisory database, so an ID dropped from either file is reported by that tool, by name.
 ignore = [
-    # ---- hickory-proto 0.25.2 (via libp2p 0.56.0) ----
-    # Dependency chain: libp2p 0.56.0 → libp2p-dns / libp2p-mdns → hickory-resolver / hickory-proto
-    # These advisories are fixed in hickory 0.26.2. libp2p has merged the bump
-    # (PR #6423, commit 6766985) but v0.57 is not released yet.
-    # Upgrade requires verifying kameo 0.22.2 compatibility with libp2p 0.57.
-
-    # RUSTSEC-2026-0119: O(n²) name compression — CPU exhaustion
-    # Risk for CameoDB: Low. DNS used only for peer discovery multiaddr resolution,
-    # not user-facing query paths. No DNSSEC validation enabled.
-    "RUSTSEC-2026-0119",
-
-    # RUSTSEC-2026-0118: NSEC3 closest-encloser unbounded loop
-    # Risk for CameoDB: Very low. Requires dnssec-ring or dnssec-aws-lc-rs feature,
-    # which is not enabled in our libp2p configuration.
-    "RUSTSEC-2026-0118",
-
-    # RUSTSEC-2026-0491: memory amplification from record counts in a DNS header
-    # Risk for CameoDB: Moderate. A spoofed DNS or mDNS packet can make the decoder reserve ~18 MB
-    # before it fails, so repeated packets can pressure memory. Only peer-discovery traffic decodes DNS.
-    "RUSTSEC-2026-0491",
-
-    # RUSTSEC-2026-0487, 0489, 0490: panics parsing SVCB/HTTPS records or zone files from text
-    # Risk for CameoDB: Very low. Text parsing is not used on network input here.
-    "RUSTSEC-2026-0487",
-    "RUSTSEC-2026-0489",
-    "RUSTSEC-2026-0490",
-
-    # ---- hickory DNSSEC validation (via libp2p-dns): no dnssec feature is enabled, so no validation runs ----
-    "RUSTSEC-2026-0504",
-    "RUSTSEC-2026-0505",
-    "RUSTSEC-2026-0511",
-    "RUSTSEC-2026-0512",
-    "RUSTSEC-2026-0514",
-    "RUSTSEC-2026-0530",
-    "RUSTSEC-2026-0531",
-    "RUSTSEC-2026-0532",
-    # RUSTSEC-2026-0549, 0550, 0551 (2026-09): NSEC3 and NSEC nonexistence proofs, a record of
-    # another DNS class marked secure — DNSSEC validation again, which no enabled feature builds.
-    "RUSTSEC-2026-0549",
-    "RUSTSEC-2026-0550",
-    "RUSTSEC-2026-0551",
-
-    # ---- curve25519-dalek 4.1.3 (via ed25519-dalek → libp2p-identity) ----
+    # ---- curve25519-dalek 4.1.3 (via snow 0.10 → libp2p-noise 0.47 → libp2p 0.57) ----
     # RUSTSEC-2026-0620: a scalar multiplication bug in the AVX-512 backend, which the crate
     # compiles only on a nightly compiler (cfg(all(curve25519_dalek_backend = "simd", nightly)));
-    # this workspace builds on stable, so the backend is not in any binary. Fixed in 5.1 (libp2p 0.57).
+    # this workspace builds on stable, so the backend is not in any binary. Fixed in 5.1, which
+    # libp2p 0.57 uses elsewhere; gone when snow moves to it.
     "RUSTSEC-2026-0620",
-
-    # ---- libp2p-gossipsub 0.49.5: in Cargo.lock only, no gossipsub feature enabled, not compiled ----
-    "RUSTSEC-2026-0534",
 
     # ---- paste 1.0.15 (via netlink-packet-core → if-watch → libp2p) ----
     # paste is a finished proc-macro by dtolnay (Rust core library team).

@@ -33,6 +33,10 @@ use tokio::{select, sync::watch};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
+/// Concurrent substreams per peer connection: the most yamux 0.14 accepts at its default
+/// 1 GiB connection window (256 KiB per stream).
+const YAMUX_MAX_STREAMS: usize = 4096;
+
 // Re-export key types for convenience
 pub use utils::resolve_listen_address;
 
@@ -346,8 +350,11 @@ async fn create_production_swarm(
         );
         let pnet_config = PnetConfig::new(psk);
 
+        // yamux 0.14 requires a connection's receive window (1 GiB, which libp2p-yamux 0.48 does
+        // not let us raise) to hold 256 KiB per stream, so 4096 is the most it accepts: 8192, the
+        // limit under yamux 0.12, panics when the connection is set up.
         let mut yamux_config = yamux::Config::default();
-        yamux_config.set_max_num_streams(8192);
+        yamux_config.set_max_num_streams(YAMUX_MAX_STREAMS);
 
         SwarmBuilder::with_existing_identity(keypair)
             .with_tokio()
@@ -375,7 +382,7 @@ async fn create_production_swarm(
                 noise::Config::new,
                 || {
                     let mut config = yamux::Config::default();
-                    config.set_max_num_streams(8192);
+                    config.set_max_num_streams(YAMUX_MAX_STREAMS);
                     config
                 },
             )?
