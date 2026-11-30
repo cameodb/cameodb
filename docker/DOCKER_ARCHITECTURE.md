@@ -195,9 +195,11 @@ services:
       cameodb-cluster:
         ipv4_address: 172.20.0.12
     
-  nginx-lb: # Nginx load balancer with upstream cluster
-    image: nginx:alpine
-    ports: ["9480:80"]
+  nginx-lb: # Nginx load balancer with upstream cluster, unprivileged: no capabilities
+    image: nginxinc/nginx-unprivileged:alpine
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    ports: ["9480:8080"]
     networks:
       - cameodb-cluster
     depends_on:

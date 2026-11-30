@@ -21,6 +21,10 @@ services:
     
     # Permissions: Distroless nonroot user
     user: "65532:65532"
+    # No Linux capabilities: the node runs as a non-root user on ports above 1024 and needs
+    # none, and no-new-privileges keeps it from gaining any.
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
 
     environment:
       - RUST_LOG=info

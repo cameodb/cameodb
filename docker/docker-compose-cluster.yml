@@ -15,6 +15,10 @@ services:
     image: cameodb:latest
     container_name: cameodb-node1
     user: "65532:65532"
+    # No Linux capabilities: the node runs as a non-root user on ports above 1024 and needs
+    # none, and no-new-privileges keeps it from gaining any.
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
     
     environment:
       - RUST_LOG=debug
@@ -70,6 +74,8 @@ services:
     image: cameodb:latest
     container_name: cameodb-node2
     user: "65532:65532"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
     
     environment:
       - RUST_LOG=debug
@@ -126,6 +132,8 @@ services:
     image: cameodb:latest
     container_name: cameodb-node3
     user: "65532:65532"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
     
     environment:
       - RUST_LOG=debug
@@ -170,10 +178,15 @@ services:
   # LOAD BALANCER
   # ==========================================
   nginx-lb:
-    image: nginx:alpine
+    # nginx's unprivileged image: it runs as a non-root user and listens on 8080, so it needs no
+    # Linux capabilities. The stock nginx:alpine starts as root and needs CHOWN, SETUID, SETGID
+    # and NET_BIND_SERVICE to chown its cache, switch to its worker user and bind port 80.
+    image: nginxinc/nginx-unprivileged:alpine
     container_name: cameodb-lb
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
     ports:
-      - "9480:80"
+      - "9480:8080"
     networks:
       - cameodb-cluster
     depends_on:
@@ -196,7 +209,7 @@ services:
           server cameodb-node3:9480;
       }
       server {
-          listen 80;
+          listen 8080;
           client_max_body_size 128M;
           client_body_buffer_size 64M;
           location / {

@@ -182,6 +182,8 @@ write_compose() {
     image: $IMAGE
     container_name: $PROJECT-node$n
     user: "65532:65532"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
     environment:
       - RUST_LOG=info
       - CAMEODB_NODE_LABEL=validate-node-$n
@@ -445,6 +447,8 @@ cat >> "$WORK/compose.yml" <<YAML
     container_name: $PROJECT-node3b
     hostname: node3b
     user: "65532:65532"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
     environment:
       - RUST_LOG=info
       - CAMEODB_NODE_LABEL=validate-node-3
