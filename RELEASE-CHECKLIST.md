@@ -167,7 +167,7 @@ Signed off by:
 
 <!-- Newest first. Append a filled-in template per release. -->
 
-## v0.3.11 — in preparation
+## v0.3.11 — 2026-11-30
 
 Prepared on 2026-11-30 at `826af0c`. Scope and state: ROADMAP, "The 0.3.11 scope" — every item
 done. Done so far, on the host (macOS) tree:
@@ -199,9 +199,16 @@ done. Done so far, on the host (macOS) tree:
   the same day.
 - Dependencies: `url` 2.5.9 (RUSTSEC-2026-0592).
 
-Left for the cut: the bump to 0.3.11 and the changelog's date, the build and SBOMs, `all.sh` on the
-release binary, `remote-sources` on musl, Windows on the Windows machine, signing and publishing,
-and the compatibility shard.
+Built 2026-11-30 at `cb25deb`: the bump to 0.3.11 and the changelog's date are `ad60ce3`, and
+`cb25deb` is the release-script change below. The Windows build was made and verified on the
+Windows machine with `windows-release.ps1`; `build.sh` checked its `verify.json` against the staged
+`.exe` and `.msi`.
+
+Signed and published 2026-11-30 (every artifact has a `.bundle`): both SBOMs, the three Linux
+files, the Mac binary, and the Windows exe and MSI, all in `public/downloads/` of cameodb-web, which
+were compared with `dist/0.3.11/` byte for byte, `SHA256SUMS` verified. The `windows-verify`
+record is no longer signed, hashed or listed in `MANIFEST.txt` (`cb25deb`; 0.3.10 had listed it
+though it is not published), and is not on the site.
 
 ## v0.3.10 — 2026-11-15
 
