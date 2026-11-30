@@ -1522,6 +1522,50 @@ OB13 reopening on a second mechanism. Filed as
 - ✅ [**F8 — The overload gates do not cover the bulk write path**](docs/ROADMAP-ARCHIVE.md#f8--the-overload-gates-do-not-cover-the-bulk-write-path)
 - ✅ [**F11 — The disk a delete frees was never returned**](docs/ROADMAP-ARCHIVE.md#f11--the-disk-a-delete-frees-was-never-returned)
 
+### F12 — Times reported to the microsecond
+
+📋 **Planned** 2026-11-30, for 0.4.x. Every `took_ms` and every `stats.timings_ms` stage is
+`Duration::as_millis()`, which drops the fraction: a search of 0.9 ms answers `0`, one of 1.9 ms
+`1`. On a warm node a count, a keyed lookup or a term regex often answers in under a millisecond
+— a term regex over 497k code rows reported `took_ms: 0` on 2026-11-30 — so the figure says least
+where queries are fastest. A stage summed from pieces adds up what each piece dropped
+(`merge_ms += …as_millis()` per assembly step), so several sub-millisecond steps report `0`
+together.
+
+**The change.** `took_ms` and each `timings_ms` stage become a decimal number of milliseconds,
+rounded to the microsecond — `0.042`, `12.381`, `855.214` — everywhere `took_ms` is answered: a
+search, plain and streamed, the merge across nodes, a write, a delete by query, the index
+listing. One helper turns a `Duration` into that number, and a stage is summed as `Duration`s and
+converted once.
+
+- **Always a decimal, not only below 1 ms.** A field whose type depends on its value breaks a
+  typed client only on its fast queries, which is the hardest failure to trace. JSON consumers
+  that read a number keep working; one that reads an integer does not, so the change is in the
+  upgrade notes.
+- **Not a second field.** `took_us` beside `took_ms` would keep the type and say the same
+  thing twice in every answer.
+
+**Needed with it.**
+
+- **The wire.** `storage::SearchTimings` rides `SearchKeysReply` between nodes as named
+  MessagePack with `u64` fields. The fields stay, and each stage gains a microsecond field with
+  `#[serde(default)]`: a reply from an older node has none, and its milliseconds are used as
+  before.
+- **The readers.** The router reads each node's `took_ms` for the slowest one (`router.rs`,
+  `as_u64`): read as `f64`. An older router reading a newer node's decimal gets nothing and falls
+  back to its own measured time, as it does for a node that sends none. The benchmark records the
+  node's `took_ms` as whole milliseconds times 1,000 (`openloop.rs`, `workload.rs`), so every
+  sub-millisecond search counts as 0 µs: read the decimal, so node-reported latency below 1 ms is
+  real.
+- **Unchanged.** MCP answers leave out `took_ms` and `stats` (Y9), so agents see nothing new; the
+  SDK and the CLI do not read them.
+- **Docs.** The API reference's examples, and an upgrade note in the release's changelog.
+
+**Tests.** A search answering in under a millisecond reports a `took_ms` above 0 with at most
+three decimals; a stage of several sub-millisecond steps reports their sum; a reply without the
+microsecond fields, as an older node sends it, merges on its milliseconds; the router's slowest
+node read from decimals.
+
 ---
 
 ## G. Code health, reviewed at 0.3.1
