@@ -68,7 +68,7 @@ on one.
 | 11.5 — Jemalloc memory management | ✅ Done | — |
 | 12 — MCP server integration | ◐ Partial | Streaming, semantic routing, and compliance tests and benchmarks; A2 (the documentation pass) done 2026-11-30 with `cameodb://syntax`; A8 (what a field tells an agent about matching it) and A9 (one retry over a value's spellings) done 2026-11-09, in 0.3.10; A10 (a field's values counted over the matches, `metrics.values`) done 2026-11-30, unreleased (0.3.11); A11 (a list flag) deferred, descriptions carry it |
 | 13 — Thread-per-core & memory operations | ◐ Partial | Stage 2f.2 (CPU arenas) and 2f.3 (per-arena jemalloc stats) — both with the evidence against 2f.2 |
-| 14 — Security hardening | ◐ Partial | Complexity caps (C2), deferred. Stage C3, per-index role overrides, was built as M5 on 2026-09-25 and closed here on 2026-11-09. Posture items C3–C8 all closed, C8 by M3 on 2026-09-20 |
+| 14 — Security hardening | ◐ Partial | Complexity caps (C2), deferred, and checked 2026-11-30 against the 0.3.11 query shapes. Stage C3, per-index role overrides, was built as M5 on 2026-09-25 and closed here on 2026-11-09. Posture items C3–C8 all closed, C8 by M3 on 2026-09-20 |
 | 15 — HA: reindex, replication, migration | 📋 Planned | All three stages, designed and built as [V](#v-cluster-ha--replication-the-two-node-mirror-and-elasticity--partial): D1 is V11, D2 is V5 and V9, D3 is V10 and V12 |
 | 16 — Boot & OOM recovery at scale | ◐ Partial | Stage 3's deeper warming options, and the measurement on the reporting node — now with `quick_repair` on and off; E5 (a cap on open indexes) done by M1, E6 (redb's crash repair) done 2026-10-15, E1 (Stage 4.2) overtaken by F9 |
 | 17 — Record deletion | ✅ Done | — |
@@ -381,6 +381,10 @@ declaration, so no existing index changes until its schema asks for something ne
   added to the scope and done the same day.
 - **Tooling:** ✅ [Y7](docs/ROADMAP-ARCHIVE.md#y7--the-code-index-loader), the code index loader, with C and C++ — checked
   against a large C++ codebase, 13.7 million lines — **done 2026-11-29**.
+- **Added 2026-11-30:** ✅ [A10](docs/ROADMAP-ARCHIVE.md#a10--the-values-a-field-holds-counted-over-the-matches), a field's
+  values counted over the matches — **done 2026-11-30**; with it ✅ A2's syntax resource, `cameodb://syntax`, ✅ N17's field-set
+  and string read-back items, and ✅ a check of C2 against the shapes Y5, Y6 and A10 added — **all
+  done 2026-11-30**.
 
 The order: Y2 first, because Y4 and Y6 build on `trigram`; then Y3 and Y4; Y5 before Y6, which
 shares its query-side plumbing; P5 on its own track; Y7 alongside, as each piece lands in the
@@ -408,7 +412,7 @@ first written down here, so the chronology stays visible under the cost ordering
 | [B1](#b1--2f2--cpu-arenas-for-write--read--merge) | 2f.2 — CPU arenas for write / read / merge | 13 | 2026-08-08 | 📋 |
 | [B2](#b2--2f3--per-arena-jemalloc-stats) | 2f.3 — per-arena jemalloc stats | 13 | 2026-08-08 | 📋 |
 | [C1](docs/ROADMAP-ARCHIVE.md#m5--per-index-capability-subtraction) | Per-index role overrides — built as M5 on 2026-09-25 (`index_overrides`), closed here 2026-11-09 | 14 | 2026-07-30 | ✅ |
-| [C2](#c2--query-complexity-caps) | Query complexity caps | 14 | 2026-08-10 | 💭 |
+| [C2](#c2--query-complexity-caps) | Query complexity caps — checked 2026-11-30 against grep, term regex and values: bounded by the index, no cap added | 14 | 2026-08-10 | 💭 |
 | [C3](docs/ROADMAP-ARCHIVE.md#c3--fail-closed-on-unauthenticated-internal) … [C6](docs/ROADMAP-ARCHIVE.md#c6--redact-the-cluster-psk-in-debug) | Posture hardening: four items from the 2026-09-01 review — C3 and C4 done | 14 | 2026-09-01 | ◐ |
 | [C7](docs/ROADMAP-ARCHIVE.md#c7--a-500-printed-the-nodes-internal-error-text) | A `500` printed the node's internal error text | 14 | 2026-09-01 | ✅ |
 | [D1](#d1--reindex) | Reindex — built as V11 | 15 | 2026-08-15 | 📋 |
@@ -682,6 +686,27 @@ per-request timeout already exists on the HTTP path. A single expensive query is
 and much narrower problem than a loop of ordinary ones. Revisit if a workload appears where
 one query — not a stream of them — is the threat; the two `parse_query_lenient` call sites in
 `crates/storage/src/lib.rs` are where a cap would go.
+
+*Checked 2026-11-30 against the query shapes 0.3.11 added, and still deferred.* Y5, Y6 and A10 are
+the first shapes whose cost one query sets:
+
+- **Grep (Y6)** is bounded at the door: a pattern of 1,024 characters and a compiled program of
+  1 MB at most, candidates from trigram phrases, and at most `grep_max_candidates` (50,000)
+  verified per shard. A pattern with no literal of three characters is refused unless the rest of
+  the query leaves fewer documents than that — `* grep text:/.*/` on the 13.7-million-line code
+  index is a 400 in 10 ms, naming the 103,902 documents a shard would have to read.
+- **Term regex (Y5)** is bounded by its field: the automaton walks the term dictionary and unions
+  the postings of what it accepts, the same cost as the field's widest prefix. Measured on the dev
+  node, release build: `text:/.*/` over 448,672 code rows 259 ms, `text_ident:/.*e.*e.*e.*/`
+  265 ms, `serialNumber:/.*/` over 5.2 million rows 113 ms. That work is done building the scorer,
+  before the walk where the deadline is checked, as a prefix's is — so it is not interrupted, but
+  at these rates a 30 s budget is out of reach of any index this project has measured.
+- **Values (A10)** walks a field's postings when it has no column, after the query's walk, so it
+  checks the deadline itself every 4,096 terms; each segment keeps 1,000 values, so a field whose
+  every value is distinct costs 170 ms over 2 million matches (90 ms from a column).
+
+No cap was added: each shape is bounded by the index it runs on, and the one walk outside the
+deadline's reach is cheap per document.
 
 - ✅ [**C3 — Fail closed on unauthenticated `internal`**](docs/ROADMAP-ARCHIVE.md#c3--fail-closed-on-unauthenticated-internal)
 - ✅ [**C4 — The admin API reachable off-box unauthenticated**](docs/ROADMAP-ARCHIVE.md#c4--the-admin-api-reachable-off-box-unauthenticated)
