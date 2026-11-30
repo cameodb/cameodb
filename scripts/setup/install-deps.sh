@@ -10,7 +10,17 @@
 
 set -uo pipefail
 
-MIN_RUST_MINOR=85   # edition 2024
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+# shellcheck source=../toolchain.sh
+source "$ROOT/scripts/toolchain.sh"
+
+# Every rustup-managed command (rustup, rustc, cargo) runs from the repo root, where
+# rust-toolchain.toml applies, with auto-install off. Elsewhere rustup falls back to its default
+# toolchain — Homebrew's rustup treats that as `stable` even when none is set — and downloads it
+# if it is missing, so a check run from another directory would install a toolchain nobody
+# asked for.
+in_repo() { (cd "$ROOT" && RUSTUP_AUTO_INSTALL=0 "$@"); }
+
 FAILURES=0
 WARNINGS=0
 
@@ -53,23 +63,53 @@ else
 fi
 
 # --- Rust ---------------------------------------------------------------------------------
-# The version matters: this workspace is edition 2024. A toolchain older than 1.85 fails
-# while parsing Cargo.toml, with a message that never mentions the version.
-if ! command -v rustc > /dev/null 2>&1; then
-    fail "Rust is not installed"
-    note "Install with: curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh"
+# The compiler is pinned in rust-toolchain.toml, and only rustup honours that file. A cargo
+# that is not rustup's (Homebrew's `rust` formula, a distro package) builds with whatever
+# version it is, so local builds silently drift from the Docker builds and release binaries.
+PIN="$(rust_version)" || { fail "cannot read the pinned toolchain from rust-toolchain.toml"; PIN=""; }
+if [ "$OS_TYPE" = "macOS" ]; then
+    RUSTUP_HINT="brew install rustup, then put \$(brew --prefix rustup)/bin and ~/.cargo/bin on PATH (docs/DEVELOPMENT.md)"
 else
-    RUST_VERSION=$(rustc --version | cut -d' ' -f2)
-    RUST_MINOR=$(echo "$RUST_VERSION" | cut -d. -f2)
-    RUST_MAJOR=$(echo "$RUST_VERSION" | cut -d. -f1)
-    if [ "$RUST_MAJOR" -gt 1 ] || [ "$RUST_MINOR" -ge "$MIN_RUST_MINOR" ]; then
-        ok "Rust $RUST_VERSION (edition 2024 needs 1.$MIN_RUST_MINOR+)"
+    RUSTUP_HINT="curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none"
+fi
+
+if ! command -v rustup > /dev/null 2>&1; then
+    if command -v rustc > /dev/null 2>&1; then
+        fail "$(command -v rustc) is not rustup's — it ignores the $PIN pin in rust-toolchain.toml"
+        [ "$OS_TYPE" = "macOS" ] && note "If it is Homebrew's: brew uninstall rust"
     else
-        fail "Rust $RUST_VERSION is too old — this workspace is edition 2024, which needs 1.$MIN_RUST_MINOR+"
-        note "Update with: rustup update stable"
+        fail "rustup is not installed"
     fi
-    command -v cargo > /dev/null 2>&1 && ok "cargo $(cargo --version | cut -d' ' -f2)" \
-        || fail "cargo is not on PATH"
+    note "Install with: $RUSTUP_HINT"
+elif [ -n "$PIN" ]; then
+    ok "rustup $(in_repo rustup --version 2>/dev/null | head -n1 | cut -d' ' -f2)"
+    if ! in_repo rustup toolchain list 2>/dev/null | grep -q "^$PIN-"; then
+        fail "the pinned toolchain $PIN is not installed"
+        note "Install with: rustup toolchain install $PIN --profile default"
+    elif ! command -v rustc > /dev/null 2>&1 || ! command -v cargo > /dev/null 2>&1; then
+        # Homebrew links `rustup` itself into its bin, but not the cargo/rustc proxies.
+        fail "rustup is installed, but its cargo and rustc are not on PATH"
+        [ "$OS_TYPE" = "macOS" ] \
+            && note "Add to ~/.zshrc: export PATH=\"\$(brew --prefix rustup)/bin:\$HOME/.cargo/bin:\$PATH\"" \
+            || note "Add to your shell profile: . \"\$HOME/.cargo/env\""
+    else
+        # A RUSTUP_TOOLCHAIN variable or `rustup override` naming an uninstalled toolchain is
+        # still downloaded here: rustup ignores RUSTUP_AUTO_INSTALL for an explicit request.
+        ACTIVE="$(in_repo rustc --version 2>/dev/null | cut -d' ' -f2)"
+        if [ "$ACTIVE" = "$PIN" ]; then
+            ok "Rust $ACTIVE (the pin in rust-toolchain.toml)"
+        else
+            fail "rustc in this repo is ${ACTIVE:-unknown}, not the pinned $PIN"
+            note "Check: rustup show active-toolchain   (a RUSTUP_TOOLCHAIN variable or 'rustup override' beats the file)"
+        fi
+        CARGO_PATH="$(command -v cargo)"
+        if [ "$(in_repo cargo --version 2>/dev/null | cut -d' ' -f2)" != "$ACTIVE" ]; then
+            fail "$CARGO_PATH is not rustup's — another cargo comes earlier on PATH"
+            [ "$OS_TYPE" = "macOS" ] && note "If it is Homebrew's: brew uninstall rust"
+        else
+            ok "cargo $ACTIVE ($CARGO_PATH)"
+        fi
+    fi
 fi
 echo ""
 
@@ -121,11 +161,11 @@ echo ""
 echo "🛡️  Validation gate"
 for tool in cargo-audit cargo-deny; do
     subcommand=${tool#cargo-}
-    if cargo "$subcommand" --version > /dev/null 2>&1; then
+    if in_repo cargo "$subcommand" --version > /dev/null 2>&1; then
         ok "$tool"
     else
         warn "$tool is missing — scripts/validate/deps.sh will SKIP it and still pass"
-        note "Install with: cargo install $tool"
+        note "Install with: cargo install --locked $tool"
     fi
 done
 
@@ -152,7 +192,18 @@ for tool in zig cargo-zigbuild; do
     else
         warn "$tool is missing — the no-Docker musl cross-compilation path is unavailable"
         [ "$tool" = "zig" ] && note "Install with: brew install zig" \
-                            || note "Install with: cargo install cargo-zigbuild"
+                            || note "Install with: cargo install --locked cargo-zigbuild"
+    fi
+done
+
+# Only the machine that cuts releases needs these: DEB/RPM packages and the SBOM.
+for tool in cargo-deb cargo-generate-rpm syft; do
+    if command -v "$tool" > /dev/null 2>&1; then
+        ok "$tool"
+    else
+        warn "$tool is missing — needed only for release builds"
+        [ "$tool" = "syft" ] && note "Install with: brew install syft" \
+                             || note "Install with: cargo install --locked $tool"
     fi
 done
 
@@ -170,7 +221,7 @@ echo ""
 # --- Build --------------------------------------------------------------------------------
 if [ "$SKIP_BUILD" -eq 0 ] && [ "$FAILURES" -eq 0 ]; then
     echo "🏗️  Building (cargo check --workspace)..."
-    if cargo check --workspace > /dev/null 2>&1; then
+    if in_repo cargo check --workspace > /dev/null 2>&1; then
         ok "the workspace compiles"
     else
         fail "the workspace does not compile — run 'cargo check --workspace' for details"
@@ -181,7 +232,7 @@ elif [ "$FAILURES" -ne 0 ]; then
     echo ""
 fi
 
-[ -d data ] || { mkdir -p data && ok "created ./data"; }
+[ -d "$ROOT/data" ] || { mkdir -p "$ROOT/data" && ok "created $ROOT/data"; }
 
 # --- Summary ------------------------------------------------------------------------------
 echo "----------------------------------------"
