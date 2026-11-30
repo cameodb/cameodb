@@ -3636,3 +3636,41 @@ async fn values_count_a_fields_values_over_every_match() {
         "the refusal does not say why: {refused}"
     );
 }
+
+/// The syntax reference has a home of its own (ROADMAP A2): `cameodb://syntax` is listed first
+/// among the resources and reads back the same document `validate_query` returns with no
+/// arguments, which stays for a client that does not read resources.
+#[tokio::test]
+async fn the_syntax_reference_is_a_resource() {
+    let node = two_seeded_indexes().await;
+
+    let listing = node
+        .rpc(json!({"jsonrpc": "2.0", "id": 1, "method": "resources/list", "params": {}}))
+        .await;
+    let resources = listing["result"]["resources"]
+        .as_array()
+        .expect("resources");
+    assert_eq!(resources[0]["uri"], json!("cameodb://syntax"), "{listing}");
+
+    let read = node
+        .rpc(
+            json!({"jsonrpc": "2.0", "id": 2, "method": "resources/read",
+                    "params": {"uri": "cameodb://syntax"}}),
+        )
+        .await;
+    let text = read["result"]["contents"][0]["text"]
+        .as_str()
+        .expect("resource text");
+    let served: Value = serde_json::from_str(text).expect("resource json");
+
+    let (is_error, validated) = node.call_tool("validate_query", json!({})).await;
+    assert!(!is_error, "{validated}");
+    assert_eq!(
+        served, validated["syntax_reference"],
+        "the resource and the tool serve one reference"
+    );
+    assert!(
+        served.to_string().contains("values(f) top N"),
+        "the reference carries the inline modifiers"
+    );
+}

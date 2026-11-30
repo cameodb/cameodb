@@ -153,6 +153,10 @@ things need every node of a cluster upgraded first:
   matches with a distinct value each it takes about 90 ms from a column and 170 ms from postings.
   A list counts each distinct element once per document. HTTP, MCP `search_index`, the SDK and
   `cameodb search --values F --top N`.
+- **The query syntax reference as an MCP resource, `cameodb://syntax`** (ROADMAP A2). Listed
+  first by `resources/list` and readable by any key, since it names no index. The session
+  instructions and the tool descriptions point there; `validate_query` with no arguments still
+  returns the same document, for a client that does not read resources.
 
 ### Changed
 

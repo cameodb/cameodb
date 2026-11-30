@@ -32,7 +32,7 @@ Read what a response is telling you:
 
 Ask for the fields you need with `fields` (per index entry on `search_across_indexes`), keeping identifiers: they are what a follow-up query pivots on. `id:VALUE` alone is answered from the key-value store, the fastest path. A `shadow` field is that identifier under the source's own name: `sha1:VALUE` alone takes the same path, and hits carry it in place of `id`.
 
-`validate_query` with no arguments returns the full syntax reference; with an index and a query it names unrecognised fields and suggests corrections. The `cameodb://indexes` resources carry the same schemas for browsing."#;
+The full syntax reference is the `cameodb://syntax` resource, which `validate_query` with no arguments also returns; with an index and a query, `validate_query` names unrecognised fields and suggests corrections. The `cameodb://indexes` resources carry the same schemas for browsing."#;
 
 pub(crate) const ORCHESTRATOR_SKILL: &str = r#"# CameoDB Agent Skill: Universal Data Retrieval & Orchestration
 

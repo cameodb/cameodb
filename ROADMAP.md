@@ -52,7 +52,7 @@ Every phase, stage and item carries one of these markers, and only these:
 A phase is ◐ if anything inside it is not ✅. A finished item moves to
 [docs/ROADMAP-ARCHIVE.md](docs/ROADMAP-ARCHIVE.md) and leaves a one-line stub in its place; a group whose every
 item is ✅ moves whole and is listed under [Delivered work](#delivered-work-in-the-archive). An item that is
-✅ but names a remainder it did not close (A4, OB12, OB14) stays here until that is closed or filed on its own.
+✅ but names a remainder it did not close (OB12, OB14) stays here until that is closed or filed on its own.
 
 Two spellings, one meaning: a marker in a heading or in a bullet is plain (`✅ Done`); an
 item's opening status line is bold (`📋 **Planned.**`) because it is the sentence, not a tag
@@ -66,7 +66,7 @@ on one.
 | 10 — Field projection | ✅ Done | — |
 | 11 — Read/write hot-path optimizations | ✅ Done | — |
 | 11.5 — Jemalloc memory management | ✅ Done | — |
-| 12 — MCP server integration | ◐ Partial | Streaming, semantic routing, the documentation pass, and compliance tests and benchmarks; A8 (what a field tells an agent about matching it) and A9 (one retry over a value's spellings) done 2026-11-09, in 0.3.10; A10 (a field's values counted over the matches, `metrics.values`) done 2026-11-30, unreleased (0.3.11); A11 (a list flag) deferred, descriptions carry it |
+| 12 — MCP server integration | ◐ Partial | Streaming, semantic routing, and compliance tests and benchmarks; A2 (the documentation pass) done 2026-11-30 with `cameodb://syntax`; A8 (what a field tells an agent about matching it) and A9 (one retry over a value's spellings) done 2026-11-09, in 0.3.10; A10 (a field's values counted over the matches, `metrics.values`) done 2026-11-30, unreleased (0.3.11); A11 (a list flag) deferred, descriptions carry it |
 | 13 — Thread-per-core & memory operations | ◐ Partial | Stage 2f.2 (CPU arenas) and 2f.3 (per-arena jemalloc stats) — both with the evidence against 2f.2 |
 | 14 — Security hardening | ◐ Partial | Complexity caps (C2), deferred. Stage C3, per-index role overrides, was built as M5 on 2026-09-25 and closed here on 2026-11-09. Posture items C3–C8 all closed, C8 by M3 on 2026-09-20 |
 | 15 — HA: reindex, replication, migration | 📋 Planned | All three stages, designed and built as [V](#v-cluster-ha--replication-the-two-node-mirror-and-elasticity--partial): D1 is V11, D2 is V5 and V9, D3 is V10 and V12 |
@@ -395,9 +395,9 @@ first written down here, so the chronology stays visible under the cost ordering
 | # | Item | Phase | Opened | Status |
 |---|---|---|---|---|
 | [A1](#a1--mcp-streaming) | MCP streaming | 12 | 2026-08-15 | 📋 |
-| [A2](#a2--the-documentation-pass) | The documentation pass | 12 | 2026-08-15 | ◐ |
+| [A2](docs/ROADMAP-ARCHIVE.md#a2--the-documentation-pass) | The documentation pass — the syntax reference's home, `cameodb://syntax`, done 2026-11-30 | 12 | 2026-08-15 | ✅ |
 | [A3](#a3--protocol-compliance-tests-and-agent-query-benchmarks) | Protocol-compliance tests and agent-query benchmarks | 12 | 2026-08-15 | ◐ |
-| [A4](#a4--what-a-schema-listing-says-about-id-for-projection-and-for-sorting) | What a schema listing says about `id`, for projection and for sorting | 12 | 2026-08-15 | ✅ |
+| [A4](docs/ROADMAP-ARCHIVE.md#a4--what-a-schema-listing-says-about-id-for-projection-and-for-sorting) | What a schema listing says about `id`, for projection and for sorting | 12 | 2026-08-15 | ✅ |
 | [A5](#a5--semantic-routing) | Semantic routing | 12 | 2026-08-05 | 📋 |
 | [A6](docs/ROADMAP-ARCHIVE.md#a6--the-syntax-reference-has-drifted-from-the-engine) | The syntax reference has drifted from the engine | 12 | 2026-08-27 | ✅ |
 | [A7](docs/ROADMAP-ARCHIVE.md#a7--a-short-page-and-a-stale-count-say-nothing-about-why) | A short page and a stale count say nothing about why | 12 | 2026-08-27 | ✅ |
@@ -516,40 +516,7 @@ the transport twice. That shape has now stopped moving, so the reason to wait is
 Belongs beside [CH3 (cursor paging)](#ch3--cursor-paging-search_after): both answer "the result
 is larger than a page", and building either changes how the other should work.
 
-### A2 — The documentation pass
-
-◐ **Partial**, and further along than this file claimed until 2026-08-26.
-
-**Already shipped**, in `crates/mcp/README.md` unless noted:
-
-- Client configuration for Claude Code, Claude Desktop, Windsurf, Cursor and the MCP Inspector
-- A six-step usage workflow from `list_indexes` through a corrected federated search
-- The paging rules, the resource URIs, and the full query-syntax reference with the
-  per-field-type operator matrix
-- Session `instructions` returned from `initialize`, and the orchestrator skill served over
-  `prompts/get` — both in `crates/mcp/src/guidance.rs`, with tests holding the instructions
-  short and keeping every query form they name in step with `crate::syntax`
-
-**What is actually left:**
-
-- **The syntax reference's home.** `validate_query` called with no arguments still returns the
-  static reference, and the tool's own description tells agents to do exactly that. Moving it
-  to `instructions` and a `cameodb://syntax` resource is a change to the tool's contract
-  rather than a fix to it, which is why it was held for this item — the description, the
-  instructions and the README have to change together.
-
-**Done 2026-10-05**, on top of the earlier list:
-
-- **`docs/MCP.md`** now carries the operator's side of the surface — what is mounted,
-  enabling and securing it, connecting clients — and links the crate README as the
-  authoritative caller reference rather than duplicating it. The root README's documentation
-  list reaches it.
-- **Index-design guidance for agent context** is the back half of that page: descriptions,
-  fields declared up front with `PUT /api/{index}/_config` or carried by the first write
-  (the cheap mitigation for [D1](#d1--reindex)), and types chosen for the operators
-  `describe_index` will advertise.
-- The stale **"Recent Changes"** section in `crates/mcp/README.md` is deleted; `CHANGELOG.md`
-  holds the one history.
+- ✅ [**A2 — The documentation pass**](docs/ROADMAP-ARCHIVE.md#a2--the-documentation-pass)
 
 ### A3 — Protocol-compliance tests and agent-query benchmarks
 
@@ -564,51 +531,9 @@ not closed-loop.
 
 Also carried from Phase 12 step 9 and not yet started: **example datasets shaped for RAG
 workflows**, which is what a benchmark of agent query patterns needs to run against and what
-[A2](#a2--the-documentation-pass)'s index-design guidance would demonstrate.
+[A2](docs/ROADMAP-ARCHIVE.md#a2--the-documentation-pass)'s index-design guidance would demonstrate.
 
-### A4 — What a schema listing says about `id`, for projection and for sorting
-
-✅ **Done** 2026-08-31. Two halves, both about the same field.
-
-**Projection** ✅ **Done** 2026-08-31, and the remedy is the opposite of the one this item
-proposed. The plan was that `id` "should stop being offered as something to *project*, while
-remaining something to query". Withdrawing it from the listing turned out to be the worse of the
-two options: `id:VALUE` still answers on a shadow index, so a description without `id` makes
-`validate_query` report the working form as an unknown field — trading a silent empty projection
-for a confident wrong warning.
-
-So `id` stays listed, and the projection was made to work instead. A projection naming `id` is
-rewritten to the name the hits carry before it is checked or applied, and the `id` entry carries
-`returned_as` naming that field, on `describe_index` and on `validate_query`'s `available_fields`
-alike. That is the only thing relating the two names on a surface where they otherwise read as
-two searchable text fields of the same type. Opened by completion track item 3.
-
-**Sorting** ✅ **Done** 2026-08-27, and smaller than this item first claimed. The audit filed it
-as "`sortable: false` is wrong for `id` and its shadow name". Verification against a running node
-narrowed it twice, and the correction is worth keeping: `sortable` means *exactly* sortable by
-design — `the_schema_reports_which_fields_can_be_sorted_exactly` asserts `sortable: false` for a
-text field with no fast column — so the flag was not lying, and the rule added to `SORT_RULES` in
-the same session ("a text or string field without one is sorted approximately rather than
-refused") already covers `id`, whose declared type is text.
-
-What was genuinely missing was narrower and shadow-specific. A shadow field reads
-`indexed: false, fast: false, sortable: false`, and the guidance says an unindexed field matches
-nothing — so nothing told an agent that sorting by it works at all, let alone that it orders by
-the identifier. Confirmed on a node: `sort=doi` on a shadow index returns the right order and
-reports `_approximate_sort: "doi"`. `SHADOW_FIELD` and the orchestrator skill now say so, which is
-one edit propagating to the per-field `query_hint`, the README, `validate_query` and the served
-prompt.
-
-Amended 2026-08-31: that name is the one the *hits carry*, not the one the request used. The two
-differ when a caller sorts a shadow index by `id`, where reporting `id` named the single field
-absent from every hit in the same response — leaving nothing to check the order against. Both
-spellings now report the shadow name.
-
-No flag changed. Reporting `sortable: true` for an approximate sort would break a contract a test
-names, and adding a third state is not worth it while `fast` already answers "how well".
-
-**Still open: the projection half above.** Do it with [A2](#a2--the-documentation-pass), since the
-fix and the prose describing field shapes land in the same place.
+- ✅ [**A4 — What a schema listing says about `id`, for projection and for sorting**](docs/ROADMAP-ARCHIVE.md#a4--what-a-schema-listing-says-about-id-for-projection-and-for-sorting)
 
 ### A5 — Semantic routing
 
@@ -776,7 +701,7 @@ was briefly filed under — nothing here is surfaced by an MCP tool, and none of
 **Audience**: enterprise and multi-tenant deployments. A single-node local deployment gains
 nothing from D2 and D3, and D1 has a documented workaround — declare fields up front, or
 `delete_index_data(delete_schema = false)` and re-ingest — that
-[A2](#a2--the-documentation-pass) is responsible for teaching.
+[A2](docs/ROADMAP-ARCHIVE.md#a2--the-documentation-pass) is responsible for teaching.
 
 Stages are provisional and not yet ordered beyond their dependencies.
 
@@ -803,7 +728,7 @@ engine work — reindex, alongside replication and migration — rather than MCP
 side of the gap is already honest about it (`pending_reindex`, refused searches), and the
 cheap mitigation that already exists — declare the fields up front with
 `PUT /api/{index}/_config`, or let the first write carry them — belongs in
-[A2](#a2--the-documentation-pass)'s index-design guidance.
+[A2](docs/ROADMAP-ARCHIVE.md#a2--the-documentation-pass)'s index-design guidance.
 
 **A second use, added 2026-10-06: a schema change on an index that holds documents.** `PUT
 /_config` now compares the built columns (`rebuild_changes`) and decides once for the whole

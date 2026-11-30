@@ -16,7 +16,8 @@ synchronization test keep current; this page points at it rather than duplicatin
   clients that have not moved.
 - Six tools: `list_indexes`, `describe_index`, `validate_query`, `search_index`,
   `search_across_indexes` and `get_catalog_stats` — all reads.
-- `cameodb://indexes[...]` resources — the catalogue as browsable documents — and the
+- `cameodb://syntax`, the full query syntax reference, and `cameodb://indexes[...]` resources
+  — the catalogue as browsable documents — and the
   `cameodb-orchestrator` prompt over `prompts/get`.
 
 ## Enabling and configuring

@@ -7,6 +7,11 @@ use serde_json::Value as JsonValue;
 use crate::mcp::discovery::{describe_index, index_stats, list_indexes};
 use crate::state::AppState;
 
+/// The home of the full query syntax reference (ROADMAP A2): one resource, where every client
+/// that reads resources finds it. `validate_query` with no arguments returns the same document
+/// for a client that does not.
+pub(super) const SYNTAX_URI: &str = "cameodb://syntax";
+
 fn resource_descriptor(uri: String, name: String, description: String) -> JsonValue {
     serde_json::json!({
         "uri": uri,
@@ -30,13 +35,22 @@ pub(super) fn list_resources(
             .cloned()
             .unwrap_or_default();
 
-        let mut resources = vec![resource_descriptor(
-            "cameodb://indexes".to_string(),
-            "CameoDB Index Catalog".to_string(),
-            "Every CameoDB index, with its description, document count and field names. \
-             Per-index schema is at cameodb://indexes/{index}."
-                .to_string(),
-        )];
+        let mut resources = vec![
+            resource_descriptor(
+                SYNTAX_URI.to_string(),
+                "CameoDB Query Syntax".to_string(),
+                "The full query syntax reference: operators, the operator-by-field-type matrix, \
+                 tokenizers, sorting, metrics, grep and the inline modifiers."
+                    .to_string(),
+            ),
+            resource_descriptor(
+                "cameodb://indexes".to_string(),
+                "CameoDB Index Catalog".to_string(),
+                "Every CameoDB index, with its description, document count and field names. \
+                 Per-index schema is at cameodb://indexes/{index}."
+                    .to_string(),
+            ),
+        ];
 
         for item in indexes {
             let index_name = item
@@ -75,6 +89,10 @@ pub(super) fn read_resource(
     authz: McpAuthzRef,
 ) -> BoxFuture<'static, Result<JsonValue, ToolError>> {
     Box::pin(async move {
+        // The reference names no index, so no scope applies: every caller may read it.
+        if uri == SYNTAX_URI {
+            return Ok(cameodb_mcp::syntax::reference_json());
+        }
         if uri == "cameodb://indexes" {
             return list_indexes(state.clone(), authz).await;
         }

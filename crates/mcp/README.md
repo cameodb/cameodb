@@ -362,7 +362,8 @@ List every CameoDB index this key can see, with enough about each to choose betw
 
 ### 5. `validate_query`
 
-Validate a CameoDB search query before running it, and get the full syntax reference.
+Validate a CameoDB search query before running it, and get the full syntax reference — the
+document the `cameodb://syntax` resource serves, for a client that does not read resources.
 
 **Parameters:**
 - `index` (string, optional): Index name for schema-aware field validation
@@ -370,7 +371,7 @@ Validate a CameoDB search query before running it, and get the full syntax refer
 - `query` (string, optional): Query string to validate and analyze
 
 **Usage patterns for agents:**
-1. **No arguments**: Returns complete query syntax reference with operator-by-field-type compatibility matrix
+1. **No arguments**: Returns complete query syntax reference with operator-by-field-type compatibility matrix — the same document as the `cameodb://syntax` resource
 2. **Index + query**: Runs the real parser. This is the only combination that can tell you whether the query parses — a query on its own gets a structural check that passes things like `title:` and `title:[2020 TO`, neither of which parse
 3. **Index + partial_field**: Returns autocomplete suggestions matching available fields
 
@@ -474,10 +475,13 @@ query that stopped matching.
 
 ## MCP Resources
 
-CameoDB exposes indexes as MCP resources for exploration via `resources/list` and `resources/read`.
+CameoDB exposes the query syntax reference and its indexes as MCP resources, via
+`resources/list` and `resources/read`.
 
 ### Resource URIs
 
+- `cameodb://syntax` — The full query syntax reference, the home of what the tool descriptions
+  abridge; any key may read it, since it names no index
 - `cameodb://indexes` — Index catalog (all indexes with schemas)
 - `cameodb://indexes/{index}` — Single index metadata
 - `cameodb://indexes/{index}/schema` — Index schema only
@@ -497,7 +501,7 @@ CameoDB exposes indexes as MCP resources for exploration via `resources/list` an
 
 The syntax is defined in exactly one place: the tables in [`src/syntax.rs`](src/syntax.rs). Every
 surface that tells a caller what a query may contain renders from them — the `search_index` tool
-description, the reference `validate_query` returns, the per-field hints `describe_index` attaches to a
+description, the reference the `cameodb://syntax` resource and `validate_query` return, the per-field hints `describe_index` attaches to a
 schema, and the table below, which is generated and checked against the tables by
 `the_readme_syntax_table_matches_the_table`. Regenerate it with
 `UPDATE_DOCS=1 cargo test -p cameodb_mcp readme` rather than editing it by hand.

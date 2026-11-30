@@ -1833,6 +1833,69 @@ both documented and dead (M0-h); and `scripts/validate/all.sh` runs clean at the
 
 The introduction to this group and its open items are in [ROADMAP.md](../ROADMAP.md), under [A. Phase 12 — MCP Server Integration](../ROADMAP.md#a-phase-12--mcp-server-integration--partial).
 
+### A2 — The documentation pass
+
+✅ **Done** 2026-11-30, unreleased (0.3.11). The last piece was the syntax reference's home:
+`validate_query` with no arguments returned the static reference, and every description pointed
+there, so the only way to read the whole reference was a tool call that validates nothing. It is now
+the `cameodb://syntax` resource, listed first by `resources/list` and readable by any key since it
+names no index; `validate_query` with no arguments returns the same document, kept for a client
+that does not read resources. The session instructions, the `validate_query` and
+`search_across_indexes` descriptions, the crate README and `docs/MCP.md` name the resource as the
+home, in the same change. The reference itself was not moved into `instructions`: those are held
+short by a test, and the tool descriptions already carry the compact form.
+
+Shipped earlier, in `crates/mcp/README.md` unless noted: client configuration for Claude Code,
+Claude Desktop, Windsurf, Cursor and the MCP Inspector; a six-step usage workflow; the paging rules,
+the resource URIs and the full query-syntax reference; session `instructions` from `initialize` and
+the orchestrator skill over `prompts/get` (`crates/mcp/src/guidance.rs`). Done 2026-10-05:
+`docs/MCP.md` with the operator's side of the surface and the index-design guidance for agent
+context, and the stale "Recent Changes" section deleted.
+
+### A4 — What a schema listing says about `id`, for projection and for sorting
+
+✅ **Done** 2026-08-31. Two halves, both about the same field.
+
+**Projection** ✅ **Done** 2026-08-31, and the remedy is the opposite of the one this item
+proposed. The plan was that `id` "should stop being offered as something to *project*, while
+remaining something to query". Withdrawing it from the listing turned out to be the worse of the
+two options: `id:VALUE` still answers on a shadow index, so a description without `id` makes
+`validate_query` report the working form as an unknown field — trading a silent empty projection
+for a confident wrong warning.
+
+So `id` stays listed, and the projection was made to work instead. A projection naming `id` is
+rewritten to the name the hits carry before it is checked or applied, and the `id` entry carries
+`returned_as` naming that field, on `describe_index` and on `validate_query`'s `available_fields`
+alike. That is the only thing relating the two names on a surface where they otherwise read as
+two searchable text fields of the same type. Opened by completion track item 3.
+
+**Sorting** ✅ **Done** 2026-08-27, and smaller than this item first claimed. The audit filed it
+as "`sortable: false` is wrong for `id` and its shadow name". Verification against a running node
+narrowed it twice, and the correction is worth keeping: `sortable` means *exactly* sortable by
+design — `the_schema_reports_which_fields_can_be_sorted_exactly` asserts `sortable: false` for a
+text field with no fast column — so the flag was not lying, and the rule added to `SORT_RULES` in
+the same session ("a text or string field without one is sorted approximately rather than
+refused") already covers `id`, whose declared type is text.
+
+What was genuinely missing was narrower and shadow-specific. A shadow field reads
+`indexed: false, fast: false, sortable: false`, and the guidance says an unindexed field matches
+nothing — so nothing told an agent that sorting by it works at all, let alone that it orders by
+the identifier. Confirmed on a node: `sort=doi` on a shadow index returns the right order and
+reports `_approximate_sort: "doi"`. `SHADOW_FIELD` and the orchestrator skill now say so, which is
+one edit propagating to the per-field `query_hint`, the README, `validate_query` and the served
+prompt.
+
+Amended 2026-08-31: that name is the one the *hits carry*, not the one the request used. The two
+differ when a caller sorts a shadow index by `id`, where reporting `id` named the single field
+absent from every hit in the same response — leaving nothing to check the order against. Both
+spellings now report the shadow name.
+
+No flag changed. Reporting `sortable: true` for an approximate sort would break a contract a test
+names, and adding a third state is not worth it while `fast` already answers "how well".
+
+*Closed 2026-11-30:* the remainder filed here — the projection half, to be done with A2 — was done
+2026-08-31, as above, and A2 closed on 2026-11-30, so the item moved to the archive.
+
 ### A6 — The syntax reference has drifted from the engine
 
 ✅ **Done** 2026-08-27, audited against the query path and then against a running node — which is
@@ -4386,7 +4449,7 @@ that caveat once J2 lands.
   `fast` itself.
 
   `sortable` would then have to report per path rather than per field, which is a listing question
-  no item currently holds — [A4](../ROADMAP.md#a4--what-a-schema-listing-says-about-id-for-projection-and-for-sorting)
+  no item currently holds — [A4](#a4--what-a-schema-listing-says-about-id-for-projection-and-for-sorting)
   was the nearest and closed without touching it, since a JSON subfield is not the case it was about.
 
 **The two term spaces are disjoint, and that decides the migration** — measured by writing one
@@ -7689,7 +7752,7 @@ that validates nothing, and in both cases the cause sat under the tool.
    `instructions` and a `cameodb://syntax` resource is a change to the tool's contract rather than
    a fix to it, and the tool's own description currently tells agents to call it with no arguments
    for exactly that text — so it belongs with [A2, the documentation
-   pass](../ROADMAP.md#a2--the-documentation-pass), where the description, the instructions and the README
+   pass](#a2--the-documentation-pass), where the description, the instructions and the README
    change together
 3. ~~**One structured description of an index, built once.**~~ ✅ Landed 2026-08-15. The engine
    produces one per-index shape and `GET /_indexes`, `GET /_cluster/_indexes` and
@@ -7721,7 +7784,7 @@ that validates nothing, and in both cases the cause sat under the tool.
    shadow half kept because a shadow field names the identifier, which is answered from redb
    rather than the search index.
    Carried forward as
-   [A4](../ROADMAP.md#a4--what-a-schema-listing-says-about-id-for-projection-and-for-sorting) and closed there
+   [A4](#a4--what-a-schema-listing-says-about-id-for-projection-and-for-sorting) and closed there
    on 2026-08-31, the other way round: `id` stays offered, because `id:VALUE` still answers on such
    an index and withdrawing it would make `validate_query` call the working form unknown. The
    projection was made to work instead, and the `id` entry carries `returned_as` naming the field
