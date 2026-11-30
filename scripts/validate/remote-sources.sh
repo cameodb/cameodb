@@ -26,6 +26,38 @@ SOURCES=(
     "${REMOTE_SOURCE_2:-https://raw.githubusercontent.com/rust-lang/rust/master/README.md}"
 )
 
+section "tools"
+# The network check below uses curl, and the trust store this suite exists to test is the OS CA
+# bundle. A builder image can lack both, and without curl the check read as "no network" and
+# skipped every test while the run still passed. Inside a container, as root, install what is
+# missing; anywhere else, never install packages — a missing curl fails the suite instead.
+in_container() { [ -f /.dockerenv ] || [ -f /run/.containerenv ]; }
+missing=()
+command -v curl > /dev/null 2>&1 || missing+=(curl)
+if [ "$(uname -s)" = "Linux" ] && [ ! -s /etc/ssl/certs/ca-certificates.crt ]; then
+    missing+=(ca-certificates)
+fi
+if [ "${#missing[@]}" -gt 0 ] && in_container && [ "$(id -u)" = 0 ]; then
+    printf '  installing %s in this container\n' "${missing[*]}"
+    if command -v apt-get > /dev/null 2>&1; then
+        apt-get update -qq > "$WORK/install.log" 2>&1 \
+            && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+                "${missing[@]}" >> "$WORK/install.log" 2>&1
+    elif command -v apk > /dev/null 2>&1; then
+        apk add --no-cache "${missing[@]}" > "$WORK/install.log" 2>&1
+    else
+        echo "no apt-get or apk to install with" > "$WORK/install.log"
+    fi
+fi
+if ! command -v curl > /dev/null 2>&1; then
+    fail "curl is available" "curl is missing and could not be installed$(in_container && [ "$(id -u)" = 0 ] \
+        && printf ' (%s)' "$(tail -1 "$WORK/install.log" 2>/dev/null)" \
+        || printf ' — install curl (and ca-certificates on Linux), or run this as root inside the container')"
+    summary
+    exit $?
+fi
+pass "curl is available ($(command -v curl))"
+
 section "outbound HTTPS from the bundled client"
 if ! curl -s -m 10 -o /dev/null https://dl.cameodb.com 2>/dev/null; then
     skip "no outbound network; skipping remote source checks"

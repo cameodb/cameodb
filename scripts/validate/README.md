@@ -78,6 +78,11 @@ docker run --rm -v "$PWD:/src" -w /src <builder-image> \
     scripts/validate/remote-sources.sh
 ```
 
+The builder image has no `curl`: run as root inside a container (the default above), the suite
+installs `curl` and `ca-certificates` with `apt-get` or `apk` when they are missing. It never
+installs on a host, and when `curl` is still missing it fails rather than skipping, since without
+it the network check cannot tell "no network" from "no tool".
+
 Behind a TLS-inspecting proxy the corporate CA must be in the OS trust store. That was
 also true of the previous native-tls stack; nothing about the requirement changed when the
 client moved to rustls.
