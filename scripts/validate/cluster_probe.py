@@ -36,6 +36,9 @@ show the evidence. Nodes come from CLUSTER_NODES, a comma-separated list of base
                                            held alike by every node; a write through each feeds
                                            the ghosts, found by stem through every node, never
                                            returned
+  merges <index> <count>                   values counted, grep verified, a json path sorted and a
+                                           term regex run over documents spread across the nodes,
+                                           asked through every node: each merges every node's share
 """
 import collections
 import json
@@ -620,6 +623,90 @@ def cmd_ghosts(index):
     return 0 if ok else 1
 
 
+def cmd_merges(index, count):
+    """The searches 0.3.11 merges across nodes, asked through every node over documents written
+    through every node, so each answer is the sum of every node's share:
+
+    - `metrics.values` of `kind` with `top 2`: a 50%, b and c 25% each — a and b listed (a tie
+      goes to the lower value), c's count in `other`, nothing marked inexact;
+    - `grep` of `needle\\d+` over `body`: exactly the documents holding it, the report not partial;
+    - a sort on the json path `cells.amount`: the highest three in order, wherever they live;
+    - the term regex `kind:/[bc]/`: half the documents.
+    """
+    declaration = {"fields": {
+        "title": {"type": "text"},
+        "kind": {"type": "string"},
+        "body": {"type": "text"},
+        "body_sub": {"type": "text", "tokenizer": "trigram", "ghost": {"source": "body"}},
+        "cells": {"type": "json"},
+    }}
+    status, _, body = call("PUT", f"{NODES[0]}/api/{index}/_config", declaration)
+    if status != 200:
+        print(f"declaring '{index}': {status} {body}   <-- expected 200")
+        return 1
+
+    kinds = ["a", "b", "a", "c"]
+    failed = 0
+    for i in range(count):
+        node = NODES[i % len(NODES)]
+        text = f"line one\nfn handler_{i}()\n" + (f"needle{i} here\n" if i % 3 == 0 else "")
+        status, _, _ = call("PUT", f"{node}/api/{index}/document",
+                            {"id": f"m{i}", "doc": {"title": "merge", "kind": kinds[i % 4],
+                                                     "body": text, "cells": {"amount": i}}})
+        failed += status not in (200, 201)
+    if failed:
+        print(f"{failed} of {count} writes refused")
+        return 1
+    deadline = time.time() + 30
+    while time.time() < deadline:
+        _, _, body = call("POST", f"{NODES[0]}/api/{index}/search", {"query": "title:merge", "limit": 0})
+        if isinstance(body, dict) and body.get("total_hits") == count:
+            break
+        time.sleep(1)
+
+    a = sum(1 for i in range(count) if kinds[i % 4] == "a")
+    b = sum(1 for i in range(count) if kinds[i % 4] == "b")
+    c = count - a - b
+    want_values = {"counts": [{"value": "a", "count": a}, {"value": "b", "count": b}], "other": c}
+    want_grep = sum(1 for i in range(count) if i % 3 == 0)
+    want_sorted = [f"m{i}" for i in range(count - 1, count - 4, -1)]
+    ok = True
+    for node in NODES:
+        def search(request):
+            status, _, body = call("POST", f"{node}/api/{index}/search", request)
+            return status, body if isinstance(body, dict) else {}
+
+        status, body = search({"query": "title:merge", "limit": 0,
+                               "metrics": {"values": ["kind"], "top": 2}})
+        got = body.get("metrics", {}).get("values", {}).get("kind")
+        good = status == 200 and got == want_values
+        ok &= good
+        print(f"  {node} values: {status}, {got}" + ("" if good else f"   <-- expected {want_values}"))
+
+        status, body = search({"query": "title:merge", "limit": 0,
+                               "grep": {"field": "body", "pattern": "needle\\d+"}})
+        hits, report = body.get("total_hits"), body.get("grep") or {}
+        good = status == 200 and hits == want_grep and not report.get("partial")
+        ok &= good
+        print(f"  {node} grep: {status}, {hits} matched, report {report}"
+              + ("" if good else f"   <-- expected {want_grep}, not partial"))
+
+        status, body = search({"query": "title:merge", "limit": 3, "fields": ["id"],
+                               "sort": {"field": "cells.amount", "order": "desc"}})
+        got = [h.get("id") for h in body.get("hits", [])]
+        good = status == 200 and got == want_sorted
+        ok &= good
+        print(f"  {node} json sort: {status}, {got}" + ("" if good else f"   <-- expected {want_sorted}"))
+
+        status, body = search({"query": "kind:/[bc]/", "limit": 0})
+        hits = body.get("total_hits")
+        good = status == 200 and hits == b + c
+        ok &= good
+        print(f"  {node} term regex: {status}, {hits}" + ("" if good else f"   <-- expected {b + c}"))
+    print("every node merges values, grep, a json sort and a term regex across the nodes" if ok
+          else "a node merged a search wrongly")
+    return 0 if ok else 1
+
 def cmd_stats():
     """The swarm counters each node keeps, as METRIC lines. Always exits 0."""
     for node in NODES:
@@ -851,6 +938,8 @@ def main():
         return cmd_arrays(args[0], int(args[1]), int(args[2]))
     if cmd == "ghosts":
         return cmd_ghosts(args[0])
+    if cmd == "merges":
+        return cmd_merges(args[0], int(args[1]))
     sys.exit(f"unknown subcommand: {cmd}")
 
 

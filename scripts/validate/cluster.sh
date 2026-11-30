@@ -370,6 +370,10 @@ check_cmd "each hit's arrays are capped through every node, wherever the documen
     probe arrays crossarrays 6 300000
 check_cmd "ghost fields declared through one node are held and fed alike through every node" \
     probe ghosts crossghosts
+# The searches 0.3.11 merges across nodes: values summed and cut once, grep verified on every
+# node holding a share, a json path sorted kind by kind, a term regex run everywhere.
+check_cmd "values, grep, a json path sort and a term regex merged across the nodes, through every node" \
+    probe merges crossmerges 40
 check_cmd "every node writes and deletes right after the cross-node load" probe probe 30
 check_cmd "the ring is still converged after the cross-node load" probe converge 10
 
