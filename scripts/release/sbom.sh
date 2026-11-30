@@ -65,6 +65,37 @@ syft_scan spdx-json "$SPDX"
 step "CycloneDX"
 syft_scan cyclonedx-json "$CDX"
 
+# A crate taken from a git repository rather than crates.io (kameo, until it releases libp2p 0.57)
+# is named by the scan as the crates.io release of the same version — a different crate. Name
+# the commit instead: a vcs_url qualifier on its purl in both documents, and the commit as its
+# SPDX download location. `git+URL?rev=X#SHA` in Cargo.lock becomes `git+URL@SHA`.
+git_crates="$(awk '/^name = /{n=$3} /^version = /{v=$3} /^source = "git\+/{s=$3; gsub(/"/,"",n); gsub(/"/,"",v); gsub(/"/,"",s); print n, v, s}' Cargo.lock)"
+if [ -n "$git_crates" ]; then
+    step "git-sourced crates named by commit"
+    while read -r name version source; do
+        url="${source%%\?*}"; url="${url%%#*}"; sha="${source##*#}"
+        vcs="$url@$sha"
+        # The purl qualifier is percent-encoded: `+` as %2B and `@` as %40.
+        qualifier="vcs_url=$(printf '%s' "$vcs" | sed 's/+/%2B/g; s/@/%40/g')"
+        old="pkg:cargo/$name@$version"
+        new="$old?$qualifier"
+        jq --arg n "$name" --arg v "$version" --arg old "$old" --arg new "$new" --arg loc "$vcs" '
+            .packages |= map(if .name == $n and .versionInfo == $v then
+                .downloadLocation = $loc
+                | .externalRefs |= map(if .referenceLocator == $old then .referenceLocator = $new else . end)
+            else . end)' "$SPDX" > "$SPDX.tmp" && mv "$SPDX.tmp" "$SPDX"
+        jq --arg n "$name" --arg v "$version" --arg old "$old" --arg new "$new" '
+            .components |= map(if .name == $n and .version == $v and .purl == $old then
+                .purl = $new | ."bom-ref" |= (if . == $old then $new else . end)
+            else . end)' "$CDX" > "$CDX.tmp" && mv "$CDX.tmp" "$CDX"
+        [ "$(jq --arg n "$name" --arg loc "$vcs" '[.packages[] | select(.name == $n and .downloadLocation == $loc)] | length' "$SPDX")" -ge 1 ] \
+            || die "SPDX does not name $name by its commit $sha"
+        [ "$(jq --arg new "$new" '[.components[] | select(.purl == $new)] | length' "$CDX")" -ge 1 ] \
+            || die "CycloneDX does not name $name by its commit $sha"
+        ok "$name $version from $vcs"
+    done <<< "$git_crates"
+fi
+
 # The scan is cheap to get wrong and expensive to notice: a cataloger name change or a stray
 # default would silently reintroduce the directory scan. So assert the properties that made
 # the old document wrong, rather than trusting the flags held.
