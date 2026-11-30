@@ -209,7 +209,7 @@ Built and verified on the Windows machine with `scripts\build\windows-release.ps
 `cargo test --workspace`, the Windows validation suite and `build-msi.ps1`, which stages the
 program, the installer and their sidecars in `dist\<version>\windows\`. Its log goes to
 `dist\<version>\windows-verify\`, outside the folder that `publish.sh` copies to the site, beside
-`verify.json`, the record of the run. Copy the whole `dist\<version>\` folder to the release
+`verify.json`, the record of the run; neither is signed, hashed or listed in `MANIFEST.txt`, and neither is published. Copy the whole `dist\<version>\` folder to the release
 machine; the build stage then checks `verify.json` against what is staged, and refuses a Windows
 build it cannot tie to a passing run:
 

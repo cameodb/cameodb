@@ -110,9 +110,12 @@ usage() {
 # Every file in the staging tree that is a release artifact, i.e. the things that get signed
 # and hashed. Signatures and checksums are themselves in the tree, so they are excluded by
 # extension rather than by trying to remember what was added when.
+# windows-verify/ is the Windows machine's record of its own run. build.sh reads it; it is not a
+# download, so it is neither signed, hashed nor listed in the manifest, and publish.sh never copies it.
 staged_artifacts() {
     [ -d "$DIST" ] || return 0
     find "$DIST" -type f \
+        ! -path "$DIST/windows-verify/*" \
         ! -name '*.bundle' \
         ! -name '*.sha256' \
         ! -name 'SHA256SUMS' \
