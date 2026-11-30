@@ -74,7 +74,7 @@ on one.
 | 17 — Record deletion | ✅ Done | — |
 | 18 — Field types: Facet and JSON | ✅ Done, unreleased (0.3.11) | J1 (facet writable) and OB1 (the `fast` three-state prerequisite) done 2026-08; J2 and J3 built as P5 on 2026-11-28 — a json field indexes its paths, typed, with ranges at a path, and the reference describes both json lanes |
 | 19 — Field metrics: min and max | ✅ Done, unreleased (0.3.10) | K1–K3 done 2026-11-09: `"metrics": {"min": [...], "max": [...]}` on a search or `min(f)`/`max(f)` clauses in the query itself, exact per column type, merged across shards and nodes, on HTTP, MCP `search_index`, the SDK and the CLI. No other aggregation, by design |
-| Code health — reviewed at 0.3.1, extended 2026-09-01 | ◐ Partial | Twelve items; CH1, CH8–CH12 done, CH2's server half absorbed by the split, CH2's storage half closed out by L12 |
+| Code health — reviewed at 0.3.1, extended 2026-09-01 | ◐ Partial | Thirteen items; CH1, CH8–CH12 done, CH2's server half absorbed by the split, CH2's storage half closed out by L12; CH13, `chrono` replaced (unmaintained), planned for 0.4.x |
 | L — Post-0.3.4 review: the refactor cycle | ✅ Done | All twenty closed — four defects, six security remainder items, three decompositions, six simplifications, and the retrospective (L20, run 2026-09-19) |
 | M — The 0.3.5 goal set: multi-tenant exposure | ✅ Done, released in 0.3.5 on 2026-09-28 | M0 closed; M1, M2, M3, M4, M5 and M7 done — the blocker is cleared, the surface is metered, and tenants are bounded and isolated per index. No feature build remains; M8 closed with the prefix floor and default-field cap, the clause cap deferred. M6 done: the open-loop arms show goodput degrading rather than collapsing on the bulk, single-write and read lanes, after fixing the two defects its arms found — [OB14](#ob14--a-timed-out-request-never-leaves-the-worker-pool-and-the-node-degrades-until-it-is-restarted) and [OB15](docs/ROADMAP-ARCHIVE.md#ob15--every-refused-request-was-an-error-line-and-under-write-overload-the-logging-cost-half-the-goodput), and its confirmation run on 2026-09-27 found OB22 costs a single node nothing measurable |
 | N — Pre-0.3.6 whole-code review | ◐ Partial | N1–N10 and N10a done 2026-10-07/08, in 0.3.6: a `HEAD` authorization gap, batched writes that never learn a field, a peer's 400 answered as 503, node identity replaced silently, query rewrites by substring, three client errors, the first shard's memory budget, streaming broadcast, a storage shutdown race, flattened storage errors, a search of a missing index answering 200. Left, planned and not release blockers: N11–N17 — one way to reach a peer, dead surface, `run_change`, typed boundaries, single owners, the orchestrator split. Done of them 2026-11-09, in 0.3.10: N12's coordinator dead surface (with OB26), and N17's shutdown, snapshot, checksum, peer-task, audit, streamed-search, index-listing and two client items |
@@ -1644,6 +1644,29 @@ so the next change to how a sorted search counts its total touches one place.
 - ✅ [**CH10 — `engine_write` and `orch_write` are near-duplicates**](docs/ROADMAP-ARCHIVE.md#ch10--engine_write-and-orch_write-are-near-duplicates)
 - ✅ [**CH11 — Routing-key derivation is written four times, with two algorithms**](docs/ROADMAP-ARCHIVE.md#ch11--routing-key-derivation-is-written-four-times-with-two-algorithms)
 - ✅ [**CH12 — Write-path serialization and round-trip waste**](docs/ROADMAP-ARCHIVE.md#ch12--write-path-serialization-and-round-trip-waste)
+
+### CH13 — `chrono` replaced
+
+📋 **Planned** 2026-11-30, for 0.4.x. `chrono` is unmaintained (RUSTSEC-2026-0543, 2026-09-14):
+no vulnerability is reported and there is no fixed upgrade, so `cargo deny` carries a dated
+exception (review-by 2027-03-31) until it is replaced. It is a direct dependency of `storage` and
+`server`, and nothing else in the tree pulls it in.
+
+**Where it is used.** `storage/src/schema.rs` reads a date field's value — RFC 3339, naive date
+and date-time forms, `Datelike` for the parts — and is most of it; `query.rs` and `metrics.rs`
+write a date as RFC 3339 in UTC (`SecondsFormat::Secs`); `server/src/audit.rs` and `logging.rs`
+stamp records with `Utc::now()`; MCP session and transport code, cluster state, tenants and a
+few call sites in the node carry timestamps.
+
+**The change.** `jiff` or `time` in its place, chosen by how each parses and prints the forms
+`schema.rs` accepts today; the choice and the reason recorded here. No change in behaviour: the
+same values are accepted and refused, a date indexes to the same seconds, and a date is written
+back with the same spelling.
+
+**Tests.** Every date form a field accepts today, with and without an offset, and the forms it
+refuses, parsed to the same instant before and after; date-range queries and the date sort
+answering the same hits on an index written by the previous build; the audit and log timestamp
+format unchanged.
 
 ---
 

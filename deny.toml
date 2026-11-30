@@ -39,6 +39,9 @@ ignore = [
     # paste is unmaintained but pulled in transitively via libp2p → if-watch → netlink-packet-core.
     # No actionable fix until the upstream chain replaces it.
     { id = "RUSTSEC-2024-0436", reason = "unmaintained `paste`, transitive via libp2p -> if-watch, kameo 0.22.2 still pins libp2p 0.56 (rechecked 2026-11-09: 0.22.2 is the latest kameo); review-by 2027-03-31" },
+    # chrono is unmaintained, with no vulnerability reported and no fixed upgrade. A direct
+    # dependency of storage and server (date fields, timestamps); its replacement is ROADMAP CH13.
+    { id = "RUSTSEC-2026-0543", reason = "unmaintained `chrono` 0.4.45, no vulnerability and no fixed upgrade; direct dependency of storage and server, replaced by jiff or time in 0.4.x (ROADMAP CH13); review-by 2027-03-31" },
 ]
 
 [licenses]

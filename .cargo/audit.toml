@@ -75,6 +75,12 @@ ignore = [
     # They reverted to paste in v0.8.1 and keep their own deny.toml ignore.
     # Used only in Linux netlink packet parsing, no network input surface.
     "RUSTSEC-2024-0436",
+
+    # ---- chrono 0.4.45 (direct: storage, server) ----
+    # Unmaintained, no vulnerability reported and no fixed upgrade. Date fields and timestamps;
+    # replaced by jiff or time in 0.4.x (ROADMAP CH13). Informational for cargo audit already,
+    # listed so the two tools grant the same exceptions.
+    "RUSTSEC-2026-0543",
 ]
 
 # Treat unmaintained warnings as informational (exit 0), not errors
