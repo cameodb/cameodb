@@ -1,5 +1,6 @@
 //! The inline modifiers a query may carry after its text: `return`, `limit`, `offset`, `sort`,
-//! `array`, `chars`, `matches`, `grep` and the `min(field)`/`max(field)` metric clauses.
+//! `array`, `chars`, `matches`, `grep`, `top` and the `min(field)`/`max(field)`/`values(field)` metric
+//! clauses.
 //!
 //! Shared by every surface — an HTTP search, an MCP tool call and the bundled client all accept
 //! the same query string, so they have to agree on where the query ends and the modifiers begin.
@@ -10,15 +11,33 @@
 use storage::{MetricsSpec, SortOrder, SortSpec};
 
 /// The keywords that open an inline modifier clause.
-const MODIFIER_KEYWORDS: [&str; 8] = [
-    "return", "limit", "offset", "sort", "array", "chars", "matches", "grep",
+const MODIFIER_KEYWORDS: [&str; 9] = [
+    "return", "limit", "offset", "sort", "array", "chars", "matches", "grep", "top",
 ];
+
+/// The openings of the metric clauses: which side each sets.
+const METRIC_CLAUSES: [(&str, MetricSide); 3] = [
+    ("min(", MetricSide::Min),
+    ("max(", MetricSide::Max),
+    ("values(", MetricSide::Values),
+];
+
+/// Which list of a [`MetricsSpec`] a metric clause adds its fields to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MetricSide {
+    Min,
+    Max,
+    Values,
+}
 
 /// Whether a token opens a modifier clause — one of the keywords, or a `min(`/`max(` metric
 /// clause, which is one clause spanning as few tokens as `min(price)` and as many as
 /// `min(price, seen)`.
 fn opens_modifier(token: &str) -> bool {
-    MODIFIER_KEYWORDS.contains(&token) || token.starts_with("min(") || token.starts_with("max(")
+    MODIFIER_KEYWORDS.contains(&token)
+        || METRIC_CLAUSES
+            .iter()
+            .any(|(opening, _)| token.starts_with(opening))
 }
 
 /// Whether a token has the shape of a field name, which rules out quoted text, groups and a
@@ -84,12 +103,13 @@ fn parse_field_list(tokens: &[&str]) -> Option<Vec<String>> {
 /// names — `min(a, b)` is two fields while `min(a b)` is not a clause at all, the same rule a
 /// `return` list holds its names to. Every name must be field-shaped, so `min(a)b)` and
 /// `min()` fail to a query term rather than silently measuring another field.
-fn parse_metric_clause(tokens: &[&str]) -> Option<(bool, Vec<String>, usize)> {
+fn parse_metric_clause(tokens: &[&str]) -> Option<(MetricSide, Vec<String>, usize)> {
     let first = tokens.first()?;
-    let (min_side, mut inner) = match first.strip_prefix("min(") {
-        Some(rest) => (true, rest.to_string()),
-        None => (false, first.strip_prefix("max(")?.to_string()),
-    };
+    let (side, mut inner) = METRIC_CLAUSES.iter().find_map(|(opening, side)| {
+        first
+            .strip_prefix(opening)
+            .map(|rest| (*side, rest.to_string()))
+    })?;
     let mut taken = 1;
     while !inner.ends_with(')') {
         // The list continues only across a comma, never across a bare space.
@@ -108,7 +128,7 @@ fn parse_metric_clause(tokens: &[&str]) -> Option<(bool, Vec<String>, usize)> {
         .map(str::to_string)
         .collect();
     (names.iter().all(|name| is_field_name(name)) && !names.is_empty())
-        .then_some((min_side, names, taken))
+        .then_some((side, names, taken))
 }
 
 /// What a run of inline modifiers set, and the query left in front of them.
@@ -138,6 +158,10 @@ pub(crate) struct QueryModifiers {
     /// the pattern holds no space — `\s` or `\x20` stand for one — and case is ignored unless
     /// the pattern opens with `(?-i)`.
     pub grep: Option<storage::grep::GrepSpec>,
+    /// `top N`: how many values each `values(field)` lists. Folded into `metrics` by
+    /// [`parse_query_keywords`], so a caller reads it there; kept apart while the run parses
+    /// because it may come before the clause it applies to.
+    pub top: Option<usize>,
 }
 
 /// `field:/pattern/` as the inline grep writes it.
@@ -225,13 +249,21 @@ fn parse_modifier_run(tokens: &[&str]) -> Option<QueryModifiers> {
                 run.fields = Some(parse_field_list(&tokens[idx + 1..end])?);
                 idx = end;
             }
-            token if token.starts_with("min(") || token.starts_with("max(") => {
-                let (min_side, fields, taken) = parse_metric_clause(&tokens[idx..])?;
+            "top" if run.top.is_none() => {
+                run.top = Some(tokens.get(idx + 1)?.parse().ok()?);
+                idx += 2;
+            }
+            token
+                if METRIC_CLAUSES
+                    .iter()
+                    .any(|(opening, _)| token.starts_with(opening)) =>
+            {
+                let (side, fields, taken) = parse_metric_clause(&tokens[idx..])?;
                 let spec = run.metrics.get_or_insert_with(MetricsSpec::default);
-                if min_side {
-                    spec.min.extend(fields);
-                } else {
-                    spec.max.extend(fields);
+                match side {
+                    MetricSide::Min => spec.min.extend(fields),
+                    MetricSide::Max => spec.max.extend(fields),
+                    MetricSide::Values => spec.values.extend(fields),
                 }
                 idx += taken;
             }
@@ -239,6 +271,14 @@ fn parse_modifier_run(tokens: &[&str]) -> Option<QueryModifiers> {
         }
     }
 
+    // `top` applies to `values`, and alone is not a clause: the words stay query text.
+    if let Some(top) = run.top {
+        let spec = run
+            .metrics
+            .as_mut()
+            .filter(|spec| !spec.values.is_empty())?;
+        spec.top = Some(top);
+    }
     Some(run)
 }
 
@@ -1003,6 +1043,41 @@ mod tests {
             "title:rust min(a b)",
             "title:rust min(a)b",
             "title:rust min(price) more",
+        ] {
+            let m = parse_query_keywords(query);
+            assert_eq!(m.query, query, "{query}");
+            assert!(m.metrics.is_none(), "{query}");
+        }
+    }
+
+    /// `values(f)` lists like `min(f)`, and `top N` before or after it sets how many it lists.
+    #[test]
+    fn values_clauses_and_top_parse_to_metrics() {
+        for query in [
+            "refs:Context limit 0 values(path_dir, lang) top 20",
+            "refs:Context top 20 values(path_dir,lang) limit 0",
+        ] {
+            let m = parse_query_keywords(query);
+            assert_eq!(m.query, "refs:Context", "{query}");
+            assert_eq!(m.limit, Some(0), "{query}");
+            let metrics = m.metrics.expect("metrics");
+            assert_eq!(
+                metrics.values,
+                vec!["path_dir".to_string(), "lang".to_string()]
+            );
+            assert_eq!(metrics.top, Some(20), "{query}");
+        }
+        let m = parse_query_keywords("* values(kind)");
+        assert_eq!(m.metrics.expect("metrics").top, None, "the default applies");
+    }
+
+    /// `top` belongs to `values`: alone, or with no number, the words stay query text.
+    #[test]
+    fn top_without_values_stays_in_the_query() {
+        for query in [
+            "top secret files",
+            "title:rust top 5",
+            "* values(kind) top many",
         ] {
             let m = parse_query_keywords(query);
             assert_eq!(m.query, query, "{query}");

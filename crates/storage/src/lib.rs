@@ -63,7 +63,10 @@ pub use deadline::{DeadlineQuery, SearchDeadline};
 pub use delete_query::{DeleteCount, DeleteMatches};
 pub use ghost_fn::GhostFn;
 pub use merge::MergeStarted;
-pub use metrics::{FieldMetrics, MetricValue, MetricsSpec, merge_metrics_json};
+pub use metrics::{
+    DEFAULT_VALUES_TOP, FieldMetrics, MAX_VALUES_TOP, MetricValue, MetricsSpec, SOURCE_VALUES,
+    ValueCount, ValueCounts, finish_metrics_json, merge_metrics_json,
+};
 pub use projection::{
     MATCHED_ELEMENTS_FIELD, MATCHED_POSITIONS_WITHOUT_ELEMENTS, TRUNCATED_ARRAYS_FIELD,
     TRUNCATED_STRINGS_FIELD, apply_field_projection, cap_document_arrays,

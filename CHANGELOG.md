@@ -139,6 +139,20 @@ things need every node of a cluster upgraded first:
   one answer, and count against a rate limit as that many searches. Measured on a feature
   investigation over a 13.7-million-line repository, an agent spent 37 turns where a shell agent
   spent 22, one search per call; `queries` lets a survey of several questions be one turn.
+- **A field's values over the matches, with counts** (ROADMAP A10). `"metrics": {"values":
+  [fields], "top": N}` on a search, or `values(field)` and `top N` inline, answers each field's most
+  frequent values over every document the query matches — not the page — each with how many
+  matching documents hold it: `metrics.values.FIELD = {"counts": [{"value", "count"}], "other":
+  N}`, `top` of them (10 by default, at most 1000), `other` summing the rest. String and boolean
+  fields, text fields under `raw` or `raw_fold` (so a `dirname` ghost counts by directory), and
+  numeric and date fields with a fast column; a text field that splits words, `id` and the rest
+  are refused with `400` before any shard runs. Read from the fast column when there is one,
+  otherwise from the field's postings intersected with the matches, so a string field needs no
+  column to be counted. Each segment, shard and node keeps at most 1,000 values and the node
+  answering cuts to `top`; a source holding more marks the field `"exact": false`. Over 2 million
+  matches with a distinct value each it takes about 90 ms from a column and 170 ms from postings.
+  A list counts each distinct element once per document. HTTP, MCP `search_index`, the SDK and
+  `cameodb search --values F --top N`.
 
 ### Changed
 

@@ -75,6 +75,7 @@ new code. Compare at least two relatives and say which you chose and why.
 | Who calls `spawn`? | `calls:spawn` or `calls:"key_watch::spawn"`; a call through a variable is under the method name only |
 | The exact call lines | `calls:spawn` with `grep` `spawn\(` on `text` — a function row can span hundreds of lines |
 | Who mentions it in code? | `refs:KeyReloader` |
+| Where it is used most, by directory | `refs:KeyReloader limit 0 values(dir)` — counts, not rows |
 | Who imports it? | `uses:"crate::auth::KeyReloader"`, `uses:"Interpreters/Context.h"` |
 | Implementations / subclasses | `trait:Display` (Rust impls); `bases:IStorage AND is_declaration:false` |
 | Tests touching something | `test_code:true AND calls:reload` (`is_test` is only the test functions themselves) |

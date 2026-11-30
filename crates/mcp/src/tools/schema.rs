@@ -391,21 +391,32 @@ fn sort_schema() -> JsonValue {
     })
 }
 
-/// The `metrics` property of `search_index`: the extremes of fields over everything matched.
+/// The most values of a field `metrics.values` lists — the engine's `storage::MAX_VALUES_TOP`,
+/// which a server test holds this to.
+pub const MAX_VALUES_TOP: usize = 1000;
+
+/// The `metrics` property of `search_index`: what is measured over everything matched.
 fn metrics_schema() -> JsonValue {
-    let list = |side: &str| {
+    let list = |what: &str| {
         json!({
             "type": "array",
             "items": { "type": "string" },
-            "description": format!("Fields whose {side} value over every matching document to return.")
+            "description": format!("Fields whose {what} over every matching document to return.")
         })
     };
     json!({
         "type": "object",
-        "description": "The lowest and highest value of fields over every document the query matches — not just the page — returned as `metrics: {\"min\": {field: value}, \"max\": {field: value}}`. Combine with `limit: 0` for the range alone. Exact for i64, u64 and f64; a date comes back as RFC 3339. Applies to numeric and date fields that `describe_index` reports `sortable`; any other field is refused with a 400 naming it. A field no matching document holds is null, which is not 0.",
+        "description": "Measured over every document the query matches — not just the page — and returned as `metrics` beside `total_hits`; with `limit: 0`, the count and the measurements alone. `min` and `max`: the lowest and highest value of numeric and date fields `describe_index` reports `sortable`, exact, a date as RFC 3339, and null (not 0) when no match holds one. `values`: the most frequent values of string, boolean, numeric or date fields, each with how many matches hold it — `{field: {\"counts\": [{\"value\", \"count\"}], \"other\": N}}`, `other` summing the counts not listed, and `exact: false` when a source held too many distinct values to send them all, so a count may be low. A field it cannot apply to is refused with a 400 naming it.",
         "properties": {
-            "min": list("lowest"),
-            "max": list("highest")
+            "min": list("lowest value"),
+            "max": list("highest value"),
+            "values": list("most frequent values, with counts,"),
+            "top": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": MAX_VALUES_TOP,
+                "description": "How many values of each `values` field to list; 10 when absent."
+            }
         },
         "additionalProperties": false
     })

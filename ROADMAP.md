@@ -66,7 +66,7 @@ on one.
 | 10 — Field projection | ✅ Done | — |
 | 11 — Read/write hot-path optimizations | ✅ Done | — |
 | 11.5 — Jemalloc memory management | ✅ Done | — |
-| 12 — MCP server integration | ◐ Partial | Streaming, semantic routing, the documentation pass, and compliance tests and benchmarks; A8 (what a field tells an agent about matching it) and A9 (one retry over a value's spellings) done 2026-11-09, in 0.3.10; A10 and A11 (a field's values, a list flag) deferred, descriptions carry both |
+| 12 — MCP server integration | ◐ Partial | Streaming, semantic routing, the documentation pass, and compliance tests and benchmarks; A8 (what a field tells an agent about matching it) and A9 (one retry over a value's spellings) done 2026-11-09, in 0.3.10; A10 (a field's values counted over the matches, `metrics.values`) done 2026-11-30, unreleased (0.3.11); A11 (a list flag) deferred, descriptions carry it |
 | 13 — Thread-per-core & memory operations | ◐ Partial | Stage 2f.2 (CPU arenas) and 2f.3 (per-arena jemalloc stats) — both with the evidence against 2f.2 |
 | 14 — Security hardening | ◐ Partial | Complexity caps (C2), deferred. Stage C3, per-index role overrides, was built as M5 on 2026-09-25 and closed here on 2026-11-09. Posture items C3–C8 all closed, C8 by M3 on 2026-09-20 |
 | 15 — HA: reindex, replication, migration | 📋 Planned | All three stages, designed and built as [V](#v-cluster-ha--replication-the-two-node-mirror-and-elasticity--partial): D1 is V11, D2 is V5 and V9, D3 is V10 and V12 |
@@ -403,7 +403,7 @@ first written down here, so the chronology stays visible under the cost ordering
 | [A7](docs/ROADMAP-ARCHIVE.md#a7--a-short-page-and-a-stale-count-say-nothing-about-why) | A short page and a stale count say nothing about why | 12 | 2026-08-27 | ✅ |
 | [A8](docs/ROADMAP-ARCHIVE.md#a8--what-a-field-tells-an-agent-about-matching-it) | What a field tells an agent about matching it | 12 | 2026-11-09 | ✅ |
 | [A9](docs/ROADMAP-ARCHIVE.md#a9--a-string-value-that-finds-nothing-is-retried-in-its-other-spellings) | A string value that finds nothing is retried in its other spellings | 12 | 2026-11-09 | ✅ |
-| [A10](#a10--the-values-a-string-field-holds) | The values a string field holds — descriptions carry them | 12 | 2026-11-09 | 💭 |
+| [A10](docs/ROADMAP-ARCHIVE.md#a10--the-values-a-field-holds-counted-over-the-matches) | The values a field holds, counted over the matches — `metrics.values`; done 2026-11-30 | 12 | 2026-11-09 | ✅ |
 | [A11](#a11--a-field-declared-a-list) | A field declared a list — descriptions carry it | 12 | 2026-11-09 | 💭 |
 | [B1](#b1--2f2--cpu-arenas-for-write--read--merge) | 2f.2 — CPU arenas for write / read / merge | 13 | 2026-08-08 | 📋 |
 | [B2](#b2--2f3--per-arena-jemalloc-stats) | 2f.3 — per-arena jemalloc stats | 13 | 2026-08-08 | 📋 |
@@ -622,18 +622,7 @@ nothing depends on it and nothing blocks it.
 
 - ✅ [**A9 — A string value that finds nothing is retried in its other spellings**](docs/ROADMAP-ARCHIVE.md#a9--a-string-value-that-finds-nothing-is-retried-in-its-other-spellings)
 
-### A10 — The values a string field holds
-
-💭 **Deferred** 2026-11-09: the descriptions written when an index is enriched after loading already
-give a field's common values as stored (the index-describe skill: a small closed set whole, a larger
-one by its most common values), and agents are told to take values and their case from there. Left
-as an engine feature for when a description cannot carry it — values that change with every load, or
-counts over a query's matches. An agent filtering on a `string` field has to know its values as
-written, and without a description reads them off a sample of hits. The most frequent values of a field
-over a query's matches, with counts — the term dictionary, or a terms aggregation over the matches
-— answers it directly and is the facet count a user interface wants too. Shaped like
-[K](docs/ROADMAP-ARCHIVE.md#k-phase-19--field-metrics-min-and-max--done)'s `metrics`: a search option, merged
-across shards and nodes, on HTTP, MCP, the SDK and the CLI.
+- ✅ [**A10 — The values a field holds, counted over the matches**](docs/ROADMAP-ARCHIVE.md#a10--the-values-a-field-holds-counted-over-the-matches)
 
 ### A11 — A field declared a list
 

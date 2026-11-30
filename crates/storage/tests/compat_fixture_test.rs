@@ -157,6 +157,7 @@ fn opens_and_answers(version: &str) {
     let spec = MetricsSpec {
         min: vec!["count".to_string()],
         max: vec!["count".to_string(), "seen".to_string()],
+        ..Default::default()
     };
     let outcome = store
         .search_keys(

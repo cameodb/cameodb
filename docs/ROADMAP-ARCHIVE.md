@@ -1979,7 +1979,7 @@ The gazette's schemas showed how often it bites — one list of body names mixes
 
 Left as their own items: retrying a value that finds nothing in its other spellings
 ([A9](#a9--a-string-value-that-finds-nothing-is-retried-in-its-other-spellings)), a field's top values
-([A10](../ROADMAP.md#a10--the-values-a-string-field-holds)), a list flag
+([A10](#a10--the-values-a-field-holds-counted-over-the-matches)), a list flag
 ([A11](../ROADMAP.md#a11--a-field-declared-a-list)), and a whole-value tokenizer that ignores case
 ([U3](#u3--raw_fold-a-whole-value-matched-in-any-case)).
 
@@ -2013,6 +2013,38 @@ a set, or a value with no letters, with where the values are written; in place o
 advice; `search_across_indexes` does the same per index. Checking the standard examples against the live index the same day found `sort seq asc`,
 the descriptions' recipe for reading a record in order, searched as three ORed words; the spaced
 order is now a sort.
+
+### A10 — The values a field holds, counted over the matches
+
+✅ **Done** 2026-11-30, unreleased (0.3.11). Deferred 2026-11-09 on the ground that enriched
+descriptions list a field's common values; picked up for 0.3.11 because navigating a code index
+kept asking what a description cannot carry — counts over a query's matches, such as which
+directories mention a name, or which helper most callers use — and answered it with one `limit 0`
+search per candidate.
+
+- **The surface:** `"metrics": {"values": [fields], "top": N}`, or `values(field)` and `top N`
+  inline; `metrics.values.FIELD = {"counts": [{"value", "count"}], "other": N}`, most frequent
+  first, ties in the value's order. `top` defaults to 10, at most 1000; `top` alone stays query
+  text. HTTP, MCP `search_index`, the SDK, `cameodb search --values --top`.
+- **What counts:** string and boolean fields, text under `raw` or `raw_fold` (how a ghost is
+  declared, so a `dirname` ghost counts by directory), and numeric and date fields with a fast
+  column. A text field that splits words, `id`, and the rest are refused by the declared schema
+  before any shard runs (`UncountableField`), and again by the shard.
+- **How:** the same walk as min and max, in the same collector. A fast column is counted by value
+  or term ordinal per matching document; with no column, the matches are a bitmap and each term's
+  postings are intersected with it after the walk, so a string field needs no column — declaring
+  one makes counts over few matches cheaper. A document counts once per distinct value.
+- **Bounded per segment:** a segment keeps its `SOURCE_VALUES` (1,000) most frequent values,
+  selected on ordinals or numbers before any becomes a string, the rest summed into `other`; the
+  postings walk keeps them in a heap and checks the search deadline every 4,096 terms, since it
+  runs after the walk the query's own deadline checks. Measured on 2 million documents with a
+  distinct value each, release build: a fast column 6.6 s before the bound, 90 ms after; postings
+  1.4 s, 170 ms; 20 values, 6 ms; 2,000 matches, 6 ms from a column and 170 ms from postings.
+- **Merging:** each shard sends at most `SOURCE_VALUES` (1,000) values; the node sums them, and a
+  broadcast asks every node for the same, sums the rendered answers and cuts to the caller's `top`
+  once, so a cluster's counts are exact while each node holds at most 1,000 distinct values among
+  its matches. A source that held more marks the field `"exact": false`. A peer on an older build
+  reads every request without `values` as before; one with `values` it refuses.
 
 ## C. Phase 14 — Security Hardening — delivered items
 

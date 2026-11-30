@@ -275,8 +275,9 @@ pub struct SearchRequest {
     pub fields: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sort: Option<storage::SortSpec>,
-    /// The lowest and highest value of fields over every matching document, answered as
-    /// `metrics`; with `limit: Some(0)`, the count and the range alone.
+    /// The lowest and highest value of fields, and the most frequent values of others with their
+    /// counts, over every matching document, answered as `metrics`; with `limit: Some(0)`, the
+    /// count and the measurements alone.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metrics: Option<storage::MetricsSpec>,
     /// A regex over one field's stored text (ROADMAP Y6): the hits are the query's documents
@@ -476,7 +477,7 @@ impl CameoClient {
     }
 
     /// Run a search described in full: [`search`](Self::search)'s options, and the ones it does not
-    /// take positionally — `metrics`, the min and max of fields over every match.
+    /// take positionally — `metrics`, the min, max and counted values of fields over every match.
     pub async fn search_request(&self, index: &str, request: &SearchRequest) -> Result<JsonValue> {
         let url = self.base_url.join(&format!("api/{}/search", index))?;
         self.send_json(self.http.post(url).json(request), "Search")

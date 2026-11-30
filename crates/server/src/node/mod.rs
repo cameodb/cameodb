@@ -461,6 +461,12 @@ pub enum OrchestratorError {
     #[error("cannot take the min or max of '{field}': {reason}")]
     UnmeasurableField { field: String, reason: String },
 
+    /// A count of values on a field the engine has nothing to count from: one the index lacks, a
+    /// text field (words, not values), a json field, the document key, or a number with no fast
+    /// column (ROADMAP A10). Refused before any shard is asked, as [`Self::UnmeasurableField`] is.
+    #[error("cannot count the values of '{field}': {reason}")]
+    UncountableField { field: String, reason: String },
+
     /// Every clause was discarded, so the query that reached the engine was empty.
     ///
     /// A 400 for the reason [`Self::UnsortableField`] is one: the engine cannot run what was
@@ -746,6 +752,7 @@ impl OrchestratorError {
 
             Self::UnsortableField { .. }
             | Self::UnmeasurableField { .. }
+            | Self::UncountableField { .. }
             | Self::UnrunnableQuery { .. }
             | Self::SearchDeadlineExceeded { .. } => RemoteVerdict::BadRequest,
 
@@ -1021,6 +1028,9 @@ impl From<OrchestratorError> for RemoteError {
             OrchestratorError::UnmeasurableField { field, reason } => RemoteError::InvalidInput(
                 format!("cannot take the min or max of '{field}': {reason}"),
             ),
+            OrchestratorError::UncountableField { field, reason } => {
+                RemoteError::InvalidInput(format!("cannot count the values of '{field}': {reason}"))
+            }
             OrchestratorError::UnrunnableQuery { notes } => RemoteError::InvalidInput(format!(
                 "no clause of this query can run against this index: {notes}"
             )),

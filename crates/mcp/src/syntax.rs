@@ -531,8 +531,9 @@ pub const RULES: &[&str] = &[
      each word capitalised, uppercase: `label: IN [\"austen, jane\" \"Austen, jane\" \
      \"Austen, Jane\" \"AUSTEN, JANE\"]` — one request rather than one per spelling. A \
      description saying `list` means the field holds several values: a clause matches when any \
-     one of them does, and hits carry an array. For a numeric or date field, `metrics` with \
-     `limit 0` gives its lowest and highest value over the matches.",
+     one of them does, and hits carry an array. `metrics` with `limit 0` gives a string \
+     field's values as written, most frequent first with counts (`values`), and a numeric or \
+     date field's lowest and highest value (`min`, `max`), over the matches.",
     SHADOW_FIELD,
     GHOST_FIELD,
     "A text field whose `tokenizer` starts with `cjk` holds Chinese, Japanese or Korean. \
@@ -607,6 +608,17 @@ pub const METRIC_RULES: &[&str] = &[
      with `cannot take the min or max of 'FIELD'` and the reason, before any shard runs.",
     "An integer comes back exact at any size, and a date as RFC 3339 in UTC. An array field counts \
      every element. A field no matching document holds is `null`, which is not 0.",
+    "`metrics: {\"values\": [fields], \"top\": N}`, or `values(field)` and `top N` in the query, \
+     answers the most frequent values of each field over every match, each with how many \
+     matching documents hold it: `values: {field: {\"counts\": [{\"value\", \"count\"}], \
+     \"other\": N}}`, most frequent first, `top` of them (10 by default, at most 1000), `other` \
+     summing the counts not listed. A list counts each distinct element once per document.",
+    "Values apply to string and boolean fields, to text fields whose tokenizer keeps the whole \
+     value (`raw`, `raw_fold`, as ghosts are declared — a `dirname` ghost counted is a count by \
+     directory), and to i64, u64, f64 and date fields with a fast column. A text field that \
+     splits words holds words, not values, and is refused with `cannot count the values of \
+     'FIELD'`, as is `id`. `exact: false` on a field means a source held more distinct values \
+     among its matches than it sends, so a listed count may be low.",
     "`search_across_indexes` does not take it, as an argument or as a clause: its rows come from \
      different indexes.",
 ];
@@ -667,6 +679,13 @@ pub const INLINE_MODIFIERS: &[(&str, &str, &str)] = &[
         "title:rust min(price) max(year)",
     ),
     (
+        "values(f) top N",
+        "The most frequent values of a field over every document the query matches, with \
+         counts — see the min and max rules. Comma-listing like `min`; `top` sets how many, \
+         10 by default.",
+        "refs:Context limit 0 values(path_dir) top 20",
+    ),
+    (
         "grep field:/regex/",
         "A regular expression over the field's stored text, matched anywhere in it: the hits \
          are the query's documents whose text matches, each with its matching lines under \
@@ -685,7 +704,7 @@ pub const MODIFIER_RULES: &[&str] = &[
     "A modifier counts only where it opens an unbroken run of clauses reaching the end of the \
      query, with query text left in front of it. Anything else is searched for, so `find tax \
      return forms` is four terms and `* limit 10` is how to ask for a bare limit.",
-    "A field list needs a comma between names, a limit, an array or chars needs a number, `matches` \
+    "A field list needs a comma between names, a limit, an array, chars or top needs a number, `matches` \
      needs `on` or `off`, and a sort order must be exactly `asc` or `desc`, after a colon or a space. A clause that does not parse stays in the query rather than being \
      applied in part.",
     "A modifier naming a field the index does not have is reported as a dropped clause, since a \
@@ -1110,7 +1129,8 @@ pub fn compact_reference() -> String {
          and results carry it in place of `id`.\n  \
          Sorting a text or string field is approximate, and sets every `_score` to 1.0.\n  \
          `metrics` gives the min and max of numeric and date fields over every match, not the \
-         page; any other field is refused, and a field no match holds is null, not 0.\n  \
+         page; any other field is refused, and a field no match holds is null, not 0. Its \
+         `values` counts each value of a string, boolean, numeric or date field over every match.\n  \
          A modifier is searched for as text unless its whole run parses, so give a field list its \
          commas and a sort an `asc` or `desc`.\n",
     );

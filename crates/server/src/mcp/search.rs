@@ -532,6 +532,8 @@ pub(super) fn search_index(
             .map(|asked| storage::MetricsSpec {
                 min: asked.min,
                 max: asked.max,
+                values: asked.values,
+                top: asked.top,
             })
             .or(inline.metrics);
         // The argument wins over an inline `grep field:/pattern/`, as `metrics` does.

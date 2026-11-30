@@ -488,6 +488,13 @@ pub enum ClientCommand {
         /// Also answer the highest value of this numeric or date field over every match (repeatable)
         #[arg(long = "max", value_name = "FIELD")]
         max: Vec<String>,
+        /// Also answer the most frequent values of this string, boolean, numeric or date field over
+        /// every match, each with how many matches hold it (repeatable)
+        #[arg(long = "values", value_name = "FIELD")]
+        values: Vec<String>,
+        /// How many values of each --values field to list (default 10, at most 1000)
+        #[arg(long = "top", value_name = "N", requires = "values")]
+        top: Option<usize>,
     },
 
     /// Schema utilities
@@ -1012,6 +1019,8 @@ pub async fn run_cli() -> Result<()> {
             offset,
             min,
             max,
+            values,
+            top,
         } => {
             if query.trim().is_empty() {
                 anyhow::bail!("Query cannot be empty");
@@ -1020,8 +1029,14 @@ pub async fn run_cli() -> Result<()> {
             // the one definition of where a modifier run may appear. The flags here win over
             // the inline form, which is what lets a caller page through a query it did not
             // write itself.
-            let metrics =
-                (!min.is_empty() || !max.is_empty()).then_some(storage::MetricsSpec { min, max });
+            let metrics = (!min.is_empty() || !max.is_empty() || !values.is_empty()).then_some(
+                storage::MetricsSpec {
+                    min,
+                    max,
+                    values,
+                    top,
+                },
+            );
             let results = client
                 .search_request(
                     &index,

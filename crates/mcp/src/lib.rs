@@ -41,6 +41,6 @@ pub use session::McpShutdownHandle;
 pub use tools::limits::{checked_array_limit, checked_search_window};
 pub use tools::schema::{
     DEFAULT_ARRAY_LIMIT, DEFAULT_MAX_ARRAY_LIMIT, DEFAULT_MAX_FEDERATED_INDEXES,
-    DEFAULT_MAX_SEARCH_LIMIT,
+    DEFAULT_MAX_SEARCH_LIMIT, MAX_VALUES_TOP,
 };
 pub use transport::{McpTransportConfig, mcp_router};

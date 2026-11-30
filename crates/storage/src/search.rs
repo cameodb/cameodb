@@ -119,7 +119,7 @@ fn count_matches(
     counted_by_the_index: bool,
     metrics: Option<&crate::metrics::MetricsCollector>,
     deadline: Option<&SearchDeadline>,
-) -> Result<(usize, Option<Vec<crate::metrics::Extremes>>), StoreError> {
+) -> Result<(usize, Option<crate::metrics::Measured>), StoreError> {
     use tantivy::collector::Count;
     Ok(match metrics {
         None if counted_by_the_index => (deadline_or(query.count(searcher), deadline)?, None),
@@ -133,7 +133,7 @@ fn count_matches(
 }
 
 /// A page's fruit, the match count, and the metrics' extremes when they were asked for.
-type Collected<F> = (F, usize, Option<Vec<crate::metrics::Extremes>>);
+type Collected<F> = (F, usize, Option<crate::metrics::Measured>);
 
 /// `page` collected over `query`, with the match count and, when asked, the metrics'
 /// extremes: one walk for all three, except a relevance page whose count the index answers
@@ -902,8 +902,9 @@ impl HybridStore {
         let metrics = opts
             .metrics
             .map(|spec| crate::metrics::MetricsCollector::new(&tantivy_index.schema(), spec))
+            .map(|collector| collector.map(|c| c.with_deadline(opts.deadline.as_ref())))
             .transpose()?;
-        let measured = |extremes: Option<Vec<crate::metrics::Extremes>>| {
+        let measured = |extremes: Option<crate::metrics::Measured>| {
             metrics
                 .as_ref()
                 .zip(extremes)
@@ -1877,7 +1878,8 @@ impl HybridStore {
         };
         let searcher = reader.searcher();
         let tantivy_index = searcher.index();
-        let collector = crate::metrics::MetricsCollector::new(&tantivy_index.schema(), spec)?;
+        let collector = crate::metrics::MetricsCollector::new(&tantivy_index.schema(), spec)?
+            .with_deadline(deadline);
         let schema = self
             .get_schema_cached(index)?
             .unwrap_or_else(|| Arc::new(IndexSchema::default()));

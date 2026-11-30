@@ -3537,3 +3537,102 @@ async fn chars_cuts_long_strings_and_says_so() {
         "{whole}"
     );
 }
+
+/// `metrics.values` counts each value of a field over every match, on the tool and on the HTTP
+/// search alike (ROADMAP A10): a string field from its postings, a string ghost (a path counted
+/// by directory), a list once per document, `top` cutting the list with the rest in `other`, and
+/// a text field refused before any shard runs.
+#[tokio::test]
+async fn values_count_a_fields_values_over_every_match() {
+    let node = TestNode::start().await;
+    let status = http()
+        .put(format!("{}/api/code/_config", node.url))
+        .json(&json!({"fields": {
+            "title": {"field_type": "text", "indexed": true},
+            "path": {"field_type": "string", "indexed": true},
+            "kind": {"field_type": "string", "indexed": true},
+            "calls": {"field_type": "string", "indexed": true},
+            "path_dir": {"field_type": "text", "tokenizer": "raw",
+                         "ghost": {"source": "path", "fn": "dirname"}},
+        }}))
+        .send()
+        .await
+        .expect("create config")
+        .status();
+    assert!(status.is_success(), "creating 'code' failed: {status}");
+    let rows = [
+        ("r1", "src/a/one.rs", "fn", vec!["spawn", "spawn", "new"]),
+        ("r2", "src/a/two.rs", "fn", vec!["spawn"]),
+        ("r3", "src/b/three.rs", "struct", vec![]),
+        ("r4", "src/b/four.rs", "fn", vec!["new"]),
+        ("r5", "docs/five.md", "section", vec![]),
+    ];
+    for (id, path, kind, calls) in &rows {
+        let status = http()
+            .put(format!("{}/api/code/document", node.url))
+            .json(&json!({"id": id, "doc": {
+                "id": id, "title": "record", "path": path, "kind": kind, "calls": calls
+            }}))
+            .send()
+            .await
+            .expect("write")
+            .status();
+        assert!(status.is_success(), "writing {id} failed: {status}");
+    }
+    node.await_searchable("code", rows.len()).await;
+
+    let (is_error, result) = node
+        .call_tool(
+            "search_index",
+            json!({"index": "code", "query": "*", "limit": 0,
+                   "metrics": {"values": ["kind", "path_dir", "calls"], "top": 2}}),
+        )
+        .await;
+    assert!(!is_error, "values failed: {result}");
+    let values = &result["metrics"]["values"];
+    assert_eq!(
+        values["kind"],
+        json!({"counts": [{"value": "fn", "count": 3}, {"value": "section", "count": 1}],
+               "other": 1}),
+        "{result}"
+    );
+    assert_eq!(
+        values["path_dir"],
+        json!({"counts": [{"value": "src/a", "count": 2}, {"value": "src/b", "count": 2}],
+               "other": 1}),
+        "a dirname ghost counts by directory: {result}"
+    );
+    assert_eq!(
+        values["calls"],
+        json!({"counts": [{"value": "new", "count": 2}, {"value": "spawn", "count": 2}]}),
+        "a list counts each value once per document: {result}"
+    );
+
+    // Over the matches alone, and inline on the HTTP search.
+    let body: Value = http()
+        .post(format!("{}/api/code/search", node.url))
+        .json(&json!({"query": "calls:spawn limit 0 values(path_dir)"}))
+        .send()
+        .await
+        .expect("search")
+        .json()
+        .await
+        .expect("search json");
+    assert_eq!(
+        body["metrics"]["values"]["path_dir"],
+        json!({"counts": [{"value": "src/a", "count": 2}]}),
+        "{body}"
+    );
+
+    let (is_error, refused) = node
+        .call_tool(
+            "search_index",
+            json!({"index": "code", "query": "*", "metrics": {"values": ["title"]}}),
+        )
+        .await;
+    assert!(is_error, "a text field is counted: {refused}");
+    assert!(
+        refused.to_string().contains("words, not values"),
+        "the refusal does not say why: {refused}"
+    );
+}

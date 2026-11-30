@@ -17,8 +17,9 @@ pub struct SortSpec {
     pub order: SortOrder,
 }
 
-/// The extremes a search asks for: the lowest value of each field in `min`, the highest of each in
-/// `max`, over every document the query matches (ROADMAP K3).
+/// What a search measures over every document the query matches: the lowest value of each field
+/// in `min`, the highest of each in `max` (ROADMAP K3), and the most frequent values of each in
+/// `values`, `top` of them, with counts (ROADMAP A10).
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct McpMetrics {
@@ -26,6 +27,10 @@ pub struct McpMetrics {
     pub min: Vec<String>,
     #[serde(default)]
     pub max: Vec<String>,
+    #[serde(default)]
+    pub values: Vec<String>,
+    #[serde(default)]
+    pub top: Option<usize>,
 }
 
 /// A regex over one field's stored text, as `search_index` takes it (ROADMAP Y6).

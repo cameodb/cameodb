@@ -33,6 +33,9 @@ fn store() -> (TempDir, HybridStore) {
         "seen": {"type": "date"},
         "slow": {"type": "i64", "fast": false},
         "readings": {"type": "i64"},
+        "kind": {"type": "string", "fast": true},
+        "flag": {"type": "bool"},
+        "tags": {"type": "string"},
     }}))
     .expect("schema");
     schema.normalize_after_deserialization();
@@ -43,17 +46,20 @@ fn store() -> (TempDir, HybridStore) {
         (
             "a",
             json!({"status": "active", "title": "first", "delta": -40, "count": 7,
-                   "score": 1.5, "seen": "2026-01-10T08:00:00Z", "slow": 1, "readings": [3, 90]}),
+                   "score": 1.5, "seen": "2026-01-10T08:00:00Z", "slow": 1, "readings": [3, 90],
+                   "kind": "x", "flag": true, "tags": ["red", "blue", "red"]}),
         ),
         (
             "b",
             json!({"status": "active", "title": "second", "delta": 12, "count": BIG,
-                   "score": -2.25, "seen": "2026-03-01T00:00:00Z", "slow": 2, "readings": [-8]}),
+                   "score": -2.25, "seen": "2026-03-01T00:00:00Z", "slow": 2, "readings": [-8],
+                   "kind": "y", "flag": false, "tags": ["red"]}),
         ),
         (
             "c",
             json!({"status": "retired", "title": "third", "delta": -900, "count": 1,
-                   "score": 99.0, "seen": "2025-06-30T23:59:59Z", "slow": 3}),
+                   "score": 99.0, "seen": "2025-06-30T23:59:59Z", "slow": 3,
+                   "kind": "x", "flag": true, "tags": ["green"]}),
         ),
         // Holds none of the measured fields: it matches, and changes no extreme.
         ("d", json!({"status": "active", "title": "fourth"})),
@@ -74,6 +80,7 @@ fn spec(min: &[&str], max: &[&str]) -> MetricsSpec {
     MetricsSpec {
         min: min.iter().map(|s| s.to_string()).collect(),
         max: max.iter().map(|s| s.to_string()).collect(),
+        ..Default::default()
     }
 }
 
@@ -261,4 +268,199 @@ fn rendered_node_answers_merge_exactly_and_by_instant() {
         }),
         "integers past 2^53 compare exactly, and a date by its instant, not its spelling"
     );
+}
+
+fn values(fields: &[&str], top: Option<usize>) -> MetricsSpec {
+    MetricsSpec {
+        values: fields.iter().map(|s| s.to_string()).collect(),
+        top,
+        ..Default::default()
+    }
+}
+
+/// `(value, count)` pairs of a field, most frequent first.
+fn counted(metrics: &FieldMetrics, field: &str) -> Vec<(JsonValue, u64)> {
+    metrics.values[field]
+        .counts
+        .iter()
+        .map(|c| (c.value.clone(), c.count))
+        .collect()
+}
+
+#[test]
+fn values_are_counted_by_document_from_postings_columns_and_booleans() {
+    let (_temp, store) = store();
+    let metrics = measure(
+        &store,
+        "*",
+        0,
+        &values(&["status", "kind", "flag", "tags", "delta"], None),
+    );
+    // `status` has no column: counted from its postings.
+    assert_eq!(
+        counted(&metrics, "status"),
+        vec![(json!("active"), 3), (json!("retired"), 1)]
+    );
+    // `kind` has one: counted from it; `d` holds no kind and counts nowhere.
+    assert_eq!(
+        counted(&metrics, "kind"),
+        vec![(json!("x"), 2), (json!("y"), 1)]
+    );
+    assert_eq!(
+        counted(&metrics, "flag"),
+        vec![(json!(true), 2), (json!(false), 1)]
+    );
+    // A list counts each distinct element once per document: `a` holds red twice.
+    assert_eq!(
+        counted(&metrics, "tags"),
+        vec![(json!("red"), 2), (json!("blue"), 1), (json!("green"), 1)],
+        "ties in the value's order"
+    );
+    assert_eq!(
+        counted(&metrics, "delta"),
+        vec![(json!(-900), 1), (json!(-40), 1), (json!(12), 1)],
+        "numbers tie in numeric order"
+    );
+}
+
+#[test]
+fn values_are_counted_over_the_matches_alone_and_deletes_drop_out() {
+    let (_temp, store) = store();
+    let asked = values(&["status", "kind"], None);
+    let active = measure(&store, "status:active", 0, &asked);
+    assert_eq!(counted(&active, "status"), vec![(json!("active"), 3)]);
+    assert_eq!(
+        measure(&store, "status:active", 2, &asked),
+        active,
+        "a page and a count carry the same counts"
+    );
+    store
+        .apply_batch(INDEX, vec![WalOp::Delete { id: "a".into() }])
+        .expect("delete");
+    store.commit_index(INDEX).expect("commit");
+    let after = measure(&store, "*", 0, &asked);
+    assert_eq!(
+        counted(&after, "status"),
+        vec![(json!("active"), 2), (json!("retired"), 1)]
+    );
+    assert_eq!(
+        counted(&after, "kind"),
+        vec![(json!("x"), 1), (json!("y"), 1)]
+    );
+    let none = measure(&store, "status:nobody", 0, &asked);
+    assert_eq!(
+        none.to_json(),
+        json!({"values": {"kind": {"counts": []}, "status": {"counts": []}}})
+    );
+}
+
+#[test]
+fn top_lists_the_most_frequent_and_sums_the_rest_as_other() {
+    let (_temp, store) = store();
+    let metrics = measure(&store, "*", 0, &values(&["tags"], Some(1)));
+    assert_eq!(
+        metrics.to_json(),
+        json!({"values": {"tags": {"counts": [{"value": "red", "count": 2}], "other": 2}}})
+    );
+}
+
+#[test]
+fn a_field_with_nothing_to_count_and_a_top_out_of_bounds_are_refused() {
+    let (_temp, store) = store();
+    let refused = |spec: MetricsSpec| {
+        store
+            .search_keys(
+                INDEX,
+                "*",
+                0,
+                None,
+                &SearchOptions {
+                    metrics: Some(&spec),
+                    ..Default::default()
+                },
+            )
+            .expect_err("refused")
+            .to_string()
+    };
+    assert!(refused(values(&["slow"], None)).contains("no fast column"));
+    assert!(refused(values(&["tags"], Some(0))).contains("at least 1"));
+    assert!(refused(values(&["tags"], Some(storage::MAX_VALUES_TOP + 1))).contains("at most"));
+}
+
+#[test]
+fn node_answers_sum_each_value_and_the_last_merge_cuts_to_top() {
+    let mut into = json!({"values": {"tags": {"counts": [
+        {"value": "red", "count": 3}, {"value": "blue", "count": 1}
+    ]}}});
+    storage::merge_metrics_json(
+        &mut into,
+        &json!({"values": {"tags": {"counts": [
+            {"value": "blue", "count": 4}, {"value": "green", "count": 2}
+        ], "other": 5, "exact": false}}}),
+    );
+    assert_eq!(
+        into,
+        json!({"values": {"tags": {"counts": [
+            {"value": "blue", "count": 5}, {"value": "red", "count": 3},
+            {"value": "green", "count": 2}
+        ], "other": 5, "exact": false}}})
+    );
+    storage::finish_metrics_json(&mut into, 1);
+    assert_eq!(
+        into,
+        json!({"values": {"tags": {"counts": [{"value": "blue", "count": 5}],
+                                   "other": 10, "exact": false}}})
+    );
+}
+
+#[test]
+fn a_spec_without_values_is_read_by_a_build_that_predates_them() {
+    let wire = serde_json::to_value(spec(&["delta"], &[])).expect("serialize");
+    assert_eq!(wire, json!({"min": ["delta"], "max": []}));
+    assert_eq!(
+        values(&["tags"], Some(5)).for_sources().top,
+        Some(storage::SOURCE_VALUES),
+        "a source sends every value it can, the merge cuts"
+    );
+}
+
+/// A field with more distinct values among the matches than a source sends keeps its most
+/// frequent, sums the rest into `other`, and says it is not exact — from postings and from a
+/// column alike.
+#[test]
+fn more_distinct_values_than_a_source_sends_are_summed_and_marked_inexact() {
+    let (_temp, store) = store();
+    let distinct = storage::SOURCE_VALUES + 500;
+    let ops = (0..distinct)
+        .map(|n| WalOp::Put {
+            id: format!("many{n}"),
+            json_blob: Some(
+                json!({"status": format!("s{n:05}"), "kind": format!("k{n:05}"),
+                                   "tags": ["common"]}),
+            ),
+        })
+        .collect();
+    store.apply_batch(INDEX, ops).expect("write");
+    store.commit_index(INDEX).expect("commit");
+    for field in ["status", "kind"] {
+        let metrics = measure(&store, "tags:common", 0, &values(&[field], Some(3)));
+        let rendered = &metrics.to_json()["values"][field];
+        assert_eq!(
+            rendered["counts"].as_array().map(Vec::len),
+            Some(3),
+            "{field}: {rendered}"
+        );
+        assert_eq!(rendered["exact"], json!(false), "{field}: {rendered}");
+        let listed: u64 = metrics.values[field]
+            .counts
+            .iter()
+            .take(3)
+            .map(|c| c.count)
+            .sum();
+        assert_eq!(
+            listed + rendered["other"].as_u64().unwrap_or(0),
+            distinct as u64,
+            "{field}: every matching document is counted once, listed or in other"
+        );
+    }
 }

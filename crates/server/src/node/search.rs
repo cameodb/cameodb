@@ -1340,6 +1340,83 @@ pub(super) fn unmeasurable_metric_field(
             ));
         }
     }
+    uncountable_value_field(schema, metrics)
+}
+
+/// The refusal for a `values` count on a field the engine has nothing to count from (ROADMAP
+/// A10), or for a `top` out of bounds. A string or boolean field counts from its postings, a
+/// text field whose tokenizer keeps the whole value too (`raw`, `raw_fold`), which is how a ghost
+/// is declared — `dirname(path)` counted is a count by directory; a number or a date needs its
+/// fast column. A text field that splits words holds words, not values, and is refused rather
+/// than answered with counts of words. Decided from the declared schema, as [`unmeasurable_metric_field`] is.
+fn uncountable_value_field(
+    schema: &IndexSchema,
+    metrics: &storage::MetricsSpec,
+) -> Option<OrchestratorError> {
+    if let Some(reason) = metrics.top_refusal() {
+        return Some(OrchestratorError::Validation(reason));
+    }
+    if schema.fields.is_empty() {
+        return None;
+    }
+    for field in metrics.value_fields() {
+        let refuse = |reason: String| {
+            Some(OrchestratorError::UncountableField {
+                field: field.to_string(),
+                reason,
+            })
+        };
+        if field == "id" || schema.is_shadow_field(field) {
+            return refuse("it is the document key, one document per value".into());
+        }
+        let Some(def) = schema.fields.get(field) else {
+            return refuse("the index has no column of that name".into());
+        };
+        match def.field_type {
+            TantivyFieldType::String | TantivyFieldType::Boolean => {
+                if !def.indexed && !def.is_fast() {
+                    return refuse(
+                        "it is neither indexed nor fast, so nothing records its values".into(),
+                    );
+                }
+            }
+            TantivyFieldType::I64
+            | TantivyFieldType::U64
+            | TantivyFieldType::F64
+            | TantivyFieldType::Date => {
+                if !def.is_fast() {
+                    return refuse(format!(
+                        "a {} field must be declared fast for its values to be counted, and this \
+                         one is not",
+                        def.field_type.to_string()
+                    ));
+                }
+            }
+            // A text field whose tokenizer keeps the whole value holds values, as a string field
+            // does: a ghost is declared that way.
+            TantivyFieldType::Text
+                if matches!(def.tokenizer.as_deref(), Some("raw" | "raw_fold")) =>
+            {
+                if !def.indexed {
+                    return refuse("it is not indexed, so nothing records its values".into());
+                }
+            }
+            TantivyFieldType::Text => {
+                return refuse(
+                    "a text field that splits words holds words, not values; count a string field, or a \
+                     ghost of this one with the raw tokenizer"
+                        .into(),
+                );
+            }
+            _ => {
+                return refuse(format!(
+                    "a {} field has no values to count; values apply to string, boolean, i64, \
+                     u64, f64 and date fields",
+                    def.field_type.to_string()
+                ));
+            }
+        }
+    }
     None
 }
 

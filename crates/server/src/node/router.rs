@@ -145,11 +145,32 @@ pub(super) fn widen_broadcast_op(op: ClientOp, window: SearchWindow) -> ClientOp
             sort,
             array_limit,
             match_elements,
-            metrics,
+            // Every source sends every value it counted, up to `SOURCE_VALUES`: the merge sums
+            // across sources before `finish_values` cuts to the caller's `top`.
+            metrics: metrics.map(storage::MetricsSpec::for_sources),
             grep,
         },
         other => other,
     }
+}
+
+/// The `top` a search's `values` asked for, read before [`widen_broadcast_op`] widens it.
+pub(super) fn values_top(op: &ClientOp) -> Option<usize> {
+    match op {
+        ClientOp::Search {
+            metrics: Some(spec),
+            ..
+        } if !spec.values.is_empty() => Some(spec.values_top()),
+        _ => None,
+    }
+}
+
+/// A broadcast's merged `metrics`, each field's values cut to the caller's `top`.
+fn finish_values(mut metrics: JsonValue, top: Option<usize>) -> JsonValue {
+    if let Some(top) = top {
+        storage::finish_metrics_json(&mut metrics, top);
+    }
+    metrics
 }
 
 /// A peer's answer to a broadcast: the remote ask's own verdict, or the timeout that fired
@@ -1009,6 +1030,7 @@ impl RouterActor {
         op: ClientOp,
     ) -> Result<JsonValue, OrchestratorError> {
         let window = search_window_for(&op, self.default_search_limit);
+        let top = values_top(&op);
         let op = widen_broadcast_op(op, window);
         let fanout = self
             .broadcast_fanout(op, window, |op| self.handle_client_op(op))
@@ -1116,7 +1138,7 @@ impl RouterActor {
             attach_approximate_sort(&mut response, stats.approximate_sort);
             attach_narrowed_default_fields(&mut response, stats.narrowed_default_fields);
             if let Some(metrics) = stats.metrics {
-                response["metrics"] = metrics;
+                response["metrics"] = finish_values(metrics, top);
             }
             if let Some(grep) = stats.grep {
                 response["grep"] = grep;
@@ -1431,6 +1453,7 @@ impl RouterActor {
                 // `widen_broadcast_op` gives every source the fetch count — inside the shared
                 // fan-out, as the non-streaming path's own widening also is.
                 let window = search_window_for(&op, self.default_search_limit);
+                let top = values_top(&op);
                 let op = widen_broadcast_op(op, window);
                 let ClientOp::Search { index, sort, .. } = &op else {
                     unreachable!("matched as a search above")
@@ -1601,7 +1624,7 @@ impl RouterActor {
                     },
                 });
                 if let Some(metrics) = metrics {
-                    response["metrics"] = metrics;
+                    response["metrics"] = finish_values(metrics, top);
                 }
                 if let Some(grep) = grep {
                     response["grep"] = grep;

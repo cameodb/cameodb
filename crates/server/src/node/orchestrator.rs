@@ -1231,6 +1231,7 @@ pub(super) fn is_caller_error(err: &OrchestratorError) -> bool {
         ),
         OrchestratorError::UnsortableField { .. }
         | OrchestratorError::UnmeasurableField { .. }
+        | OrchestratorError::UncountableField { .. }
         | OrchestratorError::UnrunnableQuery { .. }
         | OrchestratorError::SearchDeadlineExceeded { .. }
         | OrchestratorError::NoShardAnswered { .. } => true,

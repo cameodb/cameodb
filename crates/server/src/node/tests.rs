@@ -4837,6 +4837,7 @@ fn a_metric_the_engine_cannot_answer_is_refused_before_any_shard_runs() {
             Some(&storage::MetricsSpec {
                 min: vec!["rank".to_string()],
                 max: vec![field.to_string()],
+                ..Default::default()
             }),
         )
     };
@@ -4868,6 +4869,80 @@ fn a_metric_the_engine_cannot_answer_is_refused_before_any_shard_runs() {
         )
         .is_none(),
         "an index whose schema is not known yet is left to its shards"
+    );
+}
+
+/// A count of values is refused before any shard runs where a shard would have nothing to count
+/// from (ROADMAP A10): text holds words, a number needs its column, the key is one per document.
+/// A string ghost counts — that is how a path is counted by directory.
+#[test]
+fn a_values_count_the_engine_cannot_answer_is_refused_before_any_shard_runs() {
+    let mut schema = IndexSchema::default();
+    for (name, field_type, fast) in [
+        ("rank", TantivyFieldType::I64, None),
+        ("slow", TantivyFieldType::I64, Some(false)),
+        ("title", TantivyFieldType::Text, None),
+        ("status", TantivyFieldType::String, None),
+        ("flag", TantivyFieldType::Boolean, None),
+        ("addr", TantivyFieldType::Ip, Some(true)),
+        ("path", TantivyFieldType::String, None),
+    ] {
+        let mut def = FieldDef::new(name.to_string(), field_type);
+        def.fast = fast;
+        schema.fields.insert(name.to_string(), def);
+    }
+    let mut ghost = FieldDef::new("path_dir".to_string(), TantivyFieldType::Text);
+    ghost.tokenizer = Some("raw".to_string());
+    ghost.ghost = Some(storage::Ghost {
+        source: "path".to_string(),
+        when: None,
+        functions: Vec::new(),
+    });
+    schema.fields.insert("path_dir".to_string(), ghost);
+
+    let asked = |field: &str, top: Option<usize>| {
+        unmeasurable_metric_field(
+            &schema,
+            Some(&storage::MetricsSpec {
+                values: vec![field.to_string()],
+                top,
+                ..Default::default()
+            }),
+        )
+    };
+    for field in ["rank", "status", "flag", "path_dir"] {
+        assert!(asked(field, None).is_none(), "'{field}' counts");
+    }
+    for (field, says) in [
+        ("slow", "declared fast"),
+        ("title", "words, not values"),
+        ("addr", "no values to count"),
+        ("id", "document key"),
+        ("missing", "no column of that name"),
+    ] {
+        let Some(OrchestratorError::UncountableField {
+            field: named,
+            reason,
+        }) = asked(field, None)
+        else {
+            panic!("'{field}' must be refused");
+        };
+        assert_eq!(named, field);
+        assert!(reason.contains(says), "'{field}': {reason}");
+    }
+    for top in [0, storage::MAX_VALUES_TOP + 1] {
+        assert!(
+            matches!(
+                asked("status", Some(top)),
+                Some(OrchestratorError::Validation(_))
+            ),
+            "top {top}"
+        );
+    }
+    assert_eq!(
+        storage::MAX_VALUES_TOP,
+        cameodb_mcp::MAX_VALUES_TOP,
+        "the MCP schema's bound is the engine's"
     );
 }
 

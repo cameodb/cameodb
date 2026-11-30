@@ -400,6 +400,51 @@ curl -s -X POST http://localhost:9480/api/books/search \
 > - The query is the search's own: clauses dropped from it are dropped from the metrics too, and
 >   reported once in `_discarded_clauses`.
 
+> **Values and their counts (`metrics.values`):** name fields in `"metrics": {"values": [...],
+> "top": N}` — or write `values(field)` and `top N` in the query itself — and `metrics.values`
+> carries each field's most frequent values over **every** document the query matches, each with
+> the number of matching documents that hold it, most frequent first. It is how to learn the values
+> a field holds as they are written, and how often, in one request: `refs:Context limit 0
+> values(path_dir)` counts the directories that mention a name.
+>
+> ```bash
+> curl -s -X POST http://localhost:9480/api/books/search \
+>   -H "Content-Type: application/json" \
+>   -d '{"query": "genre:scifi", "limit": 0, "metrics": {"values": ["language"], "top": 2}}'
+> ```
+>
+> ```json
+> {
+>   "hits": [],
+>   "total_hits": 42,
+>   "metrics": {
+>     "values": {
+>       "language": {"counts": [{"value": "en", "count": 30}, {"value": "de", "count": 7}], "other": 5}
+>     }
+>   }
+> }
+> ```
+>
+> - **Which fields:** `string` and `bool` fields, a `text` field whose tokenizer keeps the whole
+>   value (`raw`, `raw_fold` — the way a ghost is declared, so a `dirname` ghost counts by
+>   directory), and `i64`, `u64`, `f64` and `date` fields with a fast column. A text field that
+>   splits words, `id`, and any other field are refused with `400` and `cannot count the values
+>   of 'FIELD'`, before any shard runs.
+> - **How it reads:** from the field's fast column when it has one; otherwise from its postings,
+>   each term's documents intersected with the matches — a walk over the field's postings, so
+>   declaring a string field `fast` makes counts over few matches cheaper.
+> - **`top`:** how many values each field lists, `10` by default, at most `1000`. `other` sums the
+>   counts of the values not listed, and is left out when nothing was.
+> - **Lists** count each distinct element once per document. A value's text is as the index holds
+>   it: a `raw_fold` field's values are folded.
+> - **Exact unless it says otherwise:** each index segment, shard and node keeps at most 1,000
+>   values of a field; one holding more distinct values among its matches keeps its most frequent,
+>   sums the rest into `other`, and the field then carries `"exact": false` — a listed count may be
+>   lower than the truth.
+> - **Cost:** on 2 million documents each holding a distinct value, counting every match takes
+>   about 90 ms from a fast column and 170 ms from postings; a field of 20 values, 6 ms. The
+>   postings walk answers to the search's deadline.
+
 **Response:**
 ```json
 {
