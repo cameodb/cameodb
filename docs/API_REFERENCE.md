@@ -1178,6 +1178,13 @@ automaton is too large to build, is refused with `400`; an invalid one, and lazy
 field, and is refused by a delete by query, which matches values. A hit does not report the array
 elements a regex matched.
 
+`\w`, `\W` and the other wide Unicode classes, such as `\p{L}`, are run as their ASCII part plus
+every non-ASCII character: built exactly, such a class costs a quarter to half a second for each
+shard, and `a\w{2,8}` is too large to build at all. So `/\w+/` matches `žličnjak` and `日本語` as
+Unicode `\w` does, and also a term that holds a non-ASCII symbol such as `–` or `€`. Inside a
+negated class, `[^\w]`, or a class set operation (`&&`, `--`, `~~`), a class is exact. `\d` and
+`\s` are exact.
+
 **Grep — a regular expression over stored text.** `grep` on a search runs a regular expression over
 one field's stored text and answers the query's documents whose text it matches, with the matching
 lines:

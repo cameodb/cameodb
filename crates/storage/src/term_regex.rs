@@ -15,7 +15,13 @@
 //!   it as a regex *and* a stray term, so the value is taken out of the text before it parses.
 //! - **What a pattern may cost.** A pattern longer than [`MAX_PATTERN_CHARS`], or one whose
 //!   automaton passes the size tantivy's regex builder bounds, is refused as a whole query.
+//! - **What a wide class compiles to.** tantivy builds a term regex as a DFA over UTF-8 bytes,
+//!   and a Unicode class of hundreds of ranges — `\w`, `\W`, `\p{L}` — costs 250–400 ms to build
+//!   and refuses `a\w{2,8}` outright. [`widen_classes`] writes each such class as its ASCII part
+//!   and every non-ASCII character, which builds in under a millisecond. A term `\w` matched
+//!   still matches; a term holding a non-ASCII symbol (`–`, `€`, `²`) can match too.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 use tantivy::query_grammar::{UserInputAst, UserInputLeaf, parse_query_lenient};
@@ -130,7 +136,7 @@ pub(crate) fn check_patterns(text: &str) -> Result<(), StoreError> {
             refusal = Some(format!(
                 "a regex of {length} characters is past the limit of {MAX_PATTERN_CHARS}"
             ));
-        } else if let Err(error) = tantivy_fst::Regex::new(pattern)
+        } else if let Err(error) = tantivy_fst::Regex::new(&widen_classes(pattern))
             // The error type is not public; its variants for a pattern that compiles too big
             // are the two this names, the rest being syntax the parser reports.
             && {
@@ -151,6 +157,167 @@ pub(crate) fn check_patterns(text: &str) -> Result<(), StoreError> {
         )),
         None => Ok(()),
     }
+}
+
+/// A class with more non-ASCII ranges than this is widened: Unicode `\w` holds about 770 of
+/// them, `\p{L}` about 650; `\d`, at about 70, builds in a millisecond and is left exact.
+const WIDE_CLASS_RANGES: usize = 100;
+
+/// Every non-ASCII character, as a class item.
+const NON_ASCII: &str = r"\x{80}-\x{10FFFF}";
+
+/// The pattern with each wide Unicode class (see [`WIDE_CLASS_RANGES`]) written as its ASCII part
+/// and every non-ASCII character — a superset, so what the class matched it still matches. A
+/// class only widens where that widens the pattern: not inside a negated bracket, nor on either
+/// side of a class set operation (`&&`, `--`, `~~`). A pattern that does not parse is returned as
+/// written, for the parser to report.
+pub(crate) fn widen_classes(pattern: &str) -> Cow<'_, str> {
+    use regex_syntax::ast::{self, Ast};
+
+    // Cheap way out: a wide class is written with `\w`, `\W`, `\p` or `\P`.
+    if !pattern.contains('\\') {
+        return Cow::Borrowed(pattern);
+    }
+    let Ok(parsed) = ast::parse::Parser::new().parse(pattern) else {
+        return Cow::Borrowed(pattern);
+    };
+
+    #[derive(Default)]
+    struct Found {
+        /// `(start, end, bracketed)` byte spans of the classes to widen; `bracketed` when the
+        /// class is an item inside `[...]`, so the replacement carries no brackets of its own.
+        spans: Vec<(usize, usize, bool)>,
+        case_insensitive: bool,
+    }
+
+    fn flags(items: &[ast::FlagsItem], found: &mut Found) {
+        let mut negated = false;
+        for item in items {
+            match item.kind {
+                ast::FlagsItemKind::Negation => negated = true,
+                ast::FlagsItemKind::Flag(ast::Flag::CaseInsensitive) if !negated => {
+                    found.case_insensitive = true
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn walk(ast: &Ast, found: &mut Found) {
+        match ast {
+            Ast::ClassPerl(class) => {
+                found
+                    .spans
+                    .push((class.span.start.offset, class.span.end.offset, false))
+            }
+            Ast::ClassUnicode(class) => {
+                found
+                    .spans
+                    .push((class.span.start.offset, class.span.end.offset, false))
+            }
+            Ast::ClassBracketed(class) => bracket(class, found),
+            Ast::Flags(set) => flags(&set.flags.items, found),
+            Ast::Repetition(rep) => walk(&rep.ast, found),
+            Ast::Group(group) => {
+                if let ast::GroupKind::NonCapturing(f) = &group.kind {
+                    flags(&f.items, found);
+                }
+                walk(&group.ast, found)
+            }
+            Ast::Alternation(alt) => alt.asts.iter().for_each(|a| walk(a, found)),
+            Ast::Concat(concat) => concat.asts.iter().for_each(|a| walk(a, found)),
+            _ => {}
+        }
+    }
+
+    fn bracket(class: &ast::ClassBracketed, found: &mut Found) {
+        if class.negated {
+            return;
+        }
+        if let ast::ClassSet::Item(item) = &class.kind {
+            class_item(item, found);
+        }
+    }
+
+    fn class_item(item: &ast::ClassSetItem, found: &mut Found) {
+        match item {
+            ast::ClassSetItem::Perl(class) => {
+                found
+                    .spans
+                    .push((class.span.start.offset, class.span.end.offset, true))
+            }
+            ast::ClassSetItem::Unicode(class) => {
+                found
+                    .spans
+                    .push((class.span.start.offset, class.span.end.offset, true))
+            }
+            ast::ClassSetItem::Bracketed(class) => bracket(class, found),
+            ast::ClassSetItem::Union(union) => {
+                union.items.iter().for_each(|i| class_item(i, found))
+            }
+            _ => {}
+        }
+    }
+
+    let mut found = Found::default();
+    walk(&parsed, &mut found);
+    if found.spans.is_empty() {
+        return Cow::Borrowed(pattern);
+    }
+
+    let mut out = String::with_capacity(pattern.len() + 64);
+    let mut at = 0;
+    for (start, end, bracketed) in found.spans {
+        let Some(ascii) = wide_ascii_part(&pattern[start..end], found.case_insensitive) else {
+            continue;
+        };
+        out.push_str(&pattern[at..start]);
+        if !bracketed {
+            out.push('[');
+        }
+        out.push_str(&ascii);
+        out.push_str(NON_ASCII);
+        if !bracketed {
+            out.push(']');
+        }
+        at = end;
+    }
+    if at == 0 {
+        return Cow::Borrowed(pattern);
+    }
+    out.push_str(&pattern[at..]);
+    Cow::Owned(out)
+}
+
+/// For one class written alone (`\w`, `\p{L}`), its ASCII ranges as class items when it is wide,
+/// `None` when it is narrow enough to build as written.
+fn wide_ascii_part(class: &str, case_insensitive: bool) -> Option<String> {
+    use regex_syntax::hir::{Class, HirKind};
+    use std::fmt::Write;
+
+    let hir = regex_syntax::ParserBuilder::new()
+        .case_insensitive(case_insensitive)
+        .build()
+        .parse(class)
+        .ok()?;
+    let HirKind::Class(Class::Unicode(set)) = hir.kind() else {
+        return None;
+    };
+    let wide = set.ranges().iter().filter(|r| r.end() > '\x7f').count();
+    if wide <= WIDE_CLASS_RANGES {
+        return None;
+    }
+    let mut ascii = String::new();
+    for range in set.ranges().iter().filter(|r| r.start() <= '\x7f') {
+        let end = range.end().min('\x7f');
+        let _ = write!(
+            ascii,
+            r"\x{{{:x}}}-\x{{{:x}}}",
+            range.start() as u32,
+            end as u32
+        );
+    }
+    Some(ascii)
 }
 
 fn visit(ast: &UserInputAst, found: &mut impl FnMut(&str)) {
@@ -195,5 +362,65 @@ mod tests {
         assert_eq!(pass.text, "(f:pathvalue1)");
         let pass = separate_path_values("f:/a+/ OR (f:/b/)", &IndexSchema::default());
         assert_eq!(pass.text, "f:/a+/ OR (f:/b/)");
+    }
+
+    #[test]
+    fn a_wide_class_is_written_as_ascii_and_every_non_ascii_character() {
+        let word = r"[\x{30}-\x{39}\x{41}-\x{5a}\x{5f}-\x{5f}\x{61}-\x{7a}\x{80}-\x{10FFFF}]";
+        assert_eq!(widen_classes(r"a\w+b"), format!("a{word}+b"));
+        assert_eq!(
+            widen_classes(r"Function[A-Z]\w*Hash\w*"),
+            format!("Function[A-Z]{word}*Hash{word}*")
+        );
+        // Inside a bracket, as items of it.
+        assert_eq!(
+            widen_classes(r"[\w-]+"),
+            format!("[{}-]+", &word[1..word.len() - 1])
+        );
+        // `\W` keeps every ASCII non-word character and gains the rest.
+        let widened = widen_classes(r"\W");
+        assert!(widened.starts_with(r"[\x{0}-\x{2f}"), "{widened}");
+        assert!(widened.ends_with(r"\x{80}-\x{10FFFF}]"), "{widened}");
+        assert!(widen_classes(r"\p{L}+").contains(r"\x{41}-\x{5a}\x{61}-\x{7a}\x{80}"));
+        // Case-insensitive, `\p{Lu}` keeps the lowercase ASCII letters it matches.
+        assert!(widen_classes(r"(?i)\p{Lu}").contains(r"\x{61}-\x{7a}"));
+        assert!(!widen_classes(r"\p{Lu}").contains(r"\x{61}-\x{7a}"));
+    }
+
+    #[test]
+    fn a_class_is_left_where_widening_would_narrow_or_gains_nothing() {
+        for pattern in [
+            r"[^\w]+",   // negated: a wider item is a narrower class
+            r"[\w--_]+", // a set operation
+            r"\d+",      // narrow enough to build as written
+            r"\s",
+            r"[A-Za-z0-9_]+",
+            "plain",
+            r"[a-/", // does not parse: left for the parser to report
+        ] {
+            assert!(
+                matches!(widen_classes(pattern), Cow::Borrowed(p) if p == pattern),
+                "{pattern}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_widened_class_matches_what_unicode_word_matches_and_builds_fast() {
+        let exact = regex::Regex::new(r"^\w+$").unwrap();
+        let wide = regex::Regex::new(&format!("^{}$", widen_classes(r"\w+"))).unwrap();
+        for term in ["functionhash", "žličnjak", "日本語", "naïve_x"] {
+            assert!(exact.is_match(term) && wide.is_match(term), "{term}");
+        }
+        // A superset: a non-ASCII symbol is taken as a word character.
+        for term in ["a–b", "x²"] {
+            assert!(!exact.is_match(term) && wide.is_match(term), "{term}");
+        }
+        // Built as written, `a\w{2,8}` passes the automaton cap; widened, it builds.
+        assert!(tantivy_fst::Regex::new(r"a\w{2,8}").is_err());
+        let started = std::time::Instant::now();
+        tantivy_fst::Regex::new(&widen_classes(r"a\w{2,8}")).unwrap();
+        tantivy_fst::Regex::new(&widen_classes(r"Function[A-Z]\w*Hash\w*")).unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_millis(100));
     }
 }

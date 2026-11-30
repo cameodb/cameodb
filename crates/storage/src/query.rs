@@ -1160,7 +1160,19 @@ fn screen_clause(
                              `{name}` could match one window only; the clause was dropped"
                         ),
                     ),
-                    Some(_) => return Some(UserInputAst::Leaf(leaf)),
+                    // A wide Unicode class built as written costs hundreds of milliseconds.
+                    Some(_) => {
+                        let widened = crate::term_regex::widen_classes(pattern);
+                        return Some(match widened {
+                            std::borrow::Cow::Borrowed(_) => UserInputAst::Leaf(leaf),
+                            std::borrow::Cow::Owned(pattern) => {
+                                UserInputAst::Leaf(Box::new(UserInputLeaf::Regex {
+                                    field: field.clone(),
+                                    pattern,
+                                }))
+                            }
+                        });
+                    }
                 }
                 return None;
             }

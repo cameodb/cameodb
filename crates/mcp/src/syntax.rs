@@ -181,6 +181,11 @@ pub const OPERATORS: &[Operator] = &[
                  with `400`. Lazy repetition, `^`, `$` and `\\b` are not available. A regex names \
                  its field, and on a `trigram` field is dropped and reported.",
             ),
+            Caveat::all(
+                "`\\w`, `\\W` and wide Unicode classes such as `\\p{L}` match every non-ASCII \
+                 character: `/\\w+/` matches `žličnjak` and `日本語`, and also a term holding `–` \
+                 or `€`. Inside a negated class, `[^\\w]`, they are exact.",
+            ),
         ],
     },
     Operator {

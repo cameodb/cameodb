@@ -99,7 +99,9 @@ as soon as that node is upgraded.
   such as `location:/electronics/phones` is still dropped and reported, with a note asking for
   quotes, and no longer leaves a stray term behind. A pattern over 1024 characters or with too
   large an automaton is refused with `400`; a regex with no field, or on a `trigram` field, is
-  dropped and reported. A delete by query still refuses a regex.
+  dropped and reported. A delete by query still refuses a regex. `\w`, `\W` and other wide
+  Unicode classes match every non-ASCII character, which builds in under a millisecond where the
+  exact class took 250–400 ms a shard and refused `a\w{2,8}`.
 - **A wide json field listed a part at a time** (ROADMAP Y8). A listing cut at 200 paths — a field
   whose keys are data, such as dependency names — names the field's top-level keys as
   `paths_seen_top`, and `GET /_config?paths_under=data.package` (MCP `describe_index` with

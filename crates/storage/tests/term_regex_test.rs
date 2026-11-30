@@ -183,3 +183,37 @@ fn a_pattern_past_the_cap_is_refused() {
     let (_, notes) = found(&store, "path:/[a-/ OR path:/.*main.*/");
     assert!(notes.iter().any(|n| n.contains("regex")), "{notes:?}");
 }
+
+#[test]
+fn a_word_class_matches_non_ascii_terms_without_a_slow_build() {
+    let temp = TempDir::new().unwrap();
+    let store = store(&temp);
+    for (id, path) in [("e", "žličnjak"), ("f", "日本語"), ("g", "a–b")] {
+        store
+            .apply_write(
+                INDEX,
+                WalOp::Put {
+                    id: id.to_string(),
+                    json_blob: Some(json!({"path": path})),
+                },
+            )
+            .expect("write");
+    }
+    store.commit_index(INDEX).unwrap();
+    let started = std::time::Instant::now();
+    // `\w` keeps its Unicode meaning: Croatian and CJK values are words — and, a superset, so is
+    // a value holding a non-ASCII symbol.
+    assert_eq!(ids(found(&store, r"path:/\w+/")), ["e", "f", "g"]);
+    assert_eq!(ids(found(&store, r"path:/žli\w{2,8}/")), ["e"]);
+    // Built as written, this pattern was refused as too large; widened, it runs.
+    assert_eq!(ids(found(&store, r"path:/a\w{2,8}/")), ["g"]);
+    // A superset: a non-ASCII symbol counts as a word character.
+    assert_eq!(ids(found(&store, r"path:/a\wb/")), ["g"]);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(1),
+        "{:?}",
+        started.elapsed()
+    );
+    // Negated, the class stays exact, and builds as slowly as it did.
+    assert_eq!(ids(found(&store, r"path:/a[^\w]b/")), ["g"]);
+}
