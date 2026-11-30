@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.11] - 2026-11-30
+
 **Upgrading from 0.3.10.** Existing indexes are unchanged, their json fields included. Three
 things need every node of a cluster upgraded first:
 

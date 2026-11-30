@@ -444,7 +444,7 @@ checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 
 [[package]]
 name = "bench"
-version = "0.3.10"
+version = "0.3.11"
 dependencies = [
  "anyhow",
  "client",
@@ -581,7 +581,7 @@ dependencies = [
 
 [[package]]
 name = "cameodb_mcp"
-version = "0.3.10"
+version = "0.3.11"
 dependencies = [
  "axum",
  "futures",
@@ -746,7 +746,7 @@ checksum = "1c133bc6a41be0d194c306b5506d15e6feeea7b1d6604bd3f8310dfb2ca96486"
 
 [[package]]
 name = "client"
-version = "0.3.10"
+version = "0.3.11"
 dependencies = [
  "anyhow",
  "clap",
@@ -780,7 +780,7 @@ dependencies = [
 
 [[package]]
 name = "cluster"
-version = "0.3.10"
+version = "0.3.11"
 dependencies = [
  "anyhow",
  "serde",
@@ -4397,7 +4397,7 @@ dependencies = [
 
 [[package]]
 name = "server"
-version = "0.3.10"
+version = "0.3.11"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -4631,7 +4631,7 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
 name = "storage"
-version = "0.3.10"
+version = "0.3.11"
 dependencies = [
  "anyhow",
  "chrono",
