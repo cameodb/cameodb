@@ -7128,9 +7128,15 @@ to a container with another address and checks it rejoins with its shards, every
 answering as before, and the old address dropped from the registry; fix what it finds; DEPLOYMENT
 describes the procedure, beside the existing "restore it whole" rule.
 
-## Y. Indexing posture — delivered items
+## Y. Indexing posture — code, substrings, regex and JSON ✅ Done
 
-Y5–Y7 stand in [ROADMAP.md](../ROADMAP.md#y-indexing-posture--code-substrings-regex-and-json--done).
+Opened 2026-11-28, from indexing a repository's own code into a node: one row per code element
+(a function, a struct, an impl head, an imports block, the `}` that closes a block), every byte of
+a tracked file in exactly one row, so a file is its rows in order. Searching it showed what the
+engine lacked for code and for structured text generally: identifiers in their naming conventions
+(Y1), substrings and suffixes (Y2–Y4), regular expressions (Y5, Y6), and paths into a json value
+(P5). Y7 is the loader; Y8–Y10 were found using it — a wide json field, and what an agent pays in
+context and turns to navigate through MCP. Delivered whole 2026-11-28 to 2026-11-30, for 0.3.11.
 
 ### Y1 — `code` analyzers: identifiers read in any naming convention
 
@@ -7504,6 +7510,46 @@ header's declarations beside a source file's definitions); the Y2–Y6 ghosts in
 land; the index name — `code` on a node inside a repository, the repository's name on a node
 holding many; and a check against a large C++ codebase, millions of lines, for row counts, load
 time and `verify`.
+
+### Y9 — MCP search answers shaped for the agent reading them
+
+✅ **Done** 2026-11-29, unreleased (0.3.11), `b2760dc`. Filed from agents navigating the code
+index: an answer carried every field name on every hit, a sixteen-digit score and the engine's
+own timings, and `describe_index` repeated five flags on every field and the same operator caveats
+under each type. Agents paid for both in context.
+
+- **Search answers as a table.** With `fields`, `search_index` and `search_across_indexes` answer
+  `columns` (the fields in the order asked, then any metadata a hit carries) and `rows`, one array
+  per hit; a federated answer projected on every index leads with `_index_source`. `stats`,
+  `took_ms` and `hits_returned` are left off; `_score` comes back only when named, to three
+  significant digits; `_grep` lines as `[line, text]`. `total_hits`, `limit`, `offset`, `errors`,
+  `grep` and `_warning` stay. The HTTP API is unchanged.
+- **`describe_index` states each flag's default once.** Flags are written only where they differ
+  from `field_defaults`; `query_hints` is `types` (the forms each type takes) and `caveats` (once per
+  form); `fields` describes some fields only.
+- **Checked against 0.3.10.** Both builds answered the same seeded index: every field's flags
+  rebuilt from `field_defaults` matched, the hints and tokenizer rules kept their meaning, and hit
+  values were identical; only the engine bookkeeping was gone by design.
+
+### Y10 — Several searches in one call, and the head of each long string
+
+✅ **Done** 2026-11-29, unreleased (0.3.11), `87fa845`, with the `queries` schema trimmed in
+`84810c1`. Filed from a two-agent comparison on a 13.7-million-line repository: the agent using the
+index spent 37 turns where a shell agent spent 22, one MCP call per question and a separate file
+read per element found, each round trip re-reading its whole context.
+
+- **`queries` on `search_index`:** a query string, an object with its own `query` and arguments, or
+  a list of up to 20; entries fall back to the call's arguments; a list answers as `results` in
+  order, each with its `query` first and a failing search carrying `error` in its place. Every entry
+  is checked before any runs; the searches run concurrently, share one answer's byte allowance and
+  count against the rate limit as that many. An entry's schema reuses the call's argument shapes
+  without their prose: the property fell from 4,156 characters to 1,908.
+- **`chars N`** keeps the first N characters of every string in a hit at any depth, `id` and `_`
+  metadata whole, the cut strings named in `_truncated_strings` with their length; off by default,
+  applied by the answering node after a grep read the whole text. HTTP search and both MCP search
+  tools take it; the streamed search refuses it.
+- **Measured.** With both, the index agent's run fell to 8–12 turns against the shell agent's 9–12
+  on the same task, reading 6.4 KB of skill rather than 11.2 KB.
 
 ## Phases 1–9 — Foundations through advanced architecture ✅ Done
 

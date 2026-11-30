@@ -31,8 +31,8 @@ and T, and R's R1 and R2, were released in 0.3.9 on 2026-11-05.
 [W. Mixed-workload review](docs/ROADMAP-ARCHIVE.md#w-mixed-workload-review--done) (archived), filed and closed 2026-11-13, is a review of a node taking searches, bulk and single writes and deletes by query at once: W1–W7, in 0.3.10.
 [X. Stored documents, compressed](docs/ROADMAP-ARCHIVE.md#x-stored-documents-compressed--done) (archived), filed and closed 2026-11-13, stores a document row LZ4-compressed against a dictionary the index's own first documents fill: X1, in 0.3.10, and the first change to the storage format since 0.3.9; X2, 2026-11-14, adds zstd as a node's choice beside LZ4.
 What 0.3.10 carries is set under [The 0.3.10 scope](#the-0310-scope-2026-11-09).
-[Y. Indexing posture](#y-indexing-posture--code-substrings-regex-and-json--done), opened 2026-11-28, is what makes the
-engine fit source code and other structured text: Y1 (the `code` analyzers), Y2 (`trigram`, `default_fold`), Y3 (ghost functions), Y4 (leading wildcards), Y5 (term regex), Y6 (grep), Y7 (the code index loader) and Y8 are done — the whole group, built 2026-11-28 and 29 — and with
+[Y. Indexing posture](docs/ROADMAP-ARCHIVE.md#y-indexing-posture--code-substrings-regex-and-json--done) (archived), opened 2026-11-28, is what makes the
+engine fit source code and other structured text: Y1 (the `code` analyzers), Y2 (`trigram`, `default_fold`), Y3 (ghost functions), Y4 (leading wildcards), Y5 (term regex), Y6 (grep), Y7 (the code index loader), Y8, and Y9 and Y10 (MCP answers shaped for an agent, several searches per call) are done — the whole group, built 2026-11-28 to 30 — and with
 [P5](docs/ROADMAP-ARCHIVE.md#p5--native-json-fields-paths-typed-values-ranges) are the target of 0.3.11, set under
 [The 0.3.11 scope](#the-0311-scope-2026-11-28).
 
@@ -87,7 +87,7 @@ on one.
 | V — Cluster HA | ◐ Partial | V1–V13, opened 2026-11-08; V1 (a node bringing new shards refused) and V13 (a node moved to another machine) done 2026-11-09, with OB26, O4 and N17's cluster items, in 0.3.10. A cluster is partitioned (`replication_factor = 1`, today's behaviour, for systems that are not critical or whose HA is in the hardware) or replicated; two nodes are partitioned or a mirror. Phase 1, HA: the mirror — document versions, the change stream, the copy operation (V2–V5), with the schema round working with a peer down (OB26's bootstrap is done); no shard placement needed. Phase 2, a robust partitioned cluster: N11, then cluster metadata on a quorum of voters with a single-key compare-and-set, no Raft log, and shards owned by the cluster (V6–V8). Phase 3: move, drain, rebalance (V10) and replication with fewer copies than nodes (V9). Phase 4: online reindex and splitting (V11, V12) |
 | U — Post-0.3.9 features | ✅ Done, unreleased (0.3.10) | U3, `raw_fold` — a whole value matched in any case, diacritics folded — done 2026-11-09, in 0.3.10. U1, CJK analyzers — `cjk` (characters and character pairs, so Chinese, Japanese and Korean are searchable by word) and `cjk_fold` (traditional Chinese folded to simplified first, so a query in either script finds both) — done 2026-11-06. U2, Japanese and Korean folds — `cjk_ja_fold` (old-style kanji to new) and `cjk_ko_fold` (Hanja to Hangul, with the initial-sound rule) — done 2026-11-06 |
 | X — Stored documents, compressed | ✅ Done, unreleased (0.3.10) | X1 done 2026-11-13: a document row in a shard's `store.redb` is LZ4-compressed against a 64 KB dictionary of the index's first documents, append-only so every row stays readable as it fills. Text rows take 29–61% of their bytes, bulk ingest +20%, search and single writes unchanged; `cameodb compact --rewrite` compresses what a node wrote before. 0.3.9 cannot read what 0.3.10 then writes. X2 done 2026-11-14: `[storage] document_compression = "lz4"` (default) or `"zstd"` (level 1), per node, for writes only — rows of both kinds are always read; prose rows 45% of their bytes against LZ4's 61%; dictionary size, level, frame and trained dictionaries measured |
-| Y — Indexing posture: code, substrings, regex and JSON | ✅ Done | Y1, the `code`, `code_ident` and `code_stem` analyzers, done 2026-11-28, unreleased. Y2, the `trigram` and `default_fold` analyzers, done 2026-11-28, unreleased. Y3, ghost functions — `reverse`, `basename`, `dirname`, `extension`, `host` — done 2026-11-28, unreleased. Y4, leading wildcards answered from ghosts, done 2026-11-28, unreleased. Y5, term regex, and Y6, grep over stored text, done 2026-11-29, unreleased. Y8, a wide json field listed a part at a time, done 2026-11-28, unreleased. Y7, the code index loader with C and C++, done 2026-11-29, unreleased. |
+| Y — Indexing posture: code, substrings, regex and JSON | ✅ Done | Y1, the `code`, `code_ident` and `code_stem` analyzers, done 2026-11-28, unreleased. Y2, the `trigram` and `default_fold` analyzers, done 2026-11-28, unreleased. Y3, ghost functions — `reverse`, `basename`, `dirname`, `extension`, `host` — done 2026-11-28, unreleased. Y4, leading wildcards answered from ghosts, done 2026-11-28, unreleased. Y5, term regex, and Y6, grep over stored text, done 2026-11-29, unreleased. Y8, a wide json field listed a part at a time, done 2026-11-28, unreleased. Y7, the code index loader with C and C++, done 2026-11-29, unreleased. Y9, MCP search answers shaped for the agent, and Y10, several searches per call and `chars`, done 2026-11-29, unreleased; the group archived 2026-11-30. |
 | W — Mixed-workload review | ✅ Done, unreleased (0.3.10) | W1–W7 done 2026-11-13: a review of one node taking searches, bulk and single writes and deletes by query together. One bug (an index lost its idle commit when its shard's writer thread was replaced), one cadence regression (the operation backstop committed ahead of the interval under bulk), a delete by query that paid a store lookup per match on any index under ingestion, unserialized reader reloads, admission at the door that let one kind of request take every permit, and a worker that stopped serving reads behind its limit of set-aside writes |
 
 ## Reconciliation, 2026-08-26
@@ -381,6 +381,11 @@ declaration, so no existing index changes until its schema asks for something ne
   added to the scope and done the same day.
 - **Tooling:** ✅ [Y7](docs/ROADMAP-ARCHIVE.md#y7--the-code-index-loader), the code index loader, with C and C++ — checked
   against a large C++ codebase, 13.7 million lines — **done 2026-11-29**.
+- **Added 2026-11-29:** ✅ [Y9](docs/ROADMAP-ARCHIVE.md#y9--mcp-search-answers-shaped-for-the-agent-reading-them), MCP search
+  answers as a table with flag defaults stated once, and ✅
+  [Y10](docs/ROADMAP-ARCHIVE.md#y10--several-searches-in-one-call-and-the-head-of-each-long-string), `queries` and
+  `chars` — both from measuring an agent navigating the code index against one using a shell —
+  **done 2026-11-29**.
 - **Added 2026-11-30:** ✅ [A10](docs/ROADMAP-ARCHIVE.md#a10--the-values-a-field-holds-counted-over-the-matches), a field's
   values counted over the matches — **done 2026-11-30**; with it ✅ A2's syntax resource, `cameodb://syntax`, ✅ N17's field-set
   and string read-back items, and ✅ a check of C2 against the shapes Y5, Y6 and A10 added — **all
@@ -502,6 +507,8 @@ first written down here, so the chronology stays visible under the cost ordering
 | [Y6](docs/ROADMAP-ARCHIVE.md#y6--grep-a-regex-over-stored-text) | Grep — a regex over stored text: trigram candidates, verified, matching lines returned; done 2026-11-29 | — | 2026-11-28 | ✅ |
 | [Y7](docs/ROADMAP-ARCHIVE.md#y7--the-code-index-loader) | The code index loader — a repository's tracked files, a row per code element, rebuildable byte for byte; C and C++, checked on 13.7 million lines; done 2026-11-29 | — | 2026-11-28 | ✅ |
 | [Y8](docs/ROADMAP-ARCHIVE.md#y8--a-wide-json-field-listed-a-part-at-a-time) | A wide json field listed a part at a time — `paths_seen_top` on a cut listing, `paths_under` on the schema read and `describe_index`, `validate_query` checking a path in the part it sits in; found testing the code index; done 2026-11-28 | — | 2026-11-28 | ✅ |
+| [Y9](docs/ROADMAP-ARCHIVE.md#y9--mcp-search-answers-shaped-for-the-agent-reading-them) | MCP search answers shaped for the agent — `columns` + `rows`, flag defaults stated once; found navigating the code index; done 2026-11-29 | — | 2026-11-29 | ✅ |
+| [Y10](docs/ROADMAP-ARCHIVE.md#y10--several-searches-in-one-call-and-the-head-of-each-long-string) | Several searches in one call, and the head of each long string — `queries`, `chars`; done 2026-11-29 | — | 2026-11-29 | ✅ |
 
 ---
 
@@ -3024,21 +3031,8 @@ a second dictionary for an index whose documents drift, compression in parallel 
 
 ## Y. Indexing posture — code, substrings, regex and JSON ✅ Done
 
-Opened 2026-11-28, from indexing a repository's own code into a node: one row per code element
-(a function, a struct, an impl head, an imports block, the `}` that closes a block), every byte of
-a tracked file in exactly one row, so a file is its rows in order. Searching it showed what the
-engine lacked for code and for structured text generally: identifiers in their naming conventions
-(Y1, done), substrings and suffixes (Y2–Y4), regular expressions (Y5, Y6), and paths into a json
-value (P5). The target is 0.3.11 ([scope](#the-0311-scope-2026-11-28)).
-
-- ✅ [**Y1 — `code` analyzers: identifiers read in any naming convention**](docs/ROADMAP-ARCHIVE.md#y1--code-analyzers-identifiers-read-in-any-naming-convention)
-- ✅ [**Y2 — `trigram` and `default_fold`**](docs/ROADMAP-ARCHIVE.md#y2--trigram-and-default_fold)
-- ✅ [**Y3 — Ghost functions: a value transformed before it is analysed**](docs/ROADMAP-ARCHIVE.md#y3--ghost-functions-a-value-transformed-before-it-is-analysed)
-- ✅ [**Y4 — Leading wildcards answered from ghosts**](docs/ROADMAP-ARCHIVE.md#y4--leading-wildcards-answered-from-ghosts)
-- ✅ [**Y5 — Term regex**](docs/ROADMAP-ARCHIVE.md#y5--term-regex)
-- ✅ [**Y6 — Grep: a regex over stored text**](docs/ROADMAP-ARCHIVE.md#y6--grep-a-regex-over-stored-text)
-- ✅ [**Y7 — The code index loader**](docs/ROADMAP-ARCHIVE.md#y7--the-code-index-loader)
-- ✅ [**Y8 — A wide json field listed a part at a time**](docs/ROADMAP-ARCHIVE.md#y8--a-wide-json-field-listed-a-part-at-a-time)
+Y1–Y10 are done; see [Y. Indexing posture](docs/ROADMAP-ARCHIVE.md#y-indexing-posture--code-substrings-regex-and-json--done). What the code
+index found the engine lacking, and the two-agent measurements behind Y9 and Y10, are recorded there.
 
 ---
 
@@ -3058,6 +3052,7 @@ was delivered, its stub stands above in its place; these groups were delivered w
 - ✅ [**U. Post-0.3.9 features**](docs/ROADMAP-ARCHIVE.md#u-post-039-features--done) — U1–U3
 - ✅ [**W. Mixed-workload review**](docs/ROADMAP-ARCHIVE.md#w-mixed-workload-review--done) — W1–W7
 - ✅ [**X. Stored documents, compressed**](docs/ROADMAP-ARCHIVE.md#x-stored-documents-compressed--done) — X1–X2
+- ✅ [**Y. Indexing posture — code, substrings, regex and JSON**](docs/ROADMAP-ARCHIVE.md#y-indexing-posture--code-substrings-regex-and-json--done) — Y1–Y10
 
 The archive also holds the original write-up of every delivered phase, the measurements, and the settled decisions:
 what the affinity flags cost, what the audit trail costs, the non-goals recorded so they are not re-litigated, and the

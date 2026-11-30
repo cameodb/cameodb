@@ -21,6 +21,20 @@ things need every node of a cluster upgraded first:
   single value to order by — and a sort names a path inside it instead, which a node still on
   0.3.10 refuses.
 
+Some searches also need every node upgraded first, because a search reaches every node holding
+the index and peers read each other's requests by field name:
+
+- **`grep`** — a node still on 0.3.10 does not know the field and skips it, so it answers the
+  query without the regex: its hits are merged unverified and the answer's `grep` report counts
+  only the upgraded nodes.
+- **`metrics.values`** — a node still on 0.3.10 cannot read a request that carries it; its share
+  fails and the answer is partial, naming it in `errors`.
+- **Term regex (`field:/pattern/`) and leading wildcards (`*suffix`)** — a node still on 0.3.10
+  reads these clauses under its own rules, not these.
+
+`queries`, `chars` and the MCP answer shape are applied by the node answering the caller and work
+as soon as that node is upgraded.
+
 ### Added
 
 - **Json fields indexed by path** (ROADMAP P5). Beside the words of the whole value, which
@@ -120,7 +134,7 @@ things need every node of a cluster upgraded first:
   nothing, `field:IN [a b]` is each value as a substring, and a bare term does not search the
   field unless `default_fields` names it. `default_fold` is `default` with diacritics folded and no
   language: `zupanija` finds `Županija`, word by word, where `raw_fold` keeps the whole value.
-- **`chars`: the head of each long string in a hit.** `"chars": N` on a search, or inline
+- **`chars`: the head of each long string in a hit** (ROADMAP Y10). `"chars": N` on a search, or inline
   `chars N`, keeps at most N characters of every string in each hit, at any depth; the top-level
   `id` and `_`-prefixed metadata stay whole. A hit that lost characters names each string in
   `_truncated_strings` with the length it had, by the paths `_truncated_arrays` uses. Off by
@@ -129,7 +143,7 @@ things need every node of a cluster upgraded first:
   `search_across_indexes` take it. On a code index, projecting `text` with `chars` returns short
   elements whole and the head of long ones in the same call that locates them, rather than a
   separate file read per hit.
-- **Several searches in one MCP `search_index` call.** `queries` takes a query string, an object
+- **Several searches in one MCP `search_index` call** (ROADMAP Y10). `queries` takes a query string, an object
   with its own `query` and any of `index`, `limit`, `offset`, `fields`, `sort`, `array`, `chars`,
   `matches`, `metrics` and `grep`, or a list of up to 20 of them. What an entry leaves out comes
   from the call's own arguments. A list is answered as `results`, one answer per search in order,
@@ -160,7 +174,7 @@ things need every node of a cluster upgraded first:
 
 ### Changed
 
-- **MCP search answers are shaped for the agent reading them.** With `fields`, `search_index`
+- **MCP search answers are shaped for the agent reading them** (ROADMAP Y9). With `fields`, `search_index`
   and `search_across_indexes` answer with a table: `columns` names the fields once, in the order
   asked, then any metadata a hit carries (`_grep`, `_truncated_arrays`, `_matched_elements`), and
   `rows` holds one array per hit. Without `fields` the hits stay whole documents. The engine's
@@ -170,7 +184,7 @@ things need every node of a cluster upgraded first:
   nine code-navigation tasks the answers are 58% of their former size, and the tokens an agent
   spends on them fell from 6,349 to 4,080 — against 7,868 for the same tasks done with `rg`. The
   HTTP API is unchanged and still returns all of it.
-- **`describe_index` states each flag's default once.** A field carries `searchable`,
+- **`describe_index` states each flag's default once** (ROADMAP Y9). A field carries `searchable`,
   `sortable`, `returned`, `default_search` and `shadow` only where it differs from
   `field_defaults`, and `query_hints` lists per type the forms it supports (`types`) and per form
   what changes its result (`caveats`), once instead of under every type sharing the form. Nothing
