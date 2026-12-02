@@ -1,0 +1,92 @@
+# The local gate's lint, supply-chain and test suites, on every push to develop or main and
+# on pull requests into them.
+#
+# Runs only in the public repository, cameodb/cameodb. A private copy (the maintainer's
+# development repository) carries this file too, and every job is skipped there.
+#
+# The checks are scripts/validate/deps.sh and the same `cargo test --workspace` that
+# scripts/validate/unit.sh runs, so a red build reproduces locally with those scripts.
+name: ci
+
+on:
+  push:
+    branches: [develop, main]
+  pull_request:
+    branches: [develop, main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A newer push to the same branch or pull request supersedes the run in progress.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # .cargo/config.toml turns incremental builds on for local work; in CI they only bloat
+  # the cache.
+  CARGO_INCREMENTAL: "0"
+  RUST_BACKTRACE: "1"
+
+jobs:
+  lint:
+    name: fmt, clippy, audit, deny
+    if: github.repository == 'cameodb/cameodb'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # rust-toolchain.toml names the compiler; with no argument rustup installs that one,
+      # and deps.sh then checks rustc against the pin.
+      - name: Toolchain from rust-toolchain.toml
+        run: rustup toolchain install && rustc --version
+
+      # The versions used on the maintainer's machine, so CI and the local gate agree on
+      # what each tool reports. Move them together.
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        with:
+          tool: cargo-deny@0.20.2,cargo-audit@0.23.0
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.event_name == 'push' }}
+
+      # deps.sh reports a missing tool as SKIP and still passes; in CI every tool is
+      # installed, so a SKIP means a check silently did not run and fails the job.
+      - name: scripts/validate/deps.sh
+        run: |
+          set -o pipefail
+          scripts/validate/deps.sh | tee "$RUNNER_TEMP/deps.log"
+          if grep -q 'SKIP' "$RUNNER_TEMP/deps.log"; then
+            echo "::error::deps.sh skipped a check"
+            exit 1
+          fi
+
+  test:
+    name: test (${{ matrix.os }})
+    if: github.repository == 'cameodb/cameodb'
+    strategy:
+      fail-fast: false
+      matrix:
+        # Linux is where it runs in production; macOS arm64 is where it is developed and
+        # the platform of the macOS release binary.
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Toolchain from rust-toolchain.toml
+        run: rustup toolchain install && rustc --version
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.event_name == 'push' }}
+
+      # Called directly rather than through unit.sh, which keeps only a summary of the
+      # output; here the full log is what a failure is read from.
+      - name: cargo test --workspace
+        run: cargo test --workspace
