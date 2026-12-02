@@ -418,9 +418,16 @@ mod tests {
         }
         // Built as written, `a\w{2,8}` passes the automaton cap; widened, it builds.
         assert!(tantivy_fst::Regex::new(r"a\w{2,8}").is_err());
+        // Both builds take ~15 ms in a debug build on a developer machine; unwidened, one
+        // Unicode \w build took 250–400 ms in release. The bound sits between the two with
+        // room for a shared CI runner running every test at once, where 100 ms was exceeded.
         let started = std::time::Instant::now();
         tantivy_fst::Regex::new(&widen_classes(r"a\w{2,8}")).unwrap();
         tantivy_fst::Regex::new(&widen_classes(r"Function[A-Z]\w*Hash\w*")).unwrap();
-        assert!(started.elapsed() < std::time::Duration::from_millis(100));
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "two widened builds took {elapsed:?}"
+        );
     }
 }
