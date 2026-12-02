@@ -690,6 +690,30 @@ integrity check every time it starts, before reading it.
 Two processes writing one data directory damage it this way; the node now refuses a second
 process on its directories — see "One process per data directory".
 
+## 🍎 macOS: the binary
+
+The macOS release is a single program, `mac/cameodb`, built for Apple Silicon (arm64) only.
+There is no installer and no service. Homebrew's `bin` (`$(brew --prefix)/bin`) is already on
+your `PATH`, so put the program there:
+
+```bash
+xattr -d com.apple.quarantine cameodb 2>/dev/null   # a browser download is quarantined; Gatekeeper refuses to run it
+chmod +x cameodb
+mv cameodb "$(brew --prefix)/bin/"
+which cameodb && cameodb --version
+```
+
+Without Homebrew, use `~/bin`, and add it to your `PATH` once:
+
+```bash
+mkdir -p ~/bin && mv cameodb ~/bin/
+echo 'export PATH="$HOME/bin:$PATH"' >> ~/.zshrc && exec zsh
+```
+
+To upgrade, replace the file the same way. A binary you build from source can be linked into
+the same place instead of copied; see
+[DEVELOPMENT.md](DEVELOPMENT.md#cameodb-on-your-path).
+
 ## 🪟 Windows: the MSI installer
 
 `cameodb-<version>-x64.msi` installs CameoDB as a Windows service, the way the `.deb` and `.rpm`

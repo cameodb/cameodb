@@ -227,6 +227,24 @@ cargo run --release --bin cameodb -- client health
 Full settings reference: [CONFIGURATION.md](CONFIGURATION.md). Endpoint reference:
 [API_REFERENCE.md](API_REFERENCE.md).
 
+### `cameodb` on your PATH
+
+Homebrew's `bin` is already on your `PATH`: `/opt/homebrew/bin` on Apple Silicon,
+`/usr/local/bin` on Intel. A link there makes the binary you build the `cameodb` that every
+shell finds:
+
+```bash
+cargo build --release
+ln -sf "$PWD/target/release/cameodb" "$(brew --prefix)/bin/cameodb"   # from the repo root
+which cameodb && cameodb --version
+```
+
+The link follows the build. Every `cargo build --release` updates what it points to, so there is
+nothing to reinstall. `cargo clean` leaves it pointing at nothing until the next build.
+Homebrew does not manage the file, so `brew upgrade` and `brew cleanup` leave it alone.
+`rm "$(brew --prefix)/bin/cameodb"` removes it. To install a downloaded release instead, see
+[DEPLOYMENT.md](DEPLOYMENT.md#-macos-the-binary).
+
 ## Where macOS differs from where it runs
 
 Your development machine cannot exercise several things production depends on. Knowing which
