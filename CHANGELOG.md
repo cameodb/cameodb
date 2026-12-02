@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`cameodb.exe` runs on a fresh Windows.** It imported `VCRUNTIME140.dll` from the Visual C++
+  Redistributable, so on a machine without it the program exited at once with `0xC0000135`
+  (0.3.11 on a new laptop). The C runtime is now linked into the binary, as the download page
+  always promised, and the Windows release pass refuses a build that imports it.
 - **`POST /_admin/memory/purge` purges.** On Linux both purges named an arena jemalloc 5 does
   not have (`arena.4294967295`, jemalloc 4's "every arena"), so `mallctl` answered `ENOENT` and
   the report carried `"purge_result": 2` with nothing returned to the OS; they now use jemalloc

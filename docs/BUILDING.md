@@ -177,6 +177,15 @@ The binary will be available at:
 target\release\cameodb.exe
 ```
 
+It needs nothing beyond Windows itself: `.cargo\config.toml` links the C runtime in
+(`+crt-static`), so a fresh install without the Visual C++ Redistributable runs it. A build
+machine always has the redistributable, so running the binary there proves nothing; check what it
+imports instead, which the build stage of `windows-release.ps1` does:
+
+```powershell
+dumpbin /dependents target\release\cameodb.exe    # system DLLs only; no VCRUNTIME140.dll
+```
+
 ### Building the Windows installer (MSI)
 
 `scripts\build\build-msi.ps1` builds `cameodb-<version>-x64.msi` from

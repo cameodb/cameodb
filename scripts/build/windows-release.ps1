@@ -188,6 +188,16 @@ try {
         $reported = Get-ToolOutput $Exe @("--version")
         if ($reported -like "*+fault-injection*") { $Results["build"] = "FAIL"; $Failed = $true; throw "$Exe reports '$reported': a fault-injection build must not be released" }
         if ($reported -ne "cameodb $Version") { $Results["build"] = "FAIL"; $Failed = $true; throw "$Exe reports '$reported', not 'cameodb $Version'; rebuild" }
+        # A fresh Windows has the system DLLs and nothing more. A build machine also has the
+        # Visual C++ runtime, so a binary that needs it runs here and fails on a user's
+        # machine with 0xC0000135 (0.3.11 did); .cargo\config.toml links it statically.
+        $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
+        $dumpbin = if (Test-Path $vswhere) { @(& $vswhere -latest -products * -find "VC\Tools\MSVC\**\bin\Hostx64\x64\dumpbin.exe") | Select-Object -First 1 } else { $null }
+        if (-not $dumpbin) { $Results["build"] = "FAIL"; $Failed = $true; throw "dumpbin.exe not found with the MSVC build tools; cannot check what $Exe imports" }
+        $imports = @((Get-ToolOutput $dumpbin @("/nologo", "/dependents", $Exe)) -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '\.dll$' })
+        $runtime = @($imports | Where-Object { $_ -match '^(vcruntime|msvcp|concrt|ucrtbase|api-ms-win-crt-)' })
+        if ($runtime.Count -gt 0) { $Results["build"] = "FAIL"; $Failed = $true; throw "$Exe needs the Visual C++ runtime ($($runtime -join ', ')), which a fresh Windows does not have" }
+        if (& $Run "build") { Ok "imports only system DLLs: $($imports -join ', ')" }
         $BuiltHash = (Get-FileHash $Exe -Algorithm SHA256).Hash.ToLowerInvariant()
         if (& $Run "build") { Ok "$reported, sha256 $($BuiltHash.Substring(0, 16))..."; $Results["build"] = "PASS" }
     }

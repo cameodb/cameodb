@@ -46,8 +46,15 @@ JEMALLOC_SYS_WITH_LG_PAGE = "12"
 # No `/SDL`: it is a cl.exe (C/C++ compiler) option, not a link.exe one — as a link-arg it was
 # ignored with LNK4044 and never had an effect. The PE bits these set (DYNAMIC_BASE,
 # HIGH_ENTROPY_VA, NX_COMPAT, GUARD_CF) were checked on the 0.3.5 cameodb.exe.
+#
+# `+crt-static` links the C runtime (vcruntime, the UCRT) into the binary, as the musl targets
+# above do. Without it cameodb.exe imports VCRUNTIME140.dll, which a fresh Windows does not
+# have: 0.3.11 exited with 0xC0000135 there until the Visual C++ Redistributable was
+# installed. A build machine always has it, so only the import check in
+# scripts\build\windows-release.ps1 notices.
 [target.'cfg(windows)']
 rustflags = [
+    "-C", "target-feature=+crt-static",
     "-C", "link-arg=/DYNAMICBASE",
     "-C", "link-arg=/HIGHENTROPYVA",
     "-C", "link-arg=/NXCOMPAT",
