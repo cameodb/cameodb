@@ -106,7 +106,9 @@ pub(super) struct AuditQueryParams {
     limit: Option<usize>,
 }
 
+/// `?force=true` purges now; without it the purge follows the decay timers.
 #[derive(Deserialize, Default)]
 pub(super) struct AdminPurgeParams {
+    #[serde(default)]
     force: bool,
 }

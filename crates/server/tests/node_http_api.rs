@@ -6169,3 +6169,31 @@ async fn a_grep_counts_only_verified_matches_across_shards() {
         assert_eq!(status, 400, "{grep}: {body}");
     }
 }
+
+/// Both purges reach jemalloc and succeed. A purge without `?force` was refused with 400
+/// (`force` was a required query field), and on Linux both named an arena jemalloc 5 does not
+/// have, so `mallctl` answered ENOENT (2) and nothing was returned to the OS.
+#[tokio::test]
+async fn a_memory_purge_reaches_jemalloc_with_and_without_force() {
+    let node = TestNode::start("").await;
+    let client = node.client();
+
+    for force in [false, true] {
+        let report = client
+            .admin_memory_purge(force)
+            .await
+            .unwrap_or_else(|e| panic!("purge (force={force}) should succeed: {e}"));
+        if cfg!(target_os = "linux") {
+            assert_eq!(
+                report.purge_result,
+                Some(0),
+                "jemalloc mallctl for the purge (force={force}) should return 0"
+            );
+        } else {
+            assert_eq!(
+                report.purge_result, None,
+                "only Linux runs jemalloc's purge"
+            );
+        }
+    }
+}

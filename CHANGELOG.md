@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **`POST /_admin/memory/purge` purges.** On Linux both purges named an arena jemalloc 5 does
+  not have (`arena.4294967295`, jemalloc 4's "every arena"), so `mallctl` answered `ENOENT` and
+  the report carried `"purge_result": 2` with nothing returned to the OS; they now use jemalloc
+  5's `arena.4096.purge` (`?force=true`) and `arena.4096.decay`. A purge without `?force` was
+  also refused with `400` (`missing field 'force'`), as was `cameodb client admin memory purge`
+  without `--force`; `force` now defaults to `false`, as documented.
+
 ### Security
 
 - **snow 0.10.0 → 0.10.2**, for RUSTSEC-2026-0626: an error in a Noise handshake did not roll back

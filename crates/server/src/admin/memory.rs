@@ -263,12 +263,17 @@ fn read_process_memory_stats() -> ProcessMemoryStats {
     stats
 }
 
+/// `arena.<i>.purge` returns every unused dirty page to the OS now; `arena.<i>.decay` returns
+/// only the pages `dirty_decay_ms` / `muzzy_decay_ms` have aged out. `4096` is jemalloc's
+/// `MALLCTL_ARENAS_ALL` (jemalloc_macros.h), the index meaning every arena, which
+/// tikv-jemalloc-sys does not export. jemalloc 4 used `UINT_MAX` there; 5.x reads that as an
+/// arena past `narenas` and answers `ENOENT`, so neither purge ever ran.
 #[cfg(target_os = "linux")]
 fn call_memory_purge(force: bool) -> i32 {
     let name: &std::ffi::CStr = if force {
-        c"arena.4294967295.purge"
+        c"arena.4096.purge"
     } else {
-        c"arena.4294967295_decay.purge"
+        c"arena.4096.decay"
     };
     unsafe {
         tikv_jemalloc_sys::mallctl(
