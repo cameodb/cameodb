@@ -126,10 +126,9 @@ These are accepted, not fixed. They belong in release notes as much as here.
   `[security.audit] enabled = false` a node keeps no record of who read what. Turned on, it
   is a file the node writes — nothing signs or chains the records, so ship it off the node if
   it needs to survive the node.
-- **Three advisories are ignored** (`deny.toml`), review-by 2027-03-31: curve25519-dalek 4.1.3's
-  AVX-512 backend (RUSTSEC-2026-0620, compiled only on nightly, through libp2p-noise's `snow`),
-  `paste` (RUSTSEC-2024-0436, a finished proc-macro, through libp2p's interface watcher) and
-  `chrono` (RUSTSEC-2026-0543, unmaintained with no vulnerability reported, replaced in 0.4.x by
+- **Two advisories are ignored** (`deny.toml`), review-by 2027-03-31: `paste`
+  (RUSTSEC-2024-0436, a finished proc-macro, through libp2p's interface watcher) and `chrono`
+  (RUSTSEC-2026-0543, unmaintained with no vulnerability reported, replaced in 0.4.x by
   ROADMAP CH13).
 - **kameo comes from its repository, not crates.io**, pinned to commit `1b6bffb`: its libp2p 0.57
   move is not released. A build fetches it from GitHub, and `deny.toml` allows that one git

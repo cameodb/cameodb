@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- **snow 0.10.0 → 0.10.2**, for RUSTSEC-2026-0626: an error in a Noise handshake did not roll back
+  its cipher state, which the advisory rates as an unauthenticated denial of service and a
+  potential leak of an encrypted public key. snow is the Noise implementation under
+  libp2p-noise, which encrypts every connection between nodes. 0.10.2 moves to
+  curve25519-dalek 5, which retires the RUSTSEC-2026-0620 exception (curve25519-dalek 4.1.3's
+  AVX-512 backend). Two advisories remain excepted: RUSTSEC-2024-0436 (`paste`) and
+  RUSTSEC-2026-0543 (`chrono`).
+
 ## [0.3.11] - 2026-11-30
 
 **Upgrading from 0.3.10.** Existing indexes are unchanged, their json fields included. Three

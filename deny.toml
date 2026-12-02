@@ -9,8 +9,6 @@ feature-depth = 1
 # fails once that date passes, so an exception has to be renewed deliberately instead of
 # outliving the problem it was granted for.
 ignore = [
-    # curve25519-dalek 4.1.3 via snow 0.10 -> libp2p-noise 0.47 (libp2p 0.57); the AVX-512 backend is compiled on nightly only.
-    { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend bug in curve25519-dalek 4.1.3, compiled only on a nightly compiler (cfg(all(curve25519_dalek_backend = \"simd\", nightly))) and this workspace builds on stable 1.99; still reached through snow 0.10 -> libp2p-noise 0.47 on libp2p 0.57, fixed when snow moves to curve25519-dalek 5 (rechecked 2026-11-30); review-by 2027-03-31" },
     # paste is unmaintained but pulled in transitively via libp2p → if-watch → netlink-packet-core (Linux).
     # No actionable fix until the upstream chain replaces it.
     { id = "RUSTSEC-2024-0436", reason = "unmaintained `paste`, a finished proc-macro, transitive via libp2p 0.57 -> if-watch -> netlink-packet-core, whose maintainers keep it deliberately (rechecked 2026-11-30); review-by 2027-03-31" },
