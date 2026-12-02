@@ -265,14 +265,14 @@ fn read_process_memory_stats() -> ProcessMemoryStats {
 
 #[cfg(target_os = "linux")]
 fn call_memory_purge(force: bool) -> i32 {
-    let name: &[u8] = if force {
-        b"arena.4294967295.purge\0"
+    let name: &std::ffi::CStr = if force {
+        c"arena.4294967295.purge"
     } else {
-        b"arena.4294967295_decay.purge\0"
+        c"arena.4294967295_decay.purge"
     };
     unsafe {
         tikv_jemalloc_sys::mallctl(
-            name.as_ptr().cast(),
+            name.as_ptr(),
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             std::ptr::null_mut(),
@@ -290,7 +290,7 @@ fn read_jemalloc_stats() -> JemallocStats {
     let mut epoch_sz = std::mem::size_of::<u64>();
     let epoch_ret = unsafe {
         tikv_jemalloc_sys::mallctl(
-            b"epoch\0".as_ptr().cast(),
+            c"epoch".as_ptr(),
             (&mut epoch as *mut u64).cast(),
             &mut epoch_sz,
             std::ptr::null_mut(),
@@ -301,12 +301,12 @@ fn read_jemalloc_stats() -> JemallocStats {
         tracing::warn!("jemalloc epoch refresh failed with code {}", epoch_ret);
     }
 
-    let read_u64 = |name: &[u8]| -> Option<u64> {
+    let read_u64 = |name: &std::ffi::CStr| -> Option<u64> {
         let mut value: u64 = 0;
         let mut sz = std::mem::size_of::<u64>();
         let ret = unsafe {
             tikv_jemalloc_sys::mallctl(
-                name.as_ptr().cast(),
+                name.as_ptr(),
                 (&mut value as *mut u64).cast(),
                 &mut sz,
                 std::ptr::null_mut(),
@@ -318,7 +318,7 @@ fn read_jemalloc_stats() -> JemallocStats {
         } else {
             tracing::warn!(
                 "jemalloc mallctl '{}' failed with code {} (errno {})",
-                String::from_utf8_lossy(&name[..name.len().saturating_sub(1)]),
+                name.to_string_lossy(),
                 ret,
                 ret
             );
@@ -326,11 +326,11 @@ fn read_jemalloc_stats() -> JemallocStats {
         }
     };
 
-    stats.allocated = read_u64(b"stats.allocated\0");
-    stats.active = read_u64(b"stats.active\0");
-    stats.resident = read_u64(b"stats.resident\0");
-    stats.metadata = read_u64(b"stats.metadata\0");
-    stats.retained = read_u64(b"stats.retained\0");
+    stats.allocated = read_u64(c"stats.allocated");
+    stats.active = read_u64(c"stats.active");
+    stats.resident = read_u64(c"stats.resident");
+    stats.metadata = read_u64(c"stats.metadata");
+    stats.retained = read_u64(c"stats.retained");
 
     stats
 }
