@@ -1,0 +1,69 @@
+# The Windows pass of a release, scripts\build\windows-release.ps1, on a GitHub runner:
+# preflight, cargo build --release, cargo test --workspace, scripts\validate\windows.ps1 and
+# the .msi. The staged files and the run's record (dist\<version>\windows\ and
+# windows-verify\) are kept as a workflow artifact.
+#
+# Runs for main (a push to it or a pull request into it) and on demand, as the macOS tests
+# do; the cycle on develop is tested on Linux. Runs only in the public repository,
+# cameodb/cameodb.
+#
+# The release itself is still built and verified on the Windows machine
+# (scripts/release/README.md); the .msi here is unsigned and built with WiX 6.
+name: windows
+
+on:
+  push:
+    branches: [main, "ci/windows"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUST_BACKTRACE: "1"
+
+jobs:
+  windows:
+    name: windows-release.ps1
+    if: github.repository == 'cameodb/cameodb'
+    runs-on: windows-2025
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Toolchain from rust-toolchain.toml
+        run: rustup toolchain install; rustc -vV
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.event_name == 'push' }}
+
+      # WiX 6, the oldest build-msi.ps1 accepts: WiX 7 builds only once its EULA (the Open
+      # Source Maintenance Fee) is accepted, which is a decision for the project, not CI.
+      - name: WiX 6 and its Util extension
+        run: |
+          dotnet tool install --global wix --version 6.0.2
+          $tools = Join-Path $env:USERPROFILE ".dotnet\tools"
+          & (Join-Path $tools "wix.exe") extension add -g WixToolset.Util.wixext/6.0.2
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Add-Content -Path $env:GITHUB_PATH -Value $tools
+
+      - name: scripts\build\windows-release.ps1
+        run: .\scripts\build\windows-release.ps1
+
+      - name: Keep the staged files and the record
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-${{ github.sha }}
+          path: dist/
+          if-no-files-found: warn
+          retention-days: 14
