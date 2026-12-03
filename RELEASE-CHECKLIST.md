@@ -209,6 +209,23 @@ were compared with `dist/0.3.11/` byte for byte, `SHA256SUMS` verified. The `win
 record is no longer signed, hashed or listed in `MANIFEST.txt` (`cb25deb`; 0.3.10 had listed it
 though it is not published), and is not on the site.
 
+**Windows files rebuilt and republished 2026-12-03 — the first Windows release with the C runtime
+linked in.** The 0.3.11 `cameodb.exe` (`f5cb0465…`) imported `VCRUNTIME140.dll` and exited with
+`0xC0000135` on a new laptop without the Visual C++ Redistributable; every earlier Windows build
+did the same. Rebuilt from `6d923a2` (`main`, the 0.3.11 code) with one line added to
+`.cargo/config.toml`, `"-C", "target-feature=+crt-static",` in `[target.'cfg(windows)']`, the
+only change that reaches the binary; the build-stage import check and the validate fix for an
+unreachable bad-certificate host were applied to the scripts as well. Built and verified by
+`windows-release.ps1` on a GitHub `windows-2025` runner (cameodb/cameodb run 47016800102, from
+a temporary branch since removed; `verify.json` names its commit, `325c2ab`), WiX 6.0.2: preflight, build,
+test, validate (38 PASS, 1 SKIP: self-signed.badssl.com unreachable for the `--insecure-source`
+check) and msi PASS; imports system DLLs only. `cameodb.exe` `bb4b16a9…4b17` (48,939,008 B),
+`cameodb-0.3.11-x64.msi` `629156c3…b755`, both reporting `cameodb 0.3.11`, signed with the
+release key and verified against `cosign.pub`. `publish.sh` replaced only those two, their
+`.bundle` and `.sha256`, `SHA256SUMS` and `MANIFEST.txt` (which gained a `windows` line naming
+`6d923a2` and the added flag); the Mac, Linux and SBOM files and their signatures are unchanged. The superseded
+Windows files are kept in `dist/0.3.11-windows-original/`.
+
 ## v0.3.10 — 2026-11-15
 
 Prepared on 2026-11-09 at `e192087`. Scope and state: ROADMAP, "The 0.3.10 scope"

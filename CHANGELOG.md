@@ -9,10 +9,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **`cameodb.exe` runs on a fresh Windows.** It imported `VCRUNTIME140.dll` from the Visual C++
-  Redistributable, so on a machine without it the program exited at once with `0xC0000135`
-  (0.3.11 on a new laptop). The C runtime is now linked into the binary, as the download page
-  always promised, and the Windows release pass refuses a build that imports it.
 - **`POST /_admin/memory/purge` purges.** On Linux both purges named an arena jemalloc 5 does
   not have (`arena.4294967295`, jemalloc 4's "every arena"), so `mallctl` answered `ENOENT` and
   the report carried `"purge_result": 2` with nothing returned to the OS; they now use jemalloc
@@ -31,6 +27,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   RUSTSEC-2026-0543 (`chrono`).
 
 ## [0.3.11] - 2026-11-30
+
+**Windows: the first release with the C runtime linked in (files rebuilt 2026-12-03).**
+`cameodb.exe` and the MSI were rebuilt from the same 0.3.11 code with the C runtime linked
+statically, so they run on a fresh Windows without the Visual C++ Redistributable. Every earlier
+Windows build, and the 0.3.11 files published on 2026-11-30, imported `VCRUNTIME140.dll` and
+exited at once with `0xC0000135` on a machine that did not have it. The Windows release pass now
+refuses a build that imports the runtime.
 
 **Upgrading from 0.3.10.** Existing indexes are unchanged, their json fields included. Three
 things need every node of a cluster upgraded first:
