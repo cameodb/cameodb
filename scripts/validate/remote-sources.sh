@@ -81,14 +81,24 @@ section "certificate verification is really on"
 # A host with a deliberately bad certificate must fail, and --insecure-source must be the
 # only thing that changes that.
 BADSSL="${BADSSL_URL:-https://self-signed.badssl.com/}"
+# The error quotes the URL, and "badssl" would match "ssl": look for the TLS words only in the
+# rest of it. A host that could not be reached says nothing about certificates either way.
+tls_error() { awk -v u="$BADSSL" '{ while ((i = index($0, u)) > 0) $0 = substr($0, 1, i - 1) substr($0, i + length(u)); print }' "$1" \
+    | grep -qiE 'certificate|tls|handshake|ssl'; }
+unreachable() { grep -qiE 'tcp connect error|dns error|connection refused|timed out' "$1" && ! tls_error "$1"; }
 if curl -s -m 10 -o /dev/null "$BADSSL" 2>/dev/null; then
     skip "$BADSSL verifies on this network (a TLS-inspecting proxy re-signs it); negative check not meaningful here"
 elif "$BIN" client schema detect "$BADSSL" > /dev/null 2> "$WORK/bad.txt"; then
     fail "invalid certificate is rejected by default" "the fetch succeeded"
+elif unreachable "$WORK/bad.txt"; then
+    skip "$BADSSL could not be reached from here; the certificate checks did not run"
 else
     pass "invalid certificate is rejected by default"
-    if "$BIN" client schema detect "$BADSSL" --insecure-source > /dev/null 2> "$WORK/bad2.txt" \
-        || ! grep -qiE 'certificate|tls|handshake|ssl' "$WORK/bad2.txt"; then
+    if "$BIN" client schema detect "$BADSSL" --insecure-source > /dev/null 2> "$WORK/bad2.txt"; then
+        pass "--insecure-source relaxes verification for sources"
+    elif unreachable "$WORK/bad2.txt"; then
+        skip "$BADSSL could not be reached for the --insecure-source check"
+    elif ! tls_error "$WORK/bad2.txt"; then
         pass "--insecure-source relaxes verification for sources"
     else
         fail "--insecure-source relaxes verification for sources" "$(head -3 "$WORK/bad2.txt")"

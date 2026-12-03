@@ -530,13 +530,25 @@ function Invoke-RemoteSources {
             return
         } catch { }
     }
+    # The error quotes the URL, and "badssl" would match "ssl": look for the TLS words only in
+    # the rest of it. A host that could not be reached says nothing about certificates either way.
+    $unreachable = "(?i)tcp connect error|dns error|connection refused|timed out"
+    $tlsWords = "(?i)certificate|tls|handshake|ssl"
     $r = Invoke-Native $Bin @("client", "schema", "detect", $bad) 60
+    $text = $r.Text -replace [regex]::Escape($bad), ""
     if ($r.Code -eq 0) {
         Fail "an invalid certificate is rejected by default" "the fetch succeeded"
+    } elseif ($text -match $unreachable -and $text -notmatch $tlsWords) {
+        Skip "$bad could not be reached from here; the certificate checks did not run"
     } else {
         Pass "an invalid certificate is rejected by default"
         $r2 = Invoke-Native $Bin @("client", "schema", "detect", $bad, "--insecure-source") 60
-        Check (($r2.Code -eq 0) -or -not ($r2.Text -match "(?i)certificate|tls|handshake|ssl")) "--insecure-source relaxes verification for sources" $r2.Text
+        $text2 = $r2.Text -replace [regex]::Escape($bad), ""
+        if ($r2.Code -ne 0 -and $text2 -match $unreachable -and $text2 -notmatch $tlsWords) {
+            Skip "$bad could not be reached for the --insecure-source check"
+        } else {
+            Check (($r2.Code -eq 0) -or -not ($text2 -match $tlsWords)) "--insecure-source relaxes verification for sources" $r2.Text
+        }
     }
 }
 
