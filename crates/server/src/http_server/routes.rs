@@ -421,12 +421,6 @@ async fn fault_panic_handler() -> axum::response::Response {
     panic!("fault-injection: handler panic");
 }
 
-/// Turn a caught handler panic into the same masked 500 an unclassified error answers with.
-///
-/// The panic payload is logged for an operator and withheld from the caller — a panic message can
-/// carry internals, and the caller can act on none of it. A JSON `{"error":"Internal server
-/// error"}` matches what [`crate::http_server::error::AppError`] returns for a server fault, so a
-/// panicked request is indistinguishable on the wire from any other 500.
 /// Marks a response whose body is produced after the handler returns — a streaming search —
 /// so the concurrency guard keeps the request's permit until the body ends.
 #[derive(Clone, Copy)]
@@ -477,6 +471,12 @@ fn hold_permit_for_streamed_body<P: Send + 'static>(response: Response, permit: 
     Response::from_parts(parts, body)
 }
 
+/// Turn a caught handler panic into the same masked 500 an unclassified error answers with.
+///
+/// The panic payload is logged for an operator and withheld from the caller — a panic message can
+/// carry internals, and the caller can act on none of it. A JSON `{"error":"Internal server
+/// error"}` matches what [`crate::http_server::error::AppError`] returns for a server fault, so a
+/// panicked request is indistinguishable on the wire from any other 500.
 fn handle_panic(panic: Box<dyn std::any::Any + Send + 'static>) -> axum::response::Response {
     let detail = panic
         .downcast_ref::<String>()

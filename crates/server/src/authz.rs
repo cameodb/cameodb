@@ -605,7 +605,6 @@ fn bearer_token(headers: &HeaderMap) -> Option<&str> {
         .filter(|token| !token.is_empty())
 }
 
-/// Decide a single request. Split out from the layer so it is testable without a server.
 /// How many unauthenticated requests have been refused since startup.
 ///
 /// Process-wide rather than threaded through the middleware state: there is one ingress per
@@ -654,6 +653,7 @@ fn decide(
     decide_with(keyring, None, method, path, headers).map(|admitted| admitted.authz)
 }
 
+/// Decide a single request. Split out from the layer so it is testable without a server.
 fn decide_with(
     keyring: &KeyRing,
     oauth: Option<&crate::oauth::OAuth>,

@@ -12,8 +12,6 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use arc_swap::ArcSwapOption;
-use kameo::message::{Context, Message};
-use kameo::{Actor, RemoteActor, remote_message};
 use tokio::sync::{RwLock as AsyncRwLock, mpsc};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
@@ -118,10 +116,14 @@ pub(super) struct IndexStats {
     pub(super) fields: BTreeMap<String, JsonValue>,
 }
 
-/// Microshard actor that manages a single shard's storage and search operations.
-#[derive(Clone, Actor, RemoteActor)]
+/// One shard's storage and search, and the writer thread that serializes its writes.
+///
+/// Not spawned as an actor, whatever the name says: the orchestrator holds its shards in a map
+/// and calls them directly, and a peer reaches a shard only through its node's orchestrator.
+///
 /// `pub(crate)`: `crate::admin::memory` implements the admin-memory messages for
 /// `NodeOrchestrator` and walks its shard map, so the element type crosses with the field.
+#[derive(Clone)]
 pub(crate) struct MicroshardActor {
     pub(super) shard_id: Uuid,
     pub(super) store: Option<Arc<HybridStore>>,
@@ -1280,7 +1282,7 @@ pub(super) fn spawn_writer_thread(
                             }
                             writer_store.delete_index_data(&index, false)?;
                             writer_store.store_schema_and_cache(&index, &schema)?;
-                            drop(writer_store.get_or_create_index(&index)?);
+                            writer_store.open_index(&index)?;
                             Ok(0)
                         });
                         match &res {
@@ -2016,75 +2018,11 @@ impl MicroshardActor {
         .await
     }
 
-    /// Handles search requests on the dedicated read thread pool.
-    pub(super) async fn handle_search(
-        &self,
-        request: SearchRequest,
-    ) -> Result<SearchReply, OrchestratorError> {
-        let store = self.store.as_ref().ok_or_else(|| {
-            OrchestratorError::NotReady("HybridStore not initialized".to_string())
-        })?;
-
-        let store = Arc::clone(store);
-        let query = request.query;
-        let limit = request.limit.unwrap_or(self.default_search_limit);
-        let index = request.index.clone();
-        let sort = request.sort;
-        let fields = request.fields;
-        let array_limit = request.array_limit;
-
-        // The same clock the dequeue shed in `dispatch_read_pool` measures against: the
-        // deadline covers everything the request has already spent, not just the walk
-        // about to start. Carried into the search itself because the pool cannot cancel
-        // running work — only the walk can stop the walk.
-        let deadline = self
-            .read_budget
-            .map(|budget| storage::SearchDeadline::new(request_started_at(), budget));
-
-        let outcome = self
-            .spawn_on_read_pool(move || {
-                #[cfg(feature = "fault-injection")]
-                fault_injection::panic_if_read_trap(&query);
-                store.search_documents_with(
-                    &index,
-                    &query,
-                    limit,
-                    sort.as_ref(),
-                    &storage::SearchOptions {
-                        deadline,
-                        fields: fields.as_deref(),
-                        array_limit,
-                        match_query: None,
-                        metrics: None,
-                        grep: None,
-                    },
-                )
-            })
-            .await?
-            .map_err(store_error_to_orchestrator)?;
-
-        let search_hits: Vec<SearchHit> = outcome
-            .hits
-            .into_iter()
-            .map(|(score, doc)| SearchHit { score, doc })
-            .collect();
-
-        Ok(SearchReply {
-            hits: search_hits,
-            total_hits: outcome.total_hits,
-            discarded: outcome.discarded,
-            approximate_sort: outcome.approximate_sort,
-            narrowed_default_fields: outcome.narrowed_default_fields,
-            emptied: outcome.emptied,
-            timings: outcome.timings,
-        })
-    }
-
     /// Phase 1 of a two-phase search, on the read pool: keys and sort keys, no bodies.
     ///
-    /// Built the way [`handle_search`](Self::handle_search) is — same deadline from the
-    /// same clock, because a search's budget covers both of its phases and each one
-    /// measures from the request's start, not its own.
+    /// The deadline is the one the read pool's dequeue shed measures against, from the request's
+    /// start: a search's budget covers both of its phases and everything spent before them, and
+    /// the pool cannot cancel running work, so only the walk can stop the walk.
     pub(super) async fn handle_search_keys(
         &self,
         request: SearchKeysRequest,
@@ -2257,46 +2195,25 @@ impl MicroshardActor {
         supervisors.insert(index, tx);
     }
 
-    /// Handles write requests via the dedicated writer thread.
+    /// Writes one document under `id` through the dedicated writer thread.
     ///
-    /// The key is `request.id` — the one the caller wrote under and the one the response
-    /// reports — rather than anything read out of the body. Reading it from the body meant a
-    /// document written in the documented shape, which leaves `id` out of `doc` because the key
-    /// is already beside it, had no key here at all and was refused. The body is still read as a
-    /// fallback, for a request from a peer whose build predates `WriteRequest::id`.
+    /// The key is the one the caller wrote under and the response reports, never read out of
+    /// the body, which need not carry it: the write lane refuses an empty id before it gets
+    /// here (`unusable_document_identity`).
     pub(super) async fn handle_write(
         &self,
-        request: WriteRequest,
+        index: String,
+        id: String,
+        doc: JsonValue,
     ) -> Result<u64, OrchestratorError> {
-        // OPTIMIZATION: Take ownership of doc from request immediately
-        let doc = request.doc;
-
-        let id = if !request.id.is_empty() {
-            request.id
-        } else {
-            doc.get("id")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| {
-                    OrchestratorError::Validation(
-                        "Document must be written with a non-empty 'id' beside its body"
-                            .to_string(),
-                    )
-                })?
-                .to_string()
+        let op = WalOp::Put {
+            id,
+            json_blob: Some(doc),
         };
-
-        // OPTIMIZATION: Move doc into Option, no clone
-        let json_blob = Some(doc);
-
-        let op = WalOp::Put { id, json_blob };
-
-        // Dispatch to dedicated writer thread via channel
-        let seq_id = self
-            .handle_write_via_channel(request.index.clone(), op)
-            .await?;
+        let seq_id = self.handle_write_via_channel(index.clone(), op).await?;
 
         // Signal supervisor for this index
-        self.signal_supervisor(request.index).await;
+        self.signal_supervisor(index).await;
 
         Ok(seq_id)
     }
@@ -2434,28 +2351,13 @@ impl MicroshardActor {
             .map_or(1, |health| health.capacity)
     }
 
-    /// Handles batch write requests via the dedicated writer thread.
+    /// Writes one index's batch through the dedicated writer thread, as one batch: the caller
+    /// groups by index, so the index name is not carried per document.
     pub(super) async fn handle_batch_write(
         &self,
-        request: BatchWriteRequest,
+        index: String,
+        wal_ops: Vec<WalOp>,
     ) -> Result<Vec<u64>, OrchestratorError> {
-        tracing::debug!(
-            shard_id = %self.shard_id,
-            docs_count = request.docs.len(),
-            "MicroshardActor: Starting batch write"
-        );
-
-        // A request names one index, so its documents are one batch: no grouping, and the
-        // index name is not cloned per document.
-        let index = request.index;
-        let wal_ops: Vec<WalOp> = request
-            .docs
-            .into_iter()
-            .map(|doc_payload| WalOp::Put {
-                id: doc_payload.id,
-                json_blob: Some(doc_payload.doc),
-            })
-            .collect();
         if wal_ops.is_empty() {
             return Ok(Vec::new());
         }
@@ -2562,154 +2464,5 @@ fn store_error_to_orchestrator(e: StoreError) -> OrchestratorError {
             budget_ms,
         },
         _ => OrchestratorError::Io(std::io::Error::other(e.to_string())),
-    }
-}
-
-// ============================================================================
-// Remote Message Implementations for Distributed Actors
-// ============================================================================
-
-/// Message implementation for MicroshardActor search operations
-#[remote_message("cameo.microshard.search")]
-impl Message<SearchRequest> for MicroshardActor {
-    type Reply = Result<SearchReply, RemoteError>;
-
-    async fn handle(
-        &mut self,
-        msg: SearchRequest,
-        _ctx: &mut Context<Self, Self::Reply>,
-    ) -> Self::Reply {
-        self.handle_search(msg)
-            .await
-            .map(|result| SearchReply {
-                hits: result.hits,
-                total_hits: result.total_hits,
-                discarded: result.discarded,
-                approximate_sort: result.approximate_sort,
-                narrowed_default_fields: result.narrowed_default_fields,
-                emptied: result.emptied,
-                timings: result.timings,
-            })
-            .map_err(RemoteError::from)
-    }
-}
-
-/// Message implementation for MicroshardActor two-phase search, key phase.
-#[remote_message("cameo.microshard.search_keys")]
-impl Message<SearchKeysRequest> for MicroshardActor {
-    type Reply = Result<SearchKeysReply, RemoteError>;
-
-    async fn handle(
-        &mut self,
-        msg: SearchKeysRequest,
-        _ctx: &mut Context<Self, Self::Reply>,
-    ) -> Self::Reply {
-        self.handle_search_keys(msg)
-            .await
-            .map_err(RemoteError::from)
-    }
-}
-
-/// Message implementation for MicroshardActor two-phase search, fetch phase.
-#[remote_message("cameo.microshard.fetch_docs")]
-impl Message<FetchDocsRequest> for MicroshardActor {
-    type Reply = Result<FetchDocsReply, RemoteError>;
-
-    async fn handle(
-        &mut self,
-        msg: FetchDocsRequest,
-        _ctx: &mut Context<Self, Self::Reply>,
-    ) -> Self::Reply {
-        self.handle_fetch_docs(msg).await.map_err(RemoteError::from)
-    }
-}
-
-/// Message implementation for MicroshardActor write operations
-#[remote_message("cameo.microshard.write")]
-impl Message<WriteRequest> for MicroshardActor {
-    type Reply = Result<WriteReply, RemoteError>;
-
-    async fn handle(
-        &mut self,
-        msg: WriteRequest,
-        _ctx: &mut Context<Self, Self::Reply>,
-    ) -> Self::Reply {
-        self.handle_write(msg)
-            .await
-            .map(|sequence_id| WriteReply {
-                sequence: sequence_id,
-            })
-            .map_err(RemoteError::from)
-    }
-}
-
-/// Message implementation for MicroshardActor batch write operations
-#[remote_message("cameo.microshard.batch_write")]
-impl Message<BatchWriteRequest> for MicroshardActor {
-    type Reply = Result<BatchWriteReply, RemoteError>;
-
-    async fn handle(
-        &mut self,
-        msg: BatchWriteRequest,
-        _ctx: &mut Context<Self, Self::Reply>,
-    ) -> Self::Reply {
-        self.handle_batch_write(msg)
-            .await
-            .map(|sequence_ids| BatchWriteReply {
-                items_written: sequence_ids.len() as u64,
-                errors: vec![],
-            })
-            .map_err(RemoteError::from)
-    }
-}
-
-/// Message implementation for MicroshardActor shard statistics operations
-#[remote_message("cameo.microshard.get_stats")]
-impl Message<GetShardStats> for MicroshardActor {
-    type Reply = Result<storage::ShardStatsSnapshot, RemoteError>;
-
-    async fn handle(
-        &mut self,
-        msg: GetShardStats,
-        _ctx: &mut Context<Self, Self::Reply>,
-    ) -> Self::Reply {
-        self.handle_get_stats(msg).await.map_err(|e| e.into())
-    }
-}
-
-/// Message implementation for MicroshardActor shutdown operations
-impl Message<ShutdownShard> for MicroshardActor {
-    type Reply = Result<(), RemoteError>;
-
-    async fn handle(
-        &mut self,
-        _msg: ShutdownShard,
-        _ctx: &mut Context<Self, Self::Reply>,
-    ) -> Self::Reply {
-        tracing::info!(shard_id = %self.shard_id, "MicroshardActor: Shutting down shard");
-
-        // Step 1: Stop the dedicated writer thread (drains queued commands first)
-        self.shutdown_writer().await;
-
-        // Step 2: Shutdown storage (commit pending tantivy writers, etc.)
-        if let Some(store) = self.store.as_ref() {
-            let store_clone = store.clone();
-            tokio::task::spawn_blocking(move || {
-                if let Err(e) = store_clone.shutdown() {
-                    tracing::error!(error = %e, "Failed to shutdown storage");
-                }
-            })
-            .await
-            .map_err(|e| RemoteError::Other(format!("Shutdown task failed: {}", e)))?;
-        }
-
-        // Step 3: Explicitly drop store reference to ensure database file is closed
-        // This is critical for clean shutdown - ensures the redb Database is dropped
-        // and file handles released before the actor returns.
-        self.store = None;
-        tracing::info!(shard_id = %self.shard_id, "MicroshardActor: Store dropped, database closed");
-
-        tracing::info!(shard_id = %self.shard_id, "MicroshardActor: Shutdown completed");
-        Ok(())
     }
 }

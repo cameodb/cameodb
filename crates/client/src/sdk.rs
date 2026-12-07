@@ -660,13 +660,9 @@ impl CameoClient {
         self.send_json(request, "Streaming ingest").await
     }
 
-    /// Expose underlying HTTP client for auxiliary requests (e.g., fetching CSV schema samples)
-    pub fn http(&self) -> &Client {
-        &self.http
-    }
-
-    /// Client for fetching remote schema/data sources. Governed by `--insecure-source`,
-    /// never by `--insecure`.
+    /// Client for fetching remote schema/data sources. It carries no API key: the node's own
+    /// client is deliberately not handed out, so a source URL never receives the key. Governed by
+    /// `--insecure-source`, never by `--insecure`.
     pub fn source_http(&self) -> &Client {
         &self.source_http
     }

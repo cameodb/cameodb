@@ -5447,17 +5447,13 @@ async fn wait_searchable(shard: &MicroshardActor, index: &str, expected: usize) 
 
 async fn seed(shard: &MicroshardActor, index: &str, n: usize) {
     let docs = (0..n)
-        .map(|i| DocPayload {
+        .map(|i| storage::WalOp::Put {
             id: format!("d{i}"),
-            routing_key: None,
-            doc: json!({"title": format!("document {i}")}),
+            json_blob: Some(json!({"title": format!("document {i}")})),
         })
         .collect();
     shard
-        .handle_batch_write(BatchWriteRequest {
-            index: index.to_string(),
-            docs,
-        })
+        .handle_batch_write(index.to_string(), docs)
         .await
         .expect("seed");
     shard
@@ -5477,16 +5473,15 @@ async fn commits_due_together_are_carried_and_all_made() {
 
     // Sent together, so several land in one drain and fall due in it.
     futures::future::join_all(indexes.iter().map(|index| {
-        shard.handle_batch_write(BatchWriteRequest {
-            index: index.clone(),
-            docs: (0..3)
-                .map(|i| DocPayload {
+        shard.handle_batch_write(
+            index.clone(),
+            (0..3)
+                .map(|i| storage::WalOp::Put {
                     id: format!("d{i}"),
-                    routing_key: None,
-                    doc: json!({"title": format!("document {i}")}),
+                    json_blob: Some(json!({"title": format!("document {i}")})),
                 })
                 .collect(),
-        })
+        )
     }))
     .await
     .into_iter()
@@ -5610,12 +5605,11 @@ async fn a_write_replaces_an_idle_commit_supervisor_that_is_gone() {
         .insert("idx".to_string(), gone);
 
     shard
-        .handle_write(WriteRequest {
-            index: "idx".to_string(),
-            id: "a".to_string(),
-            routing_key: String::new(),
-            doc: json!({"title": "written over a dead supervisor entry"}),
-        })
+        .handle_write(
+            "idx".to_string(),
+            "a".to_string(),
+            json!({"title": "written over a dead supervisor entry"}),
+        )
         .await
         .expect("write");
 
@@ -5687,20 +5681,16 @@ async fn the_idle_commit_reaches_a_writer_published_after_it_was_armed() {
 async fn the_idle_commit_survives_a_writer_respawn() {
     let dir = tempfile::tempdir().expect("temp dir");
     let shard = started_shard_with_idle(writer_test_config(dir.path().to_path_buf()), 1).await;
-    let write = |index: &str, id: &str| WriteRequest {
-        index: index.to_string(),
-        id: id.to_string(),
-        routing_key: String::new(),
-        doc: json!({"title": "a document"}),
+    let write = |index: &str, id: &str| {
+        shard.handle_write(
+            index.to_string(),
+            id.to_string(),
+            json!({"title": "a document"}),
+        )
     };
 
-    shard
-        .handle_write(write("idx", "armed"))
-        .await
-        .expect("write before the crash");
-    let crashed = shard
-        .handle_write(write("fault_kill_writer__", "boom"))
-        .await;
+    write("idx", "armed").await.expect("write before the crash");
+    let crashed = write("fault_kill_writer__", "boom").await;
     assert!(
         crashed.is_err(),
         "the trap index takes the writer thread down"
@@ -5708,7 +5698,7 @@ async fn the_idle_commit_survives_a_writer_respawn() {
 
     let mut respawned = false;
     for _ in 0..200 {
-        if shard.handle_write(write("idx", "after")).await.is_ok() {
+        if write("idx", "after").await.is_ok() {
             respawned = true;
             break;
         }

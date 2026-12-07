@@ -2487,7 +2487,7 @@ impl IndexSchema {
         true
     }
 
-    /// Check if a field is a shadow field — O(1) via pre-computed set
+    /// Whether `field_name` is a shadow field: one map lookup.
     pub fn is_shadow_field(&self, field_name: &str) -> bool {
         self.fields
             .get(field_name)

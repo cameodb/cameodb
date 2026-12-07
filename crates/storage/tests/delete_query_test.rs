@@ -57,9 +57,7 @@ fn store_with(temp: &TempDir, docs: &[(&str, JsonValue)]) -> HybridStore {
             json_blob: Some(body.clone()),
         })
         .collect();
-    store
-        .apply_batch_and_maybe_commit(INDEX, ops)
-        .expect("write");
+    store.apply_batch(INDEX, ops).expect("write");
     store.commit_index(INDEX).expect("commit");
     store
 }

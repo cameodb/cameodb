@@ -408,9 +408,8 @@ pub enum OrchestratorError {
     /// key the index needs that was not sent, an id the body did not carry.
     ///
     /// `BadRequest` wherever it is answered. `InvalidInput`/`InvalidData` carried this
-    /// across the actor boundary as an `io::Error` kind before, and the kind match was
-    /// done twice over to learn it — once on the way into `RemoteError`, once in
-    /// `verdict`.
+    /// across the actor boundary as an `io::Error` kind before, and every reader had to
+    /// match on the kind to learn it.
     #[error("{0}")]
     Validation(String),
 
@@ -894,68 +893,7 @@ impl DeletePayload {
     }
 }
 
-/// Write request message for MicroshardActor.
-///
-/// `id` is the key the document is stored under. It travels beside the body because the body
-/// need not carry it — see `unusable_document_identity` — and it is `#[serde(default)]` because
-/// this is a remote message: a peer running a build that predates the field sends a request
-/// without it, and such a request still means "take the id from the body", which is what
-/// `handle_write` falls back to.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct WriteRequest {
-    pub index: String,
-    #[serde(default)]
-    pub id: String,
-    pub routing_key: String,
-    pub doc: JsonValue,
-}
-
-/// Response containing write result from MicroshardActor.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct WriteReply {
-    pub sequence: u64,
-}
-
-/// Batch write request message for MicroshardActor.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct BatchWriteRequest {
-    pub index: String,
-    pub docs: Vec<DocPayload>,
-}
-
-/// Response containing batch write result from MicroshardActor.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct BatchWriteReply {
-    pub items_written: u64,
-    pub errors: Vec<String>,
-}
-
-/// Search request message for MicroshardActor.
-///
-/// `fields` is the projection the node pushes down to the shard: the names to keep in each
-/// hit, already widened by the gather to include whatever the merge still needs (the sort
-/// field, the document key). `serde(default)` because a peer on a build that predates the
-/// field sends a request without it, and that request means "every field", as it always
-/// did — `None` is the whole document.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SearchRequest {
-    pub index: String,
-    pub query: String,
-    pub limit: Option<usize>,
-    pub sort: Option<SortSpec>,
-    #[serde(default)]
-    pub fields: Option<Vec<String>>,
-    /// Most elements kept of each array in a hit; `None` keeps them whole, which is what a
-    /// peer on a build that predates the field means by sending none.
-    #[serde(default)]
-    pub array_limit: Option<usize>,
-}
-
-/// Message to delete an index and all its data
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ShutdownShard;
-
-/// Message to request shard statistics from a MicroshardActor
+/// What a shard's `handle_get_stats` is asked for.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GetShardStats {
     pub include_data_size: bool,
@@ -983,196 +921,6 @@ pub use crate::admin::memory::{
     CommitAdminIndex, EvictAdminIndexWriter, GetAdminMemory, MergeAdminIndex, PurgeAdminMemory,
 };
 
-/// Remote-friendly error type for cross-node microshard calls.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum RemoteError {
-    Io(String),
-    Identity(String),
-    NotFound(String),
-    InvalidInput(String),
-    Other(String),
-}
-
-impl From<OrchestratorError> for RemoteError {
-    fn from(err: OrchestratorError) -> Self {
-        match err {
-            OrchestratorError::Identity(e) => RemoteError::Identity(e.to_string()),
-            // The dedicated variants map onto the kinds `RemoteError` already has —
-            // what used to be re-derived from an `io::Error`'s kind. A real `Io` still
-            // carries its kind for the same mapping, because a genuine filesystem
-            // `NotFound` means the same thing.
-            OrchestratorError::Validation(s) => RemoteError::InvalidInput(s),
-            OrchestratorError::Missing(s) => RemoteError::NotFound(s),
-            // `RemoteError` is the microshard path and has no "not now" kind — a shard
-            // that is not ready reads as a fault on the far side, as it did before.
-            OrchestratorError::NotReady(s) => RemoteError::Io(s),
-            OrchestratorError::Io(e) => {
-                if e.kind() == std::io::ErrorKind::NotFound {
-                    RemoteError::NotFound(e.to_string())
-                } else if e.kind() == std::io::ErrorKind::InvalidInput {
-                    RemoteError::InvalidInput(e.to_string())
-                } else {
-                    RemoteError::Io(e.to_string())
-                }
-            }
-            OrchestratorError::Storage(e) => RemoteError::Other(e.to_string()),
-            OrchestratorError::ShardLimitExceeded { current, max } => {
-                RemoteError::InvalidInput(format!("shard limit exceeded {current}/{max}"))
-            }
-            OrchestratorError::ShardAlreadyExists { shard_id } => {
-                RemoteError::InvalidInput(format!("shard already exists: {shard_id}"))
-            }
-            OrchestratorError::UnsortableField { field, reason } => {
-                RemoteError::InvalidInput(format!("cannot sort by '{field}': {reason}"))
-            }
-            OrchestratorError::UnmeasurableField { field, reason } => RemoteError::InvalidInput(
-                format!("cannot take the min or max of '{field}': {reason}"),
-            ),
-            OrchestratorError::UncountableField { field, reason } => {
-                RemoteError::InvalidInput(format!("cannot count the values of '{field}': {reason}"))
-            }
-            OrchestratorError::UnrunnableQuery { notes } => RemoteError::InvalidInput(format!(
-                "no clause of this query can run against this index: {notes}"
-            )),
-            // The request's to fix — the query outspend the deadline it was given — so it
-            // travels as a refusal, the same kind an unsortable sort takes.
-            err @ OrchestratorError::SearchDeadlineExceeded { .. } => {
-                RemoteError::InvalidInput(err.to_string())
-            }
-            // A peer whose shards all refused the request passes that on as a refusal; one whose
-            // shards all failed passes on a failure. Collapsing both into `Io` would make a
-            // requesting node answer 500 for a query the caller could fix.
-            OrchestratorError::NoShardAnswered {
-                index,
-                reasons,
-                caller_error,
-            } => {
-                let text = format!("no shard could run this query against '{index}': {reasons}");
-                if caller_error {
-                    RemoteError::InvalidInput(text)
-                } else {
-                    RemoteError::Io(text)
-                }
-            }
-            // Not the caller's mistake, so not `InvalidInput`: a requesting node must not turn
-            // this into a 400 telling the caller to fix a request that is already correct.
-            OrchestratorError::SchemaUnconfirmed { index, reason } => RemoteError::Io(format!(
-                "cannot establish the cluster schema for '{index}': {reason}"
-            )),
-            // A microshard never asks for a schema — it is handed one — so this cannot arise on
-            // that path. Carried as `Io` because `RemoteError` has no kind for it and inventing
-            // one would suggest a shard could produce it.
-            OrchestratorError::SchemaBodyRequired { index } => RemoteError::Io(format!(
-                "no schema for '{index}' on this node; resend the write carrying the schema body"
-            )),
-            // Orchestrator to orchestrator only; a microshard never canvasses.
-            err @ OrchestratorError::SchemaBeingMinted { .. } => RemoteError::Io(err.to_string()),
-            // A verdict from a further hop, mapped onto the kinds this type carries. `RemoteError`
-            // is the microshard path and has no retryable kind of its own, so `Unavailable`
-            // travels as `Io` here — a shard call does not produce one.
-            OrchestratorError::PeerUnreachable { message } => RemoteError::Io(message),
-            err @ OrchestratorError::Unanswered { .. } => RemoteError::Io(err.to_string()),
-            // Carried like `PeerUnreachable`: a peer that shed the read did not answer, and the
-            // gather reports it as the partial outage it is.
-            OrchestratorError::ReadDeadlineExpired {
-                waited_ms,
-                budget_ms,
-            } => RemoteError::Io(format!(
-                "request abandoned: spent {waited_ms}ms of a {budget_ms}ms budget before a \
-                 worker could start it"
-            )),
-            // Travels like the dequeue refusal above, and for the same reason: a peer that
-            // refused the read at its door did not answer, and the gather reports the shard as
-            // the partial outage it is.
-            OrchestratorError::Overloaded {
-                predicted_wait_ms,
-                budget_ms,
-            } => RemoteError::Io(format!(
-                "overloaded: a {predicted_wait_ms}ms backlog against a {budget_ms}ms request"
-            )),
-            // Decided by the orchestrator, never a microshard, so this path does not produce it.
-            // If it ever crosses here, a refusal is the kind that keeps it out of the 500s.
-            err @ OrchestratorError::QuotaExceeded { .. } => {
-                RemoteError::InvalidInput(err.to_string())
-            }
-            OrchestratorError::Remote { verdict, message } => match verdict {
-                RemoteVerdict::BadRequest | RemoteVerdict::QuotaExceeded => {
-                    RemoteError::InvalidInput(message)
-                }
-                RemoteVerdict::NotFound => RemoteError::NotFound(message),
-                RemoteVerdict::Unavailable
-                | RemoteVerdict::ServerFault
-                | RemoteVerdict::SchemaRequired
-                | RemoteVerdict::Minting => RemoteError::Io(message),
-            },
-        }
-    }
-}
-
-impl From<RemoteError> for OrchestratorError {
-    fn from(err: RemoteError) -> Self {
-        match err {
-            // The kind is kept for this one: a peer refusing the request — an unsortable sort
-            // field, say — has to stay distinguishable from a peer that failed, because the
-            // HTTP surface answers 400 for the first and 500 for the second. It was rebuilt
-            // as an `InvalidInput`-kind `Io` before; `Validation` carries it directly, which
-            // also keeps a peer's `InvalidData` a 400 instead of flattening it to a 500.
-            RemoteError::InvalidInput(s) => OrchestratorError::Validation(s),
-            // An absence a peer reported stays an absence — `Missing` holds the same
-            // `ServerFault` verdict the flattened `Io` carried.
-            RemoteError::NotFound(s) => OrchestratorError::Missing(s),
-            RemoteError::Io(s) | RemoteError::Identity(s) | RemoteError::Other(s) => {
-                OrchestratorError::Io(std::io::Error::other(s))
-            }
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SearchHit {
-    pub score: f32,
-    pub doc: JsonValue,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SearchReply {
-    pub hits: Vec<SearchHit>,
-    pub total_hits: usize,
-    /// Clauses the query parser dropped; see [`storage::SearchOutcome::discarded`].
-    ///
-    /// Defaulted because this type crosses the cluster wire and a peer may not send the field.
-    #[serde(default)]
-    pub discarded: Vec<String>,
-    /// The field whose order is approximate, if the sort could not be exact; see
-    /// [`storage::SearchOutcome::approximate_sort`].
-    ///
-    /// Defaulted for the same reason as `discarded`. A peer that does not send it is read as
-    /// "exact", which is the safe direction only because the field is advisory — the hits are
-    /// the same either way.
-    #[serde(default)]
-    pub approximate_sort: Option<String>,
-    /// The default fields an unqualified term searched, when the node's cap narrowed them; see
-    /// [`storage::SearchOutcome::narrowed_default_fields`].
-    ///
-    /// Defaulted for the same reason as `approximate_sort`, and advisory in the same way: a peer
-    /// that does not send it reads as "not narrowed", and the hits are the same either way.
-    #[serde(default)]
-    pub narrowed_default_fields: Option<storage::NarrowedDefaultFields>,
-    /// Nothing survived the parse on this shard; see [`storage::SearchOutcome::emptied`].
-    ///
-    /// Defaulted for the same reason as `discarded`. A peer that does not send it reads as
-    /// "the query ran", which keeps an older peer answering rather than having its hits
-    /// refused on a claim it never made.
-    #[serde(default)]
-    pub emptied: bool,
-    /// Where this shard's search spent its time; see [`storage::SearchTimings`].
-    ///
-    /// Defaulted for the same reason as `discarded`, and advisory the same way: a peer
-    /// that does not send it reads as "unmeasured", and the node aggregates what it gets.
-    #[serde(default)]
-    pub timings: storage::SearchTimings,
-}
-
 /// Phase 1 of a two-phase search: keys and sort keys only, no document bodies.
 ///
 /// The gather asks every shard for `offset + limit` keys, orders them itself, and then
@@ -1195,26 +943,34 @@ pub struct SearchKeysRequest {
     pub grep: Option<storage::grep::GrepSpec>,
 }
 
-/// What a shard's key phase answered: the matches as keys, plus the same
-/// refusal-shaped fields [`SearchReply`] carries — see [`storage::KeyOutcome`].
+/// What a shard's key phase answered: the matches as keys, plus what the parse and the sort
+/// said about them — see [`storage::KeyOutcome`].
+///
+/// It crosses the cluster wire, so every field past the first two is defaulted: a peer on a build
+/// that predates one does not send it, and each reads, absent, as the answer that claims nothing.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchKeysReply {
     pub hits: Vec<storage::KeyHit>,
     pub total_hits: usize,
-    /// Clauses the query parser dropped; see [`SearchReply::discarded`].
+    /// Clauses the query parser dropped; see [`storage::SearchOutcome::discarded`].
     #[serde(default)]
     pub discarded: Vec<String>,
-    /// The field whose order is approximate; see [`SearchReply::approximate_sort`].
+    /// The field whose order is approximate, if the sort could not be exact; see
+    /// [`storage::SearchOutcome::approximate_sort`]. Absent reads as "exact", which is safe only
+    /// because the field is advisory: the hits are the same either way.
     #[serde(default)]
     pub approximate_sort: Option<String>,
-    /// The default fields an unqualified term searched; see
-    /// [`SearchReply::narrowed_default_fields`].
+    /// The default fields an unqualified term searched, when the node's cap narrowed them; see
+    /// [`storage::SearchOutcome::narrowed_default_fields`]. Absent reads as "not narrowed".
     #[serde(default)]
     pub narrowed_default_fields: Option<storage::NarrowedDefaultFields>,
-    /// Nothing survived the parse on this shard; see [`SearchReply::emptied`].
+    /// Nothing survived the parse on this shard; see [`storage::SearchOutcome::emptied`]. Absent
+    /// reads as "the query ran", which keeps an older peer answering rather than having its hits
+    /// refused on a claim it never made.
     #[serde(default)]
     pub emptied: bool,
-    /// Where the key phase spent its time; see [`SearchReply::timings`].
+    /// Where the key phase spent its time; see [`storage::SearchTimings`]. Absent reads as
+    /// "unmeasured", and the node aggregates what it gets.
     #[serde(default)]
     pub timings: storage::SearchTimings,
     /// The extremes the request asked for, over this shard's matches; `None` when none were.
@@ -1338,7 +1094,7 @@ pub enum ClientOp {
         routing_key: Option<String>,
         doc: JsonValue,
         /// Set by the node that forwarded this op to the shard's owner, so the owner does not
-        /// forward it again. See [`NodeOrchestrator::forward_op_to_owner`].
+        /// forward it again. See [`NodeOrchestrator::forward_later`].
         ///
         /// Defaulted, so an older peer that does not send it reads as a first hop — which is
         /// what every op was before this existed.
@@ -1463,7 +1219,7 @@ pub enum ClientOp {
         id: String,
         routing_key: Option<String>,
         /// Set by the node that forwarded this op to the shard's owner, so the owner does not
-        /// forward it again. See [`NodeOrchestrator::forward_op_to_owner`].
+        /// forward it again. See [`NodeOrchestrator::forward_later`].
         #[serde(default)]
         forwarded: bool,
         /// See [`ClientOp::Search::spent_ms`].

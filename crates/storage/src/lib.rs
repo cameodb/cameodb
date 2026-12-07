@@ -83,8 +83,9 @@ pub use search::{JsonPaths, MAX_JSON_PATHS_LISTED, SearchOptions};
 pub use store::{CommitDue, HybridStore};
 // `SchemaFields` is in the list because `HybridStore::get_or_create_index` returns it, not because
 // a caller reads it: its fields are crate-private, so outside the crate it is a handle to hold and
-// drop. Narrowing the type makes that signature a `private_interfaces` warning, which the
-// `-D warnings` clippy gate turns into a failure — so this line is held in place.
+// drop. The node calls `open_index`; the wide method is public for the integration tests.
+// Narrowing the type makes that signature a `private_interfaces` warning, which the `-D warnings`
+// clippy gate turns into a failure — so this line is held in place.
 
 // Inside the crate every module reaches its siblings through `crate::*`, so these stay globs —
 // scoped to the crate and no wider, which is what makes the lists above the whole public surface.
@@ -571,14 +572,6 @@ impl StorageConfig {
     }
 }
 
-/// Statistics for an index.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct IndexStats {
-    pub document_count: u64,
-    pub total_size_bytes: u64,
-    pub tantivy_index_exists: bool,
-}
-
 /// Per-index statistics gathered from a single shard.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct IndexShardStats {
@@ -586,7 +579,6 @@ pub struct IndexShardStats {
     pub redb_bytes: u64,
     pub tantivy_bytes: u64,
     pub tantivy_index_exists: bool,
-    pub tantivy_scan_ms: u128,
     /// Where this index sits in the startup warmup lifecycle. `Cold` means the first query
     /// will pay the open-and-fault cost; `Warm` means it is served from warm buffers.
     pub warmup_state: IndexWarmupState,
@@ -605,11 +597,6 @@ pub struct IndexShardStats {
     /// The same distinction as `searchable_fields`, applied to sorting: `fast` in the schema is a
     /// declaration, and the column it asks for is written at index time. See
     /// [`HybridStore::sortable_fields`].
-    ///
-    /// Defaulted because this type crosses the cluster wire: a peer running an older build sends
-    /// no such field, and reporting nothing sortable there is better than failing to decode its
-    /// statistics at all.
-    #[serde(default)]
     pub sortable_fields: HashSet<String>,
 }
 
@@ -617,7 +604,6 @@ pub struct IndexShardStats {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ShardStatsTimings {
     pub redb_ms: u128,
-    pub tantivy_ms: u128,
     pub total_ms: u128,
 }
 

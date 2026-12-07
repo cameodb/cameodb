@@ -127,9 +127,6 @@ pub(crate) fn tantivy_checkpoint_seq(tantivy_index: &Index) -> Option<u64> {
         .and_then(decode_checkpoint_payload)
 }
 
-/// How long startup warmup may spend faulting in segment structures before it gives up on
-/// the indices it has not reached. Indices are warmed smallest-first, so the budget buys the
-/// largest number of warm indices it can and leaves the rest to warm on demand.
 /// How many times a write reopens an index whose writer was detached under it before it
 /// gives up with [`StoreError::WriterClosed`]. Eviction cannot cause the detach any more —
 /// the write holds the index's init lock from open to writer lock, and `close_index` needs
@@ -231,6 +228,9 @@ pub enum CommitDue {
     AtBackstop,
 }
 
+/// How long startup warmup may spend faulting in segment structures before it gives up on
+/// the indices it has not reached. Indices are warmed smallest-first, so the budget buys the
+/// largest number of warm indices it can and leaves the rest to warm on demand.
 pub(crate) const WARMUP_BUDGET: Duration = Duration::from_secs(60);
 
 /// Counting semaphore bounding how many indices replay their WAL tail at once, across every
@@ -1910,8 +1910,17 @@ impl HybridStore {
         resolve_index_dir(&self.config.shard_path.join("indices"), index)
     }
 
-    /// Helper method: get_or_create_index
-    /// Made public to allow pre-creating indexes when schema is created
+    /// Opens `index`'s Tantivy index and writer, creating them from the stored schema if this
+    /// shard has none yet — what a schema write does on every shard, so the index exists before
+    /// its first document.
+    pub fn open_index(&self, index: &str) -> Result<(), StoreError> {
+        self.get_or_create_index(index).map(drop)
+    }
+
+    /// The writer and field handles of `index`, opened or created as [`Self::open_index`] does.
+    ///
+    /// Public for the crate's integration tests, one of which holds the writer; the node calls
+    /// [`Self::open_index`].
     pub fn get_or_create_index(
         &self,
         index: &str,
@@ -2415,14 +2424,6 @@ impl HybridStore {
         }
     }
 
-    /// Reset operation counter to a specific value (for intermediate commits)
-    /// This allows the supervisor to continue working while resetting the counter
-    pub fn reset_operations_counter_to(&self, index: &str, value: u64) {
-        if let Some(counter) = self.operations_counter.get(index) {
-            counter.value().store(value, Ordering::SeqCst);
-        }
-    }
-
     /// Force a commit for a specific index.
     /// Skips the commit if there are no pending operations (no-op guard).
     /// After commit, checkpoints the durable sequence and truncates the WAL entries
@@ -2599,11 +2600,6 @@ impl HybridStore {
         Ok(())
     }
 
-    /// Force commit writer for an index (for testing)
-    pub fn commit_writer(&self, index: &str) -> Result<(), StoreError> {
-        self.commit_index(index)
-    }
-
     /// Perform smart commit based on operation count.
     /// Returns Ok(true) if a commit was performed, Ok(false) if threshold not yet reached.
     pub fn maybe_commit_writer(&self, index: &str) -> Result<bool, StoreError> {
@@ -2668,19 +2664,6 @@ impl HybridStore {
         let seq_id = self.apply_write(index, op)?;
         let committed = self.maybe_commit_writer(index)?;
         Ok((seq_id, committed))
-    }
-
-    /// Apply a batch of writes and commit if the cumulative operations threshold is met.
-    /// Returns ((seq_ids, new_docs_count), committed) where committed indicates
-    /// if a Tantivy commit was performed.
-    pub fn apply_batch_and_maybe_commit(
-        &self,
-        index: &str,
-        ops: Vec<WalOp>,
-    ) -> Result<((Vec<u64>, usize), bool), StoreError> {
-        let result = self.apply_batch(index, ops)?;
-        let committed = self.maybe_commit_writer(index)?;
-        Ok((result, committed))
     }
 
     /// Whether this name's schema records that its index was dropped.
@@ -2877,8 +2860,6 @@ impl HybridStore {
             .clone()
     }
 
-    /// Delete all data for an index using redb's efficient delete_table() function
-    /// If delete_schema is true, also removes schema metadata from TABLE_SCHEMA
     /// Documents the index holds on this store, read from its data table: exact, and as cheap as
     /// one table's length. Zero when the index has never held one.
     pub fn document_count(&self, index: &str) -> Result<u64, StoreError> {
@@ -2892,6 +2873,8 @@ impl HybridStore {
         }
     }
 
+    /// Delete all data for an index using redb's efficient delete_table() function.
+    /// If delete_schema is true, also removes schema metadata from TABLE_SCHEMA.
     pub fn delete_index_data(&self, index: &str, delete_schema: bool) -> Result<(), StoreError> {
         // Resolve (and validate) the directory before mutating any state, so an
         // invalid name cannot drop caches or redb tables on its way to failing.

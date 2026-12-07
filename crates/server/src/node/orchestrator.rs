@@ -182,7 +182,7 @@ impl BulkCtx<'_> {
         // routed off this node.
         //
         // A batch that was itself forwarded here goes no further, for the reason
-        // `forward_op_to_owner` gives for a single write: two nodes whose views of the ring
+        // `forward_later` gives for a single write: two nodes whose views of the ring
         // disagree would otherwise pass it between them, carrying every document each time,
         // until something timed out. This op has carried `forwarded` since OB12 and only the
         // schema decision ever read it.
@@ -481,7 +481,7 @@ impl BulkCtx<'_> {
         // from their own view of the ring, and while membership changes those views disagree —
         // two nodes each certain the other owns the shard would otherwise pass the batch back
         // and forth, a full remote ask carrying every document each time, until something timed
-        // out. Stating the disagreement per id is what `forward_op_to_owner` does for a single
+        // out. Stating the disagreement per id is what `forward_later` does for a single
         // delete; this is the same rule on the path OB3 left open.
         if forwarded && !remote_by_node.is_empty() {
             for (node_id, payloads) in std::mem::take(&mut remote_by_node) {
@@ -637,23 +637,17 @@ impl BulkCtx<'_> {
                         OrchestratorError::Missing(format!("Local shard {} not found", shard_id))
                     })?;
 
-                    let docs: Vec<DocPayload> = batch
+                    let ops: Vec<storage::WalOp> = batch
                         .into_iter()
-                        .map(|placed| DocPayload {
+                        .map(|placed| storage::WalOp::Put {
                             id: placed.doc.id,
-                            routing_key: placed.routing_key,
-                            doc: placed.doc.doc,
+                            json_blob: Some(placed.doc.doc),
                         })
                         .collect();
 
                     // Each shard handles its own writes serially via its dedicated writer thread
                     // This prevents IndexWriter lock contention within the same shard
-                    shard
-                        .handle_batch_write(BatchWriteRequest {
-                            index: index_name,
-                            docs,
-                        })
-                        .await
+                    shard.handle_batch_write(index_name, ops).await
                 }
                 .await;
 
@@ -1155,14 +1149,9 @@ impl WriteCtx<'_> {
             });
         };
 
-        let req = WriteRequest {
-            index: index.to_string(),
-            id: id.clone(),
-            routing_key: effective_routing_key.unwrap_or_default(),
-            doc,
-        };
-
-        let seq = shard.handle_write(req).await?;
+        let seq = shard
+            .handle_write(index.to_string(), id.clone(), doc)
+            .await?;
         Ok(WriteDispatch::Done(serde_json::json!({
             "id": id, "result": "created", "version": seq,
             "shard_id": target.to_string()
@@ -3034,7 +3023,7 @@ impl OrchestratorEngine {
     /// serve comes back as [`WorkerOutcome::UseActor`] **carrying the op**, so the caller can
     /// retry it on the actor. Handing the op back rather than signalling with an error is
     /// what keeps the fast path free of a defensive clone: on the path that succeeds, the
-    /// document moves into the `WriteRequest`; on the path that defers, it moves into the
+    /// document moves into the shard's write; on the path that defers, it moves into the
     /// reconstructed op. Neither copies.
     ///
     /// The shard-affine hint deliberately does not reach here. It picked the *worker* in
@@ -6589,7 +6578,7 @@ impl NodeOrchestrator {
             let sch = schema.clone();
             blocking(move || {
                 store.store_schema_and_cache(&idx, &sch)?;
-                drop(store.get_or_create_index(&idx)?);
+                store.open_index(&idx)?;
                 Ok(())
             })
         }))
@@ -6889,14 +6878,13 @@ pub(super) async fn list_indexes(
     // Create GetShardStats message
     let msg = GetShardStats { include_data_size };
 
-    // Collect futures for all shard stats requests using actor message pattern
+    // One stats request per shard, all awaited together
     let mut shard_futures = Vec::new();
     for (shard_id, shard) in shards {
         let shard_id = *shard_id;
         let shard_clone = shard.clone();
         let msg_clone = msg.clone();
 
-        // Call handle_get_stats on each shard actor asynchronously
         let future = async move {
             let result = shard_clone.handle_get_stats(msg_clone).await;
             (shard_id, result)
@@ -6941,22 +6929,17 @@ pub(super) async fn list_indexes(
         }
     }
 
-    let mut total_redb_ms: u128 = 0;
-    let mut total_tantivy_ms: u128 = 0;
+    // The shards gather in parallel, so the listing took as long as the slowest one.
+    let mut total_ms: u128 = 0;
     for (shard_id, timings) in shard_timings {
         debug!(
             shard = %shard_id,
             redb_ms = timings.redb_ms,
-            tantivy_ms = timings.tantivy_ms,
             total_ms = timings.total_ms,
             "Collected shard index statistics"
         );
-
-        total_redb_ms = total_redb_ms.max(timings.redb_ms);
-        total_tantivy_ms = total_tantivy_ms.max(timings.tantivy_ms);
+        total_ms = total_ms.max(timings.redb_ms);
     }
-
-    let total_ms = total_redb_ms + total_tantivy_ms;
 
     let mut indexes: Vec<(String, JsonValue)> = Vec::new();
     for (name, totals) in all {
@@ -7745,9 +7728,9 @@ impl Drop for NodeOrchestrator {
     fn drop(&mut self) {
         if let Some(read_runtime) = self.read_runtime.take() {
             tracing::info!("NodeOrchestrator: Shutting down dedicated read runtime (unwaited)");
-            // Try to unwrap the Arc to get exclusive ownership.
-            // If there are other Arc clones (held by shards), we can't force shutdown.
-            // In that case, the runtime will be cleaned up when the last Arc is dropped.
+            // Only this actor holds the `Arc`; the shards and the worker pool hold `Handle`s,
+            // which do not own the runtime. A surviving clone outlived the shards, and the
+            // runtime then goes when it is dropped.
             match Arc::try_unwrap(read_runtime) {
                 Ok(runtime) => {
                     // We have exclusive ownership - shut down the runtime

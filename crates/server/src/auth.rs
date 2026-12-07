@@ -18,9 +18,8 @@
 //! and the middleware that consults a [`KeyRing`] in front of the router. Per-tool
 //! authorization inside MCP and index filtering on the list endpoints are part of that
 //! enforcement today — the MCP dispatcher checks each tool's capability and the index it
-//! names, and the catalogue handlers filter what a scoped key may enumerate. What is still
-//! missing is per-index role overrides — a key with one role granted less on a named index —
-//! which is Phase 14 Stage C3 in the roadmap.
+//! names, and the catalogue handlers filter what a scoped key may enumerate. A key's
+//! `index_overrides` grant it a lesser role on a named index, never a greater one.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -37,7 +36,7 @@ use zeroize::Zeroize;
 /// One thing a caller is allowed to do.
 ///
 /// Routes require capabilities, never roles. Keeping the route table role-agnostic is what
-/// lets per-index overrides (Stage C3) subtract a capability from one key without every
+/// lets per-index overrides (`index_overrides`) subtract a capability from one key without every
 /// route having to learn about roles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Capability {
@@ -70,7 +69,7 @@ impl Capability {
 ///
 /// Named roles rather than a free-form capability list per key: a key's authority has to be
 /// legible at a glance in a config file and in an audit line. A key that needs something
-/// *between* two roles gets a per-index override (Stage C3), not another role.
+/// *between* two roles gets a per-index override (`index_overrides`), not another role.
 ///
 /// `provisioner` is the one role that is not a point on that line. It holds `key-manage` and
 /// nothing else — it reads and writes no data — because the service that signs tenants up and
@@ -985,14 +984,6 @@ impl SecurityConfig {
     }
 }
 
-/// Read a `key_hash_file`, warning if anyone but the owner can write it.
-///
-/// Deliberately *not* the same rule as [`crate::config::ClusterConfig::load_psk`] applies to
-/// `psk_file`, which warns when the file is merely readable. A digest is not a secret, so a
-/// readable hash file is not a leak — but a *writable* one is a way to install your own key
-/// and grant yourself a role, which is worse than either. Warn rather than refuse, for the
-/// same reason the PSK check does: refusing over a permission bit would strand deployments
-/// whose secrets are managed by an orchestrator.
 /// Write `contents` to a file that must not already exist, readable only by its owner.
 ///
 /// `create_new` rather than a check-then-write: it is atomic, and it means the answer to
@@ -1064,6 +1055,14 @@ fn share_with_directory_group(path: &Path) -> Option<String> {
         })
 }
 
+/// Read a `key_hash_file`, warning if anyone but the owner can write it.
+///
+/// Deliberately *not* the same rule as [`crate::config::ClusterConfig::load_psk`] applies to
+/// `psk_file`, which warns when the file is merely readable. A digest is not a secret, so a
+/// readable hash file is not a leak — but a *writable* one is a way to install your own key
+/// and grant yourself a role, which is worse than either. Warn rather than refuse, for the
+/// same reason the PSK check does: refusing over a permission bit would strand deployments
+/// whose secrets are managed by an orchestrator.
 fn read_key_hash_file(path: &Path) -> Result<String> {
     if !path.exists() {
         bail!("file not found: {}", path.display());

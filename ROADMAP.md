@@ -80,7 +80,7 @@ on one.
 | Code health — reviewed at 0.3.1, extended 2026-09-01 | ◐ Partial | Thirteen items; CH1, CH2 (both halves, by the L11 and L12 splits), CH4–CH12 done, CH7 on 2026-12-07. Left: CH3 (cursor paging) and CH13, `chrono` replaced (unmaintained), planned for 0.4.x |
 | L — Post-0.3.4 review: the refactor cycle | ✅ Done | All twenty closed — four defects, six security remainder items, three decompositions, six simplifications, and the retrospective (L20, run 2026-09-19) |
 | M — The 0.3.5 goal set: multi-tenant exposure | ✅ Done, released in 0.3.5 on 2026-09-28 | M0 closed; M1, M2, M3, M4, M5 and M7 done — the blocker is cleared, the surface is metered, and tenants are bounded and isolated per index. No feature build remains; M8 closed with the prefix floor and default-field cap, the clause cap deferred. M6 done: the open-loop arms show goodput degrading rather than collapsing on the bulk, single-write and read lanes, after fixing the two defects its arms found — [OB14](#ob14--a-timed-out-request-never-leaves-the-worker-pool-and-the-node-degrades-until-it-is-restarted) and [OB15](docs/ROADMAP-ARCHIVE.md#ob15--every-refused-request-was-an-error-line-and-under-write-overload-the-logging-cost-half-the-goodput), and its confirmation run on 2026-09-27 found OB22 costs a single node nothing measurable |
-| N — Pre-0.3.6 whole-code review | ◐ Partial | N1–N10 and N10a done 2026-10-07/08, in 0.3.6: a `HEAD` authorization gap, batched writes that never learn a field, a peer's 400 answered as 503, node identity replaced silently, query rewrites by substring, three client errors, the first shard's memory budget, streaming broadcast, a storage shutdown race, flattened storage errors, a search of a missing index answering 200. Left, planned and not release blockers: N11–N17 — one way to reach a peer, dead surface, `run_change`, typed boundaries, single owners, the orchestrator split. Done of them 2026-11-09, in 0.3.10: N12's coordinator dead surface (with OB26), and N17's shutdown, snapshot, checksum, peer-task, audit, streamed-search, index-listing and two client items; 2026-11-30, in 0.3.11: N17's field listings from the cached reader and a string column read back as a string; 2026-12-07, unreleased: N17's date parsing, `default_search_limit = 0`, `TantivyFieldType::as_str`, `parse_exact_id_query` and UUID-doc items |
+| N — Pre-0.3.6 whole-code review | ◐ Partial | N1–N10 and N10a done 2026-10-07/08, in 0.3.6: a `HEAD` authorization gap, batched writes that never learn a field, a peer's 400 answered as 503, node identity replaced silently, query rewrites by substring, three client errors, the first shard's memory budget, streaming broadcast, a storage shutdown race, flattened storage errors, a search of a missing index answering 200. Left, planned and not release blockers: N11–N17 — one way to reach a peer, dead surface, `run_change`, typed boundaries, single owners, the orchestrator split. Done of them 2026-11-09, in 0.3.10: N12's coordinator dead surface (with OB26), and N17's shutdown, snapshot, checksum, peer-task, audit, streamed-search, index-listing and two client items; 2026-11-30, in 0.3.11: N17's field listings from the cached reader and a string column read back as a string; 2026-12-07, unreleased: N12's shard, storage, client and comment items, and N17's date parsing, `default_search_limit = 0`, `TantivyFieldType::as_str`, `parse_exact_id_query` and UUID-doc items |
 | O — Post-0.3.6 review: the next-iteration base | ◐ Partial | O1 (the `wal_sync=false` durability barrier) and O2 (deadlines on every remote ask) done 2026-10-15; O4 (the request budget on the wire) 2026-11-09. Left: O3, shard-map merges on a per-owner epoch (the prerequisite N15 does not name, and since 2026-10-18 the one [OB27](#ob27--a-replaced-node-never-leaves-the-cluster)'s `forget` needs). O5 folds Rust-surface items into N16/N17; O6 reconciles the architecture doc |
 | P — Post-0.3.7 features | ✅ Done | P1, a cap on how many elements of each array a search hit carries — a node default, a node maximum, and `array N` per request — done 2026-10-19. P2, one declaration of an index's default fields — `searched_by_default` dropped, the `--id` reload keeps the list — done 2026-10-20. P3, a schema read is a schema write — `PUT` takes a `GET`, which now reports every property the thumbprint covers — done 2026-10-21. P4, ip fields queried the way addresses are — CIDR, bare addresses, IPv4-bounded ranges, a fast ip sort — done 2026-10-21. P6, a cut array leads with the elements the query matched — `_matched_elements`, on by default — done 2026-11-02. P5, native json fields — paths, typed values, dates and ranges at a path, `paths_seen` — done 2026-11-28, in 0.3.11. P7, a sort on a json path — numbers, then dates, then text, then booleans, `_sort_kinds` — done 2026-11-28, in 0.3.11 |
 | Q — Post-0.3.8 features | ✅ Done, released in 0.3.9 on 2026-11-05 | Q1, ghost fields — a column filled from another field of the stored body, for every document or under an `in` / `not_in` condition, never stored — done 2026-10-27. Q2, the Croatian analyzers read Serbian Cyrillic — done 2026-10-27. The `pt_stem`, `it_stem` and `es`/`fr`/`pt`/`de` `_stem_fold` analyzers of the same days are in the changelog, not filed here |
@@ -455,8 +455,10 @@ or the storage format, and no behaviour change except the config refusal below.
   crate's UUID doc, and the date parsing repeated in `schema.rs` — **done 2026-12-07**.
 - ✅ N17's *Config* clamp: a `default_search_limit` of 0 refused as `max_search_limit = 0` is,
   not changed to 1 — **done 2026-12-07**.
-- [N12](#n12--dead-surface-and-the-comments-that-no-longer-match)'s shard, storage and client
-  dead surface, and the doc comments on the wrong items.
+- ✅ [N12](#n12--dead-surface-and-the-comments-that-no-longer-match)'s shard, storage and client
+  dead surface, and the doc comments on the wrong items — **done 2026-12-07**, with the one-phase
+  shard search that only the unspawned actor reached; the storage crate's test-only methods are
+  left.
 
 ## The order of work
 
@@ -2132,15 +2134,19 @@ delete, the schema change, the sweep and the forwards, and `RemotePeerPool::ask_
 
 ### N12 — Dead surface, and the comments that no longer match
 
-**Planned.** Code that nothing reaches, and the doc comments that moved off their items.
+**Planned; most of it done 2026-12-07.** Code that nothing reaches, and the doc comments that
+moved off their items. What is left is the storage crate's test-only surface.
 
-- **Shards.** `MicroshardActor` derives `Actor` and `RemoteActor` and has five `Message` impls,
-  four registered as `remote_message` (`shard.rs:105`, `:2081–2190`), and is never spawned: shards
-  live in a `HashMap` and are called directly. Dead with it are `RemoteError` and both `From`
-  impls (`node/mod.rs:883–1013`), `WriteReply`, `BatchWriteReply` (its `errors` is always empty),
-  `ShutdownShard` (a handler that duplicates and diverges from `shutdown_all_shards`),
-  `WriteRequest.routing_key` (never read) and its "older peer" `serde(default)` and body-id
-  fallback, and a `HashMap` in `handle_batch_write` that holds one key.
+- **Shards.** ✅ `MicroshardActor` derived `Actor` and `RemoteActor` with six remote `Message`
+  impls (`search`, `search_keys`, `fetch_docs`, `write`, `batch_write`, `get_stats`) and a local
+  `ShutdownShard`, and was never spawned: shards live in a `HashMap` and are called directly
+  (**deleted 2026-12-07**, the derives with them). Dead with it and gone: `RemoteError` and both
+  `From` impls, `WriteReply`, `BatchWriteReply` (its `errors` always empty), `ShutdownShard`,
+  `WriteRequest` with its never-read `routing_key`, "older peer" `serde(default)` and body-id
+  fallback (the write lane refuses an empty id first), and `BatchWriteRequest`; also the
+  one-phase `handle_search` with `SearchRequest`, `SearchReply` and `SearchHit`, which only the
+  actor reached — the node searches in two phases. The shard's writes take `(index, id, doc)` and
+  `(index, Vec<WalOp>)`. The `HashMap` in `handle_batch_write` had already gone.
 - **Coordinator.** ✅ `RouteShard` (a deprecated stub), `TrackPushFailure`, `ResetPushFailure` and
   `push_failure_count`, `MarkBootstrapComplete`, `GetClusterSnapshot` and `ClusterSnapshot`
   (`#[allow(dead_code)]`), the empty loop in `sync_expected_nodes`, `existing_shard_ids` computed
@@ -2149,26 +2155,32 @@ delete, the schema change, the sweep and the forwards, and `RemotePeerPool::ask_
   `CachedOrchestratorRef.cached_at` and the unused `ClusterState::is_healthy` with them). Kept:
   `decide_route`'s `operation_type`, unused today and threaded from every handler — replicated
   reads in 0.4.0 route a read and a write differently, and that is where it is decided.
-- **Storage.** No callers: `commit_writer`, `apply_batch_and_maybe_commit`,
-  `reset_operations_counter_to`, `get_index_field_names`, `IndexStats`. Tests only:
+- **Storage.** ✅ No callers: `commit_writer`, `apply_batch_and_maybe_commit` (one test, moved to
+  `apply_batch`), `reset_operations_counter_to`, `get_index_field_names`, `IndexStats`
+  (**deleted 2026-12-07**). ✅ `SchemaFields` was public only because `get_or_create_index`
+  returns it and both server callers dropped the result: they call `open_index(&str) ->
+  Result<()>` now (**2026-12-07**); `get_or_create_index` stays public because four of the crate's
+  integration tests use it, one holding the writer it returns. ✅ `tantivy_ms` and
+  `tantivy_scan_ms` were always 0 and the server summed them (**deleted 2026-12-07**): the shard
+  statistics they rode in never leave the node — their one remote path was the unspawned shard
+  actor's `get_stats` — so no peer reads them. Tests only, left:
   `apply_write_and_maybe_commit`, `promote_field_to_indexed`, `get_non_indexed_fields`,
   `set_routing_field`, `pending_wal_entries`, `has_open_writer`, `is_index_open`,
-  `invalidate_schema_cache`, `get_by_key`. `tantivy_ms` and `tantivy_scan_ms` are always 0
-  (`search.rs:1164`) and the server sums them. `SchemaFields` is public only because
-  `get_or_create_index` returns it and both server callers drop the result: add
-  `open_index(&str) -> Result<()>` and make the other `pub(crate)`.
-- **Client.** `sdk.rs:697` `http()` hands out the client that carries the API key — the one thing
-  the separate `source_http` client exists to prevent — and has no caller; `get_index_config` and
-  `base_url` are unused.
-- **Comments.** Doc comments left on the wrong item: `WARMUP_BUDGET` on `LIVE_WRITER_ATTEMPTS`
-  and `delete_index_data` on `document_count` (`store.rs:129`, `:2819`), `handle_panic` on
-  `StreamedBody` (`routes.rs:340`), `worst_status` fused into `degrade_status`
-  (`health.rs:400`), `decide` on a `static` (`authz.rs:532`), `read_key_hash_file` on
-  `write_new_secret_file` (`auth.rs:614`), `publish_lost_peers` (`coordinator.rs:460`). Stale:
-  "Stage C3 still missing" (`auth.rs:20`, per-index overrides are done), "O(1) via pre-computed
-  set" (the set was removed), the `Drop` and `ShutdownReadRuntime` pair on who holds the read
-  runtime (`orchestrator.rs:7133`, `:7181`), a doc linking `forward_op_to_owner`, which no longer
-  exists.
+  `invalidate_schema_cache`, `get_by_key`, and since the shard's one-phase search went,
+  `search_documents` and `search_documents_with` — the storage tests' way into a search.
+- **Client.** ✅ `sdk.rs` `http()` handed out the client that carries the API key — the one thing
+  the separate `source_http` client exists to prevent — and had no caller (**deleted
+  2026-12-07**). `get_index_config` has callers in the server's tests since, and `base_url` is a
+  harmless accessor on a public SDK type; both kept.
+- **Comments.** ✅ Doc comments left on the wrong item, each moved to its own
+  (**2026-12-07**): `WARMUP_BUDGET` on `LIVE_WRITER_ATTEMPTS` and `delete_index_data` on
+  `document_count` (`store.rs`), `handle_panic` on `StreamedBody` (`routes.rs`), `worst_status`
+  fused into `degrade_status` (`health.rs`), `decide_with` on a `static` (`authz.rs`),
+  `read_key_hash_file` on `write_new_secret_file` (`auth.rs`), `evaluate_and_transition_state`
+  on `publish_lost_peers` (`coordinator.rs`). ✅ Stale, corrected: "Stage C3 still missing"
+  (`auth.rs`; per-index overrides are `index_overrides`), "O(1) via pre-computed set", the `Drop`
+  that said the shards hold the read runtime's `Arc` (they hold `Handle`s), and four docs naming
+  `forward_op_to_owner`, which is `forward_later`.
 
 **Change.** Delete, shard methods taking `(index, id, doc)` and `(index, Vec<WalOp>)` directly;
 move each doc comment to its item; confirm each coordinator message has no sender before it goes

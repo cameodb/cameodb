@@ -397,13 +397,6 @@ pub(super) async fn health_handler(
     Ok(Json(response).into_response())
 }
 
-/// Fold local data-path liveness into the cluster health string.
-///
-/// A shard whose writer thread has died or wedged mid-batch can accept no more writes, and a read
-/// pool with every thread stuck can answer no more reads — either is a reason for an orchestrator
-/// to stop routing here and recycle the node, so either forces `red` whatever the cluster view
-/// reported. With every writer serving and the read pool making progress, the cluster status
-/// stands. Saturation alone is not folded in: a busy-but-draining pool is doing its job.
 /// Fold "this body is incomplete" into the reported status.
 ///
 /// Green is a claim that the node is operating normally. Having failed to answer its own
@@ -418,6 +411,13 @@ fn degrade_status(status: String, degraded: bool) -> String {
     }
 }
 
+/// Fold local data-path liveness into the cluster health string.
+///
+/// A shard whose writer thread has died or wedged mid-batch can accept no more writes, and a read
+/// pool with every thread stuck can answer no more reads — either is a reason for an orchestrator
+/// to stop routing here and recycle the node, so either forces `red` whatever the cluster view
+/// reported. With every writer serving and the read pool making progress, the cluster status
+/// stands. Saturation alone is not folded in: a busy-but-draining pool is doing its job.
 fn worst_status(
     cluster_status: String,
     writers_unavailable: usize,

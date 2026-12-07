@@ -2120,7 +2120,6 @@ impl HybridStore {
                         redb_bytes: sizes.redb_bytes,
                         tantivy_bytes: sizes.tantivy_bytes,
                         tantivy_index_exists,
-                        tantivy_scan_ms: 0,
                         warmup_state: self
                             .warmup_states
                             .get(index_name)
@@ -2139,7 +2138,6 @@ impl HybridStore {
             per_index,
             timings: ShardStatsTimings {
                 redb_ms: redb_duration.as_millis(),
-                tantivy_ms: 0, // Included in redb calculation now
                 total_ms: redb_duration.as_millis(),
             },
         })
@@ -2631,68 +2629,6 @@ impl HybridStore {
             .and_then(|ext| ext.to_str())
             .map(|ext| TANTIVY_DATA_FILE_EXTENSIONS.contains(&ext))
             .unwrap_or(false)
-    }
-
-    /// Get field names from actual documents in an index by sampling
-    pub fn get_index_field_names(&self, index: &str) -> Result<Vec<String>, StoreError> {
-        let data_table_name = format!("data_{}", index);
-        let data_table_def = TableDefinition::<&str, &[u8]>::new(&data_table_name);
-
-        let read_txn = self.kv.begin_read()?;
-        let mut field_names = std::collections::HashSet::new();
-
-        match read_txn.open_table(data_table_def) {
-            Ok(data_table) => {
-                const MAX_SAMPLES: usize = 100; // Sample up to 100 documents
-                let mut doc_dict = None;
-
-                for (sample_count, result) in data_table.iter()?.enumerate() {
-                    if sample_count >= MAX_SAMPLES {
-                        break;
-                    }
-
-                    let (_, value) = result?;
-                    let doc = self.decode_row(index, value.value(), &mut doc_dict)?;
-
-                    // Parse the document JSON to extract field names
-                    if let Ok(doc_data) = serde_json::from_slice::<JsonValue>(&doc) {
-                        if let Some(json_blob) = doc_data.get("json_blob")
-                            && let Some(json_obj) = json_blob.as_object()
-                        {
-                            for field_name in json_obj.keys() {
-                                field_names.insert(field_name.clone());
-                            }
-                        }
-
-                        // Also check top-level fields in the document
-                        if let Some(doc_obj) = doc_data.as_object() {
-                            for field_name in doc_obj.keys() {
-                                if field_name != "body" && field_name != "json_blob" {
-                                    field_names.insert(field_name.clone());
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            Err(_) => {
-                // Table doesn't exist, return empty list
-            }
-        }
-
-        let mut field_names_vec: Vec<String> = field_names.into_iter().collect();
-
-        // Sort fields with "id" first, then alphabetically
-        field_names_vec.sort_by(|a, b| {
-            match (a.as_str(), b.as_str()) {
-                ("id", "id") => std::cmp::Ordering::Equal,
-                ("id", _) => std::cmp::Ordering::Less, // "id" comes first
-                (_, "id") => std::cmp::Ordering::Greater, // "id" comes first
-                (a, b) => a.cmp(b),                    // alphabetical for others
-            }
-        });
-
-        Ok(field_names_vec)
     }
 }
 

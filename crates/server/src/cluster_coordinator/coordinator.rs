@@ -425,8 +425,6 @@ impl ClusterCoordinator {
         self.last_queued_generation = self.generation;
     }
 
-    /// Evaluate cluster state and transition if needed (reactive, message-driven)
-    /// Called after PeerDiscovered/PeerLost to update cluster state
     /// Tell the peer pool which peers are lost, so forwards to them are answered at once.
     /// Called wherever a peer's status can change.
     fn publish_lost_peers(&self) {
@@ -442,6 +440,8 @@ impl ClusterCoordinator {
         }
     }
 
+    /// Evaluate cluster state and transition if needed (reactive, message-driven).
+    /// Called after PeerDiscovered/PeerLost to update cluster state.
     fn evaluate_and_transition_state(&mut self) {
         // First, sync expected_nodes with current peer connections and shard counts
         self.sync_expected_nodes();

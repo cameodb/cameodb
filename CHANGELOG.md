@@ -14,6 +14,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   operator had not written. A config that sets it to 0 now fails `cameodb check-config` and
   startup, naming the setting.
 
+### Removed
+
+- **The SDK's `http()`**, which handed out the HTTP client that carries the API key in its
+  default headers. Nothing called it, and a request sent through it to any other host would
+  have carried the key there. Remote sources are fetched with `source_http()`, which carries
+  none.
+
 ### Fixed
 
 - **`POST /_admin/memory/purge` purges.** On Linux both purges named an arena jemalloc 5 does
