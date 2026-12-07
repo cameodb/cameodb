@@ -7,13 +7,14 @@ code comments) is a heading in this file or in the archive. The archive is not d
 measurements and the rejected options are what stop a settled question being reopened, and
 several entries exist precisely to say *do not build this again*.
 
-**Last reconciled against the code: 2026-11-09, at 0.3.9 plus the unreleased 0.3.10 work (`e192087`).**
-The pass is recorded under [Reconciliation, 2026-11-09](#reconciliation-2026-11-09), after
-[2026-11-04](#reconciliation-2026-11-04): every open item was checked against the commits since the
+**Last reconciled against the code: 2026-12-07, at 0.3.11 plus the unreleased fixes after it (`6221e97`).**
+The pass is recorded under [Reconciliation, 2026-12-07](#reconciliation-2026-12-07), after
+[2026-11-09](#reconciliation-2026-11-09): every open item was checked against the commits since the
 last reconciliation, and none had been closed unrecorded.
 Earlier passes stay recorded where they were made —
 [2026-08-26](#reconciliation-2026-08-26), [2026-09-01](#reconciliation-2026-09-01),
-[2026-10-15](#reconciliation-2026-10-15) and [2026-11-02](#reconciliation-2026-11-02), the last of which corrected Phase 16's premise about redb,
+[2026-10-15](#reconciliation-2026-10-15), [2026-11-02](#reconciliation-2026-11-02) and
+[2026-11-04](#reconciliation-2026-11-04); the 2026-10-15 pass corrected Phase 16's premise about redb,
 closed [E6](docs/ROADMAP-ARCHIVE.md#e6--a-crash-restart-repaired-every-shards-redb-file) and filed OB25 and OB26.
 The reviews that filed whole groups are
 [L. Post-0.3.4 review](docs/ROADMAP-ARCHIVE.md#l-post-034-review--preparing-the-next-cycle--done) (archived),
@@ -26,15 +27,17 @@ Features agreed after each release are filed as
 [S. Delete by query](docs/ROADMAP-ARCHIVE.md#s-delete-by-query--done) (archived) and
 [T. OAuth for MCP clients](docs/ROADMAP-ARCHIVE.md#t-oauth-for-mcp-clients--done) (archived); Q, S
 and T, and R's R1 and R2, were released in 0.3.9 on 2026-11-05.
-[U. Post-0.3.9 features](docs/ROADMAP-ARCHIVE.md#u-post-039-features--done) (archived), opened 2026-11-06 with U1 and U2, with U3 added 2026-11-09, is built and waits in `[Unreleased]` for 0.3.10.
+[U. Post-0.3.9 features](docs/ROADMAP-ARCHIVE.md#u-post-039-features--done) (archived), opened 2026-11-06 with U1 and U2, with U3 added 2026-11-09, was released in 0.3.10 on 2026-11-15.
 [V. Cluster HA](#v-cluster-ha--replication-the-two-node-mirror-and-elasticity--partial), opened 2026-11-08, is the design for replication, the two-node mirror and elasticity, and the order of the cluster work; V1 and V13 are done, in 0.3.10.
 [W. Mixed-workload review](docs/ROADMAP-ARCHIVE.md#w-mixed-workload-review--done) (archived), filed and closed 2026-11-13, is a review of a node taking searches, bulk and single writes and deletes by query at once: W1–W7, in 0.3.10.
 [X. Stored documents, compressed](docs/ROADMAP-ARCHIVE.md#x-stored-documents-compressed--done) (archived), filed and closed 2026-11-13, stores a document row LZ4-compressed against a dictionary the index's own first documents fill: X1, in 0.3.10, and the first change to the storage format since 0.3.9; X2, 2026-11-14, adds zstd as a node's choice beside LZ4.
-What 0.3.10 carries is set under [The 0.3.10 scope](#the-0310-scope-2026-11-09).
+What 0.3.10 carried is set under [The 0.3.10 scope](#the-0310-scope-2026-11-09); it was released on 2026-11-15.
 [Y. Indexing posture](docs/ROADMAP-ARCHIVE.md#y-indexing-posture--code-substrings-regex-and-json--done) (archived), opened 2026-11-28, is what makes the
 engine fit source code and other structured text: Y1 (the `code` analyzers), Y2 (`trigram`, `default_fold`), Y3 (ghost functions), Y4 (leading wildcards), Y5 (term regex), Y6 (grep), Y7 (the code index loader), Y8, and Y9 and Y10 (MCP answers shaped for an agent, several searches per call) are done — the whole group, built 2026-11-28 to 30 — and with
-[P5](docs/ROADMAP-ARCHIVE.md#p5--native-json-fields-paths-typed-values-ranges) are the target of 0.3.11, set under
-[The 0.3.11 scope](#the-0311-scope-2026-11-28).
+[P5](docs/ROADMAP-ARCHIVE.md#p5--native-json-fields-paths-typed-values-ranges) were the target of 0.3.11, set under
+[The 0.3.11 scope](#the-0311-scope-2026-11-28) and released on 2026-11-30.
+No scope is set for the next release yet; what is agreed since 0.3.11 is under
+[After 0.3.11](#after-0311-2026-12-07).
 
 ## How to read this file
 
@@ -66,29 +69,29 @@ on one.
 | 10 — Field projection | ✅ Done | — |
 | 11 — Read/write hot-path optimizations | ✅ Done | — |
 | 11.5 — Jemalloc memory management | ✅ Done | — |
-| 12 — MCP server integration | ◐ Partial | Streaming, semantic routing, and compliance tests and benchmarks; A2 (the documentation pass) done 2026-11-30 with `cameodb://syntax`; A8 (what a field tells an agent about matching it) and A9 (one retry over a value's spellings) done 2026-11-09, in 0.3.10; A10 (a field's values counted over the matches, `metrics.values`) done 2026-11-30, unreleased (0.3.11); A11 (a list flag) deferred, descriptions carry it |
+| 12 — MCP server integration | ◐ Partial | Streaming, semantic routing, and compliance tests and benchmarks; A2 (the documentation pass) done 2026-11-30 with `cameodb://syntax`; A8 (what a field tells an agent about matching it) and A9 (one retry over a value's spellings) done 2026-11-09, in 0.3.10; A10 (a field's values counted over the matches, `metrics.values`) done 2026-11-30, in 0.3.11; A11 (a list flag) deferred, descriptions carry it |
 | 13 — Thread-per-core & memory operations | ◐ Partial | Stage 2f.2 (CPU arenas) and 2f.3 (per-arena jemalloc stats) — both with the evidence against 2f.2 |
 | 14 — Security hardening | ◐ Partial | Complexity caps (C2), deferred, and checked 2026-11-30 against the 0.3.11 query shapes. Stage C3, per-index role overrides, was built as M5 on 2026-09-25 and closed here on 2026-11-09. Posture items C3–C8 all closed, C8 by M3 on 2026-09-20 |
 | 15 — HA: reindex, replication, migration | 📋 Planned | All three stages, designed and built as [V](#v-cluster-ha--replication-the-two-node-mirror-and-elasticity--partial): D1 is V11, D2 is V5 and V9, D3 is V10 and V12 |
 | 16 — Boot & OOM recovery at scale | ◐ Partial | Stage 3's deeper warming options, and the measurement on the reporting node — now with `quick_repair` on and off; E5 (a cap on open indexes) done by M1, E6 (redb's crash repair) done 2026-10-15, E1 (Stage 4.2) overtaken by F9 |
 | 17 — Record deletion | ✅ Done | — |
-| 18 — Field types: Facet and JSON | ✅ Done, unreleased (0.3.11) | J1 (facet writable) and OB1 (the `fast` three-state prerequisite) done 2026-08; J2 and J3 built as P5 on 2026-11-28 — a json field indexes its paths, typed, with ranges at a path, and the reference describes both json lanes |
-| 19 — Field metrics: min and max | ✅ Done, unreleased (0.3.10) | K1–K3 done 2026-11-09: `"metrics": {"min": [...], "max": [...]}` on a search or `min(f)`/`max(f)` clauses in the query itself, exact per column type, merged across shards and nodes, on HTTP, MCP `search_index`, the SDK and the CLI. No other aggregation, by design |
-| Code health — reviewed at 0.3.1, extended 2026-09-01 | ◐ Partial | Thirteen items; CH1, CH8–CH12 done, CH2's server half absorbed by the split, CH2's storage half closed out by L12; CH13, `chrono` replaced (unmaintained), planned for 0.4.x |
+| 18 — Field types: Facet and JSON | ✅ Done, released in 0.3.11 on 2026-11-30 | J1 (facet writable) and OB1 (the `fast` three-state prerequisite) done 2026-08; J2 and J3 built as P5 on 2026-11-28 — a json field indexes its paths, typed, with ranges at a path, and the reference describes both json lanes |
+| 19 — Field metrics: min and max | ✅ Done, released in 0.3.10 on 2026-11-15 | K1–K3 done 2026-11-09: `"metrics": {"min": [...], "max": [...]}` on a search or `min(f)`/`max(f)` clauses in the query itself, exact per column type, merged across shards and nodes, on HTTP, MCP `search_index`, the SDK and the CLI. No other aggregation, by design |
+| Code health — reviewed at 0.3.1, extended 2026-09-01 | ◐ Partial | Thirteen items; CH1, CH2 (both halves, by the L11 and L12 splits), CH4–CH6 and CH8–CH12 done. Left: CH3 (cursor paging), CH7 (the string-fast collector) and CH13, `chrono` replaced (unmaintained), planned for 0.4.x |
 | L — Post-0.3.4 review: the refactor cycle | ✅ Done | All twenty closed — four defects, six security remainder items, three decompositions, six simplifications, and the retrospective (L20, run 2026-09-19) |
 | M — The 0.3.5 goal set: multi-tenant exposure | ✅ Done, released in 0.3.5 on 2026-09-28 | M0 closed; M1, M2, M3, M4, M5 and M7 done — the blocker is cleared, the surface is metered, and tenants are bounded and isolated per index. No feature build remains; M8 closed with the prefix floor and default-field cap, the clause cap deferred. M6 done: the open-loop arms show goodput degrading rather than collapsing on the bulk, single-write and read lanes, after fixing the two defects its arms found — [OB14](#ob14--a-timed-out-request-never-leaves-the-worker-pool-and-the-node-degrades-until-it-is-restarted) and [OB15](docs/ROADMAP-ARCHIVE.md#ob15--every-refused-request-was-an-error-line-and-under-write-overload-the-logging-cost-half-the-goodput), and its confirmation run on 2026-09-27 found OB22 costs a single node nothing measurable |
-| N — Pre-0.3.6 whole-code review | ◐ Partial | N1–N10 and N10a done 2026-10-07/08, in 0.3.6: a `HEAD` authorization gap, batched writes that never learn a field, a peer's 400 answered as 503, node identity replaced silently, query rewrites by substring, three client errors, the first shard's memory budget, streaming broadcast, a storage shutdown race, flattened storage errors, a search of a missing index answering 200. Left, planned and not release blockers: N11–N17 — one way to reach a peer, dead surface, `run_change`, typed boundaries, single owners, the orchestrator split. Done of them 2026-11-09, in 0.3.10: N12's coordinator dead surface (with OB26), and N17's shutdown, snapshot, checksum, peer-task, audit, streamed-search, index-listing and two client items |
+| N — Pre-0.3.6 whole-code review | ◐ Partial | N1–N10 and N10a done 2026-10-07/08, in 0.3.6: a `HEAD` authorization gap, batched writes that never learn a field, a peer's 400 answered as 503, node identity replaced silently, query rewrites by substring, three client errors, the first shard's memory budget, streaming broadcast, a storage shutdown race, flattened storage errors, a search of a missing index answering 200. Left, planned and not release blockers: N11–N17 — one way to reach a peer, dead surface, `run_change`, typed boundaries, single owners, the orchestrator split. Done of them 2026-11-09, in 0.3.10: N12's coordinator dead surface (with OB26), and N17's shutdown, snapshot, checksum, peer-task, audit, streamed-search, index-listing and two client items; 2026-11-30, in 0.3.11: N17's field listings from the cached reader and a string column read back as a string |
 | O — Post-0.3.6 review: the next-iteration base | ◐ Partial | O1 (the `wal_sync=false` durability barrier) and O2 (deadlines on every remote ask) done 2026-10-15; O4 (the request budget on the wire) 2026-11-09. Left: O3, shard-map merges on a per-owner epoch (the prerequisite N15 does not name, and since 2026-10-18 the one [OB27](#ob27--a-replaced-node-never-leaves-the-cluster)'s `forget` needs). O5 folds Rust-surface items into N16/N17; O6 reconciles the architecture doc |
-| P — Post-0.3.7 features | ✅ Done | P1, a cap on how many elements of each array a search hit carries — a node default, a node maximum, and `array N` per request — done 2026-10-19. P2, one declaration of an index's default fields — `searched_by_default` dropped, the `--id` reload keeps the list — done 2026-10-20. P3, a schema read is a schema write — `PUT` takes a `GET`, which now reports every property the thumbprint covers — done 2026-10-21. P4, ip fields queried the way addresses are — CIDR, bare addresses, IPv4-bounded ranges, a fast ip sort — done 2026-10-21. P6, a cut array leads with the elements the query matched — `_matched_elements`, on by default — done 2026-11-02. P5, native json fields — paths, typed values, dates and ranges at a path, `paths_seen` — done 2026-11-28, unreleased (0.3.11). P7, a sort on a json path — numbers, then dates, then text, then booleans, `_sort_kinds` — done 2026-11-28, unreleased (0.3.11) |
+| P — Post-0.3.7 features | ✅ Done | P1, a cap on how many elements of each array a search hit carries — a node default, a node maximum, and `array N` per request — done 2026-10-19. P2, one declaration of an index's default fields — `searched_by_default` dropped, the `--id` reload keeps the list — done 2026-10-20. P3, a schema read is a schema write — `PUT` takes a `GET`, which now reports every property the thumbprint covers — done 2026-10-21. P4, ip fields queried the way addresses are — CIDR, bare addresses, IPv4-bounded ranges, a fast ip sort — done 2026-10-21. P6, a cut array leads with the elements the query matched — `_matched_elements`, on by default — done 2026-11-02. P5, native json fields — paths, typed values, dates and ranges at a path, `paths_seen` — done 2026-11-28, in 0.3.11. P7, a sort on a json path — numbers, then dates, then text, then booleans, `_sort_kinds` — done 2026-11-28, in 0.3.11 |
 | Q — Post-0.3.8 features | ✅ Done, released in 0.3.9 on 2026-11-05 | Q1, ghost fields — a column filled from another field of the stored body, for every document or under an `in` / `not_in` condition, never stored — done 2026-10-27. Q2, the Croatian analyzers read Serbian Cyrillic — done 2026-10-27. The `pt_stem`, `it_stem` and `es`/`fr`/`pt`/`de` `_stem_fold` analyzers of the same days are in the changelog, not filed here |
 | R — Key and tenant provisioning | ◐ Partial, R1 and R2 released in 0.3.9 on 2026-11-05 | R1 and R2 done 2026-11-01, single node: included key and tenant files reloaded on change, live tenant quotas and scopes, `allowed_indexes` prefixes; a provisioner minting and revoking keys through `/_keys` (no tenant) and `/_tenants`, changing a key's indexes in place with `PATCH /_keys/{key_id}`, and granting only within its own `allowed_indexes`; client, SDK and a live suite, validated on Linux under systemd and across a restart. Left: R3, every change broadcast to every node, deferred until cluster support is decided — until then a change applies on the node that received it |
 | S — Delete by query | ✅ Done, released in 0.3.9 on 2026-11-05 | S1, `POST /api/{index}/delete` — exact clauses, refused past `max_docs` unless confirmed — done 2026-11-02 |
 | T — OAuth for MCP clients | ✅ Done, released in 0.3.9 on 2026-11-05 | T1, the node as the OAuth 2.1 authorization server for `/mcp` — discovery, dynamic client registration, an approval page taking the key the user holds, PKCE, refresh; stateless, tokens read-only and ended by revoking the key — done 2026-11-03 |
 | V — Cluster HA | ◐ Partial | V1–V13, opened 2026-11-08; V1 (a node bringing new shards refused) and V13 (a node moved to another machine) done 2026-11-09, with OB26, O4 and N17's cluster items, in 0.3.10. A cluster is partitioned (`replication_factor = 1`, today's behaviour, for systems that are not critical or whose HA is in the hardware) or replicated; two nodes are partitioned or a mirror. Phase 1, HA: the mirror — document versions, the change stream, the copy operation (V2–V5), with the schema round working with a peer down (OB26's bootstrap is done); no shard placement needed. Phase 2, a robust partitioned cluster: N11, then cluster metadata on a quorum of voters with a single-key compare-and-set, no Raft log, and shards owned by the cluster (V6–V8). Phase 3: move, drain, rebalance (V10) and replication with fewer copies than nodes (V9). Phase 4: online reindex and splitting (V11, V12) |
-| U — Post-0.3.9 features | ✅ Done, unreleased (0.3.10) | U3, `raw_fold` — a whole value matched in any case, diacritics folded — done 2026-11-09, in 0.3.10. U1, CJK analyzers — `cjk` (characters and character pairs, so Chinese, Japanese and Korean are searchable by word) and `cjk_fold` (traditional Chinese folded to simplified first, so a query in either script finds both) — done 2026-11-06. U2, Japanese and Korean folds — `cjk_ja_fold` (old-style kanji to new) and `cjk_ko_fold` (Hanja to Hangul, with the initial-sound rule) — done 2026-11-06 |
-| X — Stored documents, compressed | ✅ Done, unreleased (0.3.10) | X1 done 2026-11-13: a document row in a shard's `store.redb` is LZ4-compressed against a 64 KB dictionary of the index's first documents, append-only so every row stays readable as it fills. Text rows take 29–61% of their bytes, bulk ingest +20%, search and single writes unchanged; `cameodb compact --rewrite` compresses what a node wrote before. 0.3.9 cannot read what 0.3.10 then writes. X2 done 2026-11-14: `[storage] document_compression = "lz4"` (default) or `"zstd"` (level 1), per node, for writes only — rows of both kinds are always read; prose rows 45% of their bytes against LZ4's 61%; dictionary size, level, frame and trained dictionaries measured |
-| Y — Indexing posture: code, substrings, regex and JSON | ✅ Done | Y1, the `code`, `code_ident` and `code_stem` analyzers, done 2026-11-28, unreleased. Y2, the `trigram` and `default_fold` analyzers, done 2026-11-28, unreleased. Y3, ghost functions — `reverse`, `basename`, `dirname`, `extension`, `host` — done 2026-11-28, unreleased. Y4, leading wildcards answered from ghosts, done 2026-11-28, unreleased. Y5, term regex, and Y6, grep over stored text, done 2026-11-29, unreleased. Y8, a wide json field listed a part at a time, done 2026-11-28, unreleased. Y7, the code index loader with C and C++, done 2026-11-29, unreleased. Y9, MCP search answers shaped for the agent, and Y10, several searches per call and `chars`, done 2026-11-29, unreleased; the group archived 2026-11-30. |
-| W — Mixed-workload review | ✅ Done, unreleased (0.3.10) | W1–W7 done 2026-11-13: a review of one node taking searches, bulk and single writes and deletes by query together. One bug (an index lost its idle commit when its shard's writer thread was replaced), one cadence regression (the operation backstop committed ahead of the interval under bulk), a delete by query that paid a store lookup per match on any index under ingestion, unserialized reader reloads, admission at the door that let one kind of request take every permit, and a worker that stopped serving reads behind its limit of set-aside writes |
+| U — Post-0.3.9 features | ✅ Done, released in 0.3.10 on 2026-11-15 | U3, `raw_fold` — a whole value matched in any case, diacritics folded — done 2026-11-09, in 0.3.10. U1, CJK analyzers — `cjk` (characters and character pairs, so Chinese, Japanese and Korean are searchable by word) and `cjk_fold` (traditional Chinese folded to simplified first, so a query in either script finds both) — done 2026-11-06. U2, Japanese and Korean folds — `cjk_ja_fold` (old-style kanji to new) and `cjk_ko_fold` (Hanja to Hangul, with the initial-sound rule) — done 2026-11-06 |
+| X — Stored documents, compressed | ✅ Done, released in 0.3.10 on 2026-11-15 | X1 done 2026-11-13: a document row in a shard's `store.redb` is LZ4-compressed against a 64 KB dictionary of the index's first documents, append-only so every row stays readable as it fills. Text rows take 29–61% of their bytes, bulk ingest +20%, search and single writes unchanged; `cameodb compact --rewrite` compresses what a node wrote before. 0.3.9 cannot read what 0.3.10 then writes. X2 done 2026-11-14: `[storage] document_compression = "lz4"` (default) or `"zstd"` (level 1), per node, for writes only — rows of both kinds are always read; prose rows 45% of their bytes against LZ4's 61%; dictionary size, level, frame and trained dictionaries measured |
+| Y — Indexing posture: code, substrings, regex and JSON | ✅ Done, released in 0.3.11 on 2026-11-30 | Y1, the `code`, `code_ident` and `code_stem` analyzers, done 2026-11-28. Y2, the `trigram` and `default_fold` analyzers, done 2026-11-28. Y3, ghost functions — `reverse`, `basename`, `dirname`, `extension`, `host` — done 2026-11-28. Y4, leading wildcards answered from ghosts, done 2026-11-28. Y5, term regex, and Y6, grep over stored text, done 2026-11-29. Y8, a wide json field listed a part at a time, done 2026-11-28. Y7, the code index loader with C and C++, done 2026-11-29. Y9, MCP search answers shaped for the agent, and Y10, several searches per call and `chars`, done 2026-11-29; the group archived 2026-11-30. |
+| W — Mixed-workload review | ✅ Done, released in 0.3.10 on 2026-11-15 | W1–W7 done 2026-11-13: a review of one node taking searches, bulk and single writes and deletes by query together. One bug (an index lost its idle commit when its shard's writer thread was replaced), one cadence regression (the operation backstop committed ahead of the interval under bulk), a delete by query that paid a store lookup per match on any index under ingestion, unserialized reader reloads, admission at the door that let one kind of request take every permit, and a worker that stopped serving reads behind its limit of set-aside writes |
 
 ## Reconciliation, 2026-08-26
 
@@ -151,7 +154,7 @@ behaviour the fix was written to remove.
   now say so, because the next reader will ask.
 
 The two file sizes in [CH1](docs/ROADMAP-ARCHIVE.md#ch1--one-scatter-gather-written-twice) and
-[CH2](#ch2--the-merge-primitives-deserve-their-own-module) were stale by ~1,300 and ~930 lines and
+[CH2](docs/ROADMAP-ARCHIVE.md#ch2--the-merge-primitives-deserve-their-own-module) were stale by ~1,300 and ~930 lines and
 are current again. Everything else verified as the file described it: CH9's two remaining pieces,
 CH10, CH11's two duplicates and two hashes, OB8's dropped offset and OB9's discarded peer errors
 are all still exactly as written.
@@ -261,6 +264,39 @@ Taken at the 0.3.10 prep. Checked against `git log ef4a991..e192087` and the tre
   J3, A10, A11, R3 and V2–V12 stand as filed. O6 still waits on O3: ARCHITECTURE.md's "no
   background polling" is as filed.
 
+## Reconciliation, 2026-12-07
+
+Taken a week after the 0.3.11 cut, before the next scope is set. Checked against
+`git log e192087..6221e97` (94 commits) and the tree.
+
+- **0.3.10 shipped on 2026-11-15** (`6ce9097`) and **0.3.11 on 2026-11-30** (`ad60ce3`, published
+  `6d923a2`); its Windows files were rebuilt 2026-12-03 with the C runtime linked in (`ced4871`).
+  The header, the intro, the status table's 12, 18, 19, P, U, W, X and Y rows, and the archive's
+  Y, P5, P7, J2, J3, A2 and A10 entries still said "unreleased"; each now names its release.
+- **Closed since 2026-11-09, all recorded:** W1–W7, X1, X2, Y1–Y10, P5, P7, A2, A10, C2's check
+  against the 0.3.11 query shapes, and N17's field listings and string read-back (`3cf89f1`).
+  Filed: F12 (`afc3020`) and CH13 (`826af0c`), both for 0.4.x; F12 was deferred the same day this
+  pass was taken, with milliseconds kept as the resolution.
+- **Found unrecorded:** seven changes of the 0.3.10 cycle shipped in 0.3.10 with no changelog entry
+  — `min(f)`/`max(f)` clauses in the query (`0d04915`), a term or match-all page pruned and
+  counted from the index (`6f88a43`), a search never closing an index that holds a writer
+  (`fbafd4b`), reads not held behind writes and a reload after an idle merge (`9622b20`), delete
+  by query paced to the request budget (`4f7eb9d`, recorded here under S1), field completion in
+  the REPL's `delete --query` (`1c100d1`), and redb 4.4.0 → 4.6.0 (`082d5c5`), whose 4.5.0
+  reports a damaged file as `Corrupted` where 4.4.0 panicked. All seven were added to 0.3.10's
+  changelog entry the same day, with an upgrade note for the delete's `"complete": false`.
+- **After 0.3.11, with no item:** the jemalloc purge that named an arena jemalloc 5 does not have
+  (`aece33d`), snow 0.10.2 for RUSTSEC-2026-0626 (`8d2cfe7`), and the public repository's CI
+  workflows (`e702c0a` to `6221e97`); the first two are in `[Unreleased]`.
+- **Corrected in this pass:** [CH2](docs/ROADMAP-ARCHIVE.md#ch2--the-merge-primitives-deserve-their-own-module)
+  stood here as 📋 with both its halves recorded done (L11 on 2026-09-17, L12 on 2026-09-19); it is
+  archived. The order table's C3–C6 row read ◐ with "C3 and C4 done" while C5 and C6 were archived
+  done; the code-health row named CH1 alone as done of CH1–CH7, and the N row read 📋 with N1–N10
+  done. One link in the archive still sent Y5 to this file.
+- **Nothing else moved:** N11, the rest of N12–N17, O3, O5, O6, OB27's `forget`, CH3, CH7, A1, A3,
+  A5, A11, B1, B2, E2, E3, F3, F10, R3 and V2–V12 stand as filed. N12's and N17's items were
+  checked in the tree and are still present as written.
+
 ---
 
 ## The 0.3.10 scope, 2026-11-09
@@ -354,9 +390,10 @@ in their old version (V1). After the runs the suite gained a min/max check merge
 
 ---
 
-# Active work
-
 ## The 0.3.11 scope, 2026-11-28
+
+**Released 2026-11-30.** Every item below shipped in 0.3.11 (`ad60ce3`); the record stays here, beside
+[the 0.3.10 scope](#the-0310-scope-2026-11-09), as the agreement it was.
 
 Agreed 2026-11-28, after 0.3.10 was released on 2026-11-15: 0.3.11 widens what an index can be
 asked — source code and other structured text, substrings and regular expressions, and the inside
@@ -396,6 +433,31 @@ The order: Y2 first, because Y4 and Y6 build on `trigram`; then Y3 and Y4; Y5 be
 shares its query-side plumbing; P5 on its own track; Y7 alongside, as each piece lands in the
 engine.
 
+---
+
+# Active work
+
+## After 0.3.11, 2026-12-07
+
+No release scope is set yet. 0.4.0 carries V's phase 1, the mirror
+([V2](#v2--document-versions-and-delete-markers)–[V5](#v5--the-mirror-two-nodes-every-document-on-both)),
+and the storage format change that comes with V2; CH13 is planned for the 0.4.x cycle;
+F12 is deferred, and times stay in milliseconds for now.
+
+Agreed 2026-12-07, ahead of that work: a code-health sweep of the shard, storage and config code
+that V2–V5 will change, so they are made in code that says each thing once. No change to the wire
+or the storage format, and no behaviour change except the config refusal below.
+
+- [CH7](#ch7--the-string-fast-collector-repeats-the-macros-body), the string-fast collector folded
+  into `collect_sorted!`, with the ip and json-path sorts.
+- [N17](#n17--smaller-items-filed-so-they-are-not-lost)'s *Small* items that stand alone:
+  `TantivyFieldType::as_str` and `Display`, `parse_exact_id_query`'s constant flag, the cluster
+  crate's UUID doc, and the date parsing repeated in `schema.rs`.
+- N17's *Config* clamp: a `default_search_limit` of 0 refused as `max_search_limit = 0` is,
+  not changed to 1.
+- [N12](#n12--dead-surface-and-the-comments-that-no-longer-match)'s shard, storage and client
+  dead surface, and the doc comments on the wrong items.
+
 ## The order of work
 
 Ordered by what the work costs rather than by what it is worth, agreed 2026-08-15: each item
@@ -419,7 +481,7 @@ first written down here, so the chronology stays visible under the cost ordering
 | [B2](#b2--2f3--per-arena-jemalloc-stats) | 2f.3 — per-arena jemalloc stats | 13 | 2026-08-08 | 📋 |
 | [C1](docs/ROADMAP-ARCHIVE.md#m5--per-index-capability-subtraction) | Per-index role overrides — built as M5 on 2026-09-25 (`index_overrides`), closed here 2026-11-09 | 14 | 2026-07-30 | ✅ |
 | [C2](#c2--query-complexity-caps) | Query complexity caps — checked 2026-11-30 against grep, term regex and values: bounded by the index, no cap added | 14 | 2026-08-10 | 💭 |
-| [C3](docs/ROADMAP-ARCHIVE.md#c3--fail-closed-on-unauthenticated-internal) … [C6](docs/ROADMAP-ARCHIVE.md#c6--redact-the-cluster-psk-in-debug) | Posture hardening: four items from the 2026-09-01 review — C3 and C4 done | 14 | 2026-09-01 | ◐ |
+| [C3](docs/ROADMAP-ARCHIVE.md#c3--fail-closed-on-unauthenticated-internal) … [C6](docs/ROADMAP-ARCHIVE.md#c6--redact-the-cluster-psk-in-debug) | Posture hardening: four items from the 2026-09-01 review — all four done | 14 | 2026-09-01 | ✅ |
 | [C7](docs/ROADMAP-ARCHIVE.md#c7--a-500-printed-the-nodes-internal-error-text) | A `500` printed the node's internal error text | 14 | 2026-09-01 | ✅ |
 | [D1](#d1--reindex) | Reindex — built as V11 | 15 | 2026-08-15 | 📋 |
 | [D2](#d2--replication) | Replication — built as V5 and V9 | 15 | 2026-08-15 | 📋 |
@@ -437,7 +499,7 @@ first written down here, so the chronology stays visible under the cost ordering
 | [F6](#f6--what-fsync-actually-costs-measured-2026-09-02) | What fsync actually costs — and why turning it off is a reallocation, not a speedup | — | 2026-09-02 | ✅ |
 | [F7](#f7--the-request-timeout-sheds-the-client-not-the-work) | The request timeout sheds the client, not the work — measured: goodput goes to zero, not down | — | 2026-09-15 | ✅ |
 | [F8](docs/ROADMAP-ARCHIVE.md#f8--the-overload-gates-do-not-cover-the-bulk-write-path) | The overload gates do not cover the bulk write path — health fixed, both lanes gated, admission predicting against a measured spread, and bulk folded into the service estimate by `490608b`. All three items closed; the re-measurement is [M6](docs/ROADMAP-ARCHIVE.md#m6--close-and-re-measure-the-bulk-lane) | — | 2026-09-17 | ✅ |
-| [CH1](docs/ROADMAP-ARCHIVE.md#ch1--one-scatter-gather-written-twice) … [CH7](#ch7--the-string-fast-collector-repeats-the-macros-body) | Code health, seven items — CH1 done | — | 2026-08-16 | 📋 |
+| [CH1](docs/ROADMAP-ARCHIVE.md#ch1--one-scatter-gather-written-twice) … [CH7](#ch7--the-string-fast-collector-repeats-the-macros-body) | Code health, seven items — all but CH3 and CH7 done | — | 2026-08-16 | ◐ |
 | [CH11](docs/ROADMAP-ARCHIVE.md#ch11--routing-key-derivation-is-written-four-times-with-two-algorithms) | Routing-key derivation, four spellings and two hashes — closed ahead of the split | — | 2026-09-01 | ✅ |
 | [CH8](docs/ROADMAP-ARCHIVE.md#ch8--the-single-write-path-clones-the-whole-schema-and-document) … [CH12](docs/ROADMAP-ARCHIVE.md#ch12--write-path-serialization-and-round-trip-waste) | Code health, write-path efficiency, five items — all done | — | 2026-09-01 | ✅ |
 | [OB1](docs/ROADMAP-ARCHIVE.md#ob1--fast-false-is-not-honoured-on-a-numeric-field) | `fast: false` is not honoured on a numeric field — landed ahead of [J2](docs/ROADMAP-ARCHIVE.md#j2--a-json-field-should-mean-subfield-addressing), whose override it would otherwise have eaten | 18 | 2026-08-13 | ✅ |
@@ -467,9 +529,10 @@ first written down here, so the chronology stays visible under the cost ordering
 | [K3](docs/ROADMAP-ARCHIVE.md#k3--the-surface) | The surface: a `metrics` block, the SDK, and the MCP reference | 19 | 2026-08-27 | ✅ |
 | [L1](docs/ROADMAP-ARCHIVE.md#l1--size-cache-invalidation-by-substring-evicts-neighbouring-indexes) … [L20](docs/ROADMAP-ARCHIVE.md#l20--the-retrospective-and-the-sequence-into-the-next-cycle) | Post-0.3.4 review group — all twenty closed; the retrospective's output is [M](docs/ROADMAP-ARCHIVE.md#m-the-035-goal-set--multi-tenant-exposure--done) | — | 2026-09-19 | ✅ |
 | [M0](docs/ROADMAP-ARCHIVE.md#m0--the-architecture-review-and-the-order-of-work) … [M8](docs/ROADMAP-ARCHIVE.md#m8--re-decide-the-query-complexity-caps) | The 0.3.5 goal set — a node exposed on the internet serving several tenants from one process; M0 closed, the M1 blocker cleared, and M2–M8 done; M6's open-loop arms found and fixed [OB14](#ob14--a-timed-out-request-never-leaves-the-worker-pool-and-the-node-degrades-until-it-is-restarted) and [OB15](docs/ROADMAP-ARCHIVE.md#ob15--every-refused-request-was-an-error-line-and-under-write-overload-the-logging-cost-half-the-goodput), and were confirmed on the cut binary 2026-09-27. Released in 0.3.5 on 2026-09-28 | — | 2026-09-27 | ✅ |
-| [N1](docs/ROADMAP-ARCHIVE.md#n1--head-requests-skip-authorization) … [N17](#n17--smaller-items-filed-so-they-are-not-lost) | Pre-0.3.6 whole-code review — ten defects (N1–N10) to close before the cut, then the duplication and structure behind them: one way to reach a peer, dead surface, `run_change`, typed boundaries, single owners, the `orchestrator.rs` split | — | 2026-10-07 | 📋 |
+| [N1](docs/ROADMAP-ARCHIVE.md#n1--head-requests-skip-authorization) … [N17](#n17--smaller-items-filed-so-they-are-not-lost) | Pre-0.3.6 whole-code review — ten defects (N1–N10) to close before the cut, then the duplication and structure behind them: one way to reach a peer, dead surface, `run_change`, typed boundaries, single owners, the `orchestrator.rs` split | — | 2026-10-07 | ◐ |
 | [F10](#f10--fast-field-projection-the-pages-fields-answered-from-the-columns) | Fast-field projection — the page's fields answered from the columns, and the fetch phase skipped when they can be; the last layer of the search-economics work opened by the TS5 outage — deferred: the gain over the two-phase search is small for today's workloads, and the design is filed so it can be picked up | — | 2026-10-09 | 💭 |
 | [F11](docs/ROADMAP-ARCHIVE.md#f11--the-disk-a-delete-frees-was-never-returned) | The disk a delete frees was never returned — `cameodb compact` and `--rewrite` (redb, offline), `POST /_admin/index/{index}/merge` (Tantivy, online), and `[search] reclaim_deleted_ratio` rewriting a segment past a deleted share without asking, done 2026-11-09 | — | 2026-10-16 | ✅ |
+| [F12](#f12--times-reported-to-the-microsecond) | Times reported to the microsecond — a decimal `took_ms` and stage timings — deferred 2026-12-07: milliseconds stay the resolution for now, and the design is filed | — | 2026-11-30 | 💭 |
 | [P1](docs/ROADMAP-ARCHIVE.md#p1--a-hits-arrays-are-capped-the-way-its-hits-are) | A hit's arrays are capped the way its hits are — `[search] default_array_limit`, `[security.limits] max_array_limit`, `array N` per request; found validating 0.3.7 on the threat-intel dataset, where one field carries a few hundred thousand addresses | — | 2026-10-19 | ✅ |
 | [P2](docs/ROADMAP-ARCHIVE.md#p2--one-declaration-of-an-indexs-default-fields) | One declaration of an index's default fields — `default_fields` is the only list, each field's `default_search` the effective set; `searched_by_default` dropped, and `data load --id` keeps a declared list | — | 2026-10-20 | ✅ |
 | [P3](docs/ROADMAP-ARCHIVE.md#p3--a-schema-read-is-a-schema-write) | A schema read is a schema write — `PUT /_config` takes a `GET /_config` as it is, and the read reports the record option, `learned` and the routing field it lacked, so a saved read restores its index and the thumbprint proves it | — | 2026-10-21 | ✅ |
@@ -1525,7 +1588,10 @@ OB13 reopening on a second mechanism. Filed as
 
 ### F12 — Times reported to the microsecond
 
-📋 **Planned** 2026-11-30, for 0.4.x. Every `took_ms` and every `stats.timings_ms` stage is
+💭 **Deferred** 2026-12-07: milliseconds stay the resolution for now, and the design below is
+kept for when sub-millisecond figures are wanted. Planned 2026-11-30, for 0.4.x.
+
+Every `took_ms` and every `stats.timings_ms` stage is
 `Duration::as_millis()`, which drops the fraction: a search of 0.9 ms answers `0`, one of 1.9 ms
 `1`. On a warm node a count, a keyed lookup or a term regex often answers in under a millisecond
 — a term regex over 497k code rows reported `took_ms: 0` on 2026-11-30 — so the figure says least
@@ -1580,33 +1646,7 @@ CH8–CH12 were added by the 2026-09-01 write/read/delete review and are the sam
 write-path allocations and duplication that cost latency but are not defects.
 
 - ✅ [**CH1 — One scatter-gather, written twice**](docs/ROADMAP-ARCHIVE.md#ch1--one-scatter-gather-written-twice)
-
-### CH2 — The merge primitives deserve their own module
-
-📋 `SearchWindow`, `order_hit_blocks`, `order_shard_hits`, `compare_hits_by_field`,
-`stamp_sort_keys` and their tests are a coherent, self-contained unit inside
-`node_orchestrator.rs` — and they are the unit every paging invariant lives in, imported by the
-HTTP and MCP surfaces alike. A `search_merge` module shrinks the file everyone edits and gives
-those invariants one place to be read. `storage/src/lib.rs` has the same disease and the same
-cure — the sorted-collector logic, query preparation and schema description are separable.
-
-**2026-08-26:** both files grew rather than shrank since the review —
-`node_orchestrator.rs` 9,300 → **9,683** lines, `storage/src/lib.rs` 7,600 → **8,293**.
-
-**2026-09-01:** and again, by more than the previous interval — `node_orchestrator.rs` 9,683 →
-**11,012**, `storage/src/lib.rs` 8,293 → **9,226**. Both grew *while* being actively corrected,
-which is the case for this item rather than against it: every fix in the 0.3.3 review had to be
-made inside one of these two files.
-
-**2026-09-17:** the server half is done — [L11](docs/ROADMAP-ARCHIVE.md#l11--node_orchestratorrs-is-13669-lines-and-holds-four-actors)
-landed the split, and the merge primitives, sort keys and validation live in
-`node/search.rs` as this item always wanted. `storage/src/lib.rs` keeps the same
-disease; its cure is [L12](docs/ROADMAP-ARCHIVE.md#l12--storagesrclibrs-is-9961-lines-of-which-one-impl-block-is-4460).
-
-**2026-09-19:** the storage half is done too — L12 split `storage/src/lib.rs` into `query.rs`,
-`schema.rs`, `store.rs` and `search.rs`, so the sorted-collector logic lives in
-`storage/src/search.rs`, query preparation in `storage/src/query.rs` and schema description in
-`storage/src/schema.rs`. Both files this item tracked are now directories.
+- ✅ [**CH2 — The merge primitives deserve their own module**](docs/ROADMAP-ARCHIVE.md#ch2--the-merge-primitives-deserve-their-own-module)
 
 ### CH3 — Cursor paging (`search_after`)
 

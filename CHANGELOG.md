@@ -295,7 +295,7 @@ nothing. Durable single writes are lower since 0.3.7 because of `quick_repair`, 
 ## [0.3.10] - 2026-11-15
 
 **Upgrading from 0.3.9.** No config change is needed for a node to start, and every new setting
-is off until set. 0.3.10 opens 0.3.9's data as it is. Five things change what an existing
+is off until set. 0.3.10 opens 0.3.9's data as it is. Six things change what an existing
 deployment sees:
 
 - **0.3.9 cannot read what 0.3.10 writes.** Documents are now stored compressed (see Added), and
@@ -316,6 +316,11 @@ deployment sees:
   machine").
 - **The audit trail records a request refused with `429` or `403` as `denied`**, no longer
   `allowed`: a consumer counting refusals by `outcome` now sees them.
+- **A delete by query that runs out of time answers `200` with `"complete": false`.** Where a
+  large delete used to outrun the request timeout and answer `408`, leaving what it removed
+  unknown, it now stops between rounds, keeps what it deleted and reports `remaining` (see
+  Changed). A client that reads `200` as "every match is gone" checks `complete`, and sends the
+  same request again to continue.
 
 On a cluster, upgrade the nodes together: until all run 0.3.10, old and new nodes disagree on the
 shard-map checksum and send each other their full maps, which costs only those sends. A 0.3.9
@@ -401,6 +406,16 @@ peer ignores the spent-budget field a forwarded operation now carries.
   MCP `search_index` as `metrics`, by the SDK's new `search_request` and by `cameodb client search
   --min FIELD --max FIELD`. Any other field — text and string included, whose column would answer a
   null that reads as "no data" — is refused with `400` before any shard runs.
+- **`min(field)` and `max(field)` in the query itself.** The metrics above can be written as
+  clauses in the run of modifiers that ends a query — `title:rust min(price) max(year)`,
+  repeatable and comma-listing (`min(a, b)`) — so the REPL, `cameodb client search`, HTTP and MCP
+  `search_index` reach them through one grammar. A `"metrics"` field given beside them wins, the
+  precedence every explicit field holds over its inline form. A clause on
+  `search_across_indexes`, which drops metrics, is refused, as is an unmeasurable field. The REPL
+  completes the clauses, and the numeric and date fields inside them.
+- **The REPL completes fields in `delete --query`.** The words after `--query` are the delete's
+  own query until the next flag, so they complete to the index's fields the way a search does;
+  `--ids-file` completes paths.
 - **Moving a cluster node to another machine, documented.** DEPLOYMENT describes starting a
   node's whole data directory on a machine with another address, where it rejoins as itself, and
   the cluster suite rehearses it.
@@ -460,6 +475,39 @@ peer ignores the spent-budget field a forwarded operation now carries.
   requests`, or `Too many concurrent requests`. A node that serves one kind only now admits
   three quarters of the count — 96 of the default 128; one that runs pinned at the count on a
   single kind raises it by a third to keep what it had.
+- **A delete by query is paced to the request's budget and bounded.** It runs in rounds of
+  10,000 spread over the shards that hold matches, sharing their writers with regular writes and
+  committing each shard once at the end rather than per round. When the budget cannot cover
+  another round it stops, starts the commit of what it removed without waiting for it, and
+  answers `200` with `"complete": false` and `remaining`, the matched count less what was
+  deleted; the same request continues it, and nothing is deleted twice. A request deletes at most
+  a million documents per node, answering the rest as `remaining`. A delete's response carries
+  `remaining` and `complete`. The count is charged one search against `tool_calls_per_minute`, so
+  a `dry_run` and a delete refused past `max_docs` cost one search; the delete is admitted
+  against `write_documents_per_minute` on its matched count, as a bulk delete is on its document
+  count, and charged only what it deleted.
+- **Shards no longer all commit at once.** Each shard's `commit_interval_ms` runs up to half
+  again as long, staggered by its place on the node, and a shard's writer makes at most one
+  interval-due commit per drain, carrying the rest to the next; the backstop still commits at
+  once.
+- **A single term or `*` is counted from the index, and its page pruned.** A relevance page was
+  collected beside its count, which walked every match and kept Tantivy from skipping the blocks
+  that cannot reach the page. A single term (`field:value`) or match-all now collects its page
+  alone and takes its count from the index — the term's document frequency or the index's live
+  count, or an unscored walk of the term's postings on a segment with deletes — and a `limit 0`
+  count of either reads it the same way. Other queries and sorted pages keep the single walk,
+  since a count apart would walk their matches twice. Min and max ride the page's walk rather
+  than a second parse and walk.
+- **Searches are not held behind writes waiting for a worker.** A write that cannot take a
+  worker slot is set aside, and the searches queued behind it are served. Writes still start in
+  arrival order, hold at most three quarters of a worker's slots, and are refused at their
+  deadline while set aside. And a merge that finishes after an index's last commit is picked up
+  by the next search, which checks the index's `meta.json` at most once a second and reloads its
+  reader when the segments changed; no timer or thread is added.
+- **redb 4.4.0 → 4.6.0.** A damaged store file is reported as `Corrupted` rather than panicking
+  (4.5.0), and 4.6.0's repair no longer falls back to a commit slot that failed its checksum,
+  which could open a damaged file as an empty one. A new database file starts at 72 KiB rather
+  than about 1 MiB, and redb trims a file's unused tail the first time it is opened again.
 
 ### Fixed
 
@@ -590,6 +638,13 @@ peer ignores the spent-budget field a forwarded operation now carries.
   of set-aside writes it stops taking writes and goes on taking reads, and a full write queue
   refuses writes alone. `/_admin/workers` reports `queue_capacity` for both queues together,
   twice the figure it gave.
+- **A search no longer closes an index that is being written to.** Opening an index for a
+  search could evict a colder one to stay under `max_open_indexes`, and closing an index with a
+  writer commits it, so a search could commit someone else's writes on a read thread. A search now
+  makes room only among indexes open for reading; when every colder one holds a writer, the
+  search's index is admitted one past the cap and the next search's takes its place. CONFIGURATION
+  now says what the cap counts: one opening per index per shard, so 32 at 4 shards holds 8 index
+  names.
 
 ## [0.3.9] - 2026-11-05
 

@@ -1835,7 +1835,7 @@ The introduction to this group and its open items are in [ROADMAP.md](../ROADMAP
 
 ### A2 — The documentation pass
 
-✅ **Done** 2026-11-30, unreleased (0.3.11). The last piece was the syntax reference's home:
+✅ **Done** 2026-11-30, in 0.3.11. The last piece was the syntax reference's home:
 `validate_query` with no arguments returned the static reference, and every description pointed
 there, so the only way to read the whole reference was a tool call that validates nothing. It is now
 the `cameodb://syntax` resource, listed first by `resources/list` and readable by any key since it
@@ -2079,7 +2079,7 @@ order is now a sort.
 
 ### A10 — The values a field holds, counted over the matches
 
-✅ **Done** 2026-11-30, unreleased (0.3.11). Deferred 2026-11-09 on the ground that enriched
+✅ **Done** 2026-11-30, in 0.3.11. Deferred 2026-11-09 on the ground that enriched
 descriptions list a field's common values; picked up for 0.3.11 because navigating a code index
 kept asking what a description cannot carry — counts over a query's matches, such as which
 directories mention a name, or which helper most callers use — and answered it with one `limit 0`
@@ -2774,6 +2774,35 @@ what the lanes genuinely own: the empty-shards early return and `load_schema`.
 **2026-09-01:** the OB3 forwarding fix is the third. `engine_write` and `orch_write` both had to
 learn to hand a remote shard on, and `engine_delete`/`orch_delete` with them — which is CH10 and
 CH1 charging the same toll on the write side.
+
+### CH2 — The merge primitives deserve their own module
+
+✅ **Done 2026-09-19**, by [L11](#l11--node_orchestratorrs-is-13669-lines-and-holds-four-actors) and [L12](#l12--storagesrclibrs-is-9961-lines-of-which-one-impl-block-is-4460); archived 2026-12-07, when it was found still standing as 📋 in ROADMAP.md.
+
+`SearchWindow`, `order_hit_blocks`, `order_shard_hits`, `compare_hits_by_field`,
+`stamp_sort_keys` and their tests are a coherent, self-contained unit inside
+`node_orchestrator.rs` — and they are the unit every paging invariant lives in, imported by the
+HTTP and MCP surfaces alike. A `search_merge` module shrinks the file everyone edits and gives
+those invariants one place to be read. `storage/src/lib.rs` has the same disease and the same
+cure — the sorted-collector logic, query preparation and schema description are separable.
+
+**2026-08-26:** both files grew rather than shrank since the review —
+`node_orchestrator.rs` 9,300 → **9,683** lines, `storage/src/lib.rs` 7,600 → **8,293**.
+
+**2026-09-01:** and again, by more than the previous interval — `node_orchestrator.rs` 9,683 →
+**11,012**, `storage/src/lib.rs` 8,293 → **9,226**. Both grew *while* being actively corrected,
+which is the case for this item rather than against it: every fix in the 0.3.3 review had to be
+made inside one of these two files.
+
+**2026-09-17:** the server half is done — [L11](#l11--node_orchestratorrs-is-13669-lines-and-holds-four-actors)
+landed the split, and the merge primitives, sort keys and validation live in
+`node/search.rs` as this item always wanted. `storage/src/lib.rs` keeps the same
+disease; its cure is [L12](#l12--storagesrclibrs-is-9961-lines-of-which-one-impl-block-is-4460).
+
+**2026-09-19:** the storage half is done too — L12 split `storage/src/lib.rs` into `query.rs`,
+`schema.rs`, `store.rs` and `search.rs`, so the sorted-collector logic lives in
+`storage/src/search.rs`, query preparation in `storage/src/query.rs` and schema description in
+`storage/src/schema.rs`. Both files this item tracked are now directories.
 
 ### CH4 — The window bound is spelled twice
 
@@ -4340,7 +4369,7 @@ people mean when they ask for facets. What this item delivers is a hierarchical 
 
 ### J2 — A JSON field should mean subfield addressing
 
-✅ **Done** 2026-11-28, unreleased (0.3.11), built as [P5](#p5--native-json-fields-paths-typed-values-ranges), which settled the design this section measured. Planned as: The substantive item, and the one with a migration in it.
+✅ **Done** 2026-11-28, in 0.3.11, built as [P5](#p5--native-json-fields-paths-typed-values-ranges), which settled the design this section measured. Planned as: The substantive item, and the one with a migration in it.
 
 **Today `json` and `text` are the same field.** Measured on one document carrying
 `{"color":"red","size":42,"nested":{"brand":"acme"},"tags":["a","b"]}` in both:
@@ -4487,7 +4516,7 @@ way. `add_object` changes only what matches.
 
 ### J3 — The flattening lane, and the reference that describes neither lane correctly
 
-✅ **Done** 2026-11-28, unreleased (0.3.11), with [P5](#p5--native-json-fields-paths-typed-values-ranges): the API reference's *JSON fields* section describes both lanes — a `json` field with and without paths, and a JSON value on a `text` field — the MCP syntax reference makes `field.subfield:value` type-dependent, and the path-shaped value read as a regex is documented, quoted, until [Y5](../ROADMAP.md#y5--term-regex) resolves it in the grammar. Planned as: Documentation, plus one type-dependent rule.
+✅ **Done** 2026-11-28, in 0.3.11, with [P5](#p5--native-json-fields-paths-typed-values-ranges): the API reference's *JSON fields* section describes both lanes — a `json` field with and without paths, and a JSON value on a `text` field — the MCP syntax reference makes `field.subfield:value` type-dependent, and the path-shaped value read as a regex is documented, quoted, until [Y5](#y5--term-regex) resolves it in the grammar. Planned as: Documentation, plus one type-dependent rule.
 
 A JSON value on a `text` field is serialized and tokenized as prose. That is by design and stays:
 it is how a caller says "make this blob searchable without declaring its shape", and it costs one
@@ -5296,7 +5325,7 @@ column-type list and an *IP addresses* section; the MCP ip type hint.
 
 ### P5 — Native json fields: paths, typed values, ranges
 
-✅ **Done** 2026-11-28, unreleased (0.3.11), as decided below; the sort on a path is filed apart
+✅ **Done** 2026-11-28, in 0.3.11, as decided below; the sort on a path is filed apart
 as [P7](#p7--a-sort-on-a-json-path), since done. Filed 2026-10-21 from the json analysis behind OB28/OB29.
 
 **What landed.** `paths` and `expand_dots` on a json field (`FieldDef`), three-state like `fast`:
@@ -5497,7 +5526,7 @@ MCP syntax reference (`crates/mcp/src/syntax.rs`), `cameodb.example.toml`, `CHAN
 
 ### P7 — A sort on a json path
 
-✅ **Done** 2026-11-28, unreleased (0.3.11). Filed the same day as the part of
+✅ **Done** 2026-11-28, in 0.3.11. Filed the same day as the part of
 [P5](#p5--native-json-fields-paths-typed-values-ranges)'s design left for after the rest; built with
 the kinds ordered one after another rather than one picked or refused (decided 2026-11-28).
 
@@ -7140,7 +7169,7 @@ context and turns to navigate through MCP. Delivered whole 2026-11-28 to 2026-11
 
 ### Y1 — `code` analyzers: identifiers read in any naming convention
 
-✅ **Done** 2026-11-28, unreleased (0.3.11). Found indexing this repository's code: `default`
+✅ **Done** 2026-11-28, in 0.3.11. Found indexing this repository's code: `default`
 splits `key_reloader` at the `_` but keeps `KeyReloader` as one term `keyreloader`, so one name in
 its conventions — `KeyReloader`, `key_reloader`, `KEY_RELOADER`, and `key reloader` in a comment —
 met some of its spellings and not others, and `ShardWriter` found nothing at all where the code
@@ -7175,7 +7204,7 @@ reference describe all three.
 
 ### Y2 — `trigram` and `default_fold`
 
-✅ **Done** 2026-11-28, unreleased (0.3.11). Filed the same day: two analyzers every search engine
+✅ **Done** 2026-11-28, in 0.3.11. Filed the same day: two analyzers every search engine
 of this kind offers and this one did not.
 
 **What landed.** `TrigramTokenizer` (`storage/src/analysis/trigram.rs`) emits every window of three
@@ -7219,7 +7248,7 @@ a note rather than matching nothing; offsets for highlighting; `default_fold` ag
 
 ### Y3 — Ghost functions: a value transformed before it is analysed
 
-✅ **Done** 2026-11-28, unreleased (0.3.11), as filed below, with two additions.
+✅ **Done** 2026-11-28, in 0.3.11, as filed below, with two additions.
 
 **What landed.** `GhostFn` (`storage/src/ghost_fn.rs`) is the five functions, each one pass over
 a value, borrowing it where nothing changes and giving nothing where it has nothing to give (a path
@@ -7281,7 +7310,7 @@ information or none, an address with no `@`); arrays; a replay indexing as the w
 
 ### Y4 — Leading wildcards answered from ghosts
 
-✅ **Done** 2026-11-28, unreleased (0.3.11), as filed below, with three additions.
+✅ **Done** 2026-11-28, in 0.3.11, as filed below, with three additions.
 
 **What landed.** `storage/src/leading_wildcard.rs` is one pass over the query text, after the
 shadow names are resolved and before every other rewrite. `rewrite_clauses` (`query.rs`, the
@@ -7323,7 +7352,7 @@ to the reversed suffix (`raw_fold` folds it); a source with both ghosts; neither
 
 ### Y5 — Term regex
 
-✅ **Done** 2026-11-29, unreleased (0.3.11), as filed below.
+✅ **Done** 2026-11-29, in 0.3.11, as filed below.
 
 **What landed.** `storage/src/term_regex.rs`. The parser is built with `allow_regexes()`. Before the
 grammar reads the query, a pass finds each `field:/…` value that is not a regex literal — the
@@ -7362,7 +7391,7 @@ the cap; the path-shaped value.
 
 ### Y6 — Grep: a regex over stored text
 
-✅ **Done** 2026-11-29, unreleased (0.3.11), as filed below.
+✅ **Done** 2026-11-29, in 0.3.11, as filed below.
 
 **What landed.** `storage/src/grep.rs`: `GrepSpec {field, pattern, case_sensitive}`; `compile` (Rust
 `regex`, case-insensitive unless asked, multi-line, 1 MiB program cap, 1024 characters);
@@ -7442,7 +7471,7 @@ merge counting only verified hits.
 
 ### Y8 — A wide json field listed a part at a time
 
-✅ **Done** 2026-11-28, unreleased (0.3.11). Filed and built the same day, from testing the code
+✅ **Done** 2026-11-28, in 0.3.11. Filed and built the same day, from testing the code
 index with a json field holding each TOML table parsed: Cargo manifests key dependencies by crate
 name, so the field held more than the 200 paths a schema read lists, in path order — every
 `dependencies.*` path, and none of `package.*`, `profile.*` or `workspace.*`. With the listing cut,
@@ -7467,7 +7496,7 @@ argument, `CHANGELOG.md`.
 
 ### Y7 — The code index loader
 
-✅ **Done** 2026-11-29, unreleased (0.3.11), as filed below, with three fixes the large codebase
+✅ **Done** 2026-11-29, in 0.3.11, as filed below, with three fixes the large codebase
 found.
 
 **What landed.** `tools/code-index/code_index.py` parses C and C++ with tree-sitter; a `.h` is C++
@@ -7513,7 +7542,7 @@ time and `verify`.
 
 ### Y9 — MCP search answers shaped for the agent reading them
 
-✅ **Done** 2026-11-29, unreleased (0.3.11), `b2760dc`. Filed from agents navigating the code
+✅ **Done** 2026-11-29, in 0.3.11, `b2760dc`. Filed from agents navigating the code
 index: an answer carried every field name on every hit, a sixteen-digit score and the engine's
 own timings, and `describe_index` repeated five flags on every field and the same operator caveats
 under each type. Agents paid for both in context.
@@ -7533,7 +7562,7 @@ under each type. Agents paid for both in context.
 
 ### Y10 — Several searches in one call, and the head of each long string
 
-✅ **Done** 2026-11-29, unreleased (0.3.11), `87fa845`, with the `queries` schema trimmed in
+✅ **Done** 2026-11-29, in 0.3.11, `87fa845`, with the `queries` schema trimmed in
 `84810c1`. Filed from a two-agent comparison on a 13.7-million-line repository: the agent using the
 index spent 37 turns where a shell agent spent 22, one MCP call per question and a separate file
 read per element found, each round trip re-reading its whole context.
