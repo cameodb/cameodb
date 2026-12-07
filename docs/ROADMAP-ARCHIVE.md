@@ -2840,6 +2840,21 @@ response rather than costing a pointer copy. Carried in M0's step 7, and **done 
 `get_mut("hits")`, `std::mem::take`, stamp in place. The response is owned by the merge loop and
 dropped at the end of the iteration, so the hits move out of it for a pointer swap.
 
+### CH7 — The string-fast collector repeats the macro's body
+
+✅ **Done 2026-12-07.** Filed as: `collect_sorted!` in `storage/src/lib.rs` covers the
+u64/i64/f64/date branches; the string-fast branch writes the same `MultiCollector` block out by
+hand because its key type is `String` rather than a copyable numeric. Fold it in by
+parameterizing the collector expression, so the next change to how a sorted search counts its
+total touches one place.
+
+By 2026-12-07 the block was `collect_page` rather than a `MultiCollector`, and it was written out
+in three branches beside the macro: the fast string column, the ip column and the json path
+(P7), each with its own walk timing, count and key conversion. `collect_sorted!` in
+`storage/src/search.rs` now takes the collector and the conversion to `SortKey`, with a
+`fast T` arm for the typed numeric and date columns, and every collector-sorted branch is one
+call to it. The approximate text sort, a relevance page sorted after the fetch, stays apart.
+
 ### CH8 — The single-write path clones the whole schema and document
 
 ✅ **Done** 2026-09-01. `apply_write` now clones the schema only when the document carries a

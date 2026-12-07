@@ -77,7 +77,7 @@ on one.
 | 17 — Record deletion | ✅ Done | — |
 | 18 — Field types: Facet and JSON | ✅ Done, released in 0.3.11 on 2026-11-30 | J1 (facet writable) and OB1 (the `fast` three-state prerequisite) done 2026-08; J2 and J3 built as P5 on 2026-11-28 — a json field indexes its paths, typed, with ranges at a path, and the reference describes both json lanes |
 | 19 — Field metrics: min and max | ✅ Done, released in 0.3.10 on 2026-11-15 | K1–K3 done 2026-11-09: `"metrics": {"min": [...], "max": [...]}` on a search or `min(f)`/`max(f)` clauses in the query itself, exact per column type, merged across shards and nodes, on HTTP, MCP `search_index`, the SDK and the CLI. No other aggregation, by design |
-| Code health — reviewed at 0.3.1, extended 2026-09-01 | ◐ Partial | Thirteen items; CH1, CH2 (both halves, by the L11 and L12 splits), CH4–CH6 and CH8–CH12 done. Left: CH3 (cursor paging), CH7 (the string-fast collector) and CH13, `chrono` replaced (unmaintained), planned for 0.4.x |
+| Code health — reviewed at 0.3.1, extended 2026-09-01 | ◐ Partial | Thirteen items; CH1, CH2 (both halves, by the L11 and L12 splits), CH4–CH12 done, CH7 on 2026-12-07. Left: CH3 (cursor paging) and CH13, `chrono` replaced (unmaintained), planned for 0.4.x |
 | L — Post-0.3.4 review: the refactor cycle | ✅ Done | All twenty closed — four defects, six security remainder items, three decompositions, six simplifications, and the retrospective (L20, run 2026-09-19) |
 | M — The 0.3.5 goal set: multi-tenant exposure | ✅ Done, released in 0.3.5 on 2026-09-28 | M0 closed; M1, M2, M3, M4, M5 and M7 done — the blocker is cleared, the surface is metered, and tenants are bounded and isolated per index. No feature build remains; M8 closed with the prefix floor and default-field cap, the clause cap deferred. M6 done: the open-loop arms show goodput degrading rather than collapsing on the bulk, single-write and read lanes, after fixing the two defects its arms found — [OB14](#ob14--a-timed-out-request-never-leaves-the-worker-pool-and-the-node-degrades-until-it-is-restarted) and [OB15](docs/ROADMAP-ARCHIVE.md#ob15--every-refused-request-was-an-error-line-and-under-write-overload-the-logging-cost-half-the-goodput), and its confirmation run on 2026-09-27 found OB22 costs a single node nothing measurable |
 | N — Pre-0.3.6 whole-code review | ◐ Partial | N1–N10 and N10a done 2026-10-07/08, in 0.3.6: a `HEAD` authorization gap, batched writes that never learn a field, a peer's 400 answered as 503, node identity replaced silently, query rewrites by substring, three client errors, the first shard's memory budget, streaming broadcast, a storage shutdown race, flattened storage errors, a search of a missing index answering 200. Left, planned and not release blockers: N11–N17 — one way to reach a peer, dead surface, `run_change`, typed boundaries, single owners, the orchestrator split. Done of them 2026-11-09, in 0.3.10: N12's coordinator dead surface (with OB26), and N17's shutdown, snapshot, checksum, peer-task, audit, streamed-search, index-listing and two client items; 2026-11-30, in 0.3.11: N17's field listings from the cached reader and a string column read back as a string |
@@ -448,8 +448,8 @@ Agreed 2026-12-07, ahead of that work: a code-health sweep of the shard, storage
 that V2–V5 will change, so they are made in code that says each thing once. No change to the wire
 or the storage format, and no behaviour change except the config refusal below.
 
-- [CH7](#ch7--the-string-fast-collector-repeats-the-macros-body), the string-fast collector folded
-  into `collect_sorted!`, with the ip and json-path sorts.
+- ✅ [CH7](docs/ROADMAP-ARCHIVE.md#ch7--the-string-fast-collector-repeats-the-macros-body), the string-fast collector folded
+  into `collect_sorted!`, with the ip and json-path sorts — **done 2026-12-07**.
 - [N17](#n17--smaller-items-filed-so-they-are-not-lost)'s *Small* items that stand alone:
   `TantivyFieldType::as_str` and `Display`, `parse_exact_id_query`'s constant flag, the cluster
   crate's UUID doc, and the date parsing repeated in `schema.rs`.
@@ -499,7 +499,7 @@ first written down here, so the chronology stays visible under the cost ordering
 | [F6](#f6--what-fsync-actually-costs-measured-2026-09-02) | What fsync actually costs — and why turning it off is a reallocation, not a speedup | — | 2026-09-02 | ✅ |
 | [F7](#f7--the-request-timeout-sheds-the-client-not-the-work) | The request timeout sheds the client, not the work — measured: goodput goes to zero, not down | — | 2026-09-15 | ✅ |
 | [F8](docs/ROADMAP-ARCHIVE.md#f8--the-overload-gates-do-not-cover-the-bulk-write-path) | The overload gates do not cover the bulk write path — health fixed, both lanes gated, admission predicting against a measured spread, and bulk folded into the service estimate by `490608b`. All three items closed; the re-measurement is [M6](docs/ROADMAP-ARCHIVE.md#m6--close-and-re-measure-the-bulk-lane) | — | 2026-09-17 | ✅ |
-| [CH1](docs/ROADMAP-ARCHIVE.md#ch1--one-scatter-gather-written-twice) … [CH7](#ch7--the-string-fast-collector-repeats-the-macros-body) | Code health, seven items — all but CH3 and CH7 done | — | 2026-08-16 | ◐ |
+| [CH1](docs/ROADMAP-ARCHIVE.md#ch1--one-scatter-gather-written-twice) … [CH7](docs/ROADMAP-ARCHIVE.md#ch7--the-string-fast-collector-repeats-the-macros-body) | Code health, seven items — all but CH3 done, CH7 on 2026-12-07 | — | 2026-08-16 | ◐ |
 | [CH11](docs/ROADMAP-ARCHIVE.md#ch11--routing-key-derivation-is-written-four-times-with-two-algorithms) | Routing-key derivation, four spellings and two hashes — closed ahead of the split | — | 2026-09-01 | ✅ |
 | [CH8](docs/ROADMAP-ARCHIVE.md#ch8--the-single-write-path-clones-the-whole-schema-and-document) … [CH12](docs/ROADMAP-ARCHIVE.md#ch12--write-path-serialization-and-round-trip-waste) | Code health, write-path efficiency, five items — all done | — | 2026-09-01 | ✅ |
 | [OB1](docs/ROADMAP-ARCHIVE.md#ob1--fast-false-is-not-honoured-on-a-numeric-field) | `fast: false` is not honoured on a numeric field — landed ahead of [J2](docs/ROADMAP-ARCHIVE.md#j2--a-json-field-should-mean-subfield-addressing), whose override it would otherwise have eaten | 18 | 2026-08-13 | ✅ |
@@ -1672,14 +1672,7 @@ whose `id` column is not fast.
 - ✅ [**CH4 — The window bound is spelled twice**](docs/ROADMAP-ARCHIVE.md#ch4--the-window-bound-is-spelled-twice)
 - ✅ [**CH5 — Sort type conversion, four times inline**](docs/ROADMAP-ARCHIVE.md#ch5--sort-type-conversion-four-times-inline)
 - ✅ [**CH6 — The federated merge clones every hit**](docs/ROADMAP-ARCHIVE.md#ch6--the-federated-merge-clones-every-hit)
-
-### CH7 — The string-fast collector repeats the macro's body
-
-📋 `collect_sorted!` in `storage/src/lib.rs` covers the u64/i64/f64/date branches; the
-string-fast branch writes the same `MultiCollector` block out by hand because its key type is
-`String` rather than a copyable numeric. Fold it in by parameterizing the collector expression,
-so the next change to how a sorted search counts its total touches one place.
-
+- ✅ [**CH7 — The string-fast collector repeats the macro's body**](docs/ROADMAP-ARCHIVE.md#ch7--the-string-fast-collector-repeats-the-macros-body)
 - ✅ [**CH8 — The single-write path clones the whole schema and document**](docs/ROADMAP-ARCHIVE.md#ch8--the-single-write-path-clones-the-whole-schema-and-document)
 - ✅ [**CH9 — Bulk validation clones the batch, and Tantivy docs are built inside the transaction**](docs/ROADMAP-ARCHIVE.md#ch9--bulk-validation-clones-the-batch-and-tantivy-docs-are-built-inside-the-transaction)
 - ✅ [**CH10 — `engine_write` and `orch_write` are near-duplicates**](docs/ROADMAP-ARCHIVE.md#ch10--engine_write-and-orch_write-are-near-duplicates)

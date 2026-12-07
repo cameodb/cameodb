@@ -1198,28 +1198,28 @@ impl HybridStore {
                 SortOrder::Desc => tantivy::Order::Desc,
             };
 
-            // Run a TopDocs sort ordered by a FAST field of the given type. The generic
-            // type MUST match the field's actual type — `order_by_fast_field::<u64>` on an
-            // i64/f64/date field returns a Tantivy SchemaError at collection time.
-            // The collector's ordering value is kept, normalized to `SortKey` by the
-            // conversion each branch passes: the merge above orders on it, so it is no
-            // longer discarded the way a full-document search discarded it.
+            // Walk the matches with an ordering collector and keep each hit's ordering value,
+            // normalized to `SortKey` by the conversion each branch passes: the merge above
+            // orders on it. A sorted page gains nothing from a count apart — it walks every
+            // match whatever the count does — so one walk collects both.
+            //
+            // `fast T` orders by a FAST column of type T. The type MUST match the field's
+            // actual type — `order_by_fast_field::<u64>` on an i64/f64/date field returns a
+            // Tantivy SchemaError at collection time.
             macro_rules! collect_sorted {
-                ($t:ty, $key:expr) => {{
-                    let top_docs_collector = tantivy::collector::TopDocs::with_limit(limit)
-                        .order_by_fast_field::<$t>(column_name, order);
-
-                    // A sorted page gains nothing from a count apart: it walks every match
-                    // whatever the count does, so one walk collects both.
+                (fast $t:ty, $key:expr) => {
+                    collect_sorted!(
+                        tantivy::collector::TopDocs::with_limit(limit)
+                            .order_by_fast_field::<$t>(column_name, order),
+                        $key
+                    )
+                };
+                ($collector:expr, $key:expr) => {{
                     let walk_start = Instant::now();
-                    let (sorted, total_hits, extremes): (
-                        Vec<(Option<$t>, tantivy::DocAddress)>,
-                        _,
-                        _,
-                    ) = collect_page(
+                    let (sorted, total_hits, extremes) = collect_page(
                         &searcher,
                         parsed_query.as_ref(),
-                        top_docs_collector,
+                        $collector,
                         false,
                         metrics.as_ref(),
                         opts.deadline.as_ref(),
@@ -1238,16 +1238,16 @@ impl HybridStore {
             // has one, and falls back to a post-fetch sort of scored candidates when it does not.
             match field_entry.field_type() {
                 tantivy::schema::FieldType::U64(_) => {
-                    collect_sorted!(u64, |v: Option<u64>| v.map(SortKey::U64))
+                    collect_sorted!(fast u64, |v: Option<u64>| v.map(SortKey::U64))
                 }
                 tantivy::schema::FieldType::I64(_) => {
-                    collect_sorted!(i64, |v: Option<i64>| v.map(SortKey::I64))
+                    collect_sorted!(fast i64, |v: Option<i64>| v.map(SortKey::I64))
                 }
                 tantivy::schema::FieldType::F64(_) => {
-                    collect_sorted!(f64, |v: Option<f64>| v.map(SortKey::F64))
+                    collect_sorted!(fast f64, |v: Option<f64>| v.map(SortKey::F64))
                 }
                 tantivy::schema::FieldType::Date(_) => {
-                    collect_sorted!(tantivy::DateTime, |v: Option<tantivy::DateTime>| {
+                    collect_sorted!(fast tantivy::DateTime, |v: Option<tantivy::DateTime>| {
                         v.map(|d| SortKey::Date(d.into_timestamp_secs()))
                     })
                 }
@@ -1259,107 +1259,61 @@ impl HybridStore {
                 tantivy::schema::FieldType::IpAddr(_) => {
                     let descending = matches!(order, tantivy::Order::Desc);
                     let name = column_name.to_string();
-                    let top_docs_collector = tantivy::collector::TopDocs::with_limit(limit)
-                        .order_by(move |segment: &tantivy::SegmentReader| {
-                            let column = segment.fast_fields().ip_addr(&name).ok();
-                            move |doc: tantivy::DocId| -> (bool, u128) {
-                                match column.as_ref().and_then(|column| column.first(doc)) {
-                                    Some(address) => {
-                                        let value = u128::from(address);
-                                        (true, if descending { value } else { u128::MAX - value })
+                    collect_sorted!(
+                        tantivy::collector::TopDocs::with_limit(limit).order_by(
+                            move |segment: &tantivy::SegmentReader| {
+                                let column = segment.fast_fields().ip_addr(&name).ok();
+                                move |doc: tantivy::DocId| -> (bool, u128) {
+                                    match column.as_ref().and_then(|column| column.first(doc)) {
+                                        Some(address) => {
+                                            let value = u128::from(address);
+                                            (
+                                                true,
+                                                if descending { value } else { u128::MAX - value },
+                                            )
+                                        }
+                                        None => (false, 0),
                                     }
-                                    None => (false, 0),
                                 }
                             }
-                        });
-                    let walk_start = Instant::now();
-                    let (sorted, total_hits, extremes): (
-                        Vec<((bool, u128), tantivy::DocAddress)>,
-                        _,
-                        _,
-                    ) = collect_page(
-                        &searcher,
-                        parsed_query.as_ref(),
-                        top_docs_collector,
-                        false,
-                        metrics.as_ref(),
-                        opts.deadline.as_ref(),
-                    )?;
-                    timings.walk_ms += walk_start.elapsed().as_millis() as u64;
-                    let docs: Vec<(Option<SortKey>, tantivy::DocAddress)> = sorted
-                        .into_iter()
-                        .map(|((present, ranked), addr)| {
+                        ),
+                        |(present, ranked): (bool, u128)| {
                             let value = if descending {
                                 ranked
                             } else {
                                 u128::MAX - ranked
                             };
-                            (present.then(|| SortKey::Ip(format!("{value:032x}"))), addr)
-                        })
-                        .collect();
-                    (SearchResult::Sorted(docs), total_hits, extremes)
+                            present.then(|| SortKey::Ip(format!("{value:032x}")))
+                        }
+                    )
                 }
                 // A path inside a json field: numbers, then dates, then text, then booleans,
                 // each in the order asked — see `json_sort`. The fast check above is the json
                 // field's, which has a column per path only when it indexes paths.
                 tantivy::schema::FieldType::JsonObject(_) if !json_path.is_empty() => {
                     let descending = matches!(order, tantivy::Order::Desc);
-                    let top_docs_collector =
+                    collect_sorted!(
                         tantivy::collector::TopDocs::with_limit(limit).order_by(
                             crate::json_sort::SortByJsonPath::new(column_name, descending),
-                        );
-                    let walk_start = Instant::now();
-                    let (sorted, total_hits, extremes): (
-                        Vec<(crate::json_sort::PathSortKey, tantivy::DocAddress)>,
-                        _,
-                        _,
-                    ) = collect_page(
-                        &searcher,
-                        parsed_query.as_ref(),
-                        top_docs_collector,
-                        false,
-                        metrics.as_ref(),
-                        opts.deadline.as_ref(),
-                    )?;
-                    timings.walk_ms += walk_start.elapsed().as_millis() as u64;
-                    let docs: Vec<(Option<SortKey>, tantivy::DocAddress)> = sorted
-                        .into_iter()
-                        .map(|(key, addr)| (key.into_sort_key(), addr))
-                        .collect();
-                    (SearchResult::Sorted(docs), total_hits, extremes)
+                        ),
+                        |key: crate::json_sort::PathSortKey| key.into_sort_key()
+                    )
                 }
                 // A text field with a fast column is sorted by the column, in the collector,
                 // like any other sortable type. Tantivy keys this on the term ordinal, which
                 // its term dictionary holds in lexicographic order, so the result is a true
                 // alphabetical total order over *every* match rather than over a sample —
                 // which is what makes a deep page of a text sort mean anything.
+                //
+                // The key is the sort value, which the merge orders on. When the sort named
+                // the document key the column ordered on is `id`, so each key is also the
+                // hit's identifier and the resolve stage reads it straight back.
                 tantivy::schema::FieldType::Str(_) if field_entry.is_fast() => {
-                    let top_docs_collector = tantivy::collector::TopDocs::with_limit(limit)
-                        .order_by_string_fast_field(column_name, order);
-                    let walk_start = Instant::now();
-                    let (sorted, total_hits, extremes): (
-                        Vec<(Option<String>, tantivy::DocAddress)>,
-                        _,
-                        _,
-                    ) = collect_page(
-                        &searcher,
-                        parsed_query.as_ref(),
-                        top_docs_collector,
-                        false,
-                        metrics.as_ref(),
-                        opts.deadline.as_ref(),
-                    )?;
-                    timings.walk_ms += walk_start.elapsed().as_millis() as u64;
-
-                    // The key is the sort value — kept for every string sort now, since
-                    // the merge orders on it. When the sort named the document key the
-                    // column ordered on is `id`, so each key is also the hit's
-                    // identifier and the resolve stage reads it straight back.
-                    let docs: Vec<(Option<SortKey>, tantivy::DocAddress)> = sorted
-                        .into_iter()
-                        .map(|(key, addr)| (key.map(SortKey::Str), addr))
-                        .collect();
-                    (SearchResult::Sorted(docs), total_hits, extremes)
+                    collect_sorted!(
+                        tantivy::collector::TopDocs::with_limit(limit)
+                            .order_by_string_fast_field(column_name, order),
+                        |v: Option<String>| v.map(SortKey::Str)
+                    )
                 }
                 tantivy::schema::FieldType::Str(_) => {
                     // No fast column on this field, so there is nothing to order on in the
