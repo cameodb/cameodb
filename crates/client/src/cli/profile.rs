@@ -1506,7 +1506,7 @@ pub(crate) fn render_report(
         .unwrap_or(4)
         .max(4);
     for (column, choice) in profiler.columns.iter().zip(choices) {
-        let mut field_type = choice.field_type.to_string().to_string();
+        let mut field_type = choice.field_type.to_string();
         if let Some(tokenizer) = choice.tokenizer {
             field_type.push_str(&format!(" ({tokenizer})"));
         }

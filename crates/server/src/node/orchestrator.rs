@@ -4083,7 +4083,7 @@ impl NodeOrchestrator {
             wanted
                 .entry(name.as_str())
                 .and_modify(|joined| *joined = joined.widened(field_type))
-                .or_insert_with(|| field_type.clone());
+                .or_insert_with(|| *field_type);
         }
 
         let mut added = 0usize;
@@ -4301,7 +4301,7 @@ impl NodeOrchestrator {
                 entry.insert("name".to_string(), JsonValue::String(name.clone()));
                 entry.insert(
                     "type".to_string(),
-                    JsonValue::String(field.field_type.to_string().to_string()),
+                    JsonValue::String(field.field_type.to_string()),
                 );
                 entry.insert("indexed".to_string(), JsonValue::Bool(field.indexed));
                 entry.insert("stored".to_string(), JsonValue::Bool(field.stored));

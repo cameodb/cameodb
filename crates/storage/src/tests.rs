@@ -919,10 +919,10 @@ mod tests {
             TantivyFieldType::Json,
             TantivyFieldType::Facet,
         ] {
-            let serialized = serde_json::to_value(&field_type).unwrap();
+            let serialized = serde_json::to_value(field_type).unwrap();
             assert_eq!(
                 serialized,
-                JsonValue::String(field_type.to_string().to_string()),
+                JsonValue::String(field_type.to_string()),
                 "{field_type:?} should serialize as its canonical lowercase name"
             );
 
@@ -3329,7 +3329,7 @@ mod rebuild_changes_tests {
         for (name, field_type) in fields {
             schema.fields.insert(
                 name.to_string(),
-                FieldDef::new(name.to_string(), field_type.clone()),
+                FieldDef::new(name.to_string(), *field_type),
             );
         }
         schema
@@ -4380,7 +4380,7 @@ mod derived_schema {
         let index = Index::create_in_ram(builder.build());
 
         let derived = HybridStore::derive_index_schema_from_tantivy(&index);
-        let type_of = |name: &str| derived.fields[name].field_type.clone();
+        let type_of = |name: &str| derived.fields[name].field_type;
         assert_eq!(type_of("status"), TantivyFieldType::String);
         assert_eq!(type_of("label"), TantivyFieldType::String);
         assert_eq!(type_of("title"), TantivyFieldType::Text);

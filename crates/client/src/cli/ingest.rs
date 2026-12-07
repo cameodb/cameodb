@@ -267,7 +267,7 @@ impl SourceAnalysis {
         let mut choices = profiler.choices();
         for (choice, (_, hint)) in choices.iter_mut().zip(&headers) {
             if let Some(hint) = hint {
-                choice.field_type = hint.clone();
+                choice.field_type = *hint;
                 choice.category = false;
                 choice.tokenizer = None;
                 choice.note = Some("declared in the header".to_string());
@@ -333,7 +333,7 @@ impl SourceAnalysis {
                 let field_type = field_types
                     .get(&column.name)
                     .cloned()
-                    .or_else(|| delimited.then(|| choice.field_type.clone()));
+                    .or_else(|| delimited.then_some(choice.field_type));
                 let dates = match field_type {
                     Some(TantivyFieldType::Date) => choice.dates,
                     _ => DateOrders::default(),
@@ -489,8 +489,8 @@ pub(crate) fn schema_from_analysis(analysis: &SourceAnalysis) -> Result<JsonValu
     if let Some(shadow) = analysis.shadow_name() {
         let idx = analysis.id_columns()[0];
         let field_type = match analysis.delimiter {
-            Some(_) => analysis.headers[idx].1.clone(),
-            None => Some(analysis.choices[idx].field_type.clone()),
+            Some(_) => analysis.headers[idx].1,
+            None => Some(analysis.choices[idx].field_type),
         };
         schema.add_shadow_field(shadow, field_type.unwrap_or(TantivyFieldType::Text));
     } else if analysis.id.reason == IdReason::Named && analysis.profiler.rows > 0 {
@@ -510,7 +510,7 @@ pub(crate) fn schema_from_analysis(analysis: &SourceAnalysis) -> Result<JsonValu
         if column.name == "id" || schema.fields.contains_key(&column.name) {
             continue;
         }
-        let mut field = FieldDef::new(column.name.clone(), choice.field_type.clone());
+        let mut field = FieldDef::new(column.name.clone(), choice.field_type);
         if choice.category {
             // A category is filtered and grouped on: give it the column that takes.
             field.fast = Some(true);
@@ -2460,7 +2460,7 @@ pub(crate) async fn load_data_from_source(
                 // a key first seen past what was read is still a count, a flag or a date.
                 for (name, field_type) in &field_types {
                     shapes.entry(name.clone()).or_insert_with(|| ColumnShape {
-                        field_type: Some(field_type.clone()),
+                        field_type: Some(*field_type),
                         ..Default::default()
                     });
                 }

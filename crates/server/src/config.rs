@@ -1227,12 +1227,6 @@ impl CameoDbConfig {
             }
         }
 
-        // Guard: default_search_limit must be >= 1 to prevent tantivy panic
-        if config.search.default_search_limit == 0 {
-            warn!("Configured default_search_limit is 0, clamping to 1");
-            config.search.default_search_limit = 1;
-        }
-
         Ok(config)
     }
 
@@ -1304,6 +1298,18 @@ impl CameoDbConfig {
             return Err(ConfigError::SecurityConfig {
                 message: "limits.max_response_bytes is 0, which would report every response as \
                           truncated; set the largest response a search may return"
+                    .to_string(),
+            }
+            .into());
+        }
+
+        // A default of zero is refused, as the ceiling's is, rather than changed: a search that
+        // names no limit would otherwise run with a number the operator did not write.
+        if self.search.default_search_limit == 0 {
+            return Err(ConfigError::SecurityConfig {
+                message: "search.default_search_limit is 0, which would leave a search that \
+                          names no limit with no page to fill; set the number of hits such a \
+                          search returns"
                     .to_string(),
             }
             .into());

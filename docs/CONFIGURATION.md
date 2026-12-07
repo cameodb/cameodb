@@ -323,7 +323,7 @@ memory_pressure_threshold_percent = 80
 # under the core count holds searches to that many threads while the other cores sit idle.
 # search_threads = 8
 
-# Default search result limit (default: 10)
+# Default search result limit (default: 10); 0 is refused at startup
 # Note: Explicit limit 0 in queries means count-only mode (returns total_hits without documents)
 default_search_limit = 10
 

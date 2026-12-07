@@ -1273,13 +1273,13 @@ pub(super) fn unsortable_sort_field(
     if !FieldDef::can_be_fast(&def.field_type) {
         return refuse(format!(
             "a {} field has no column to sort on, and declaring it fast cannot give it one",
-            def.field_type.to_string()
+            def.field_type.as_str()
         ));
     }
 
     refuse(format!(
         "a {} field must be declared fast to sort, and this one is not",
-        def.field_type.to_string()
+        def.field_type.as_str()
     ))
 }
 
@@ -1330,13 +1330,13 @@ pub(super) fn unmeasurable_metric_field(
         ) {
             return refuse(format!(
                 "a {} field has no min or max; they apply to i64, u64, f64 and date fields",
-                def.field_type.to_string()
+                def.field_type.as_str()
             ));
         }
         if !def.is_fast() {
             return refuse(format!(
                 "a {} field must be declared fast for a min or max, and this one is not",
-                def.field_type.to_string()
+                def.field_type.as_str()
             ));
         }
     }
@@ -1388,7 +1388,7 @@ fn uncountable_value_field(
                     return refuse(format!(
                         "a {} field must be declared fast for its values to be counted, and this \
                          one is not",
-                        def.field_type.to_string()
+                        def.field_type.as_str()
                     ));
                 }
             }
@@ -1412,7 +1412,7 @@ fn uncountable_value_field(
                 return refuse(format!(
                     "a {} field has no values to count; values apply to string, boolean, i64, \
                      u64, f64 and date fields",
-                    def.field_type.to_string()
+                    def.field_type.as_str()
                 ));
             }
         }

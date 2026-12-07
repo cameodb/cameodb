@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **`[search] default_search_limit = 0` is refused at startup**, as `max_search_limit = 0`
+  already is. It was changed to 1 on load with a warning, so the node ran with a number the
+  operator had not written. A config that sets it to 0 now fails `cameodb check-config` and
+  startup, naming the setting.
+
 ### Fixed
 
 - **`POST /_admin/memory/purge` purges.** On Linux both purges named an arena jemalloc 5 does

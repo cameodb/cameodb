@@ -90,7 +90,7 @@ pub(crate) fn parse_naive_datetime(s: &str) -> Option<NaiveDateTime> {
 }
 
 /// Native Tantivy field types with proper enum for type safety.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum TantivyFieldType {
     /// Tokenized text for full-text search
     #[default]
@@ -127,7 +127,7 @@ impl TantivyFieldType {
     pub fn widened(&self, other: &TantivyFieldType) -> TantivyFieldType {
         use TantivyFieldType::{F64, I64, U64};
         match (self, other) {
-            (a, b) if a == b => a.clone(),
+            (a, b) if a == b => *a,
             (I64 | U64 | F64, I64 | U64 | F64) => F64,
             _ => TantivyFieldType::Text,
         }
@@ -137,11 +137,11 @@ impl TantivyFieldType {
 /// Serialized as the same lowercase name every other surface uses.
 ///
 /// The derived implementation emitted the variant name — `Date`, `Boolean` — while
-/// [`TantivyFieldType::to_string`] returns `date` and `boolean`, and that is the name the query
+/// [`TantivyFieldType::as_str`] returns `date` and `boolean`, and that is the name the query
 /// syntax reference, the per-field hints and the deserializer's own canonical list are all keyed
 /// on. So a schema described one type and every instruction for querying it named another.
 ///
-/// Delegating to `to_string` rather than renaming the variants means the JSON name and the name
+/// Delegating to `as_str` rather than renaming the variants means the JSON name and the name
 /// an agent is told to use are one function, and a new variant cannot introduce a third spelling.
 ///
 /// Safe to change: deserialization lowercases before matching, so schemas already persisted with
@@ -151,7 +151,13 @@ impl Serialize for TantivyFieldType {
     where
         S: serde::Serializer,
     {
-        serializer.serialize_str(self.to_string())
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl std::fmt::Display for TantivyFieldType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 
@@ -165,8 +171,9 @@ impl TantivyFieldType {
         )
     }
 
-    /// Convert to string representation (for serialization)
-    pub fn to_string(&self) -> &'static str {
+    /// The type's name, as every surface spells it: the schema, the query syntax reference, the
+    /// per-field hints and the parser's canonical list.
+    pub fn as_str(&self) -> &'static str {
         match self {
             TantivyFieldType::Text => "text",
             TantivyFieldType::String => "string",
@@ -1047,46 +1054,28 @@ pub fn date_sort_secs(value: &JsonValue) -> Option<i64> {
 }
 
 pub(crate) fn parse_date_str_to_tantivy(s: &str) -> Option<(DateTime, i64, i64)> {
+    // Every form below that carries no offset is read as UTC.
+    let utc = |ndt: NaiveDateTime| {
+        Some(epoch_seconds_to_tantivy(
+            Utc.from_utc_datetime(&ndt).timestamp(),
+        ))
+    };
+
     // A timestamp with an offset: RFC 3339, or RFC 2822 (`Fri, 15 Mar 2024 16:13:13 +0000`)
     if let Ok(dt) =
         chrono::DateTime::parse_from_rfc3339(s).or_else(|_| chrono::DateTime::parse_from_rfc2822(s))
     {
-        let ts = dt.timestamp();
-        let clamped = ts.clamp(TANTIVY_MIN_TIMESTAMP_SECS, TANTIVY_MAX_TIMESTAMP_SECS);
-        let tantivy_dt = DateTime::from_timestamp_secs(clamped);
-        return Some((tantivy_dt, ts, clamped));
+        return Some(epoch_seconds_to_tantivy(dt.timestamp()));
     }
 
-    // A date or datetime without one, read as UTC: year first with `-`, `/` or `.`, year last
-    // with slashes month first, dots day first or a named month (see `YEAR_LAST_FORMATS`), and
-    // `YYYYMMDD`.
+    // A date or datetime without one: year first with `-`, `/` or `.`, year last with slashes
+    // month first, dots day first or a named month (see `YEAR_LAST_FORMATS`), and `YYYYMMDD`.
     if let Some(ndt) = parse_naive_datetime(s) {
-        let ts = Utc.from_utc_datetime(&ndt).timestamp();
-        let clamped = ts.clamp(TANTIVY_MIN_TIMESTAMP_SECS, TANTIVY_MAX_TIMESTAMP_SECS);
-        let tantivy_dt = DateTime::from_timestamp_secs(clamped);
-        return Some((tantivy_dt, ts, clamped));
+        return utc(ndt);
     }
 
     // Compact datetime: YYYYMMDDHHMMSS or YYYYMMDDHHMM (no separators)
-    if s.len() == 14
-        && s.chars().all(|c| c.is_ascii_digit())
-        && let (Ok(year), Ok(month), Ok(day), Ok(hour), Ok(min), Ok(sec)) = (
-            s[0..4].parse::<i32>(),
-            s[4..6].parse::<u32>(),
-            s[6..8].parse::<u32>(),
-            s[8..10].parse::<u32>(),
-            s[10..12].parse::<u32>(),
-            s[12..14].parse::<u32>(),
-        )
-        && let Some(nd) = NaiveDate::from_ymd_opt(year, month, day)
-        && let Some(ndt) = nd.and_hms_opt(hour, min, sec)
-    {
-        let ts = Utc.from_utc_datetime(&ndt).timestamp();
-        let clamped = ts.clamp(TANTIVY_MIN_TIMESTAMP_SECS, TANTIVY_MAX_TIMESTAMP_SECS);
-        let tantivy_dt = DateTime::from_timestamp_secs(clamped);
-        return Some((tantivy_dt, ts, clamped));
-    }
-    if s.len() == 12
+    if (s.len() == 14 || s.len() == 12)
         && s.chars().all(|c| c.is_ascii_digit())
         && let (Ok(year), Ok(month), Ok(day), Ok(hour), Ok(min)) = (
             s[0..4].parse::<i32>(),
@@ -1095,13 +1084,11 @@ pub(crate) fn parse_date_str_to_tantivy(s: &str) -> Option<(DateTime, i64, i64)>
             s[8..10].parse::<u32>(),
             s[10..12].parse::<u32>(),
         )
-        && let Some(nd) = NaiveDate::from_ymd_opt(year, month, day)
-        && let Some(ndt) = nd.and_hms_opt(hour, min, 0)
+        && let Ok(sec) = s.get(12..14).map_or(Ok(0), str::parse::<u32>)
+        && let Some(ndt) =
+            NaiveDate::from_ymd_opt(year, month, day).and_then(|nd| nd.and_hms_opt(hour, min, sec))
     {
-        let ts = Utc.from_utc_datetime(&ndt).timestamp();
-        let clamped = ts.clamp(TANTIVY_MIN_TIMESTAMP_SECS, TANTIVY_MAX_TIMESTAMP_SECS);
-        let tantivy_dt = DateTime::from_timestamp_secs(clamped);
-        return Some((tantivy_dt, ts, clamped));
+        return utc(ndt);
     }
 
     // Unix epoch seconds (pure integer, not a date format)
@@ -1113,9 +1100,7 @@ pub(crate) fn parse_date_str_to_tantivy(s: &str) -> Option<(DateTime, i64, i64)>
         && let Ok(secs) = s.parse::<i64>()
         && (946_684_800..=10_000_000_000).contains(&secs)
     {
-        let clamped = secs.clamp(TANTIVY_MIN_TIMESTAMP_SECS, TANTIVY_MAX_TIMESTAMP_SECS);
-        let tantivy_dt = DateTime::from_timestamp_secs(clamped);
-        return Some((tantivy_dt, secs, clamped));
+        return Some(epoch_seconds_to_tantivy(secs));
     }
 
     // Year-month format (YYYY-MM) -> first day of month, midnight UTC
@@ -1123,13 +1108,10 @@ pub(crate) fn parse_date_str_to_tantivy(s: &str) -> Option<(DateTime, i64, i64)>
     if s.len() == 7
         && s.chars().nth(4) == Some('-')
         && let (Ok(year), Ok(month)) = (s[0..4].parse::<i32>(), s[5..7].parse::<u32>())
-        && let Some(nd) = NaiveDate::from_ymd_opt(year, month, 1)
-        && let Some(ndt) = nd.and_hms_opt(0, 0, 0)
+        && let Some(ndt) =
+            NaiveDate::from_ymd_opt(year, month, 1).and_then(|nd| nd.and_hms_opt(0, 0, 0))
     {
-        let ts = Utc.from_utc_datetime(&ndt).timestamp();
-        let clamped = ts.clamp(TANTIVY_MIN_TIMESTAMP_SECS, TANTIVY_MAX_TIMESTAMP_SECS);
-        let tantivy_dt = DateTime::from_timestamp_secs(clamped);
-        return Some((tantivy_dt, ts, clamped));
+        return utc(ndt);
     }
 
     // Year-only format (YYYY) -> Jan 1, midnight UTC
@@ -1137,13 +1119,10 @@ pub(crate) fn parse_date_str_to_tantivy(s: &str) -> Option<(DateTime, i64, i64)>
     if s.len() == 4
         && s.chars().all(|c| c.is_ascii_digit())
         && let Ok(year) = s.parse::<i32>()
-        && let Some(nd) = NaiveDate::from_ymd_opt(year, 1, 1)
-        && let Some(ndt) = nd.and_hms_opt(0, 0, 0)
+        && let Some(ndt) =
+            NaiveDate::from_ymd_opt(year, 1, 1).and_then(|nd| nd.and_hms_opt(0, 0, 0))
     {
-        let ts = Utc.from_utc_datetime(&ndt).timestamp();
-        let clamped = ts.clamp(TANTIVY_MIN_TIMESTAMP_SECS, TANTIVY_MAX_TIMESTAMP_SECS);
-        let tantivy_dt = DateTime::from_timestamp_secs(clamped);
-        return Some((tantivy_dt, ts, clamped));
+        return utc(ndt);
     }
 
     None
@@ -1752,10 +1731,10 @@ impl IndexSchema {
             };
             push_str(&mut combined, name);
             // The canonical lowercase name, not the enum discriminant: this hash is compared
-            // between nodes that may be running different builds, and `to_string` is the spelling
+            // between nodes that may be running different builds, and `as_str` is the spelling
             // the wire format and the query syntax are both keyed on. A discriminant would shift
             // under a variant reordering and report a false divergence across a rolling upgrade.
-            push_str(&mut combined, field.field_type.to_string());
+            push_str(&mut combined, field.field_type.as_str());
             push_bool(&mut combined, field.indexed);
             push_bool(&mut combined, field.stored);
             // The resolved answer, not the three-state declaration. `None` and an explicit
@@ -1879,16 +1858,15 @@ impl IndexSchema {
             match (built(&current, name), built(&next, name)) {
                 (None, None) => {}
                 (Some(_), None) => pending.push(format!("{name}: no longer indexed")),
-                (None, Some(field)) => pending.push(format!(
-                    "{name}: indexed as {}",
-                    field.field_type.to_string()
-                )),
+                (None, Some(field)) => {
+                    pending.push(format!("{name}: indexed as {}", field.field_type.as_str()))
+                }
                 (Some(was), Some(now)) => {
                     let retyped = || {
                         format!(
                             "{name}: {} → {}",
-                            was.field_type.to_string(),
-                            now.field_type.to_string()
+                            was.field_type.as_str(),
+                            now.field_type.as_str()
                         )
                     };
                     match (text_analysis(&was), text_analysis(&now)) {
@@ -2132,7 +2110,7 @@ impl IndexSchema {
                         return Err(format!(
                             "field '{name}' declares {key}, which only a json field takes; it is \
                              {}",
-                            field.field_type.to_string()
+                            field.field_type.as_str()
                         ));
                     }
                 }
@@ -2178,7 +2156,7 @@ impl IndexSchema {
             if field.field_type != TantivyFieldType::Text {
                 return Err(format!(
                     "ghost field '{name}' is {}; a ghost is a text column",
-                    field.field_type.to_string()
+                    field.field_type.as_str()
                 ));
             }
             if field.stored || field.is_fast() {
@@ -2230,7 +2208,7 @@ impl IndexSchema {
                     "ghost field '{name}' reads '{}', a {} field; a ghost's source is a text or \
                      string field",
                     ghost.source,
-                    source.field_type.to_string()
+                    source.field_type.as_str()
                 ));
             }
 
@@ -2294,7 +2272,7 @@ impl IndexSchema {
                         "ghost field '{name}' has a condition on '{}', a {} field; a condition \
                          field is text, string, integer or boolean",
                         when.field,
-                        discriminator.field_type.to_string()
+                        discriminator.field_type.as_str()
                     ));
                 }
             };
@@ -2303,7 +2281,7 @@ impl IndexSchema {
                     "ghost field '{name}' lists {value} in '{operator}', which is not a value of \
                      '{}', a {} field",
                     when.field,
-                    discriminator.field_type.to_string()
+                    discriminator.field_type.as_str()
                 ));
             }
         }
@@ -2828,7 +2806,7 @@ impl SchemaFields {
     pub(crate) fn write_type(&self, field: &str, declared: &TantivyFieldType) -> TantivyFieldType {
         match self.built_types.get(field) {
             Some(built) => writable_type(declared, *built),
-            None => declared.clone(),
+            None => *declared,
         }
     }
 
@@ -2956,7 +2934,7 @@ pub(crate) fn writable_type(
             | (TantivyFieldType::Facet, Type::Facet)
     );
     if fits {
-        return declared.clone();
+        return *declared;
     }
     match built {
         Type::Str => TantivyFieldType::Text,

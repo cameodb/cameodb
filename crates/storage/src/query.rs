@@ -1981,7 +1981,7 @@ pub(crate) const QUERY_SYNTAX_IN_VALUE: &[char] = &[' ', '"', '(', ')', '*', '^'
 ///
 /// A value carrying anything in [`QUERY_SYNTAX_IN_VALUE`] is not a whole key and is left to the
 /// parser.
-pub(crate) fn parse_exact_id_query(query: &str, schema: &IndexSchema) -> Option<(String, bool)> {
+pub(crate) fn parse_exact_id_query(query: &str, schema: &IndexSchema) -> Option<String> {
     let query = query.trim();
 
     let colon = first_unescaped_colon(query)?;
@@ -1998,7 +1998,7 @@ pub(crate) fn parse_exact_id_query(query: &str, schema: &IndexSchema) -> Option<
         return None;
     }
 
-    Some((unescape_query_value(value_part), true))
+    Some(unescape_query_value(value_part))
 }
 
 /// A query value with the parser's escapes removed: `\x` is the literal `x`.
@@ -2886,7 +2886,7 @@ mod clause_boundary_tests {
         for (name, field_type) in fields {
             schema.fields.insert(
                 name.to_string(),
-                FieldDef::new(name.to_string(), field_type.clone()),
+                FieldDef::new(name.to_string(), *field_type),
             );
         }
         schema

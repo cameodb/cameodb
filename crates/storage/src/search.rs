@@ -915,7 +915,7 @@ impl HybridStore {
         // Counts without collecting a page, and skips all redb lookups.
         if limit == 0 {
             // For exact ID queries, we can short-circuit: total_hits is 0 or 1
-            if let Some((id_value, _)) =
+            if let Some(id_value) =
                 parse_exact_id_query(query, &schema).filter(|_| opts.grep.is_none())
             {
                 let fetch_start = Instant::now();
@@ -1013,8 +1013,7 @@ impl HybridStore {
         }
 
         // Check if this is an exact ID lookup (id:field or shadow field) that can bypass Tantivy
-        if let Some((id_value, _is_exact_id_query)) =
-            parse_exact_id_query(query, &schema).filter(|_| opts.grep.is_none())
+        if let Some(id_value) = parse_exact_id_query(query, &schema).filter(|_| opts.grep.is_none())
         {
             debug!(
                 index = %index,

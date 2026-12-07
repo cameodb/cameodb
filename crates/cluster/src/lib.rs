@@ -5,7 +5,7 @@
 //!
 //! ## Key Features
 //!
-//! - **Self-Sovereign Identity**: Each node generates a unique UUID and human-readable name
+//! - **Self-Sovereign Identity**: Each node derives its UUID and short name from its libp2p keypair
 //! - **Consistent Hashing**: Uses 256 virtual nodes per physical node for even distribution
 //! - **Deterministic Routing**: Same key always routes to the same node (when topology is stable)
 //! - **Wrap-Around Logic**: Handles edge cases in the hash ring space
@@ -65,7 +65,8 @@ const VNODE_COUNT: usize = 256;
 /// Represents a unique node identity in the CameoDB cluster.
 ///
 /// Each node has a self-sovereign identity consisting of:
-/// - A unique UUID for global identification
+/// - A UUID for global identification, derived from the node's libp2p `PeerId`
+///   ([`NodeIdentity::from_peer_id_bytes`])
 /// - A human-readable 3-character Base36 name derived from the UUID
 /// - 256 deterministic virtual node tokens for consistent hashing
 ///
@@ -90,7 +91,8 @@ const VNODE_COUNT: usize = 256;
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodeIdentity {
-    /// Unique identifier for this node (UUID v4)
+    /// Unique identifier for this node: a UUID v5 of its libp2p `PeerId` on a running node, so
+    /// the identity follows the keypair; random (v4) only from [`NodeIdentity::new`].
     pub uuid: Uuid,
     /// Human-readable 3-character Base36 name derived from UUID
     pub name: String,
@@ -146,10 +148,12 @@ impl Default for NodeIdentity {
 }
 
 impl NodeIdentity {
-    /// Creates a new NodeIdentity with a random UUID.
+    /// Creates a new NodeIdentity with a random UUID, tied to no keypair — for tests and tools.
+    /// A running node derives its identity from its `PeerId` with
+    /// [`NodeIdentity::from_peer_id_bytes`].
     ///
     /// This generates:
-    /// - A new UUID v4
+    /// - A new random UUID (v4)
     /// - A 3-character Base36 name derived from the first 2 bytes of the UUID
     /// - 256 deterministic virtual node tokens using XXH3(uuid + index)
     ///

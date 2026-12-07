@@ -3128,7 +3128,7 @@ impl HybridStore {
                 .filter(|(name, def)| {
                     def.indexed && fields.write_type(name, &def.field_type) != def.field_type
                 })
-                .map(|(name, def)| format!("{name} ({} declared)", def.field_type.to_string()))
+                .map(|(name, def)| format!("{name} ({} declared)", def.field_type.as_str()))
                 .collect();
             if !retyped.is_empty() {
                 retyped.sort();

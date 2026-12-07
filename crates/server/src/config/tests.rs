@@ -545,6 +545,22 @@ max_response_bytes = 16777216
         );
     }
 
+    /// A default of zero is refused as the ceiling's zero is, not changed to 1 on load: the
+    /// number an operator wrote is the number that runs, or startup says why not.
+    #[test]
+    fn a_default_search_limit_of_zero_is_refused() {
+        let mut config = CameoDbConfig::default();
+        config.search.default_search_limit = 0;
+        let err = config
+            .validate()
+            .expect_err("a default of zero was accepted")
+            .to_string();
+        assert!(
+            err.contains("search.default_search_limit is 0"),
+            "the refusal does not name the setting: {err}"
+        );
+    }
+
     /// The array bound is configured the way the hit bound is: finite by default, a ceiling
     /// of zero refused, and a default above the ceiling refused naming both numbers.
     #[test]

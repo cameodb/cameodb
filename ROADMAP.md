@@ -80,7 +80,7 @@ on one.
 | Code health — reviewed at 0.3.1, extended 2026-09-01 | ◐ Partial | Thirteen items; CH1, CH2 (both halves, by the L11 and L12 splits), CH4–CH12 done, CH7 on 2026-12-07. Left: CH3 (cursor paging) and CH13, `chrono` replaced (unmaintained), planned for 0.4.x |
 | L — Post-0.3.4 review: the refactor cycle | ✅ Done | All twenty closed — four defects, six security remainder items, three decompositions, six simplifications, and the retrospective (L20, run 2026-09-19) |
 | M — The 0.3.5 goal set: multi-tenant exposure | ✅ Done, released in 0.3.5 on 2026-09-28 | M0 closed; M1, M2, M3, M4, M5 and M7 done — the blocker is cleared, the surface is metered, and tenants are bounded and isolated per index. No feature build remains; M8 closed with the prefix floor and default-field cap, the clause cap deferred. M6 done: the open-loop arms show goodput degrading rather than collapsing on the bulk, single-write and read lanes, after fixing the two defects its arms found — [OB14](#ob14--a-timed-out-request-never-leaves-the-worker-pool-and-the-node-degrades-until-it-is-restarted) and [OB15](docs/ROADMAP-ARCHIVE.md#ob15--every-refused-request-was-an-error-line-and-under-write-overload-the-logging-cost-half-the-goodput), and its confirmation run on 2026-09-27 found OB22 costs a single node nothing measurable |
-| N — Pre-0.3.6 whole-code review | ◐ Partial | N1–N10 and N10a done 2026-10-07/08, in 0.3.6: a `HEAD` authorization gap, batched writes that never learn a field, a peer's 400 answered as 503, node identity replaced silently, query rewrites by substring, three client errors, the first shard's memory budget, streaming broadcast, a storage shutdown race, flattened storage errors, a search of a missing index answering 200. Left, planned and not release blockers: N11–N17 — one way to reach a peer, dead surface, `run_change`, typed boundaries, single owners, the orchestrator split. Done of them 2026-11-09, in 0.3.10: N12's coordinator dead surface (with OB26), and N17's shutdown, snapshot, checksum, peer-task, audit, streamed-search, index-listing and two client items; 2026-11-30, in 0.3.11: N17's field listings from the cached reader and a string column read back as a string |
+| N — Pre-0.3.6 whole-code review | ◐ Partial | N1–N10 and N10a done 2026-10-07/08, in 0.3.6: a `HEAD` authorization gap, batched writes that never learn a field, a peer's 400 answered as 503, node identity replaced silently, query rewrites by substring, three client errors, the first shard's memory budget, streaming broadcast, a storage shutdown race, flattened storage errors, a search of a missing index answering 200. Left, planned and not release blockers: N11–N17 — one way to reach a peer, dead surface, `run_change`, typed boundaries, single owners, the orchestrator split. Done of them 2026-11-09, in 0.3.10: N12's coordinator dead surface (with OB26), and N17's shutdown, snapshot, checksum, peer-task, audit, streamed-search, index-listing and two client items; 2026-11-30, in 0.3.11: N17's field listings from the cached reader and a string column read back as a string; 2026-12-07, unreleased: N17's date parsing, `default_search_limit = 0`, `TantivyFieldType::as_str`, `parse_exact_id_query` and UUID-doc items |
 | O — Post-0.3.6 review: the next-iteration base | ◐ Partial | O1 (the `wal_sync=false` durability barrier) and O2 (deadlines on every remote ask) done 2026-10-15; O4 (the request budget on the wire) 2026-11-09. Left: O3, shard-map merges on a per-owner epoch (the prerequisite N15 does not name, and since 2026-10-18 the one [OB27](#ob27--a-replaced-node-never-leaves-the-cluster)'s `forget` needs). O5 folds Rust-surface items into N16/N17; O6 reconciles the architecture doc |
 | P — Post-0.3.7 features | ✅ Done | P1, a cap on how many elements of each array a search hit carries — a node default, a node maximum, and `array N` per request — done 2026-10-19. P2, one declaration of an index's default fields — `searched_by_default` dropped, the `--id` reload keeps the list — done 2026-10-20. P3, a schema read is a schema write — `PUT` takes a `GET`, which now reports every property the thumbprint covers — done 2026-10-21. P4, ip fields queried the way addresses are — CIDR, bare addresses, IPv4-bounded ranges, a fast ip sort — done 2026-10-21. P6, a cut array leads with the elements the query matched — `_matched_elements`, on by default — done 2026-11-02. P5, native json fields — paths, typed values, dates and ranges at a path, `paths_seen` — done 2026-11-28, in 0.3.11. P7, a sort on a json path — numbers, then dates, then text, then booleans, `_sort_kinds` — done 2026-11-28, in 0.3.11 |
 | Q — Post-0.3.8 features | ✅ Done, released in 0.3.9 on 2026-11-05 | Q1, ghost fields — a column filled from another field of the stored body, for every document or under an `in` / `not_in` condition, never stored — done 2026-10-27. Q2, the Croatian analyzers read Serbian Cyrillic — done 2026-10-27. The `pt_stem`, `it_stem` and `es`/`fr`/`pt`/`de` `_stem_fold` analyzers of the same days are in the changelog, not filed here |
@@ -450,11 +450,11 @@ or the storage format, and no behaviour change except the config refusal below.
 
 - ✅ [CH7](docs/ROADMAP-ARCHIVE.md#ch7--the-string-fast-collector-repeats-the-macros-body), the string-fast collector folded
   into `collect_sorted!`, with the ip and json-path sorts — **done 2026-12-07**.
-- [N17](#n17--smaller-items-filed-so-they-are-not-lost)'s *Small* items that stand alone:
+- ✅ [N17](#n17--smaller-items-filed-so-they-are-not-lost)'s *Small* items that stand alone:
   `TantivyFieldType::as_str` and `Display`, `parse_exact_id_query`'s constant flag, the cluster
-  crate's UUID doc, and the date parsing repeated in `schema.rs`.
-- N17's *Config* clamp: a `default_search_limit` of 0 refused as `max_search_limit = 0` is,
-  not changed to 1.
+  crate's UUID doc, and the date parsing repeated in `schema.rs` — **done 2026-12-07**.
+- ✅ N17's *Config* clamp: a `default_search_limit` of 0 refused as `max_search_limit = 0` is,
+  not changed to 1 — **done 2026-12-07**.
 - [N12](#n12--dead-surface-and-the-comments-that-no-longer-match)'s shard, storage and client
   dead surface, and the doc comments on the wrong items.
 
@@ -2348,8 +2348,9 @@ it should, or a defect with a small reach.
   `derive_index_schema_from_tantivy` decided String against Text by `is_stored && !is_indexed`,
   which never matches the indexed, unstored column the builder makes, so a string field read back
   as text (**fixed 2026-11-30**: the raw tokenizer with basic postings is a string, pinned by a
-  test). `parse_date_str_to_tantivy` (`schema.rs:781–882`) repeats the
-  clamp, `from_timestamp_secs` and the tuple six times.
+  test). ✅ `parse_date_str_to_tantivy` repeated the clamp, `from_timestamp_secs` and the tuple six
+  times (**fixed 2026-12-07**: every form goes through `epoch_seconds_to_tantivy`, and the two
+  compact date-time forms are one branch).
 - **Client.** Two complete JSON reading paths — the push chunk parsers (`ingest.rs:1178–1503`)
   and the serde reader (`:1512–1640`) — where a blocking `Read` over the response stream would
   serve both and remove about 400 lines. A compressed remote source is downloaded twice, once to
@@ -2368,14 +2369,16 @@ it should, or a defect with a small reach.
   `execute(&client, cmd)` for `run_cli` and the REPL.
 - **Config.** `config.rs` is cohesive in scope but 1,800 lines, and `validate_network` mixes HTTP,
   TLS, CORS and PSK in about 170: split into `config/{model,load,validate,psk}.rs`, as
-  `overrides.rs` already is. The `default_search_limit` clamp in `apply_overrides` (`:1077`) changes
-  a bad value where `max_search_limit = 0` is refused.
-- **Small.** `TantivyFieldType::to_string` returns `&'static str` and shadows `ToString` (rename
-  `as_str`, add `Display`, make it `Copy`); `parse_exact_id_query` returns `(String, bool)` with the
-  bool always `true`; `sort_by_key` reads a directory on every comparison (`store.rs:3911`,
+  `overrides.rs` already is. ✅ The `default_search_limit` clamp in `apply_overrides` changed a bad
+  value where `max_search_limit = 0` is refused (**fixed 2026-12-07**: 0 is refused by
+  `validate`, naming the setting).
+- **Small.** ✅ `TantivyFieldType::to_string` returned `&'static str` and shadowed `ToString`;
+  ✅ `parse_exact_id_query` returned `(String, bool)` with the bool always `true`; ✅ the cluster
+  crate's doc said the node UUID is v4 where production derives v5 from the `PeerId` (**all three
+  fixed 2026-12-07**: `as_str`, `Display` and `Copy`; the id alone; the doc names both). Still
+  open: `sort_by_key` reads a directory on every comparison (`store.rs:3911`,
   `sort_by_cached_key`); `budget - min_budget` can underflow and divide by zero when min equals max
-  (`:2020`); the cluster crate's doc says the node UUID is v4 where production derives v5 from the
-  `PeerId`; `Retry-After` is built in three places; `spawn_worker_pool` uses `expect`; the
+  (`:2020`); `Retry-After` is built in three places; `spawn_worker_pool` uses `expect`; the
   `forwarded` flag threads through about a dozen functions where a `Hop` enum would say it; the
   swarm's `connected_peers` counts dials started.
 

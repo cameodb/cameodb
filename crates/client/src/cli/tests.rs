@@ -674,7 +674,7 @@ mod csv_cell_tests {
         ] {
             for marker in ["NA", "n/a", "#N/A", "NaN", "null", "None", "-", "", "  "] {
                 assert_eq!(
-                    csv_cell(marker, &typed(field_type.clone())),
+                    csv_cell(marker, &typed(field_type)),
                     JsonValue::Null,
                     "{marker:?} under {field_type:?}"
                 );
@@ -907,7 +907,7 @@ mod detect_tests {
             .columns
             .iter()
             .zip(&analysis.choices)
-            .map(|(c, choice)| (c.name.clone(), choice.field_type.clone()))
+            .map(|(c, choice)| (c.name.clone(), choice.field_type))
             .collect()
     }
 

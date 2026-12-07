@@ -311,6 +311,8 @@ reclaim_deleted_ratio = 0
 # read and the pattern run on it. Past it the search answers from the verified ones and says
 # `partial: true` (0: verify all).
 grep_max_candidates = 50000
+# Hits a search returns when it names no limit: at least 1, at most
+# security.limits.max_search_limit (0 is refused at startup).
 default_search_limit = 10
 # Elements kept of each array in a hit when a search names no `array`; a hit that lost elements
 # carries `_truncated_arrays`. At most security.limits.max_array_limit.

@@ -208,7 +208,7 @@ fn a_batch_learns_what_single_writes_learn() {
         let mut fields: Vec<_> = stored
             .fields
             .values()
-            .map(|field| (field.name.clone(), field.field_type.clone(), field.indexed))
+            .map(|field| (field.name.clone(), field.field_type, field.indexed))
             .collect();
         fields.sort_by(|a, b| a.0.cmp(&b.0));
         fields
