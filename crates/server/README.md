@@ -100,15 +100,13 @@ The `RouterActor` is the primary ingress for database operations on a node.
 
 ### 2.3 MicroshardActor
 
-Each `MicroshardActor` manages a single shard’s data and index.
+Each `MicroshardActor` manages a single shard’s data and index. Despite the name it is not
+spawned as an actor: the node orchestrator holds its shards in a map and calls them directly, and
+a peer reaches a shard only through the orchestrator's `ClientOp`.
 
 - Storage:
   - redb for durable KV and WAL.
   - Tantivy for full-text search.
-- Remote messages:
-  - `SearchRequest` → `Result<SearchReply, RemoteError>`.
-  - `WriteRequest` → `Result<WriteReply, RemoteError>`.
-  - `BatchWriteRequest` → `Result<BatchWriteReply, RemoteError>`.
 - All storage operations are executed inside `spawn_blocking` to avoid blocking async executors.
 
 ### 2.4 ClusterCoordinator & DistributedCluster
@@ -261,9 +259,8 @@ This implements a distributed search/read path suitable for fan-out queries acro
 ## 5. Error Handling & Telemetry
 
 - **Error types**:
-  - `OrchestratorError` for node-level orchestration failures.
-  - `RemoteError` for remote microshard call failures.
-  - Conversions are implemented so remote errors can be surfaced as orchestrator errors.
+  - `OrchestratorError` for node-level orchestration failures. A peer's failure comes back as
+    one too: it is the error half of the remote `ClientOp` reply.
 - **Retries & timeouts**:
   - Remote routing uses bounded retries (`remote_retry_attempts`) and per-attempt `remote_timeout`.
   - Broadcast uses `broadcast_timeout` per remote call.

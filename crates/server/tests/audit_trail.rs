@@ -10,7 +10,6 @@
 //! is about headers the SDK exists to hide: an anonymous request, a wrong-scope key, and an
 //! admin key reading the trail are three different callers against one node.
 
-use std::io::Write as _;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -33,7 +32,6 @@ struct TestNode {
 impl TestNode {
     async fn start(audit_extra: &str) -> TestNode {
         let dir = tempfile::tempdir().expect("temp dir");
-        let port = common::reserve_port();
         let data = dir.path().join("data");
         std::fs::create_dir_all(&data).expect("data dir");
         let audit_file = dir.path().join("audit.jsonl");
@@ -45,8 +43,9 @@ impl TestNode {
         let (reader_key, reader_hash) = keygen(dir.path(), "reader", "analyst", Some("docs"));
         let (writer_key, writer_hash) = keygen(dir.path(), "writer", "ingest", None);
 
-        let config = format!(
-            r#"
+        let config_for = |port: u16| {
+            format!(
+                r#"
 [node]
 label = "audit-test"
 profile = "local"
@@ -89,28 +88,27 @@ file = "{audit}"
 rollup_secs = 1
 {audit_extra}
 "#,
-            data = posix(&data),
-            audit = posix(&audit_file),
-            admin_hash = posix(&admin_hash),
-            reader_hash = posix(&reader_hash),
-            writer_hash = posix(&writer_hash),
-        );
+                data = posix(&data),
+                audit = posix(&audit_file),
+                admin_hash = posix(&admin_hash),
+                reader_hash = posix(&reader_hash),
+                writer_hash = posix(&writer_hash),
+            )
+        };
         let config_path = dir.path().join("cameodb.toml");
-        std::fs::File::create(&config_path)
-            .expect("config file")
-            .write_all(config.as_bytes())
-            .expect("write config");
+        let (port, child) = common::start_node(|port| {
+            std::fs::write(&config_path, config_for(port)).expect("write config");
+            let mut command = Command::new(env!("CARGO_BIN_EXE_cameodb"));
+            command
+                .arg("-c")
+                .arg(&config_path)
+                .env("RUST_LOG", "warn")
+                .stdout(Stdio::null());
+            command
+        })
+        .await;
 
-        let child = Command::new(env!("CARGO_BIN_EXE_cameodb"))
-            .arg("-c")
-            .arg(&config_path)
-            .env("RUST_LOG", "warn")
-            .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .expect("spawn cameodb");
-
-        let node = TestNode {
+        TestNode {
             child,
             url: format!("http://127.0.0.1:{port}"),
             admin_key,
@@ -118,26 +116,7 @@ rollup_secs = 1
             writer_key,
             audit_file,
             _dir: dir,
-        };
-        node.await_ready().await;
-        node
-    }
-
-    async fn await_ready(&self) {
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while Instant::now() < deadline {
-            // `/_cluster/health` is the one public route, so this needs no key.
-            if let Ok(resp) = http()
-                .get(format!("{}/_cluster/health", self.url))
-                .send()
-                .await
-                && resp.status().is_success()
-            {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        panic!("node at {} never became healthy", self.url);
     }
 
     /// `GET path` as `key`, or anonymously when `key` is `None`.

@@ -13,15 +13,21 @@ ROOT="$(repo_root)"
 cd "$ROOT" || exit 2
 
 section "cargo test --workspace"
-log="$(mktemp)"
-trap 'rm -f "$log"' EXIT
+# Removed on a pass. On a failure it is kept and named, so the panic message, the node's own
+# stderr and every test that ran beside the failure can be read after the run.
+tmpdir="${TMPDIR:-/tmp}"
+log="$(mktemp "${tmpdir%/}/cameodb-unit.XXXXXX")"
+keep_log=0
+trap '[ "$keep_log" = 1 ] || rm -f "$log"' EXIT
 
 if cargo test --workspace "$@" > "$log" 2>&1; then
     totals="$(grep -c '^test result: ok' "$log")"
     cases="$(grep -oE '^test result: ok\. [0-9]+' "$log" | awk '{s+=$4} END {print s+0}')"
     pass "$cases test(s) across $totals target(s)"
 else
-    fail "cargo test --workspace" "$(grep -E '^(test result: FAILED|---- |error)' "$log" | head -20)"
+    keep_log=1
+    fail "cargo test --workspace" "$(grep -E '^(test result: FAILED|---- |error)' "$log" | head -20)
+       full log: $log"
 fi
 
 summary

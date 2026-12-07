@@ -7,7 +7,6 @@
 //! documents. Each probe asserts the node is still serving afterwards and that what it
 //! answers is consistent with what it accepted.
 
-use std::io::Write as _;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -26,12 +25,12 @@ struct TestNode {
 impl TestNode {
     async fn start(extra: &str) -> TestNode {
         let dir = tempfile::tempdir().expect("temp dir");
-        let port = common::reserve_port();
         let data = dir.path().join("data");
         std::fs::create_dir_all(&data).expect("data dir");
 
-        let config = format!(
-            r#"
+        let config_for = |port: u16| {
+            format!(
+                r#"
 [node]
 label = "chaos-node"
 profile = "local"
@@ -52,40 +51,27 @@ max_shards_per_node = 2
 supervisor_timeout_secs = 2
 {extra}
 "#,
-            data = data.display().to_string().replace('\\', "/"),
-        );
+                data = data.display().to_string().replace('\\', "/"),
+            )
+        };
         let config_path = dir.path().join("cameodb.toml");
-        let mut f = std::fs::File::create(&config_path).expect("config file");
-        f.write_all(config.as_bytes()).expect("write config");
+        let (port, child) = common::start_node(|port| {
+            std::fs::write(&config_path, config_for(port)).expect("write config");
+            let mut command = Command::new(env!("CARGO_BIN_EXE_cameodb"));
+            command
+                .arg("-c")
+                .arg(&config_path)
+                .env("RUST_LOG", "warn")
+                .stdout(Stdio::null());
+            command
+        })
+        .await;
 
-        let child = Command::new(env!("CARGO_BIN_EXE_cameodb"))
-            .arg("-c")
-            .arg(&config_path)
-            .env("RUST_LOG", "warn")
-            .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .expect("spawn cameodb");
-
-        let node = TestNode {
+        TestNode {
             child,
             url: format!("http://127.0.0.1:{port}"),
             _dir: dir,
-        };
-        node.await_ready().await;
-        node
-    }
-
-    async fn await_ready(&self) {
-        let client = self.client();
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while Instant::now() < deadline {
-            if client.health().await.is_ok() {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        panic!("node at {} never became healthy", self.url);
     }
 
     fn client(&self) -> CameoClient {

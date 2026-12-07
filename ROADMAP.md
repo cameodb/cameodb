@@ -282,9 +282,9 @@ Taken a week after the 0.3.11 cut, before the next scope is set. Checked against
   counted from the index (`6f88a43`), a search never closing an index that holds a writer
   (`fbafd4b`), reads not held behind writes and a reload after an idle merge (`9622b20`), delete
   by query paced to the request budget (`4f7eb9d`, recorded here under S1), field completion in
-  the REPL's `delete --query` (`1c100d1`), and redb 4.4.0 → 4.6.0 (`082d5c5`), whose 4.5.0
-  reports a damaged file as `Corrupted` where 4.4.0 panicked. All seven were added to 0.3.10's
-  changelog entry the same day, with an upgrade note for the delete's `"complete": false`.
+  the REPL's `delete --query` (`1c100d1`), and redb 4.4.0 → 4.6.0 (`6085845`, `082d5c5`), whose
+  4.5.0 reports a damaged file as `Corrupted` where 4.4.0 panicked. All seven were added to
+  0.3.10's changelog entry the same day, with an upgrade note for the delete's `"complete": false`.
 - **After 0.3.11, with no item:** the jemalloc purge that named an arena jemalloc 5 does not have
   (`aece33d`), snow 0.10.2 for RUSTSEC-2026-0626 (`8d2cfe7`), and the public repository's CI
   workflows (`e702c0a` to `6221e97`); the first two are in `[Unreleased]`.
@@ -2167,7 +2167,7 @@ moved off their items. What is left is the storage crate's test-only surface.
   `apply_write_and_maybe_commit`, `promote_field_to_indexed`, `get_non_indexed_fields`,
   `set_routing_field`, `pending_wal_entries`, `has_open_writer`, `is_index_open`,
   `invalidate_schema_cache`, `get_by_key`, and since the shard's one-phase search went,
-  `search_documents` and `search_documents_with` — the storage tests' way into a search.
+  `search_documents` and `search_documents_with` — the tests' and examples' way into a search.
 - **Client.** ✅ `sdk.rs` `http()` handed out the client that carries the API key — the one thing
   the separate `source_http` client exists to prevent — and had no caller (**deleted
   2026-12-07**). `get_index_config` has callers in the server's tests since, and `base_url` is a

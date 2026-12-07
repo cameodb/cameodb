@@ -14,7 +14,6 @@
 //! Each test gets its own port, its own data directory and its own process, so they can run
 //! concurrently and leave nothing behind.
 
-use std::io::Write as _;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -38,15 +37,15 @@ impl TestNode {
     /// say) without this helper growing a parameter for every setting.
     async fn start(extra: &str) -> TestNode {
         let dir = tempfile::tempdir().expect("temp dir");
-        let port = common::reserve_port();
         let data = dir.path().join("data");
         std::fs::create_dir_all(&data).expect("data dir");
 
         // Loopback only, so the "local" profile is honest and no other machine can reach
         // a test node. Few shards: these tests are about behaviour, not throughput, and
         // every shard costs threads.
-        let config = format!(
-            r#"
+        let config_for = |port: u16| {
+            format!(
+                r#"
 [node]
 label = "test-node"
 profile = "local"
@@ -67,42 +66,27 @@ max_shards_per_node = 2
 supervisor_timeout_secs = 5
 {extra}
 "#,
-            data = data.display().to_string().replace('\\', "/"),
-        );
+                data = data.display().to_string().replace('\\', "/"),
+            )
+        };
         let config_path = dir.path().join("cameodb.toml");
-        let mut f = std::fs::File::create(&config_path).expect("config file");
-        f.write_all(config.as_bytes()).expect("write config");
+        let (port, child) = common::start_node(|port| {
+            std::fs::write(&config_path, config_for(port)).expect("write config");
+            let mut command = Command::new(env!("CARGO_BIN_EXE_cameodb"));
+            command
+                .arg("-c")
+                .arg(&config_path)
+                .env("RUST_LOG", "warn")
+                .stdout(Stdio::null());
+            command
+        })
+        .await;
 
-        let child = Command::new(env!("CARGO_BIN_EXE_cameodb"))
-            .arg("-c")
-            .arg(&config_path)
-            .env("RUST_LOG", "warn")
-            .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .expect("spawn cameodb");
-
-        let node = TestNode {
+        TestNode {
             child,
             url: format!("http://127.0.0.1:{port}"),
             _dir: dir,
-        };
-        node.await_ready().await;
-        node
-    }
-
-    /// Poll health until the node answers. Fails loudly with the child's stderr rather than
-    /// letting the first real assertion fail for a confusing reason.
-    async fn await_ready(&self) {
-        let client = self.client();
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while Instant::now() < deadline {
-            if client.health().await.is_ok() {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        panic!("node at {} never became healthy", self.url);
     }
 
     fn client(&self) -> CameoClient {
