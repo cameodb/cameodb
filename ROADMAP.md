@@ -542,7 +542,7 @@ first written down here, so the chronology stays visible under the cost ordering
 | [F10](#f10--fast-field-projection-the-pages-fields-answered-from-the-columns) | Fast-field projection — the page's fields answered from the columns, and the fetch phase skipped when they can be; the last layer of the search-economics work opened by the TS5 outage — deferred: the gain over the two-phase search is small for today's workloads, and the design is filed so it can be picked up | — | 2026-10-09 | 💭 |
 | [F11](docs/ROADMAP-ARCHIVE.md#f11--the-disk-a-delete-frees-was-never-returned) | The disk a delete frees was never returned — `cameodb compact` and `--rewrite` (redb, offline), `POST /_admin/index/{index}/merge` (Tantivy, online), and `[search] reclaim_deleted_ratio` rewriting a segment past a deleted share without asking, done 2026-11-09 | — | 2026-10-16 | ✅ |
 | [F12](#f12--times-reported-to-the-microsecond) | Times reported to the microsecond — a decimal `took_ms` and stage timings — deferred 2026-12-07: milliseconds stay the resolution for now, and the design is filed | — | 2026-11-30 | 💭 |
-| [F13](#f13--one-redb-file-per-index-in-the-indexs-directory) | One redb file per index, in the index's directory — a per-shard `registry.redb` for names and drop markers, a drop as a file deletion, the old layout split in place (a single-index shard file moved by rename); in 0.4.0 ahead of V2, decided 2026-12-14 | — | 2026-12-08 | 📋 |
+| [F13](#f13--one-redb-file-per-index-in-the-indexs-directory) | One redb file per index, in the index's directory — a per-shard `_registry.redb` for names and drop markers, a drop as a file deletion, the old layout split in place (a single-index shard file moved by rename), index directories in the shard's directory with no `indices/` level; in 0.4.0 ahead of V2, decided 2026-12-14 | — | 2026-12-08 | 📋 |
 | [P1](docs/ROADMAP-ARCHIVE.md#p1--a-hits-arrays-are-capped-the-way-its-hits-are) | A hit's arrays are capped the way its hits are — `[search] default_array_limit`, `[security.limits] max_array_limit`, `array N` per request; found validating 0.3.7 on the threat-intel dataset, where one field carries a few hundred thousand addresses | — | 2026-10-19 | ✅ |
 | [P2](docs/ROADMAP-ARCHIVE.md#p2--one-declaration-of-an-indexs-default-fields) | One declaration of an index's default fields — `default_fields` is the only list, each field's `default_search` the effective set; `searched_by_default` dropped, and `data load --id` keeps a declared list | — | 2026-10-20 | ✅ |
 | [P3](docs/ROADMAP-ARCHIVE.md#p3--a-schema-read-is-a-schema-write) | A schema read is a schema write — `PUT /_config` takes a `GET /_config` as it is, and the read reports the record option, `learned` and the routing field it lacked, so a saved read restores its index and the thumbprint proves it | — | 2026-10-21 | ✅ |
@@ -1646,7 +1646,7 @@ node read from decimals.
 ### F13 — One redb file per index, in the index's directory
 
 📋 **Planned** 2026-12-08; in 0.4.0, ahead of [V2](#v2--document-versions-and-delete-markers),
-decided 2026-12-14 with the four questions below.
+decided 2026-12-14 with the five questions below.
 Feasibility measured 2026-10-16 on redb 4.4; the figures below are from that run.
 
 **Today.** A shard is `shard-<uuid>/` holding one `store.redb` for every index, plus
@@ -1665,15 +1665,27 @@ file:
   which share the file.
 
 **The change.** Each index's redb data lives in its own file, under the index's directory, in
-each shard:
+each shard, and the index's directory sits in the shard's directory itself, with no `indices/`
+level between them (question 5):
 
 ```
-shard-<uuid>/
-  registry.redb           index names, and the drop markers
-  indices/<index>/
-    store.redb            data, wal, schema, recovery checkpoint, document dictionary
-    <Tantivy files>
+<data>/                   metadata.redb, node_identity.json, cameodb.lock — unchanged
+  shard-<uuid>/
+    _registry.redb        index names, and the drop markers
+    <index>/
+      store.redb          data, wal, schema, recovery checkpoint, document dictionary
+      <Tantivy files>
 ```
+
+- **A shard-level name starts with `_`**: the registry, and any temporary or migration
+  directory the shard keeps. An index name must start with a letter or a digit, so the two can
+  never meet, while `registry.redb`, `store.redb.old` or `indices` are all valid index names.
+- **The storage crate checks the index-name rule itself**, not only a single path component as
+  `resolve_index_dir` does today: the whole rule `validate_index_name` applies at the HTTP
+  boundary (a letter or digit first; letters, digits, `_`, `-`, `.`; no `..`; at most 255
+  bytes). Inside `indices/`, a name that reached storage without that check could only make a
+  directory; beside the registry, `_registry.redb` would replace it. Names arrive from peers and
+  from the command-line tools too, so the storage crate is where the rule has to hold.
 
 - **Within one index's file**, `data` and `wal` keep their roles. The schema row, the recovery
   checkpoint and the dictionary move into the same file, so all of an index's state commits
@@ -1682,7 +1694,7 @@ shard-<uuid>/
   `wal_<index>`, and `schema`, `_recovery_meta` and `_doc_dict` keyed by the index name. So
   today's shard file that holds a single index is already a valid per-index file and can be
   moved, not copied (see the upgrade below), and the code that names tables stays as it is.
-- **`registry.redb`, one per shard,** lists the indexes the shard holds, and records a dropped
+- **`_registry.redb`, one per shard,** lists the indexes the shard holds, and records a dropped
   index's marker: the role the `Dropped` schema row has today.
 - **Dropping an index takes two steps:** the drop marker is written durably to the registry, then
   the directory is deleted. A start that finds a marker for a directory still on disk finishes
@@ -1691,7 +1703,7 @@ shard-<uuid>/
 - **Tantivy shares the directory safely:** its garbage collection deletes only files it listed in
   `.managed.json` itself, so a `store.redb` beside the segments is left alone. **Decided
   2026-12-14:** the file sits beside the segments, and Tantivy does not move into a
-  subdirectory, so the upgrade moves no Tantivy file and the tools' paths stay as they are.
+  subdirectory; the upgrade renames each index's directory, and moves no file inside it.
 
 **What it costs**, measured 2026-10-16 with CameoDB's commit pattern on 16 indexes:
 
@@ -1711,20 +1723,26 @@ shard-<uuid>/
   in one read transaction per shard today. One file per index makes that a file opened per
   index, about 14 s at 1,000 indexes on 4 shards one at a time; boot opens them in parallel
   (question 1), and closes those with no tail to replay.
-- **Upgrading a node in place.** A node with the old layout splits each shard's `store.redb` into
-  per-index files once, offline, before the shard opens. How depends on what the file holds:
-  - **One live index:** the file is renamed to `indices/<index>/store.redb`. Both paths are in
-    the shard's directory, so it is one atomic rename on the same file system, whatever the
-    file's size. The `Dropped` schema rows of earlier indexes move to the registry first, and
-    are deleted from the file in one small transaction. A rename that would cross file systems
-    (`indices/<index>` mounted elsewhere) is detected by device id and falls back to a copy.
+- **Upgrading a node in place.** A node with the old layout moves each shard's index
+  directories up and splits its `store.redb` into per-index files once, offline, before the
+  shard opens. The directories go first: `indices/` is renamed to `_migrating/`, then each
+  `_migrating/<index>` to `<index>`, each one atomic rename in the shard's directory, and
+  `_migrating/` is removed once empty. Renaming `indices/` first is what lets an index named
+  `indices` move up without meeting the directory it came from. Then the split, by what the file
+  holds:
+  - **One live index:** the file is renamed to `<index>/store.redb`. Both paths are in the
+    shard's directory, so it is one atomic rename on the same file system, whatever the file's
+    size. The `Dropped` schema rows of earlier indexes move to the registry first, and are
+    deleted from the file in one small transaction. A rename that would cross file systems
+    (`<index>` mounted elsewhere) is detected by device id and falls back to a copy.
   - **Several live indexes:** each index's tables are copied into a new file of its own. This
     reuses `compact --rewrite`'s copy, row-count check and rename, and the original is kept
     until every copy has been checked.
   - **No live index:** the drop markers move to the registry, and the file is removed.
 
-  The split can run again after a crash: an old-layout `store.redb` still in the shard's
-  directory means the split did not finish, and an index whose new file is complete is skipped.
+  The migration can run again after a crash: `indices/` or `_migrating/` still in the shard's
+  directory means the moves did not finish, an old-layout `store.redb` there means the split did
+  not, and an index already moved, or whose new file is complete, is skipped.
   This replaces V2's "a single node upgrades in place with no migration": the layout is the
   0.4.0 storage change, and V2's rows stay compatible inside it.
 - **The tools follow the layout:** `cameodb compact` (one index or all), its `--rewrite`, F11's
@@ -1847,6 +1865,17 @@ Later improvements:
    deleted tables free is only given back by a `compact` of that file. The variant is measured
    on a shard where one index holds most of the data.
 4. **Where the file sits:** beside the Tantivy segments, as above.
+5. **No `indices/` level:** an index's directory sits in the shard's directory, with
+   shard-level names starting with `_` and the name rule checked in the storage crate, as above.
+   Decided now because F13's migration already rewrites every shard's layout; done later, it
+   would be a second migration. What it gains is a flatter tree — `du -sh shard-*/<index>` —
+   and eight characters of every path; Rust's file calls on Windows already take paths past 260
+   characters, so the length matters for outside tools only. Considered and not taken: index
+   directories directly under `<data>`, a shard inside each (`<data>/<index>/shard-<uuid>/`).
+   The shard is the unit placed on one of several data paths, owned by a node, moved by V10,
+   split by V12, and holding the registry; index-first would scatter it over every index's
+   directory, and index names would meet `metadata.redb`, `node_identity.json` and
+   `cameodb.lock` in the data root.
 
 **Tests.**
 
@@ -1856,6 +1885,9 @@ Later improvements:
   the node's digest is unchanged.
 - A shard holding one live index is split by a rename (the file's inode is unchanged), and its
   drop markers are in the registry.
+- An old-layout shard holding indexes named `indices`, `store.redb` and `registry.redb` comes
+  up with each in its own directory and the shard's registry intact.
+- The storage crate refuses an index name the HTTP rule refuses, `_registry.redb` among them.
 - A split interrupted at each step completes on the next start.
 - An evicted index closes its file, and reopens it on the next search.
 - A crash with a WAL tail in one index replays that index alone, and boot leaves no other

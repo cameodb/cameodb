@@ -39,6 +39,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **serde_json 1.0.154 → 1.0.157**, for three advisories of 2026-12-06. RUSTSEC-2026-0650 is the
+  one that reaches the node: parsing a `Value` from untrusted input could overflow the stack, and
+  every request body, document and peer message is parsed that way. RUSTSEC-2026-0649
+  (`RawValue` deserialized from a map skipping validation) and RUSTSEC-2026-0659 (a `bool` map key
+  producing a non-UTF-8 error message) concern features the node does not use. The workspace now
+  requires 1.0.157, so no build can resolve an affected version.
+
 - **snow 0.10.0 → 0.10.2**, for RUSTSEC-2026-0626: an error in a Noise handshake did not roll back
   its cipher state, which the advisory rates as an unauthenticated denial of service and a
   potential leak of an encrypted public key. snow is the Noise implementation under
