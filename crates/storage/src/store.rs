@@ -2,6 +2,7 @@
 //! and single writes, commits and checkpoints, WAL persistence and recovery,
 //! warmup, and schema storage.
 use crate::doc_codec::{DocDict, TABLE_DOC_DICT};
+use crate::index_state::{IndexLock, IndexLockGuard, IndexStates, WriterArc};
 use crate::*;
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -10,7 +11,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use dashmap::DashMap;
 use redb::{
     Database, Durability, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition,
 };
@@ -374,83 +374,18 @@ pub(crate) fn warm_segment(index: &str, segment_reader: &tantivy::SegmentReader)
     }
 }
 
-/// An index this shard is holding open, and the tick at which it was last used.
-pub(crate) struct OpenIndex {
-    last_used: AtomicU64,
-}
-
 /// Multi-tenant hybrid storage engine combining redb and tantivy.
 pub struct HybridStore {
     /// Shared redb database across all indices
     pub(crate) kv: Database,
-    /// Cache of IndexWriters keyed by index name
-    pub(crate) writers: Arc<DashMap<String, Arc<Mutex<IndexWriter>>>>,
-    /// Cache of IndexReaders keyed by index name
-    pub(crate) readers: Arc<DashMap<String, IndexReader>>,
-    /// What each cached reader last saw of its index's `meta.json`, and when the file was last
-    /// looked at; see [`Self::refresh_if_merged`].
-    pub(crate) meta_probes: Arc<DashMap<String, crate::search::MetaProbe>>,
-    /// Atomic counters for WAL sequence IDs per index
-    pub(crate) current_seq: Arc<DashMap<String, AtomicU64>>,
-    /// Operation counters for smart commits per index
-    pub(crate) operations_counter: Arc<DashMap<String, AtomicU64>>,
-    /// Bytes written to each index since its last commit — the documents and the WAL entries —
-    /// which is what a restart would replay. See [`COMMIT_BACKSTOP_ARENAS`].
-    pub(crate) uncommitted_bytes: Arc<DashMap<String, AtomicU64>>,
-    /// Deletes applied to each index since its last commit. The searcher still holds those
-    /// documents, so a delete by query checks its matches against the store while this is not
-    /// zero — and only then; see [`Self::get_uncommitted_deletes`].
-    pub(crate) uncommitted_deletes: Arc<DashMap<String, AtomicU64>>,
-    /// When each index's oldest uncommitted operation was counted, in milliseconds after
-    /// `commit_clock_epoch`, or [`NOTHING_PENDING`]. What `commit_interval_ms` is measured
-    /// from; see [`Self::should_commit_writer`].
-    pub(crate) pending_since: Arc<DashMap<String, AtomicU64>>,
+    /// Everything this shard holds in memory for each index — writer, reader, counters,
+    /// caches and locks — one entry per index name; see [`crate::index_state`].
+    pub(crate) indexes: IndexStates,
     /// The origin `pending_since` is measured from.
     pub(crate) commit_clock_epoch: std::time::Instant,
-    /// Cache of schemas per index to avoid repeated redb reads
-    pub(crate) schema_cache: Arc<DashMap<String, Arc<IndexSchema>>>,
-    /// Cache of Tantivy field mappings per index
-    pub(crate) fields_cache: Arc<DashMap<String, SchemaFields>>,
-    /// Each index's document dictionary as last read from or written to `TABLE_DOC_DICT`; see
-    /// [`crate::doc_codec`]. A copy may be behind the table, never ahead of it and never another
-    /// index's: an entry only ever gets longer, and `doc_dict_epoch` keeps one read before an
-    /// index was deleted from being put back after.
-    pub(crate) doc_dicts: Arc<DashMap<String, Arc<DocDict>>>,
     /// Moves whenever an index's dictionary stops existing. A dictionary read under one value
     /// is not cached under another.
     pub(crate) doc_dict_epoch: Arc<AtomicU64>,
-    /// Per-index initialization locks, serializing concurrent `get_or_create_index` calls.
-    /// Tantivy's `INDEX_WRITER_LOCK` is a non-blocking flock on `.tantivy-writer.lock`, so
-    /// two threads opening a writer for the same index race and one fails with `LockBusy`.
-    pub(crate) index_init_locks: Arc<DashMap<String, Arc<Mutex<()>>>>,
-    /// Per-index schema locks, serializing every read-modify-write of an index's schema row.
-    /// See [`Self::lock_schema`].
-    pub(crate) schema_locks: Arc<DashMap<String, Arc<Mutex<()>>>>,
-    /// Searcher generation last warmed, per index. A searcher whose generation is unchanged
-    /// holds the same `SegmentReader`s with the same filled caches, so re-warming it is
-    /// pointless — this makes repeated warm requests for an idle index free.
-    pub(crate) warmed_generations: Arc<DashMap<String, u64>>,
-    /// Per-index warmup lifecycle state, for observability.
-    pub(crate) warmup_states: Arc<DashMap<String, IndexWarmupState>>,
-    /// Unified cache for index sizes (Tantivy + Redb) with expiration to avoid repeated
-    /// expensive calculations. Keyed by `(include_data_size, index)` rather than a formatted
-    /// string: this cache lives per shard, so the shard path in the old string key was
-    /// redundant, and the string form made invalidation a substring match — evicting index
-    /// `"a"` also evicted `"ab"` and `"aa"`. The tuple key makes invalidation exact.
-    pub(crate) index_size_cache: Arc<Mutex<HashMap<(bool, String), IndexSizeCache>>>,
-    /// The indexes this shard currently holds open, and when each was last used.
-    ///
-    /// The eleventh map, and the one that bounds the other ten. An index earns an entry when
-    /// something opens a writer or a reader for it and loses it when [`Self::close_index`]
-    /// drops the set, so `len()` is the open-index count and the entry is where LRU reads its
-    /// ordering from. Bounded by construction: `max_open_indexes` is what it is a count of.
-    pub(crate) open_indexes: Arc<DashMap<String, OpenIndex>>,
-    /// Monotonic counter stamped onto an index each time it is used.
-    ///
-    /// A counter and not a clock. LRU needs an ordering and nothing more, and an atomic
-    /// increment is free next to the work it is ordering, while `Instant::now` on the hot read
-    /// path is the mistake M0-j already caught once.
-    pub(crate) open_tick: Arc<AtomicU64>,
     /// Largest number of indexes *this shard* may hold open; `0` means no cap.
     ///
     /// The node-level `StorageConfig::max_open_indexes` divided by the shard count, so the
@@ -658,26 +593,9 @@ impl HybridStore {
 
         Ok(HybridStore {
             kv,
-            writers: Arc::new(DashMap::new()),
-            readers: Arc::new(DashMap::new()),
-            meta_probes: Arc::new(DashMap::new()),
-            current_seq: Arc::new(DashMap::new()),
-            operations_counter: Arc::new(DashMap::new()),
-            uncommitted_bytes: Arc::new(DashMap::new()),
-            uncommitted_deletes: Arc::new(DashMap::new()),
-            pending_since: Arc::new(DashMap::new()),
+            indexes: IndexStates::new(),
             commit_clock_epoch: std::time::Instant::now(),
-            schema_cache: Arc::new(DashMap::new()),
-            fields_cache: Arc::new(DashMap::new()),
-            doc_dicts: Arc::new(DashMap::new()),
             doc_dict_epoch: Arc::new(AtomicU64::new(0)),
-            index_init_locks: Arc::new(DashMap::new()),
-            schema_locks: Arc::new(DashMap::new()),
-            warmed_generations: Arc::new(DashMap::new()),
-            warmup_states: Arc::new(DashMap::new()),
-            index_size_cache: Arc::new(Mutex::new(HashMap::new())),
-            open_indexes: Arc::new(DashMap::new()),
-            open_tick: Arc::new(AtomicU64::new(0)),
             max_open_indexes: Self::per_shard_open_index_cap(config.max_open_indexes, total_shards),
             index_cache_expiry: Duration::from_secs(3600), // 1 hour
             config: config.clone(),
@@ -691,8 +609,8 @@ impl HybridStore {
     /// is enough to make the next crash pay for a full repair.
     /// This index's document dictionary: the cached copy, or the table's if there is none.
     pub(crate) fn doc_dict(&self, index: &str) -> Result<Arc<DocDict>, StoreError> {
-        if let Some(dict) = self.doc_dicts.get(index) {
-            return Ok(dict.value().clone());
+        if let Some(dict) = self.indexes.doc_dict(index) {
+            return Ok(dict);
         }
         self.reload_doc_dict(index)
     }
@@ -720,26 +638,15 @@ impl HybridStore {
     /// [`Self::forget_doc_dict`] moves the epoch before it takes that lock: so a dictionary read
     /// before a delete is either refused here or removed there.
     fn publish_doc_dict(&self, index: &str, dict: &Arc<DocDict>, epoch: u64) {
-        let entry = self.doc_dicts.entry(index.to_string());
-        if self.doc_dict_epoch.load(Ordering::SeqCst) != epoch {
-            return;
-        }
-        match entry {
-            dashmap::mapref::entry::Entry::Occupied(mut held) => {
-                if held.get().len() < dict.len() {
-                    held.insert(dict.clone());
-                }
-            }
-            dashmap::mapref::entry::Entry::Vacant(slot) => {
-                slot.insert(dict.clone());
-            }
-        }
+        self.indexes.publish_doc_dict(index, dict, || {
+            self.doc_dict_epoch.load(Ordering::SeqCst) == epoch
+        });
     }
 
     /// The index's dictionary has just stopped existing: no copy of it may outlive that.
     fn forget_doc_dict(&self, index: &str) {
         self.doc_dict_epoch.fetch_add(1, Ordering::SeqCst);
-        self.doc_dicts.remove(index);
+        self.indexes.forget_doc_dict(index);
     }
 
     /// The document a stored row of `index` holds.
@@ -796,12 +703,7 @@ impl HybridStore {
         tracing::info!("HybridStore: Starting graceful shutdown");
 
         // Check which indices have pending operations
-        let indices_with_pending_ops: Vec<String> = self
-            .operations_counter
-            .iter()
-            .filter(|entry| entry.value().load(Ordering::SeqCst) > 0)
-            .map(|entry| entry.key().clone())
-            .collect();
+        let indices_with_pending_ops: Vec<String> = self.indexes.pending_operations();
 
         if indices_with_pending_ops.is_empty() {
             tracing::info!("No pending operations, skipping commits during shutdown");
@@ -816,11 +718,9 @@ impl HybridStore {
         // The writers to commit, collected before any is locked: waiting on a writer while
         // iterating the map held one of its shards against every open and close of an index in
         // it, for as long as the wait lasted.
-        let pending: Vec<(String, Arc<Mutex<IndexWriter>>)> = self
-            .writers
+        let pending: Vec<(String, WriterArc)> = indices_with_pending_ops
             .iter()
-            .filter(|entry| indices_with_pending_ops.contains(entry.key()))
-            .map(|entry| (entry.key().clone(), Arc::clone(entry.value())))
+            .filter_map(|index| Some((index.clone(), self.indexes.writer(index)?)))
             .collect();
 
         for (index, writer_arc) in pending {
@@ -847,25 +747,13 @@ impl HybridStore {
             }
         }
 
-        // Release what holds file handles, rather than leaving it to whenever the last `Arc`
-        // to this store happens to drop: `readers` holds every open index's mmaps and
-        // `writers` holds tantivy's `.tantivy-writer.lock` flock. Dropping an `IndexWriter`
-        // joins its merge threads, so that cost lands here — inside the caller's shutdown
-        // timeout — instead of on whichever thread outlives it.
-        self.writers.clear();
-        self.readers.clear();
-
-        // Clear all caches
-        self.schema_cache.clear();
-        self.operations_counter.clear();
-        self.uncommitted_bytes.clear();
-        self.uncommitted_deletes.clear();
-        self.pending_since.clear();
-        self.current_seq.clear();
-        self.index_size_cache
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clear();
+        // Release everything held for every index, rather than leaving it to whenever the last
+        // `Arc` to this store happens to drop: the readers hold every open index's mmaps and the
+        // writers tantivy's `.tantivy-writer.lock` flock. Dropping an `IndexWriter` joins its
+        // merge threads, so that cost lands here — inside the caller's shutdown timeout —
+        // instead of on whichever thread outlives it. Dropped after the map's locks are
+        // released, as an eviction drops them.
+        drop(self.indexes.take_all());
 
         // Force a final redb fsync/flush to reduce WAL replay on startup
         let redb_start = std::time::Instant::now();
@@ -898,14 +786,14 @@ impl HybridStore {
     /// arena — so this answers "did that operation have to open one", which is the difference
     /// between a boot that scales with in-flight writes and one that scales with stored data.
     pub fn has_open_writer(&self, index: &str) -> bool {
-        self.writers.contains_key(index)
+        self.indexes.has_writer(index)
     }
 
     /// Forcefully remove a writer from cache, even if locked.
     /// Last-resort operation for stuck writers. WARNING: May cause data loss.
     /// Returns true if writer was removed, false if not found.
     pub fn force_remove_writer(&self, index: &str) -> bool {
-        if let Some((_, writer_arc)) = self.writers.remove(index) {
+        if let Some(writer_arc) = self.indexes.take_writer(index) {
             if writer_arc.try_lock().is_ok() {
                 tracing::warn!(index = %index, "Force-removing writer (lock available)");
             } else {
@@ -919,48 +807,29 @@ impl HybridStore {
         }
     }
 
-    /// Drop every in-memory structure this shard holds for `index`, leaving the disk alone.
+    /// Drop everything this shard holds in memory for `index`, leaving the disk alone.
     ///
-    /// **This is the unit of eviction, and the reason it is a method rather than a line.**
-    /// `writers` is the entry worth evicting — it owns the indexing arena and the
-    /// `indexer_num_threads + merge_num_threads` OS threads that come with it — but it is one
-    /// of ten maps keyed by index name. Dropping it alone leaves the other nine resident, and
-    /// `readers` is not a small one: it holds an `IndexReader` with its segment readers and
-    /// their fast-field caches. An index is closed when its whole set is, or it is not closed.
+    /// **This is the unit of eviction.** The writer is the part worth evicting — it owns the
+    /// indexing arena and the `indexer_num_threads + merge_num_threads` OS threads that come
+    /// with it — but the reader is not a small one either: an `IndexReader` with its segment
+    /// readers and their fast-field caches. An index is closed when everything held for it
+    /// is, which is why it is all one entry, taken out whole ([`crate::index_state`]).
     ///
-    /// Nine of the ten go here, along with the size cache and this shard's record that the
-    /// index is open. `index_init_locks` is the deliberate exception, for the reason stated
-    /// inline — it is a lock, not a cache, and dropping it would unserialize the thing it
-    /// serializes.
+    /// The index's locks are not dropped while anyone holds or waits on them: a concurrent
+    /// `get_or_create_index` may hold the init lock, and replacing it would let a later caller
+    /// initialize the same index in parallel with that holder. The entry goes when the last of
+    /// them is released.
+    ///
+    /// The caller holds the index's reload lock (`_reload`), which a reader's first open holds
+    /// from before it reads `meta.json` until the reader is cached. So an open either finished
+    /// before this, and its reader goes with the rest, or starts after it; without that, a
+    /// reader opened before a drop was cached after it, on the dropped index's schema.
     ///
     /// Callers that are *evicting* must commit first — see `close_index`. Callers that are
     /// *deleting* must not, and call this directly.
-    fn drop_index_caches(&self, index: &str) {
-        self.writers.remove(index);
-        self.readers.remove(index);
-        self.current_seq.remove(index);
-        self.schema_cache.remove(index);
-        self.fields_cache.remove(index);
-        // Only a copy: the next row that needs it reads the table again.
-        self.doc_dicts.remove(index);
-        // The operations counter tracks documents buffered in the writer we just dropped.
-        // Leaving it non-zero makes the next commit_index for this name believe there is
-        // unflushed data.
-        self.operations_counter.remove(index);
-        self.uncommitted_bytes.remove(index);
-        self.uncommitted_deletes.remove(index);
-        self.pending_since.remove(index);
-        // Warmup is invalidated by generation equality, and this name's next reader starts
-        // its generation counter from zero. Dropping both entries is what makes the next
-        // warm actually run, and stops the name reporting warm while it holds no data.
-        self.warmed_generations.remove(index);
-        self.warmup_states.remove(index);
-        // Note: index_init_locks is deliberately not cleared. A concurrent
-        // get_or_create_index may be holding the lock, and replacing it here would let a
-        // later caller initialize the same index in parallel with that holder.
-        self.open_indexes.remove(index);
-
-        self.invalidate_size_cache(index);
+    fn drop_index_caches(&self, index: &str, _reload: &IndexLockGuard<'_>) {
+        // Dropped here, outside the map's lock: the last reference to a writer joins its threads.
+        drop(self.indexes.take(index));
     }
 
     /// This shard's share of the node-wide open-index cap.
@@ -983,10 +852,7 @@ impl HybridStore {
     /// other, and two uses of the same index racing to stamp it is a race whose outcome is
     /// "recently used" either way.
     pub(crate) fn touch_open_index(&self, index: &str) {
-        if let Some(entry) = self.open_indexes.get(index) {
-            let tick = self.open_tick.fetch_add(1, Ordering::Relaxed);
-            entry.value().last_used.store(tick, Ordering::Relaxed);
-        }
+        self.indexes.touch(index);
     }
 
     /// Admit `index` to the open set, closing colder indexes first if it is full.
@@ -1010,10 +876,7 @@ impl HybridStore {
     /// only, and when every colder index holds a writer it is admitted past the cap. That
     /// overshoot is one at most: the next reader's admission closes this one first.
     pub(crate) fn admit_open_index(&self, index: &str, may_close_writers: bool) {
-        let tick = self.open_tick.fetch_add(1, Ordering::Relaxed);
-
-        if let Some(entry) = self.open_indexes.get(index) {
-            entry.value().last_used.store(tick, Ordering::Relaxed);
+        if self.indexes.touch(index) {
             return;
         }
 
@@ -1021,16 +884,16 @@ impl HybridStore {
             // A victim can be taken by a write between being chosen and being closed, and is
             // then skipped; bounded so a shard whose every index keeps getting written cannot
             // hold this caller in the loop.
-            let mut skips_left = self.open_indexes.len();
+            let mut skips_left = self.indexes.open_count();
             // `>=` because this call is about to add one.
-            while self.open_indexes.len() >= self.max_open_indexes {
-                match self.coldest_closable_index(index, may_close_writers) {
+            while self.indexes.open_count() >= self.max_open_indexes {
+                match self.indexes.coldest_closable(index, may_close_writers) {
                     Some(victim) if self.close_index(&victim) => {}
                     Some(_) if skips_left > 0 => skips_left -= 1,
                     None if !may_close_writers => {
                         tracing::debug!(
                             index = %index,
-                            open = self.open_indexes.len(),
+                            open = self.indexes.open_count(),
                             cap = self.max_open_indexes,
                             "Open-index cap: every colder index holds a writer; reader admitted past it"
                         );
@@ -1039,7 +902,7 @@ impl HybridStore {
                     _ => {
                         tracing::warn!(
                             index = %index,
-                            open = self.open_indexes.len(),
+                            open = self.indexes.open_count(),
                             cap = self.max_open_indexes,
                             "Open-index cap exceeded: every colder index is busy"
                         );
@@ -1049,56 +912,12 @@ impl HybridStore {
             }
         }
 
-        self.open_indexes.insert(
-            index.to_string(),
-            OpenIndex {
-                last_used: AtomicU64::new(tick),
-            },
-        );
-    }
-
-    /// The least recently used open index that can be closed without waiting on anyone.
-    ///
-    /// `exclude` is the index being admitted, which must never be its own victim. An index
-    /// whose writer mutex is held is passed over rather than waited for; see
-    /// [`Self::admit_open_index`] for why that is the whole point.
-    ///
-    /// With `writers_too` false, an index that holds a writer is passed over as well.
-    fn coldest_closable_index(&self, exclude: &str, writers_too: bool) -> Option<String> {
-        let mut coldest: Option<(u64, String)> = None;
-        for entry in self.open_indexes.iter() {
-            let name = entry.key();
-            if name == exclude {
-                continue;
-            }
-            if !writers_too && self.writers.contains_key(name) {
-                continue;
-            }
-            if let Some(writer) = self.writers.get(name)
-                && writer.value().try_lock().is_err()
-            {
-                continue;
-            }
-            // And not one that is being opened right now. `get_or_create_index` admits its
-            // index to the open set before it finishes building the writer, so closing a name
-            // whose init lock is held would drop caches the holder is about to repopulate and
-            // leave it open but unaccounted — a hole in the very count this cap is of.
-            if let Some(init) = self.index_init_locks.get(name)
-                && init.value().try_lock().is_err()
-            {
-                continue;
-            }
-            let used = entry.value().last_used.load(Ordering::Relaxed);
-            if coldest.as_ref().is_none_or(|(best, _)| used < *best) {
-                coldest = Some((used, name.clone()));
-            }
-        }
-        coldest.map(|(_, name)| name)
+        self.indexes.mark_open(index);
     }
 
     /// How many indexes this shard is holding open — the number `max_open_indexes` bounds.
     pub fn open_index_count(&self) -> usize {
-        self.open_indexes.len()
+        self.indexes.open_count()
     }
 
     /// This shard's share of the open-index cap; `0` when uncapped.
@@ -1109,7 +928,7 @@ impl HybridStore {
     /// Whether this shard currently holds `index` open. Says nothing about whether the index
     /// exists: a closed index and an absent one look the same from memory, which is the point.
     pub fn is_index_open(&self, index: &str) -> bool {
-        self.open_indexes.contains_key(index)
+        self.indexes.is_open(index)
     }
 
     /// Commit what `index` holds and drop every structure this shard keeps for it.
@@ -1134,20 +953,20 @@ impl HybridStore {
         // fill, then have the opener's writer removed under it. Reported like a busy writer:
         // nothing closed, the caller picks another victim. Getting it makes the rest of this
         // atomic against an open, the commit included.
-        let init_lock = self.index_init_lock(index);
-        let _init_guard = match init_lock.try_lock() {
-            Ok(guard) => guard,
-            Err(std::sync::TryLockError::WouldBlock) => return false,
-            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+        //
+        // Declared before the writer, so it is released after the writer goes: the last
+        // reference to it drops here, and an open waiting on this lock finds the lockfile free.
+        let Some(_init_guard) = self.indexes.try_lock(index, IndexLock::Init) else {
+            return false;
         };
 
-        let writer_arc = self
-            .writers
-            .get(index)
-            .map(|writer| Arc::clone(writer.value()));
-        let Some(writer_arc) = writer_arc else {
-            // Open for reading only: nothing buffered, nothing to commit.
-            self.drop_index_caches(index);
+        let Some(writer_arc) = self.indexes.writer(index) else {
+            // Open for reading only: nothing buffered, nothing to commit. A reader being opened
+            // holds the reload lock, and is skipped like a busy writer.
+            let Some(reload) = self.indexes.try_lock(index, IndexLock::Reload) else {
+                return false;
+            };
+            self.drop_index_caches(index, &reload);
             tracing::debug!(index = %index, "Index closed");
             return true;
         };
@@ -1178,7 +997,12 @@ impl HybridStore {
                 );
             }
         }
-        self.drop_index_caches(index);
+        // Taken after the commit, whose reload takes it too. Busy means a reader is being
+        // opened or reloaded: what was committed stays committed, and nothing is closed.
+        let Some(reload) = self.indexes.try_lock(index, IndexLock::Reload) else {
+            return false;
+        };
+        self.drop_index_caches(index, &reload);
         drop(writer);
         tracing::debug!(index = %index, "Index closed");
         true
@@ -1924,16 +1748,14 @@ impl HybridStore {
     pub fn get_or_create_index(
         &self,
         index: &str,
-    ) -> Result<(Arc<Mutex<IndexWriter>>, SchemaFields), StoreError> {
+    ) -> Result<(WriterArc, SchemaFields), StoreError> {
         // Any return from here marks this index as used, so the LRU ordering reflects every
         // reference and not only the ones that had to open something.
         self.touch_open_index(index);
 
         // Fast path: Check writers cache first
-        if let Some(writer) = self.writers.get(index)
-            && let Some(fields) = self.fields_cache.get(index)
-        {
-            return Ok((Arc::clone(writer.value()), fields.value().clone()));
+        if let Some(cached) = self.indexes.writer_and_fields(index) {
+            return Ok(cached);
         }
 
         // Slow path: serialize initialization per index. `get_or_create_index` is reachable
@@ -1941,24 +1763,16 @@ impl HybridStore {
         // warmup threads. Without this guard two of them can both miss the fast path and
         // both call `writer_with_options`, where tantivy's non-blocking `.tantivy-writer.lock`
         // makes the loser fail with `LockError::LockBusy`.
-        let init_lock = self.index_init_lock(index);
-        let _init_guard = init_lock.lock().unwrap_or_else(|poisoned| {
-            tracing::error!(index = %index, "Index init mutex was poisoned, recovering");
-            poisoned.into_inner()
-        });
+        let _init_guard = self.lock_init(index);
         self.get_or_create_index_locked(index)
     }
 
-    /// This index's init lock: the mutex that serializes opening it, and — held into the write
-    /// that follows the open — its close as well. Never removed from the map it lives in
-    /// (see `drop_index_caches`): the lock is not a cache, and dropping it would unserialize
-    /// what it serializes.
-    fn index_init_lock(&self, index: &str) -> Arc<Mutex<()>> {
-        let entry = self
-            .index_init_locks
-            .entry(index.to_string())
-            .or_insert_with(|| Arc::new(Mutex::new(())));
-        Arc::clone(entry.value())
+    /// Take this index's init lock: the mutex that serializes opening it, and — held into the
+    /// write that follows the open — its close as well. It outlives an eviction or a drop of the
+    /// index while anyone holds or waits on it (see `drop_index_caches`): the lock is not a
+    /// cache, and replacing it would unserialize what it serializes.
+    fn lock_init<'a>(&'a self, index: &'a str) -> IndexLockGuard<'a> {
+        self.indexes.lock(index, IndexLock::Init)
     }
 
     /// `get_or_create_index` with the index's init lock already held.
@@ -1969,13 +1783,11 @@ impl HybridStore {
     fn get_or_create_index_locked(
         &self,
         index: &str,
-    ) -> Result<(Arc<Mutex<IndexWriter>>, SchemaFields), StoreError> {
+    ) -> Result<(WriterArc, SchemaFields), StoreError> {
         // Re-check under the init lock: another thread may have finished initialization
         // while we were waiting for it.
-        if let Some(writer) = self.writers.get(index)
-            && let Some(fields) = self.fields_cache.get(index)
-        {
-            return Ok((Arc::clone(writer.value()), fields.value().clone()));
+        if let Some(cached) = self.indexes.writer_and_fields(index) {
+            return Ok(cached);
         }
 
         // A writer is cached but its field handles are not. Persisting a schema evicts the
@@ -1989,11 +1801,7 @@ impl HybridStore {
         // Deriving them from the cached writer is also what keeps the two in step by
         // construction — the handles resolve against exactly the index the writer is writing
         // to, rather than against a schema read from somewhere else.
-        if let Some(writer) = self.writers.get(index) {
-            let writer_arc = Arc::clone(writer.value());
-            // Release the map's shard guard before blocking on the writer mutex.
-            drop(writer);
-
+        if let Some(writer_arc) = self.indexes.writer(index) {
             let fields = {
                 let guard = writer_arc.lock().unwrap_or_else(|poisoned| {
                     tracing::error!(index = %index, "Writer mutex was poisoned, recovering");
@@ -2002,7 +1810,7 @@ impl HybridStore {
                 Self::load_fields_from_existing_index(guard.index())?
             };
 
-            self.fields_cache.insert(index.to_string(), fields.clone());
+            self.indexes.set_fields(index, fields.clone());
             tracing::debug!(
                 index = %index,
                 "Rebuilt field handles for a live index from its cached writer"
@@ -2047,8 +1855,7 @@ impl HybridStore {
             // Only `id` is added, to the schema as it stands now: under the schema lock and read
             // again, so a schema stored while this index was being built — a cluster change
             // applied on another thread — is not overwritten by the snapshot taken above.
-            let schema_lock = self.lock_schema(index);
-            let _schema_guard = schema_lock.lock().unwrap_or_else(|p| p.into_inner());
+            let _schema_guard = self.lock_schema(index);
             let current = self
                 .get_schema_cached(index)?
                 .unwrap_or_else(|| Arc::clone(&index_schema));
@@ -2073,13 +1880,12 @@ impl HybridStore {
                     },
                 );
                 self.store_schema(index, &synced)?;
-                self.schema_cache
-                    .insert(index.to_string(), Arc::new(synced));
+                self.indexes.set_schema(index, Arc::new(synced));
             }
 
             // CRITICAL: Clear reader cache to ensure search sees latest commits
             // This prevents searches from using stale readers that don't see newly written documents
-            self.readers.remove(index);
+            drop(self.indexes.take_reader(index));
 
             tracing::debug!(index = %index, "Schema synced: Tantivy schema merged with stored metadata, cached and persisted");
         }
@@ -2191,9 +1997,8 @@ impl HybridStore {
         self.admit_open_index(index, true);
 
         // Store in cache
-        self.writers
-            .insert(index.to_string(), Arc::clone(&writer_arc));
-        self.fields_cache.insert(index.to_string(), fields.clone());
+        self.indexes
+            .install_writer(index, Arc::clone(&writer_arc), fields.clone());
 
         // Seed the sequence counter from what `recover_index` already read.
         //
@@ -2203,32 +2008,30 @@ impl HybridStore {
         // a checkpoint far *above* the reissued tail and skip replaying it, dropping those
         // documents from the search index while redb still held them. The checkpoint is the
         // durable high-water mark that keeps numbering monotonic across restarts.
-        self.current_seq
-            .entry(index.to_string())
-            .or_insert_with(|| {
-                let max_seq = max_wal_seq.max(last_committed_seq);
-                // Guard against u64::MAX which indicates corruption or uninitialized state.
-                // u64::MAX is not a valid sequence number (would overflow on first write).
-                let max_seq = if max_seq == u64::MAX {
-                    tracing::warn!(
-                        index = %index,
-                        max_wal_seq = max_wal_seq,
-                        last_committed_seq = last_committed_seq,
-                        "Sequence counter detected u64::MAX (corrupted state), resetting to 0"
-                    );
-                    0
-                } else {
-                    max_seq
-                };
-                tracing::debug!(
+        self.indexes.seed_seq(index, || {
+            let max_seq = max_wal_seq.max(last_committed_seq);
+            // Guard against u64::MAX which indicates corruption or uninitialized state.
+            // u64::MAX is not a valid sequence number (would overflow on first write).
+            let max_seq = if max_seq == u64::MAX {
+                tracing::warn!(
                     index = %index,
                     max_wal_seq = max_wal_seq,
                     last_committed_seq = last_committed_seq,
-                    initialized_seq = max_seq,
-                    "Initialized sequence counter"
+                    "Sequence counter detected u64::MAX (corrupted state), resetting to 0"
                 );
-                AtomicU64::new(max_seq)
-            });
+                0
+            } else {
+                max_seq
+            };
+            tracing::debug!(
+                index = %index,
+                max_wal_seq = max_wal_seq,
+                last_committed_seq = last_committed_seq,
+                initialized_seq = max_seq,
+                "Initialized sequence counter"
+            );
+            max_seq
+        });
 
         Ok((writer_arc, fields))
     }
@@ -2317,23 +2120,7 @@ impl HybridStore {
     /// started on every drain that writes: a drain that skipped it left the next one to start
     /// the clock from its own operation, and the interval measured from that instead.
     fn start_pending_clock(&self, index: &str, now: u64) -> u64 {
-        // `map` drops the shard guard before the insert below can ask for its write lock:
-        // the shape OB14 deadlocked on, written the way `should_commit_writer` now is.
-        let since = self.pending_since.get(index).map(|entry| {
-            let _ = entry.value().compare_exchange(
-                NOTHING_PENDING,
-                now,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            );
-            entry.value().load(Ordering::Relaxed)
-        });
-        since.unwrap_or_else(|| {
-            self.pending_since
-                .entry(index.to_string())
-                .or_insert_with(|| AtomicU64::new(now));
-            now
-        })
+        self.indexes.start_pending_clock(index, now)
     }
 
     /// Number of replayed WAL entries between commits during recovery.
@@ -2356,18 +2143,12 @@ impl HybridStore {
 
     /// Get operation count for an index since last commit
     pub fn get_operations_count(&self, index: &str) -> u64 {
-        self.operations_counter
-            .get(index)
-            .map(|counter| counter.value().load(Ordering::SeqCst))
-            .unwrap_or(0)
+        self.indexes.operations(index)
     }
 
     /// Bytes written to `index` since its last commit.
     pub fn get_uncommitted_bytes(&self, index: &str) -> u64 {
-        self.uncommitted_bytes
-            .get(index)
-            .map(|bytes| bytes.value().load(Ordering::Relaxed))
-            .unwrap_or(0)
+        self.indexes.uncommitted_bytes(index)
     }
 
     /// Deletes applied to `index` since its last commit.
@@ -2377,51 +2158,19 @@ impl HybridStore {
     /// leaves every document the searcher holds in the store, so puts alone — an index under
     /// continuous ingestion — are no reason to look each match up.
     pub fn get_uncommitted_deletes(&self, index: &str) -> u64 {
-        self.uncommitted_deletes
-            .get(index)
-            .map(|deletes| deletes.value().load(Ordering::SeqCst))
-            .unwrap_or(0)
+        self.indexes.uncommitted_deletes(index)
     }
 
     /// Count `operations`, of `bytes` in all and `deletes` of them deletes, toward the
     /// index's next commit.
     pub(crate) fn add_operations(&self, index: &str, operations: u64, bytes: u64, deletes: u64) {
-        // Before the operations, which is the count a commit is decided on: a commit that
-        // sees the operations then resets a delete count that already includes them.
-        if deletes > 0 {
-            self.uncommitted_deletes
-                .entry(index.to_string())
-                .or_insert_with(|| AtomicU64::new(0))
-                .value()
-                .fetch_add(deletes, Ordering::SeqCst);
-        }
-        self.operations_counter
-            .entry(index.to_string())
-            .or_insert_with(|| AtomicU64::new(0))
-            .value()
-            .fetch_add(operations, Ordering::SeqCst);
-        self.uncommitted_bytes
-            .entry(index.to_string())
-            .or_insert_with(|| AtomicU64::new(0))
-            .value()
-            .fetch_add(bytes, Ordering::Relaxed);
+        self.indexes
+            .add_operations(index, operations, bytes, deletes);
     }
 
     /// Reset operation counter after commit
     pub fn reset_operations_counter(&self, index: &str) {
-        if let Some(counter) = self.operations_counter.get(index) {
-            counter.value().store(0, Ordering::SeqCst);
-        }
-        if let Some(bytes) = self.uncommitted_bytes.get(index) {
-            bytes.value().store(0, Ordering::Relaxed);
-        }
-        if let Some(deletes) = self.uncommitted_deletes.get(index) {
-            deletes.value().store(0, Ordering::SeqCst);
-        }
-        // Nothing is waiting any more, so the next operation starts a fresh interval.
-        if let Some(since) = self.pending_since.get(index) {
-            since.value().store(NOTHING_PENDING, Ordering::Relaxed);
-        }
+        self.indexes.reset_operations(index);
     }
 
     /// Force a commit for a specific index.
@@ -2437,13 +2186,10 @@ impl HybridStore {
         }
 
         // Cloned out, and the map's shard guard released, before blocking on the writer. The
-        // guard used to live to the end of the commit, so every insert and remove on that shard
-        // of `writers` — opening another index, closing one — waited out a Tantivy commit; and a
-        // thread holding a map guard while it waits on a mutex is the shape OB14 deadlocked on.
-        let cached = self
-            .writers
-            .get(index)
-            .map(|writer| Arc::clone(writer.value()));
+        // guard used to live to the end of the commit, so opening or closing any index on that
+        // shard of the map waited out a Tantivy commit; and a thread holding a map guard while
+        // it waits on a mutex is the shape OB14 deadlocked on.
+        let cached = self.indexes.writer(index);
         let writer_arc = match cached {
             Some(writer_arc) => writer_arc,
             None => {
@@ -2512,10 +2258,7 @@ impl HybridStore {
         index: &str,
         writer: &mut IndexWriter,
     ) -> Result<Option<u64>, StoreError> {
-        let committed_seq = self
-            .current_seq
-            .get(index)
-            .map(|counter| counter.load(Ordering::SeqCst));
+        let committed_seq = self.indexes.seq(index);
         // Every write in this writer committed its rows to redb before its document was added,
         // so with the lock held, making redb durable now covers everything this commit publishes.
         self.durability_barrier()?;
@@ -2671,7 +2414,7 @@ impl HybridStore {
     /// Answered from the schema cache in the ordinary case, so a write pays a redb read only
     /// for a name this shard has not touched since it opened.
     pub(crate) fn index_was_dropped(&self, index: &str) -> bool {
-        if let Some(cached) = self.schema_cache.get(index) {
+        if let Some(cached) = self.indexes.schema(index) {
             return cached.state == SchemaState::Dropped;
         }
         let Ok(read_txn) = self.kv.begin_read() else {
@@ -2693,10 +2436,10 @@ impl HybridStore {
     /// it, unless that row records a deletion. The schema cache is checked first because it
     /// answers both questions at once and costs no transaction.
     pub fn index_exists(&self, index: &str) -> bool {
-        if let Some(cached) = self.schema_cache.get(index) {
+        if let Some(cached) = self.indexes.schema(index) {
             return cached.state == SchemaState::Active;
         }
-        if self.writers.contains_key(index) {
+        if self.indexes.has_writer(index) {
             return true;
         }
         let Ok(read_txn) = self.kv.begin_read() else {
@@ -2747,14 +2490,10 @@ impl HybridStore {
     fn lock_live_writer<'w>(
         &self,
         index: &str,
-        writer_arc: &'w Arc<Mutex<IndexWriter>>,
+        writer_arc: &'w WriterArc,
     ) -> Option<MutexGuard<'w, IndexWriter>> {
         let guard = lock_writer(writer_arc, index);
-        let live = self
-            .writers
-            .get(index)
-            .is_some_and(|held| Arc::ptr_eq(held.value(), writer_arc));
-        live.then_some(guard)
+        self.indexes.is_writer(index, writer_arc).then_some(guard)
     }
 
     /// Drop a writer whose indexing threads have died, so the next use of the index reopens it.
@@ -2776,10 +2515,7 @@ impl HybridStore {
         writer_arc: &Arc<Mutex<IndexWriter>>,
         cause: &dyn std::fmt::Display,
     ) {
-        let retired = self
-            .writers
-            .remove_if(index, |_, held| Arc::ptr_eq(held, writer_arc))
-            .is_some();
+        let retired = self.indexes.retire_writer(index, writer_arc);
         if retired {
             tracing::error!(
                 index = %index,
@@ -2850,14 +2586,10 @@ impl HybridStore {
     ///
     /// Ordering: a writer thread takes this while holding its index writer, and takes the redb
     /// write slot while holding this. Nothing that holds this waits on an index writer, which
-    /// is what keeps the three from forming a cycle. Never removed from the map, like
-    /// `index_init_locks` and for the same reason.
-    fn lock_schema(&self, index: &str) -> Arc<Mutex<()>> {
-        self.schema_locks
-            .entry(index.to_string())
-            .or_insert_with(|| Arc::new(Mutex::new(())))
-            .value()
-            .clone()
+    /// is what keeps the three from forming a cycle. It outlives an eviction or a drop of the
+    /// index while anyone holds or waits on it, like the init lock and for the same reason.
+    fn lock_schema<'a>(&'a self, index: &'a str) -> IndexLockGuard<'a> {
+        self.indexes.lock(index, IndexLock::Schema)
     }
 
     /// Documents the index holds on this store, read from its data table: exact, and as cheap as
@@ -2880,9 +2612,13 @@ impl HybridStore {
         // invalid name cannot drop caches or redb tables on its way to failing.
         let index_path = self.index_dir(index)?;
 
-        // Remove from caches first — the same ten maps an eviction drops, and deliberately
-        // without the commit that precedes one: this data is about to stop existing.
-        self.drop_index_caches(index);
+        // Held until the directory is gone, so a reader's open either finished first, and is
+        // dropped with the rest, or finds no index to open.
+        let reload = self.indexes.lock(index, IndexLock::Reload);
+
+        // Remove from caches first — everything an eviction drops, and deliberately without the
+        // commit that precedes one: this data is about to stop existing.
+        self.drop_index_caches(index, &reload);
 
         // Held past the transaction so the cache can take it, which is what lets
         // `index_was_dropped` answer from memory.
@@ -2956,8 +2692,7 @@ impl HybridStore {
         self.forget_doc_dict(index);
 
         if let Some(tombstone) = tombstone {
-            self.schema_cache
-                .insert(index.to_string(), Arc::new(tombstone));
+            self.indexes.set_schema(index, Arc::new(tombstone));
         }
 
         // Remove tantivy directory
@@ -3013,8 +2748,8 @@ impl HybridStore {
     /// IMPORTANT: Always prefers Tantivy schema (source of truth) over stored schema
     pub fn get_schema_cached(&self, index: &str) -> Result<Option<Arc<IndexSchema>>, StoreError> {
         // Fast path: check cache first
-        if let Some(schema) = self.schema_cache.get(index) {
-            return Ok(Some(Arc::clone(schema.value())));
+        if let Some(schema) = self.indexes.schema(index) {
+            return Ok(Some(schema));
         }
 
         // Slow path: load from Tantivy (source of truth), not from stored schema
@@ -3070,17 +2805,12 @@ impl HybridStore {
     /// Anything that reached the cache while this was loading came from a committed write and
     /// is at least as new as what this read, so it wins.
     pub(crate) fn cache_loaded_schema(&self, index: &str, loaded: IndexSchema) -> Arc<IndexSchema> {
-        self.schema_cache
-            .entry(index.to_string())
-            .or_insert_with(|| Arc::new(loaded))
-            .value()
-            .clone()
+        self.indexes.schema_or_insert(index, loaded)
     }
 
     /// Invalidate cache entry when schema is updated
     pub fn invalidate_schema_cache(&self, index: &str) {
-        self.schema_cache.remove(index);
-        self.fields_cache.remove(index);
+        self.indexes.forget_schema(index);
         tracing::debug!(index = %index, "Invalidated schema and fields cache");
     }
 
@@ -3097,14 +2827,13 @@ impl HybridStore {
             .validate_tokenizers()
             .map_err(StoreError::Serialization)?;
 
-        let schema_lock = self.lock_schema(index);
-        let _schema_guard = schema_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let _schema_guard = self.lock_schema(index);
 
         // A declaration that retypes a column the index has already built is legitimate while
         // its rebuild is pending, and a defect otherwise — a schema re-minted from a later batch
         // did exactly this. Either way the writer adds by the built column (`writable_type`), so
         // it is not fatal; it is said once here rather than discovered as missing documents.
-        if let Some(fields) = self.fields_cache.get(index) {
+        if let Some(fields) = self.indexes.fields(index) {
             let mut retyped: Vec<String> = schema
                 .fields
                 .iter()
@@ -3127,12 +2856,9 @@ impl HybridStore {
         // Persist to redb first
         self.store_schema(index, schema)?;
 
-        // Update cache
-        let schema_arc = Arc::new(schema.clone());
-        self.schema_cache.insert(index.to_string(), schema_arc);
-
-        // Invalidate fields cache so it rebuilds on next access
-        self.fields_cache.remove(index);
+        // Update the cache, and drop the field handles so they rebuild on next access.
+        self.indexes
+            .set_schema_forget_fields(index, Arc::new(schema.clone()));
 
         Ok(())
     }
@@ -3261,13 +2987,13 @@ impl HybridStore {
     /// no-op. Returns `None` when the index has no Tantivy directory yet (nothing to warm).
     pub fn warm_index(&self, index: &str) -> Result<Option<IndexWarmupStats>, StoreError> {
         let start = Instant::now();
-        self.warmup_states
-            .insert(index.to_string(), IndexWarmupState::Warming);
+        self.indexes
+            .set_warmup_state(index, IndexWarmupState::Warming);
 
         // Loading the schema here keeps the first query off the redb metadata path.
         if let Err(e) = self.get_schema_cached(index) {
-            self.warmup_states
-                .insert(index.to_string(), IndexWarmupState::Failed);
+            self.indexes
+                .set_warmup_state(index, IndexWarmupState::Failed);
             return Err(e);
         }
 
@@ -3276,13 +3002,12 @@ impl HybridStore {
             Ok(None) => {
                 // No Tantivy directory: an index that has a schema but has never been
                 // written to. Nothing to warm, and nothing wrong.
-                self.warmup_states
-                    .insert(index.to_string(), IndexWarmupState::Warm);
+                self.indexes.set_warmup_state(index, IndexWarmupState::Warm);
                 return Ok(None);
             }
             Err(e) => {
-                self.warmup_states
-                    .insert(index.to_string(), IndexWarmupState::Failed);
+                self.indexes
+                    .set_warmup_state(index, IndexWarmupState::Failed);
                 return Err(e);
             }
         };
@@ -3294,10 +3019,7 @@ impl HybridStore {
         // Skip if this exact generation was already warmed. `reader.searcher()` hands out the
         // same searcher until a reload replaces it, so an unchanged generation means the same
         // SegmentReaders with the same filled caches.
-        let already_warm = self
-            .warmed_generations
-            .get(index)
-            .is_some_and(|warmed| *warmed.value() == generation);
+        let already_warm = self.indexes.warmed_generation(index) == Some(generation);
 
         let segments_warmed = if already_warm {
             0
@@ -3305,8 +3027,7 @@ impl HybridStore {
             for segment_reader in searcher.segment_readers() {
                 warm_segment(index, segment_reader);
             }
-            self.warmed_generations
-                .insert(index.to_string(), generation);
+            self.indexes.set_warmed_generation(index, generation);
             segments
         };
 
@@ -3319,8 +3040,7 @@ impl HybridStore {
             elapsed_ms: start.elapsed().as_millis(),
         };
 
-        self.warmup_states
-            .insert(index.to_string(), IndexWarmupState::Warm);
+        self.indexes.set_warmup_state(index, IndexWarmupState::Warm);
 
         if segments_warmed > 0 {
             tracing::debug!(
@@ -3338,17 +3058,12 @@ impl HybridStore {
 
     /// Current warmup state for every index this store knows about.
     pub fn warmup_states(&self) -> HashMap<String, IndexWarmupState> {
-        self.warmup_states
-            .iter()
-            .map(|entry| (entry.key().clone(), *entry.value()))
-            .collect()
+        self.indexes.warmup_states()
     }
 
     /// Whether an index has completed warmup and will answer from warm buffers.
     pub fn is_index_warm(&self, index: &str) -> bool {
-        self.warmup_states
-            .get(index)
-            .is_some_and(|state| *state.value() == IndexWarmupState::Warm)
+        self.indexes.warmup_state(index) == Some(IndexWarmupState::Warm)
     }
 
     /// Apply multiple write operations atomically to a specific index
@@ -3410,10 +3125,7 @@ impl HybridStore {
         // held from the open through the writer lock — `close_index` takes the same lock before
         // it detaches anything, so a close cannot land between them; the retry is for a dead
         // writer's retirement and the last-resort forced removal.
-        let init_lock = self.index_init_lock(index);
-        let init_guard = init_lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let init_guard = self.lock_init(index);
         let (writer_arc, fields) = self.get_or_create_index_locked(index)?;
         let Some(writer) = self.lock_live_writer(index, &writer_arc) else {
             drop(init_guard);
@@ -3458,10 +3170,7 @@ impl HybridStore {
                 .is_some_and(|obj| obj.keys().any(|name| !schema.fields.contains_key(name))),
             _ => false,
         });
-        let schema_lock = brings_new_field.then(|| self.lock_schema(index));
-        let _schema_guard = schema_lock
-            .as_ref()
-            .map(|lock| lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
+        let _schema_guard = brings_new_field.then(|| self.lock_schema(index));
         let evolved_schema = if brings_new_field {
             // Evolve the schema as it stands now, not the snapshot read before the lock: an edit
             // that committed in between is part of what gets written.
@@ -3501,13 +3210,16 @@ impl HybridStore {
         // Reserve a contiguous block of sequence IDs atomically.
         // fetch_add returns the previous value; +1 gives the first usable seq.
         let start_seq = {
-            let counter = self.current_seq.get(index).ok_or_else(|| {
-                StoreError::IndexNotFound(format!(
-                    "Sequence counter not found for index: {}",
-                    index
-                ))
-            })?;
-            counter.fetch_add(ops_len as u64, Ordering::SeqCst) + 1
+            let before = self
+                .indexes
+                .reserve_seqs(index, ops_len as u64)
+                .ok_or_else(|| {
+                    StoreError::IndexNotFound(format!(
+                        "Sequence counter not found for index: {}",
+                        index
+                    ))
+                })?;
+            before + 1
         };
         let seq_ids_iter = (0..ops_len).map(move |i| start_seq + i as u64);
 
@@ -3799,8 +3511,7 @@ impl HybridStore {
 
         // The schema cache moves only once the row it describes is durable.
         if let Some(evolved) = evolved_schema {
-            self.schema_cache
-                .insert(index.to_string(), Arc::new(evolved));
+            self.indexes.set_schema(index, Arc::new(evolved));
         }
 
         // Apply the final Tantivy operation per id, in the order redb committed: the prior
@@ -4027,12 +3738,12 @@ impl HybridStore {
                 };
 
                 if has_tail {
-                    self.warmup_states
-                        .insert(index_name.clone(), IndexWarmupState::Recovering);
+                    self.indexes
+                        .set_warmup_state(index_name, IndexWarmupState::Recovering);
                     needs_recovery.push(index_name.clone());
                 } else {
-                    self.warmup_states
-                        .insert(index_name.clone(), IndexWarmupState::Cold);
+                    self.indexes
+                        .set_warmup_state(index_name, IndexWarmupState::Cold);
                 }
             }
         }
@@ -4061,12 +3772,12 @@ impl HybridStore {
 
         for index_name in &recovered {
             // Recovered, but the reader is still cold — phase 2 warms it.
-            self.warmup_states
-                .insert(index_name.clone(), IndexWarmupState::Cold);
+            self.indexes
+                .set_warmup_state(index_name, IndexWarmupState::Cold);
         }
         for index_name in &failed {
-            self.warmup_states
-                .insert(index_name.clone(), IndexWarmupState::Failed);
+            self.indexes
+                .set_warmup_state(index_name, IndexWarmupState::Failed);
         }
 
         // Phase 2 covers every index, recovered or not: recovery populates the *writer*

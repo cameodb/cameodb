@@ -8,6 +8,7 @@
 //! and what it removed from that was one B-tree descent — the body is copied out either way.
 //! What it cost was a generation protocol whose only purpose was to stop it serving a body a
 //! write had superseded. `get_by_key` reads redb and is right by construction.
+use crate::index_state::{IndexLock, IndexLockGuard};
 use crate::matched::ElementMatcher;
 use crate::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -255,25 +256,27 @@ const META_PROBE_INTERVAL_MS: u64 = 1_000;
 
 /// The state of an index's `meta.json`, which changes whenever a commit or a merge publishes a
 /// new set of segments.
-type MetaStamp = (std::time::SystemTime, u64);
+pub(crate) type MetaStamp = (std::time::SystemTime, u64);
 
 /// What a cached reader last saw of its index's `meta.json`, and when it was last checked.
+/// The lock its reloads take is the index's own [`IndexLock::Reload`], which outlives this.
 pub(crate) struct MetaProbe {
     /// On the commit clock, so a search decides whether a look is due with one atomic read.
     probed_ms: std::sync::atomic::AtomicU64,
     seen: std::sync::Mutex<Option<MetaStamp>>,
-    /// Held across a reload or a first open of the index's reader; see
-    /// [`HybridStore::reload_lock`].
-    reload: Arc<std::sync::Mutex<()>>,
 }
 
 impl MetaProbe {
-    fn new(seen: Option<MetaStamp>) -> Self {
+    pub(crate) fn new(seen: Option<MetaStamp>) -> Self {
         Self {
             probed_ms: std::sync::atomic::AtomicU64::new(0),
             seen: std::sync::Mutex::new(seen),
-            reload: Arc::new(std::sync::Mutex::new(())),
         }
+    }
+
+    /// Record `stamp` as what the reader has seen.
+    pub(crate) fn see(&self, stamp: Option<MetaStamp>) {
+        *self.seen.lock().unwrap_or_else(|e| e.into_inner()) = stamp;
     }
 }
 
@@ -310,7 +313,7 @@ impl HybridStore {
     /// [`META_PROBE_INTERVAL_MS`] per index, and the first search to find a change pays the
     /// reload that every search after it benefits from.
     fn refresh_if_merged(&self, index: &str) {
-        let Some(probe) = self.meta_probes.get(index) else {
+        let Some(probe) = self.indexes.meta_probe(index) else {
             return;
         };
         let now = self.commit_clock_now();
@@ -331,8 +334,6 @@ impl HybridStore {
         let stamp = self.meta_stamp(index);
         let changed =
             stamp.is_some() && *probe.seen.lock().unwrap_or_else(|e| e.into_inner()) != stamp;
-        // Released before the reload, which writes this map.
-        drop(probe);
         // Not waited for: a reload already running is either a commit's, which will see what
         // this search saw, or began before it — and then the stamp it recorded differs from the
         // file's, so the next look reloads.
@@ -341,7 +342,9 @@ impl HybridStore {
         }
     }
 
-    /// The lock that puts `index`'s reader reloads, and its first open, one after another.
+    /// Take the lock that puts `index`'s reader reloads, and its first open, one after another:
+    /// waiting for it with [`ReloadTurn::Wait`], and `None` rather than waiting with
+    /// [`ReloadTurn::Skip`].
     ///
     /// Tantivy's reload reads `meta.json`, builds a searcher from it, and then stores the
     /// searcher; two reloads at once store in whichever order they finish. A search that
@@ -350,30 +353,14 @@ impl HybridStore {
     /// pending count read zero, which a delete by query takes to mean the searcher is current.
     /// And the later of two reloads of the same segments discarded the caches warmed for the
     /// first. One at a time, each reads the file after the one before it stored.
-    pub(crate) fn reload_lock(&self, index: &str) -> Arc<std::sync::Mutex<()>> {
-        if let Some(probe) = self.meta_probes.get(index) {
-            return Arc::clone(&probe.reload);
-        }
-        Arc::clone(
-            &self
-                .meta_probes
-                .entry(index.to_string())
-                .or_insert_with(|| MetaProbe::new(None))
-                .reload,
-        )
-    }
-
-    /// Record what `index`'s `meta.json` looked like **before** a reader was opened or reloaded,
-    /// so a change landing during the reload reads as a change afterwards, not as already seen.
-    fn note_meta_seen(&self, index: &str, stamp: Option<MetaStamp>) {
-        match self.meta_probes.get(index) {
-            Some(probe) => {
-                *probe.seen.lock().unwrap_or_else(|e| e.into_inner()) = stamp;
-            }
-            None => {
-                self.meta_probes
-                    .insert(index.to_string(), MetaProbe::new(stamp));
-            }
+    pub(crate) fn reload_lock<'a>(
+        &'a self,
+        index: &'a str,
+        turn: ReloadTurn,
+    ) -> Option<IndexLockGuard<'a>> {
+        match turn {
+            ReloadTurn::Wait => Some(self.indexes.lock(index, IndexLock::Reload)),
+            ReloadTurn::Skip => self.indexes.try_lock(index, IndexLock::Reload),
         }
     }
 
@@ -392,14 +379,8 @@ impl HybridStore {
     /// [`Self::smart_refresh_reader`], waiting for a reload already running on `index` or
     /// leaving the work to it — see [`ReloadTurn`] and [`Self::reload_lock`].
     pub(crate) fn refresh_reader(&self, index: &str, turn: ReloadTurn) -> Result<(), StoreError> {
-        let lock = self.reload_lock(index);
-        let _reloading = match turn {
-            ReloadTurn::Wait => lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()),
-            ReloadTurn::Skip => match lock.try_lock() {
-                Ok(held) => held,
-                Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-                Err(std::sync::TryLockError::WouldBlock) => return Ok(()),
-            },
+        let Some(_reloading) = self.reload_lock(index, turn) else {
+            return Ok(());
         };
 
         // Dropped after the reload, on both paths, not before it: a stats request between a
@@ -408,12 +389,12 @@ impl HybridStore {
         // the reload — so the map's shard lock is not held across it: a reload rebuilds every
         // segment reader, and a first open of another index hashed to the same map shard would
         // queue behind it, with every search of the indexes on that shard queued behind the open.
-        let cached = self.readers.get(index).map(|reader| reader.value().clone());
+        let cached = self.indexes.reader(index);
         if let Some(reader) = cached {
             let before = self.meta_stamp(index);
             match reader.reload() {
                 Ok(_) => {
-                    self.note_meta_seen(index, before);
+                    self.indexes.note_meta_seen(index, before);
                     tracing::debug!(index = %index, "Reader reloaded successfully (fast path)");
                     self.invalidate_size_cache(index);
                     return Ok(());
@@ -425,7 +406,7 @@ impl HybridStore {
         }
 
         // Fallback: Remove and recreate (reliable path)
-        self.readers.remove(index);
+        drop(self.indexes.take_reader(index));
         self.invalidate_size_cache(index);
         tracing::debug!(index = %index, "Reader cache cleared, will recreate on next search (reliable path)");
         Ok(())
@@ -569,19 +550,19 @@ impl HybridStore {
         tantivy_index: &Index,
     ) -> Result<SchemaFields, StoreError> {
         // Fast path: fields already cached
-        if let Some(fields) = self.fields_cache.get(index) {
-            return Ok(fields.value().clone());
+        if let Some(fields) = self.indexes.fields(index) {
+            return Ok(fields);
         }
 
         // Derive fields from the opened Tantivy index (Field handles must match the index)
         let fields = Self::load_fields_from_existing_index(tantivy_index)?;
-        self.fields_cache.insert(index.to_string(), fields.clone());
+        self.indexes.set_fields(index, fields.clone());
         Ok(fields)
     }
 
     /// Get or create a cached IndexReader for the given index.
     ///
-    /// Lock-free fast path via DashMap. A reader reloads when `commit_index` tells it to, and
+    /// The fast path is one read of the index's entry. A reader reloads when `commit_index` tells it to, and
     /// when a search finds a background merge has published segments since
     /// ([`Self::refresh_if_merged`]).
     pub(crate) fn get_reader(
@@ -594,9 +575,8 @@ impl HybridStore {
         // takes that lock itself.
         self.refresh_if_merged(index);
 
-        // Fast path: Zero-lock retrieval from cache
-        if let Some(reader_ref) = self.readers.get(index) {
-            let reader = reader_ref.value();
+        // Fast path: the cached reader, cloned out of the map.
+        if let Some(reader) = self.indexes.reader(index) {
             // No reload() here: `commit_index` reloads through `smart_refresh_reader` as part
             // of the commit, so a cached reader is already current.
 
@@ -604,7 +584,7 @@ impl HybridStore {
             let tantivy_index = reader.searcher().index().clone();
             let fields = self.get_fields_for_index(index, &tantivy_index)?;
 
-            return Ok(Some((reader.clone(), fields)));
+            return Ok(Some((reader, fields)));
         }
 
         // Slow path: Index not cached, need to open and cache it
@@ -613,10 +593,9 @@ impl HybridStore {
             return Ok(None);
         }
 
-        // A reader is an open index too. `readers` holds an `IndexReader` with its segment
-        // readers and their fast-field caches, which is the largest of the ten per-index
-        // structures now that the document cache is gone — counting only writers would leave
-        // a search-only workload unbounded. Admitted as a reader: it may close only indexes
+        // A reader is an open index too. An `IndexReader` holds its segment readers and their
+        // fast-field caches, the largest of what an index holds after its writer — counting
+        // only writers would leave a search-only workload unbounded. Admitted as a reader: it may close only indexes
         // that hold no writer, so a search never pays another index's commit.
         self.admit_open_index(index, false);
 
@@ -624,19 +603,18 @@ impl HybridStore {
         // the reload lock, a commit's reload either finds the reader this puts in the map or
         // ran before the file was read here — never in between, where it would find no reader
         // to reload and leave this one on the pre-commit segments.
-        let reload_lock = self.reload_lock(index);
-        let opening = reload_lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let opening = self.reload_lock(index, ReloadTurn::Wait);
 
         // Taken before the open, for the same reason a reload takes it first.
         let opened_at = self.meta_stamp(index);
 
-        // Use DashMap entry API for concurrent-safe creation
-        let reader = self
-            .readers
-            .entry(index.to_string())
-            .or_try_insert_with(|| {
+        // Opened outside the map's lock and cached after: a first open reads every segment's
+        // metadata, and every index hashed to the same shard of the map would wait it out. The
+        // reload lock is what keeps two opens of this index apart; a reader cached by an open
+        // that finished first is kept, and this one dropped.
+        let reader = match self.indexes.reader(index) {
+            Some(reader) => reader,
+            None => {
                 let tantivy_index = open_tantivy_index(&index_path)?;
 
                 // `ReloadPolicy::Manual`, deliberately. Every commit in this process goes
@@ -660,22 +638,24 @@ impl HybridStore {
                 // reload(), which happens on the shard writer thread, so one would put
                 // warming on the write hot path — and cost another thread per open index.
                 // Warming is driven explicitly by `warm_index` instead.
-                let reader = tantivy_index
+                let reader: IndexReader = tantivy_index
                     .reader_builder()
                     .reload_policy(tantivy::ReloadPolicy::Manual)
                     .try_into()?;
 
-                Ok::<IndexReader, StoreError>(reader)
-            })?;
+                self.indexes.install_reader(index, reader)
+            }
+        };
 
-        self.note_meta_seen(index, opened_at);
+        self.indexes.note_meta_seen(index, opened_at);
+
+        // The field handles too, before the lock goes: a drop waits on it, so handles read
+        // from the index this opened are never cached after that index is dropped.
+        let tantivy_index = reader.searcher().index().clone();
+        let fields = self.get_fields_for_index(index, &tantivy_index)?;
         drop(opening);
 
-        // Warm up fields cache
-        let tantivy_index = reader.value().searcher().index().clone();
-        let fields = self.get_fields_for_index(index, &tantivy_index)?;
-
-        Ok(Some((reader.value().clone(), fields)))
+        Ok(Some((reader, fields)))
     }
 
     /// Parse a query against an index without running it, and report what the parser found.
@@ -2121,9 +2101,8 @@ impl HybridStore {
                         tantivy_bytes: sizes.tantivy_bytes,
                         tantivy_index_exists,
                         warmup_state: self
-                            .warmup_states
-                            .get(index_name)
-                            .map(|state| *state.value())
+                            .indexes
+                            .warmup_state(index_name)
                             .unwrap_or(IndexWarmupState::Cold),
                         searchable_fields: self.searchable_fields(index_name),
                         sortable_fields: self.sortable_fields(index_name),
@@ -2158,7 +2137,7 @@ impl HybridStore {
     /// [`SchemaFields::indexed_fields`] omits it, since that map exists to drive document
     /// building where `id` is handled separately.
     pub fn searchable_fields(&self, index: &str) -> HashSet<String> {
-        if let Some(fields) = self.fields_cache.get(index) {
+        if let Some(fields) = self.indexes.fields(index) {
             let mut names: HashSet<String> = fields.indexed_fields.keys().cloned().collect();
             names.insert("id".to_string());
             return names;
@@ -2211,8 +2190,8 @@ impl HybridStore {
     /// write may hold. Opening from disk reads `meta.json` only and takes no writer lockfile, so
     /// it is safe beside a live writer.
     pub(crate) fn built_schema(&self, index: &str) -> Option<tantivy::schema::Schema> {
-        if let Some(reader) = self.readers.get(index) {
-            return Some(reader.value().searcher().schema().clone());
+        if let Some(reader) = self.indexes.reader(index) {
+            return Some(reader.searcher().schema().clone());
         }
         let index_path = self.index_dir(index).ok()?;
         if !index_path.join("meta.json").exists() {
@@ -2426,10 +2405,10 @@ impl HybridStore {
         index_name: &str,
         read_txn: &redb::ReadTransaction,
     ) -> Result<u64, StoreError> {
-        if let Some(reader) = self.readers.get(index_name) {
-            return Ok(reader.value().searcher().num_docs());
+        if let Some(reader) = self.indexes.reader(index_name) {
+            return Ok(reader.searcher().num_docs());
         }
-        if self.open_indexes.contains_key(index_name) {
+        if self.indexes.is_open(index_name) {
             return self.get_document_count_from_tantivy(index_name);
         }
         let data_table_name = format!("data_{}", index_name);
@@ -2462,21 +2441,11 @@ impl HybridStore {
         }
     }
 
-    /// Drop both cached size entries (`fast` and `full`) for `index`.
-    ///
-    /// The tuple key is what makes this exact: the cache's keys used to be the formatted
-    /// string `{shard}:{fast|full}:{index}`, and invalidation was a `contains(":{index}")`
-    /// match — evicting `"a"` also evicted `"ab"`, `"aa"` and every other index name holding
-    /// the substring, silently. Deleting or committing one index costing its neighbours their
-    /// cached sizes is invisible to tests because an over-eager cache is still correct, only
-    /// slower. Exact keys mean only this index's entries go.
+    /// Drop both cached size entries (`fast` and `full`) for `index`, and only its own: the
+    /// cache used to be keyed by a formatted string and invalidated by substring, so evicting
+    /// `"a"` also evicted `"ab"`.
     pub(crate) fn invalidate_size_cache(&self, index: &str) {
-        let mut size_cache = self
-            .index_size_cache
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        size_cache.remove(&(false, index.to_string()));
-        size_cache.remove(&(true, index.to_string()));
+        self.indexes.forget_sizes(index);
     }
 
     /// Batch measure all indexes in a single pass with shared transaction.
@@ -2493,24 +2462,18 @@ impl HybridStore {
         let mut results = HashMap::new();
 
         // Check cache first for all indexes
-        {
-            let cache = self
-                .index_size_cache
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            for index_name in index_names {
-                if let Some(entry) = cache.get(&(include_data_size, index_name.clone()))
-                    && entry.timestamp.elapsed() < self.index_cache_expiry
-                {
-                    results.insert(
-                        index_name.clone(),
-                        IndexSizes {
-                            tantivy_bytes: entry.tantivy_bytes,
-                            redb_bytes: entry.redb_bytes,
-                            document_count: entry.document_count,
-                        },
-                    );
-                }
+        for index_name in index_names {
+            if let Some(entry) = self.indexes.cached_size(index_name, include_data_size)
+                && entry.timestamp.elapsed() < self.index_cache_expiry
+            {
+                results.insert(
+                    index_name.clone(),
+                    IndexSizes {
+                        tantivy_bytes: entry.tantivy_bytes,
+                        redb_bytes: entry.redb_bytes,
+                        document_count: entry.document_count,
+                    },
+                );
             }
         }
 
@@ -2574,11 +2537,6 @@ impl HybridStore {
         // Cache and build results for uncached indexes
         // OPTIMIZATION: Populate BOTH fast and full cache entries to enable cache sharing
         {
-            let mut cache = self
-                .index_size_cache
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-
             for (idx_name, tantivy_bytes, doc_count, raw_redb_bytes) in per_index_stats {
                 let corrected_redb_bytes = if include_data_size {
                     (raw_redb_bytes as f64 * correction_factor) as u64
@@ -2587,8 +2545,9 @@ impl HybridStore {
                 };
 
                 // Always cache the "fast" entry (tantivy bytes + doc count, no redb size)
-                cache.insert(
-                    (false, idx_name.clone()),
+                self.indexes.cache_size(
+                    &idx_name,
+                    false,
                     IndexSizeCache {
                         tantivy_bytes,
                         redb_bytes: 0,
@@ -2599,8 +2558,9 @@ impl HybridStore {
 
                 // When we have redb data, also cache the "full" entry
                 if include_data_size {
-                    cache.insert(
-                        (true, idx_name.clone()),
+                    self.indexes.cache_size(
+                        &idx_name,
+                        true,
                         IndexSizeCache {
                             tantivy_bytes,
                             redb_bytes: corrected_redb_bytes,

@@ -124,37 +124,6 @@ mod tests {
         );
     }
 
-    /// A poisoned size-cache mutex must not panic every stats or shutdown call that follows.
-    ///
-    /// The release chose `panic = "unwind"` so a contained panic costs one request — a
-    /// `.lock().unwrap()` on a poisoned mutex turns that one contained panic into a panic on
-    /// every later call, which is the failure this test is named after. The cache holds only
-    /// derived figures, so recovering the guard is safe, and is what every other mutex in the
-    /// process already does (`audit.rs`, `session.rs`, the rate limiter).
-    #[test]
-    fn a_poisoned_size_cache_does_not_poison_the_calls_that_follow() {
-        let temp_dir = TempDir::new().unwrap();
-        let store = HybridStore::new(small_store_config(&temp_dir), 1).unwrap();
-
-        let cache = Arc::clone(&store.index_size_cache);
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _guard = cache.lock().unwrap();
-            panic!("the contained panic the cache is expected to survive");
-        }));
-        assert!(
-            cache.is_poisoned(),
-            "the fixture must leave the cache poisoned"
-        );
-
-        store
-            .gather_index_stats(false)
-            .expect("stats recover the guard rather than panicking");
-        store.invalidate_size_cache("anything");
-        store
-            .shutdown()
-            .expect("shutdown recovers the guard rather than panicking");
-    }
-
     /// Shutdown waits for a writer another thread holds, then commits and checkpoints it as a
     /// close does — so the next open has nothing to replay. It used to wait while iterating the
     /// writer map, holding one of its shards for as long as the wait lasted.
@@ -175,7 +144,7 @@ mod tests {
                     )
                     .unwrap();
             }
-            let writer = Arc::clone(store.writers.get(index).unwrap().value());
+            let writer = store.indexes.writer(index).unwrap();
             let held = std::thread::spawn(move || {
                 let _guard = writer.lock().unwrap();
                 std::thread::sleep(Duration::from_millis(300));
@@ -704,22 +673,17 @@ mod tests {
             document_count: 3,
             timestamp: Instant::now(),
         };
-        {
-            let mut cache = store.index_size_cache.lock().unwrap();
-            for index in ["a", "ab"] {
-                cache.insert((false, index.to_string()), entry.clone());
-                cache.insert((true, index.to_string()), entry.clone());
-            }
+        for index in ["a", "ab"] {
+            store.indexes.cache_size(index, false, entry.clone());
+            store.indexes.cache_size(index, true, entry.clone());
         }
 
         store.invalidate_size_cache("a");
 
-        let cache = store.index_size_cache.lock().unwrap();
-        assert_eq!(cache.len(), 2, "only 'a' should have been evicted");
-        assert!(cache.contains_key(&(false, "ab".to_string())));
-        assert!(cache.contains_key(&(true, "ab".to_string())));
-        assert!(!cache.contains_key(&(false, "a".to_string())));
-        assert!(!cache.contains_key(&(true, "a".to_string())));
+        assert!(store.indexes.cached_size("ab", false).is_some());
+        assert!(store.indexes.cached_size("ab", true).is_some());
+        assert!(store.indexes.cached_size("a", false).is_none());
+        assert!(store.indexes.cached_size("a", true).is_none());
     }
 
     /// A commit makes the cached sizes stale, so it drops them.
@@ -2840,7 +2804,7 @@ mod commit_interval_tests {
         assert!(!store.should_commit_writer("count", BATCH as u64 - 1));
         assert!(store.should_commit_writer("count", BATCH as u64));
         assert!(
-            store.pending_since.is_empty(),
+            store.indexes.pending_since("count") == crate::store::NOTHING_PENDING,
             "the count-only policy keeps no clock"
         );
     }
@@ -2948,7 +2912,7 @@ mod commit_interval_tests {
         // A second document, committed in Tantivy but not yet reloaded into the reader.
         store.apply_batch(index, vec![put("b")]).expect("write");
         {
-            let writer = store.writers.get(index).expect("writer").value().clone();
+            let writer = store.indexes.writer(index).expect("writer");
             writer
                 .lock()
                 .expect("writer lock")
@@ -2957,8 +2921,9 @@ mod commit_interval_tests {
         }
         assert_eq!(reader.searcher().num_docs(), 1);
 
-        let lock = store.reload_lock(index);
-        let running = lock.lock().expect("reload lock");
+        let running = store
+            .reload_lock(index, ReloadTurn::Wait)
+            .expect("reload lock");
 
         // A search's reload does not wait, and does not reload beside the one running.
         store
@@ -3053,9 +3018,7 @@ mod schema_cache_tests {
             version: 5,
             ..IndexSchema::default()
         };
-        store
-            .schema_cache
-            .insert("idx".to_string(), Arc::new(newer));
+        store.indexes.set_schema("idx", Arc::new(newer));
 
         let stale = IndexSchema {
             version: 1,
@@ -3067,10 +3030,195 @@ mod schema_cache_tests {
             "the load returns what is cached, not what it read"
         );
         assert_eq!(
-            store.schema_cache.get("idx").expect("entry").version,
+            store.indexes.schema("idx").expect("entry").version,
             5,
             "and leaves the newer schema in place"
         );
+    }
+}
+
+/// An index's state is one entry, which goes when nothing is held for the index and nobody
+/// holds its locks (ROADMAP N15).
+#[cfg(test)]
+mod index_state_tests {
+    use super::*;
+    use crate::index_state::IndexLock;
+    use tempfile::TempDir;
+
+    fn store(temp_dir: &TempDir) -> HybridStore {
+        HybridStore::new(
+            StorageConfig {
+                shard_path: temp_dir.path().to_path_buf(),
+                indexer_memory_budget: 16 * 1024 * 1024,
+                indexer_memory_min_mb: 16,
+                indexer_memory_max_mb: 64,
+                total_memory_limit_bytes: 1024 * 1024 * 1024,
+                indexer_num_threads: 1,
+                merge_num_threads: 1,
+                ..StorageConfig::default()
+            },
+            1,
+        )
+        .expect("store")
+    }
+
+    fn put(id: &str) -> WalOp {
+        WalOp::Put {
+            id: id.to_string(),
+            json_blob: Some(serde_json::json!({"id": id, "title": "state"})),
+        }
+    }
+
+    /// The locks were kept for every name ever used, and tenants choose index names: a close
+    /// of a name never opened, a failed open and a reload of an index with no reader each left
+    /// a lock behind for good.
+    #[test]
+    fn a_name_that_only_took_a_lock_leaves_nothing_behind() {
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let store = store(&temp_dir);
+
+        assert!(store.close_index("never-opened"));
+        assert!(store.get_or_create_index("../escape").is_err());
+        store
+            .smart_refresh_reader("no-reader")
+            .expect("nothing to reload");
+        drop(store.indexes.lock("locked", IndexLock::Schema));
+        assert!(store.indexes.try_lock("tried", IndexLock::Init).is_some());
+
+        assert_eq!(store.indexes.entry_count(), 0);
+    }
+
+    /// A close takes out everything the index held, and its entry with it.
+    #[test]
+    fn closing_an_index_leaves_no_entry() {
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let store = store(&temp_dir);
+
+        store.apply_batch("a", vec![put("1")]).expect("write");
+        store.commit_index("a").expect("commit");
+        store.warm_index("a").expect("warm");
+        store.gather_index_stats(true).expect("stats");
+        assert!(store.is_index_open("a"));
+        assert_eq!(store.indexes.entry_count(), 1);
+
+        assert!(store.close_index("a"), "nothing holds the writer");
+        assert_eq!(store.open_index_count(), 0);
+        assert!(store.warmup_states().is_empty());
+        assert_eq!(store.indexes.entry_count(), 0);
+
+        // And opens again from disk.
+        let (reader, _) = store.get_reader("a").expect("reader").expect("open");
+        assert_eq!(reader.searcher().num_docs(), 1);
+        assert_eq!(store.open_index_count(), 1);
+    }
+
+    /// A lock outlives a close that lands while it is held: a schema change waiting on it is
+    /// still kept out until it is released, rather than handed a new lock of its own.
+    #[test]
+    fn a_lock_held_through_a_close_still_serializes() {
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let store = Arc::new(store(&temp_dir));
+        store.apply_batch("a", vec![put("1")]).expect("write");
+
+        let held = store.indexes.lock("a", IndexLock::Schema);
+        assert!(store.close_index("a"), "a close takes no schema lock");
+        assert_eq!(
+            store.indexes.entry_count(),
+            1,
+            "the held lock keeps the entry"
+        );
+
+        let waiting = {
+            let store = Arc::clone(&store);
+            std::thread::spawn(move || store.store_schema_and_cache("a", &IndexSchema::default()))
+        };
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            !waiting.is_finished(),
+            "the schema change waits for the lock held before the close"
+        );
+
+        drop(held);
+        waiting.join().expect("join").expect("schema stored");
+    }
+
+    /// A drop waits for a reader's open in progress, and the reader that open caches goes with
+    /// the index. The open used to run outside any lock the drop took, so a reader opened before
+    /// the drop was cached after it, on the dropped index's schema, and the next index under the
+    /// name was searched through it.
+    #[test]
+    fn a_drop_waits_for_a_reader_being_opened_and_takes_its_reader() {
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let store = Arc::new(store(&temp_dir));
+        store.apply_batch("a", vec![put("1")]).expect("write");
+        store.commit_index("a").expect("commit");
+        assert!(store.close_index("a"));
+
+        // An open, as `get_reader` makes one: under the reload lock until the reader is cached.
+        let opening = store
+            .reload_lock("a", ReloadTurn::Wait)
+            .expect("reload lock");
+        let index =
+            crate::store::open_tantivy_index(&store.index_dir("a").expect("dir")).expect("open");
+        let reader: tantivy::IndexReader = index
+            .reader_builder()
+            .reload_policy(tantivy::ReloadPolicy::Manual)
+            .try_into()
+            .expect("reader");
+
+        let dropping = {
+            let store = Arc::clone(&store);
+            std::thread::spawn(move || store.delete_index_data("a", true))
+        };
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!dropping.is_finished(), "the drop waits for the open");
+
+        store.indexes.install_reader("a", reader);
+        drop(opening);
+        dropping.join().expect("join").expect("dropped");
+
+        assert!(
+            store.indexes.reader("a").is_none(),
+            "the reader the open cached went with the index"
+        );
+    }
+
+    /// A close skips an index whose reader is being opened, as it skips one whose writer is
+    /// held, rather than leave the reader cached outside the open set.
+    #[test]
+    fn a_close_skips_an_index_whose_reader_is_being_opened() {
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let store = store(&temp_dir);
+        store.apply_batch("a", vec![put("1")]).expect("write");
+        store.commit_index("a").expect("commit");
+        store.get_reader("a").expect("reader").expect("open");
+
+        let opening = store
+            .reload_lock("a", ReloadTurn::Wait)
+            .expect("reload lock");
+        assert!(!store.close_index("a"), "busy, as a held writer is");
+        drop(opening);
+        assert!(store.close_index("a"));
+        assert_eq!(store.indexes.entry_count(), 0);
+    }
+
+    /// Shutdown takes out what every index held, the open set and the warmup states included;
+    /// it used to clear a subset of the maps and leave the rest.
+    #[test]
+    fn shutdown_takes_out_what_every_index_held() {
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let store = store(&temp_dir);
+
+        for index in ["a", "b"] {
+            store.apply_batch(index, vec![put("1")]).expect("write");
+            store.warm_index(index).expect("warm");
+        }
+        assert_eq!(store.open_index_count(), 2);
+
+        store.shutdown().expect("shutdown");
+        assert_eq!(store.open_index_count(), 0);
+        assert!(store.warmup_states().is_empty());
+        assert_eq!(store.indexes.entry_count(), 0);
     }
 }
 
@@ -3619,9 +3767,8 @@ mod durability_barrier {
         assert_eq!(
             rows_a_crash_keeps(20, |store| {
                 let writer = store
-                    .writers
-                    .get(INDEX)
-                    .map(|entry| Arc::clone(entry.value()))
+                    .indexes
+                    .writer(INDEX)
                     .expect("the writes opened a writer");
                 let mut writer = writer.lock().expect("writer lock");
                 store
@@ -3757,11 +3904,7 @@ mod full_merge {
 
     /// The committed segments of `INDEX`, as the writer's index records them.
     fn segment_metas(store: &HybridStore) -> Vec<tantivy::index::SegmentMeta> {
-        let writer = store
-            .writers
-            .get(INDEX)
-            .map(|writer| Arc::clone(writer.value()))
-            .expect("the index is open");
+        let writer = store.indexes.writer(INDEX).expect("the index is open");
         let writer = writer.lock().expect("writer");
         writer.index().searchable_segment_metas().expect("metas")
     }
@@ -3857,11 +4000,7 @@ mod full_merge {
             "the default policy waits for eight segments"
         );
         assert!(metas.iter().all(|meta| meta.has_deletes()));
-        let writer = store
-            .writers
-            .get(INDEX)
-            .map(|writer| Arc::clone(writer.value()))
-            .expect("open");
+        let writer = store.indexes.writer(INDEX).expect("open");
         let policy = format!("{:?}", writer.lock().expect("writer").get_merge_policy());
         assert!(policy.contains("LogMergePolicy"), "{policy}");
         assert!(!policy.contains("ReclaimDeletes"), "{policy}");
@@ -4222,7 +4361,6 @@ mod ghost_field_tests {
 #[cfg(test)]
 mod listing_tests {
     use super::*;
-    use std::sync::atomic::Ordering;
     use tempfile::TempDir;
 
     fn config(temp_dir: &TempDir) -> StorageConfig {
@@ -4272,12 +4410,12 @@ mod listing_tests {
         }
         assert!(!store.is_index_open("closed"));
 
-        let tick = store.open_tick.load(Ordering::Relaxed);
+        let tick = store.indexes.tick();
         let stats = store.gather_index_stats(false).expect("stats");
         assert_eq!(stats.per_index["closed"].document_count, 2);
         assert_eq!(stats.per_index["hot-1"].document_count, 1);
         assert_eq!(
-            store.open_tick.load(Ordering::Relaxed),
+            store.indexes.tick(),
             tick,
             "the listing admitted or stamped an index"
         );
@@ -4317,8 +4455,8 @@ mod merge_reload_tests {
         }
         let segments = |store: &HybridStore| {
             store
-                .readers
-                .get(index)
+                .indexes
+                .reader(index)
                 .expect("a reader is open")
                 .searcher()
                 .segment_readers()
@@ -4334,7 +4472,7 @@ mod merge_reload_tests {
         assert_eq!(segments(&store), 3);
 
         // A merge, run to its end, with nothing committed after it.
-        let writer = Arc::clone(store.writers.get(index).expect("a writer").value());
+        let writer = store.indexes.writer(index).expect("a writer");
         {
             let mut writer = writer.lock().expect("writer");
             let ids = writer

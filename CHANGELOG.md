@@ -23,6 +23,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A node no longer keeps memory for every index name it has seen.** Each shard kept three
+  locks and a reload probe for any name that was ever opened, written, closed or refused, and
+  never removed them, so a node serving tenants who create and drop indexes grew for as long as
+  it ran. What a shard holds for an index is now one entry, removed when the index is closed or
+  dropped and nothing holds its locks. Shutdown also releases everything it held, where it left
+  the open-index set, warmup states and cached field handles behind.
+
 - **`POST /_admin/memory/purge` purges.** On Linux both purges named an arena jemalloc 5 does
   not have (`arena.4294967295`, jemalloc 4's "every arena"), so `mallctl` answered `ENOENT` and
   the report carried `"purge_result": 2` with nothing returned to the OS; they now use jemalloc

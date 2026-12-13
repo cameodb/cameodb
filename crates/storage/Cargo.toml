@@ -35,6 +35,9 @@ tracing = { workspace = true }
 chrono = { version = "0.4.44", features = ["serde"] }
 walkdir = "2.5"
 dashmap = "6.1.0"
+# An index's three name locks are held through owned guards (`arc_lock`), so a guard can
+# release its index's entry when it is dropped (ROADMAP N15). Already in the lock, through tantivy.
+parking_lot = { version = "0.12", features = ["arc_lock"] }
 xxhash-rust = { workspace = true }
 sysinfo = { workspace = true }
 

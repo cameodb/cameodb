@@ -16,7 +16,6 @@
 //! `reclaim_deleted_ratio`: one segment at a time, once its deleted share passes the setting.
 
 use std::collections::HashSet;
-use std::sync::Arc;
 
 use tantivy::FutureResult;
 use tantivy::index::{SegmentId, SegmentMeta};
@@ -115,11 +114,7 @@ impl HybridStore {
     pub fn start_full_merge(&self, index: &str) -> Result<Option<MergeStarted>, StoreError> {
         self.commit_index(index)?;
 
-        let Some(writer_arc) = self
-            .writers
-            .get(index)
-            .map(|writer| Arc::clone(writer.value()))
-        else {
+        let Some(writer_arc) = self.indexes.writer(index) else {
             return Ok(None);
         };
         let mut writer = writer_arc.lock().unwrap_or_else(|poisoned| {
@@ -150,11 +145,7 @@ impl HybridStore {
     /// first pass could not remove. Returns the index's Tantivy bytes afterwards.
     pub fn finish_merge(&self, index: &str) -> Result<u64, StoreError> {
         self.smart_refresh_reader(index)?;
-        if let Some(writer_arc) = self
-            .writers
-            .get(index)
-            .map(|writer| Arc::clone(writer.value()))
-        {
+        if let Some(writer_arc) = self.indexes.writer(index) {
             let writer = writer_arc.lock().unwrap_or_else(|poisoned| {
                 tracing::error!(index = %index, "Writer mutex was poisoned, recovering");
                 poisoned.into_inner()

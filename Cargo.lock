@@ -4506,6 +4506,7 @@ dependencies = [
  "chrono",
  "dashmap",
  "lz4_flex",
+ "parking_lot",
  "redb",
  "regex",
  "regex-syntax",

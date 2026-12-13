@@ -39,6 +39,7 @@ mod directory;
 pub mod doc_codec;
 mod ghost_fn;
 pub mod grep;
+mod index_state;
 mod json_sort;
 mod leading_wildcard;
 mod matched;

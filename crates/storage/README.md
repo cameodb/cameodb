@@ -742,8 +742,16 @@ tokio::spawn(async move {
   - This leaves room to hook in reader reuse later without changing the external API.
 
 - **Sequence counters**
-  - Per-index `AtomicU64` counters stored in a `HashMap` under `Arc<RwLock<...>>`
+  - A per-index `AtomicU64`, held in the index's entry (see *Per-index state* below)
   - Ensure per-tenant monotonic WAL IDs
+
+- **Per-index state**
+  - Everything a shard holds in memory for an index — writer, reader, sequence and commit
+    counters, cached schema and field handles, document dictionary, warmup state, cached
+    sizes — is one entry of one `DashMap` keyed by index name (`index_state.rs`)
+  - An eviction, a drop and shutdown take the entry's contents out whole; the entry itself
+    goes once nothing is held and none of its three locks (open, schema, reader reload) is
+    held or waited on
 
 - **redb concurrency**
   - Relies on redb’s internal MVCC and transaction model for safe concurrent reads/writes

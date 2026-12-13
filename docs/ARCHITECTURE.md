@@ -261,6 +261,11 @@ async fn bad_example(&self, request: SearchRequest) -> Result<Vec<(f32, JsonValu
 * **Design:** `HybridStore` implements `Arc<T> + Send + Sync` for safe sharing
 * **IndexWriter:** Protected by `Arc<Mutex<IndexWriter>>` for concurrent access
 * **Sequence Counter:** Lock-free `AtomicU64` for WAL sequence generation
+* **Per-index state:** One `DashMap` entry per index name holds everything the shard keeps in
+  memory for it (writer, reader, counters, caches) and its three locks (open, schema, reader
+  reload). An eviction takes the contents out whole; the entry goes once no lock is held or
+  waited on. No guard on that map is held across a call, so no thread waits on one index, or
+  on a writer, while holding another's entry
 * **Pattern:** Clone `Arc<HybridStore>` into blocking tasks
 
 ### 7.3. Actor Communication Patterns
