@@ -133,7 +133,9 @@ Usage:
   cameodb compact --rewrite [--keep] [-c <PATH>] [--dry-run] [--jobs <N>]
 
 Run it with the node stopped: it claims the data directories as the node does, and refuses
-while a node, or another compaction, holds them. It works on every shard's store.redb and on metadata.redb under the configured data paths.
+while a node, or another compaction, holds them. It works on every redb file under the
+configured data paths: each shard's _registry.redb and each index's store.redb, and
+metadata.redb.
 
 Options:
   -c, --config <PATH>   The node's config file, for its data paths
@@ -497,8 +499,10 @@ pub(crate) fn compact_all(
     report
 }
 
-/// Every redb file a node keeps under its data paths: each shard's `store.redb`, and the
-/// cluster metadata the primary path holds. Sorted, so a run reads the same way twice.
+/// Every redb file a node keeps under its data paths: in each shard, its registry and each
+/// index's `store.redb` — or, in a shard a 0.3 node left, the one `store.redb` it keeps for all
+/// of them — and the cluster metadata the primary path holds. Sorted, so a run reads the same
+/// way twice.
 pub(crate) fn redb_files(config: &CameoDbConfig) -> Vec<PathBuf> {
     let mut files = Vec::new();
     for base in &config.storage.data_paths {
@@ -514,11 +518,11 @@ pub(crate) fn redb_files(config: &CameoDbConfig) -> Vec<PathBuf> {
                     .and_then(|n| n.strip_prefix("shard-"))
                     .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
             })
-            .map(|p| p.join("store.redb"))
-            .filter(|p| p.is_file())
             .collect();
         shards.sort();
-        files.extend(shards);
+        for shard in shards {
+            files.extend(shard_redb_files(&shard));
+        }
     }
     if let Some(primary) = config.storage.primary_path() {
         let metadata = primary.join("metadata.redb");
@@ -526,6 +530,32 @@ pub(crate) fn redb_files(config: &CameoDbConfig) -> Vec<PathBuf> {
             files.push(metadata);
         }
     }
+    files
+}
+
+/// The redb files of one shard's directory, sorted: its registry, its indexes' files, and the
+/// single file of the layout before 0.4.
+fn shard_redb_files(shard: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(shard) else {
+        return Vec::new();
+    };
+    let mut files: Vec<PathBuf> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let name = name.to_str()?;
+            let path = entry.path();
+            if name == "_registry.redb" || name == "store.redb" {
+                return path.is_file().then_some(path);
+            }
+            if storage::index_name_problem(name).is_some() {
+                return None;
+            }
+            let file = path.join("store.redb");
+            file.is_file().then_some(file)
+        })
+        .collect();
+    files.sort();
     files
 }
 
@@ -1319,17 +1349,30 @@ mod tests {
     fn the_files_are_every_shard_store_and_the_metadata_and_nothing_else() {
         let first = tempfile::tempdir().unwrap();
         let second = tempfile::tempdir().unwrap();
-        let shard = |base: &Path, id: &str| {
-            let dir = base.join(format!("shard-{id}"));
-            std::fs::create_dir_all(&dir).unwrap();
-            std::fs::write(dir.join("store.redb"), b"").unwrap();
-            dir.join("store.redb")
+        let file = |path: PathBuf| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, b"").unwrap();
+            path
         };
-        let a = shard(first.path(), "2969b294-be91-4052-9fde-2639c199ec40");
-        let b = shard(second.path(), "5f725b24-f2bf-4460-988d-c3fe70c11ffc");
+        let a = first
+            .path()
+            .join("shard-2969b294-be91-4052-9fde-2639c199ec40");
+        let registry = file(a.join("_registry.redb"));
+        let docs = file(a.join("docs").join("store.redb"));
+        let logs = file(a.join("logs").join("store.redb"));
+        // An index with no file yet, and a shard-level directory: neither is a file to compact.
+        std::fs::create_dir_all(a.join("empty")).unwrap();
+        file(a.join("_migrating").join("x").join("store.redb"));
+        // A shard a 0.3 node left: one file for every index.
+        let b = file(
+            second
+                .path()
+                .join("shard-5f725b24-f2bf-4460-988d-c3fe70c11ffc")
+                .join("store.redb"),
+        );
         // Not a shard: the name has no uuid, so the node would not open it either.
-        shard(first.path(), "scratch");
-        // A shard directory with no store yet.
+        file(first.path().join("shard-scratch").join("store.redb"));
+        // A shard directory with nothing in it yet.
         std::fs::create_dir_all(
             first
                 .path()
@@ -1345,7 +1388,7 @@ mod tests {
 
         assert_eq!(
             redb_files(&config),
-            vec![a, b, first.path().join("metadata.redb")]
+            vec![registry, docs, logs, b, first.path().join("metadata.redb")]
         );
     }
 

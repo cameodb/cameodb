@@ -583,8 +583,10 @@ These endpoints are useful after large bulk ingestions to verify memory has been
 ### Reclaiming Disk After a Large Delete
 
 Deleting documents does not shrink the data files. redb, which holds the documents, keeps the
-freed space inside each shard's `store.redb` and reuses it for later writes, but never returns
-it to the filesystem. Return it with the node stopped:
+freed space inside the index's `store.redb` (one per index in each shard,
+`shard-<uuid>/<index>/store.redb`) and reuses it for later writes, but never returns it to the
+filesystem. Dropping a whole index needs none of this: its directory is deleted, and its space
+is back at once. Return what deleted documents left with the node stopped:
 
 ```bash
 systemctl stop cameodb
@@ -660,7 +662,7 @@ data as it lies now.
   as they were. A copy left by a killed run is deleted when the next rewrite of that file
   starts.
 
-The search index (`indices/`) is not affected by `compact`. Its deleted documents go when its
+The search index (the Tantivy segments beside each `store.redb`) is not affected by `compact`. Its deleted documents go when its
 segments merge, and that can be asked for while the node runs, per index:
 
 ```bash
@@ -671,11 +673,52 @@ It returns at once, with what it started, and each shard logs `Merge complete` w
 before and after. It needs free disk for the merged segment while it runs. See the API
 reference for the report.
 
+### Upgrading data from 0.3: one file per index
+
+A 0.3 node keeps one `store.redb` per shard for every index, and the Tantivy indexes under
+`indices/`. From 0.4 each index has its own file, in its own directory:
+
+```text
+shard-<uuid>/
+├── _registry.redb        the indexes the shard holds, and the drop markers
+└── <index>/
+    ├── store.redb
+    └── <Tantivy segments>
+```
+
+The node upgrades each shard itself on its first start, one shard at a time and before the shard
+opens, and prints `Upgrading <shard> …` and `Upgraded <shard> in …` on the console and in the
+log. To have it done and seen before the node is back, run it with the node stopped:
+
+```bash
+systemctl stop cameodb
+# install the new package
+sudo -u cameodb cameodb migrate -c /etc/cameodb/cameodb.toml
+systemctl start cameodb
+```
+
+`migrate` claims the data directories as the node does, so it refuses while a node holds them.
+
+- **What it costs.** The index directories move up by renames. A shard holding one index has its
+  file renamed into that index's directory: no copy, whatever its size. A shard holding several
+  copies each index's tables into a file of its own, checks each table's row count, and deletes
+  the original once every copy is in place, so it needs free disk for the copies (about the size
+  `cameodb compact --dry-run` reports for the shard) until then. Pages the old file had freed are
+  not copied, so the new files together are usually smaller than the old one. A copy the disk
+  has no room for stops the upgrade with an error and is deleted; the original is as it was.
+  Free space and run it again.
+- **Interrupting it is safe.** Stopped at any point, by Ctrl+C, a kill or a crash, the next
+  `migrate` or node start carries on where it was.
+- **No way back.** A 0.3 node does not read the new layout. Take a backup of the data directory
+  with the node stopped before the upgrade if you may need to go back.
+- **Left-overs.** A `store.redb.old` kept by an earlier `compact --keep` stays at the shard level,
+  untouched; delete it once the node is serving.
+
 ### When `metadata.redb` is damaged
 
 `metadata.redb`, in the first directory of `storage.data_paths`, holds the node's cluster
 bookkeeping: cluster configuration, shard assignments, the node registry and the ring snapshot.
-It holds no documents — each shard's are in its own `store.redb`. The node checks it with redb's
+It holds no documents — each index's are in its own `store.redb` in each shard. The node checks it with redb's
 integrity check every time it starts, before reading it.
 
 - **Single node** (`[network.cluster] enabled = false`): a damaged file is renamed

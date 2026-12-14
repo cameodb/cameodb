@@ -6971,8 +6971,8 @@ pub(super) async fn list_indexes(
             JsonValue::from(redb_bytes + tantivy_bytes),
         );
 
-        // The redb half is only measured when it was asked for — walking it is the expensive
-        // part of the statistics call — so these are absent rather than reported as zero.
+        // The redb half is only reported when it was asked for, so these are absent rather than
+        // reported as zero.
         if include_data_size {
             json_obj.insert("data_size_bytes".to_string(), JsonValue::from(redb_bytes));
             json_obj.insert(

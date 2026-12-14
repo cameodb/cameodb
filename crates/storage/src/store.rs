@@ -317,27 +317,136 @@ pub(crate) fn create_tantivy_index(path: &Path, schema: Schema) -> Result<Index,
     Ok(index)
 }
 
-/// Resolve an index name to its on-disk directory under `indices_base`.
+/// The name of an index's redb file in its directory, beside the Tantivy segments.
+pub(crate) const INDEX_STORE_FILE: &str = "store.redb";
+
+/// Open the redb file at `path` with a cache of `cache_bytes`, creating it if `create` and it
+/// does not exist.
 ///
-/// The index name must be exactly one normal path component. This is a purely
-/// lexical check — it needs no filesystem access, so it holds for indexes that
-/// do not exist yet (the case where a traversal attempt would otherwise create
-/// a directory outside the shard). Rejects `..`, `.`, absolute paths, path
-/// separators, Windows prefixes, and the empty string.
-pub(crate) fn resolve_index_dir(indices_base: &Path, index: &str) -> Result<PathBuf, StoreError> {
-    let mut components = Path::new(index).components();
-    let is_single_normal_component = matches!(
-        (components.next(), components.next()),
-        (Some(std::path::Component::Normal(_)), None)
-    );
-    if !is_single_normal_component {
-        return Err(StoreError::InvalidIndexName(format!(
-            "'{}' must be a single path component without separators or '..'",
-            index
-        )));
+/// redb repairs a file it was not closed cleanly on before `open` returns, and without a
+/// recorded allocator state that repair walks the whole file. It is invisible unless reported:
+/// the open just takes minutes. So it is reported, on the console as well as in the log.
+pub(crate) fn open_redb_file(
+    path: &Path,
+    cache_bytes: usize,
+    create: bool,
+) -> Result<Database, StoreError> {
+    let mut builder = redb::Builder::new();
+    builder.set_cache_size(cache_bytes);
+    let file_size = match fs::metadata(path) {
+        Ok(metadata) => metadata.len(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && create => {
+            return Ok(builder.create(path)?);
+        }
+        Err(e) => return Err(e.into()),
+    };
+
+    let repair_start = Instant::now();
+    let repaired = Arc::new(AtomicBool::new(false));
+    builder.set_repair_callback({
+        let repaired = Arc::clone(&repaired);
+        let db_path = path.display().to_string();
+        move |session| {
+            if !repaired.swap(true, Ordering::Relaxed) {
+                // On the console as well as in the log, the one place this crate writes there:
+                // a node logs at ERROR unless `RUST_LOG` says otherwise, and a repair can hold
+                // the start for minutes before the startup banner, so without this the console
+                // says nothing while it runs.
+                println!(
+                    "Repairing {db_path} ({} MB): it was not closed cleanly",
+                    file_size / (1024 * 1024)
+                );
+                tracing::warn!(
+                    db_path = %db_path,
+                    file_size_mb = file_size / (1024 * 1024),
+                    "Database was not closed cleanly; redb is repairing it before it opens"
+                );
+            }
+            tracing::info!(
+                db_path = %db_path,
+                progress_percent = (session.progress() * 100.0).round() as u32,
+                elapsed_ms = repair_start.elapsed().as_millis(),
+                "redb repair in progress"
+            );
+        }
+    });
+    let db = builder.open(path)?;
+    if repaired.load(Ordering::Relaxed) {
+        println!(
+            "Repaired {} in {:.1?}",
+            path.display(),
+            repair_start.elapsed()
+        );
+        tracing::warn!(
+            db_path = %path.display(),
+            file_size_mb = file_size / (1024 * 1024),
+            elapsed_ms = repair_start.elapsed().as_millis(),
+            "redb repair complete"
+        );
     }
-    Ok(indices_base.join(index))
+    Ok(db)
 }
+
+/// Begin a write transaction on `db` carrying the `quick_repair` setting.
+///
+/// Every write transaction is begun here. redb skips the repair on open only when the last
+/// durable commit recorded its allocator state, so a single commit made without the setting is
+/// enough to make the next crash pay for a full repair.
+pub(crate) fn begin_write_on(
+    db: &Database,
+    quick_repair: bool,
+) -> Result<redb::WriteTransaction, redb::TransactionError> {
+    let mut txn = db.begin_write()?;
+    txn.set_quick_repair(quick_repair);
+    Ok(txn)
+}
+
+/// The schema row `db` stores for `index`, if any.
+pub(crate) fn read_schema_row(
+    read_txn: &redb::ReadTransaction,
+    index: &str,
+) -> Result<Option<IndexSchema>, StoreError> {
+    let schema_table = match read_txn.open_table(TABLE_SCHEMA) {
+        Ok(table) => table,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
+        Err(err) => return Err(err.into()),
+    };
+    match schema_table.get(index)? {
+        Some(value) => serde_json::from_slice(value.value())
+            .map(Some)
+            .map_err(|e| StoreError::Serialization(e.to_string())),
+        None => Ok(None),
+    }
+}
+
+/// The highest sequence in `index`'s WAL table in `db`, or 0 when it is empty or absent.
+///
+/// `last()` descends to the rightmost leaf; it does not scan the table.
+pub(crate) fn wal_tail_end(
+    read_txn: &redb::ReadTransaction,
+    index: &str,
+) -> Result<u64, StoreError> {
+    let wal_table_name = format!("wal_{}", index);
+    let wal_table_def = TableDefinition::<u64, &[u8]>::new(&wal_table_name);
+    match read_txn.open_table(wal_table_def) {
+        Ok(table) => Ok(table.last()?.map_or(0, |(seq, _)| seq.value())),
+        // No table at all: the index has never been written to.
+        Err(redb::TableError::TableDoesNotExist(_)) => Ok(0),
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// An empty `Immediate` commit on `db`: every commit before it is durable when it returns.
+pub(crate) fn flush_db(db: &Database, quick_repair: bool) -> Result<(), StoreError> {
+    let mut txn = begin_write_on(db, quick_repair)?;
+    txn.set_durability(Durability::Immediate)?;
+    txn.commit()?;
+    Ok(())
+}
+
+/// The cache of an index's file opened for one read or write and closed after it: a few pages
+/// of a few tables are all such a call reads.
+pub(crate) const TRANSIENT_CACHE_BYTES: usize = 1024 * 1024;
 
 /// Build the per-field `InvertedIndexReader`s (term dictionaries) a query needs, so the first
 /// real query pays for neither opening them nor the page faults behind them.
@@ -376,8 +485,10 @@ pub(crate) fn warm_segment(index: &str, segment_reader: &tantivy::SegmentReader)
 
 /// Multi-tenant hybrid storage engine combining redb and tantivy.
 pub struct HybridStore {
-    /// Shared redb database across all indices
-    pub(crate) kv: Database,
+    /// The shard's `_registry.redb`: which indexes it holds, and the drop markers.
+    pub(crate) registry: Registry,
+    /// The cache an index's redb file is opened with; see [`Self::index_cache_bytes`].
+    pub(crate) index_cache_bytes: usize,
     /// Everything this shard holds in memory for each index — writer, reader, counters,
     /// caches and locks — one entry per index name; see [`crate::index_state`].
     pub(crate) indexes: IndexStates,
@@ -398,201 +509,71 @@ pub struct HybridStore {
 }
 
 impl HybridStore {
-    /// Calculate tiered cache sizes based on database file size, system memory, and shard count.
-    /// Returns the normal cache size in bytes.
+    /// The cache each index's redb file is opened with: an equal share of one pool for the
+    /// node, so that the files open at once never hold more than the pool between them.
     ///
-    /// Memory is divided by max_shards to ensure we don't exceed system limits
-    /// when multiple shards are initialized on the same node.
-    pub(crate) fn calculate_cache_size(
-        config: &StorageConfig,
-        db_file_size_bytes: u64,
-        total_shards: usize,
-    ) -> usize {
+    /// The pool is a quarter of what the node may use before memory pressure, the share redb's
+    /// caches had when each shard kept one file; the share is the pool divided by the most
+    /// indexes the node holds open. A cache is a limit, not an allocation: it fills as pages are
+    /// read, so a file that holds less never takes its share. Provisional (ROADMAP F13, *The redb
+    /// cache budget*): the share does not yet follow each file's size.
+    pub(crate) fn index_cache_bytes(config: &StorageConfig) -> usize {
         use sysinfo::{MemoryRefreshKind, System};
 
-        const MIN_CACHE_BYTES: u64 = 32 * 1024 * 1024; // 32MB safety floor per shard
+        const MIN_CACHE_BYTES: u64 = 1024 * 1024;
+        const MAX_CACHE_BYTES: u64 = 256 * 1024 * 1024;
+        /// The share's divisor when no cap is set.
+        const UNCAPPED_OPEN_INDEXES: u64 = 32;
 
-        let shard_count = total_shards.max(1) as u64;
-
-        // Use configured total limit when provided, otherwise fall back to host memory stats
-        let (total_memory_bytes, available_memory_bytes) = if config.total_memory_limit_bytes > 0 {
+        let available = if config.total_memory_limit_bytes > 0 {
             let pressure = config.memory_pressure_threshold_percent.clamp(1, 100) as u64;
-            let total = config.total_memory_limit_bytes;
-            let available = total.saturating_mul(pressure) / 100;
-            (total, available.max(MIN_CACHE_BYTES * shard_count))
+            config.total_memory_limit_bytes.saturating_mul(pressure) / 100
         } else {
             let mut system = System::new();
             system.refresh_memory_specifics(MemoryRefreshKind::everything());
-            let total = system.total_memory();
-            let available = if system.available_memory() > 0 {
+            if system.available_memory() > 0 {
                 system.available_memory()
             } else {
-                total / 4
-            };
-            (total, available)
+                system.total_memory() / 4
+            }
         };
-
-        let cache_pool_bytes = (available_memory_bytes / 4).max(MIN_CACHE_BYTES * shard_count);
-        let total_pool_bytes = (total_memory_bytes / 2).max(MIN_CACHE_BYTES * shard_count);
-
-        let per_shard_available = cache_pool_bytes / shard_count;
-        let per_shard_total = total_pool_bytes / shard_count;
-
-        // Base standard cache sizes by database tier (before per-shard limits)
-        let base_standard_cache = if db_file_size_bytes < 1024 * 1024 {
-            32 * 1024 * 1024
-        } else if db_file_size_bytes < 100 * 1024 * 1024 {
-            64 * 1024 * 1024
-        } else if db_file_size_bytes < 1024 * 1024 * 1024 {
-            128 * 1024 * 1024
-        } else {
-            256 * 1024 * 1024
+        let pool = available / 4;
+        let open = match config.max_open_indexes {
+            0 => UNCAPPED_OPEN_INDEXES,
+            cap => cap as u64,
         };
-
-        // Apply per-shard memory caps
-        let standard_cache = (base_standard_cache as u64)
-            .min(per_shard_available)
-            .min(per_shard_total) as usize;
-
-        tracing::info!(
-            file_size_mb = db_file_size_bytes / (1024 * 1024),
-            available_memory_mb = available_memory_bytes / (1024 * 1024),
-            total_memory_mb = total_memory_bytes / (1024 * 1024),
-            max_shards = shard_count,
-            per_shard_available_mb = per_shard_available / (1024 * 1024),
-            standard_cache_mb = standard_cache / (1024 * 1024),
-            "HybridStore: calculated cache size (per-shard)"
-        );
-
-        standard_cache
+        (pool / open).clamp(MIN_CACHE_BYTES, MAX_CACHE_BYTES) as usize
     }
 
-    /// Creates a new multi-tenant HybridStore with per-shard cache sizing.
-    /// Cache size is divided by total_shards to prevent OOM when multiple
-    /// shards are initialized on the same node.
+    /// Opens a shard's storage: upgrades a shard kept in the single-file layout first, then
+    /// opens its registry and finishes whatever a stop interrupted.
+    ///
+    /// Nothing of an index is opened here: each index's file opens with the index, and closes
+    /// when it is evicted (ROADMAP F13).
     ///
     /// # Arguments
     /// * `config` - Storage configuration
-    /// * `total_shards` - Total number of shards on this node (for per-shard memory budgeting)
+    /// * `total_shards` - Total number of shards on this node (for the per-shard open cap)
     pub fn new(config: StorageConfig, total_shards: usize) -> Result<Self, StoreError> {
         let init_start = Instant::now();
-        tracing::info!(
-            shard_path = %config.shard_path.display(),
-            "HybridStore: initializing shard storage with tiered cache"
-        );
-
-        // Create directory structure
-        let dir_start = Instant::now();
         fs::create_dir_all(&config.shard_path)?;
-        let kv_path = config.shard_path.join("store.redb");
-        let indices_path = config.shard_path.join("indices");
-        fs::create_dir_all(&indices_path)?;
-        let dir_elapsed = dir_start.elapsed();
-        tracing::debug!(
-            shard_path = %config.shard_path.display(),
-            indices_path = %indices_path.display(),
-            elapsed_ms = dir_elapsed.as_millis(),
-            "HybridStore: ensured directory structure"
-        );
 
-        let db_file_exists = kv_path.exists();
-        let db_file_size = if db_file_exists {
-            fs::metadata(&kv_path)?.len()
-        } else {
-            0
-        };
+        crate::layout::upgrade_shard(&config.shard_path, config.quick_repair)?;
 
-        // Calculate tiered cache sizes based on file size and shard count
-        let normal_cache_size = Self::calculate_cache_size(&config, db_file_size, total_shards);
+        let (registry, created) = Registry::open(&config.shard_path, config.quick_repair)?;
+        crate::layout::settle_shard(&config.shard_path, &registry, created)?;
 
-        let kv = if db_file_exists {
-            // EXISTING DATABASE: Open directly with normal cache.
-            // The init boost cache was removed — recovery now uses persisted
-            // committed seq from TABLE_RECOVERY_META, so no large cache is
-            // needed for metadata loading during startup.
-            tracing::info!(
-                db_path = %kv_path.display(),
-                normal_cache_mb = normal_cache_size / (1024 * 1024),
-                "HybridStore: Opening existing database"
-            );
-
-            // redb repairs a file it was not closed cleanly on before `open` returns, and
-            // without a recorded allocator state that repair walks the whole file. It is
-            // invisible unless reported: the shard just takes minutes to open.
-            let repair_start = Instant::now();
-            let repaired = Arc::new(AtomicBool::new(false));
-            let mut builder = redb::Builder::new();
-            builder.set_cache_size(normal_cache_size);
-            builder.set_repair_callback({
-                let repaired = Arc::clone(&repaired);
-                let db_path = kv_path.display().to_string();
-                move |session| {
-                    if !repaired.swap(true, Ordering::Relaxed) {
-                        // On the console as well as in the log, the one place this crate writes
-                        // there: a node logs at ERROR unless `RUST_LOG` says otherwise, and a
-                        // repair can hold the shard for minutes before the startup banner, so
-                        // without this the console says nothing while it runs.
-                        println!(
-                            "Repairing {db_path} ({} MB): it was not closed cleanly",
-                            db_file_size / (1024 * 1024)
-                        );
-                        tracing::warn!(
-                            db_path = %db_path,
-                            file_size_mb = db_file_size / (1024 * 1024),
-                            "Database was not closed cleanly; redb is repairing it before the \
-                             shard opens"
-                        );
-                    }
-                    tracing::info!(
-                        db_path = %db_path,
-                        progress_percent = (session.progress() * 100.0).round() as u32,
-                        elapsed_ms = repair_start.elapsed().as_millis(),
-                        "redb repair in progress"
-                    );
-                }
-            });
-            let kv = builder.open(&kv_path)?;
-            if repaired.load(Ordering::Relaxed) {
-                println!(
-                    "Repaired {} in {:.1?}",
-                    kv_path.display(),
-                    repair_start.elapsed()
-                );
-                tracing::warn!(
-                    db_path = %kv_path.display(),
-                    file_size_mb = db_file_size / (1024 * 1024),
-                    elapsed_ms = repair_start.elapsed().as_millis(),
-                    quick_repair = config.quick_repair,
-                    "redb repair complete"
-                );
-            }
-            kv
-        } else {
-            // NEW DATABASE: Just create with normal cache
-            tracing::info!(
-                db_path = %kv_path.display(),
-                cache_mb = normal_cache_size / (1024 * 1024),
-                "HybridStore: Creating new database with standard cache"
-            );
-
-            let mut builder = redb::Builder::new();
-            builder.set_cache_size(normal_cache_size);
-            builder.create(&kv_path)?
-        };
-
-        let total_elapsed = init_start.elapsed();
+        let index_cache_bytes = Self::index_cache_bytes(&config);
         tracing::info!(
             shard_path = %config.shard_path.display(),
-            db_path = %kv_path.display(),
-            existed = db_file_exists,
-            file_size_mb = db_file_size / (1024 * 1024),
-            normal_cache_mb = normal_cache_size / (1024 * 1024),
-            elapsed_ms = total_elapsed.as_millis(),
-            "HybridStore: initialization complete"
+            index_cache_mb = index_cache_bytes / (1024 * 1024),
+            elapsed_ms = init_start.elapsed().as_millis(),
+            "HybridStore: shard opened"
         );
 
         Ok(HybridStore {
-            kv,
+            registry,
+            index_cache_bytes,
             indexes: IndexStates::new(),
             commit_clock_epoch: std::time::Instant::now(),
             doc_dict_epoch: Arc::new(AtomicU64::new(0)),
@@ -602,11 +583,6 @@ impl HybridStore {
         })
     }
 
-    /// Begin a redb write transaction carrying this store's `quick_repair` setting.
-    ///
-    /// Every write transaction is begun here. redb skips the repair on open only when the last
-    /// durable commit recorded its allocator state, so a single commit made without the setting
-    /// is enough to make the next crash pay for a full repair.
     /// This index's document dictionary: the cached copy, or the table's if there is none.
     pub(crate) fn doc_dict(&self, index: &str) -> Result<Arc<DocDict>, StoreError> {
         if let Some(dict) = self.indexes.doc_dict(index) {
@@ -618,14 +594,17 @@ impl HybridStore {
     /// Read this index's dictionary from the table, and cache it if it is news.
     pub(crate) fn reload_doc_dict(&self, index: &str) -> Result<Arc<DocDict>, StoreError> {
         let epoch = self.doc_dict_epoch.load(Ordering::SeqCst);
-        let read_txn = self.kv.begin_read()?;
-        let bytes = match read_txn.open_table(TABLE_DOC_DICT) {
-            Ok(table) => table
-                .get(index)?
-                .map_or_else(Vec::new, |bytes| bytes.value().to_vec()),
-            Err(redb::TableError::TableDoesNotExist(_)) => Vec::new(),
-            Err(err) => return Err(err.into()),
-        };
+        let bytes = self
+            .read_index(index, |read_txn| {
+                Ok(match read_txn.open_table(TABLE_DOC_DICT) {
+                    Ok(table) => table
+                        .get(index)?
+                        .map_or_else(Vec::new, |bytes| bytes.value().to_vec()),
+                    Err(redb::TableError::TableDoesNotExist(_)) => Vec::new(),
+                    Err(err) => return Err(err.into()),
+                })
+            })?
+            .unwrap_or_default();
         let dict = Arc::new(DocDict::new(bytes));
         self.publish_doc_dict(index, &dict, epoch);
         Ok(dict)
@@ -673,13 +652,188 @@ impl HybridStore {
         })
     }
 
-    fn begin_write(&self) -> Result<redb::WriteTransaction, redb::TransactionError> {
-        let mut txn = self.kv.begin_write()?;
-        txn.set_quick_repair(self.config.quick_repair);
-        Ok(txn)
+    /// Begin a write transaction on an index's file; see [`begin_write_on`].
+    fn begin_write(&self, db: &Database) -> Result<redb::WriteTransaction, redb::TransactionError> {
+        begin_write_on(db, self.config.quick_repair)
     }
 
-    /// Make every redb commit so far durable, ahead of a Tantivy commit that may cite it.
+    /// Where `index`'s redb file is, whether or not it exists.
+    pub(crate) fn index_store_path(&self, index: &str) -> Result<PathBuf, StoreError> {
+        Ok(self.index_dir(index)?.join(INDEX_STORE_FILE))
+    }
+
+    /// `index`'s redb file, opened and held if it is not open yet, which admits the index to the
+    /// open set as a writer or a reader does; `None` when the index has no file and `create` is
+    /// false.
+    ///
+    /// What the paths that serve an index use: its writer, and the reads of its documents. Its
+    /// reader does not open the file: a search reads it only to fetch the page's documents. A
+    /// file created here is registered before this returns.
+    pub(crate) fn open_index_db(
+        &self,
+        index: &str,
+        may_close_writers: bool,
+        create: bool,
+    ) -> Result<Option<Arc<Database>>, StoreError> {
+        if let Some(db) = self.indexes.db(index) {
+            self.indexes.touch(index);
+            return Ok(Some(db));
+        }
+        let path = self.index_store_path(index)?;
+        // Before admitting it: an index with nothing to open takes no place in the open set.
+        if !create && !path.exists() {
+            return Ok(None);
+        }
+        self.admit_open_index(index, may_close_writers);
+        let file = self.indexes.lock(index, IndexLock::File);
+        if let Some(db) = self.indexes.db(index) {
+            return Ok(Some(db));
+        }
+        let Some(db) = self.open_index_file(index, &path, create, self.index_cache_bytes, &file)?
+        else {
+            return Ok(None);
+        };
+        let db = Arc::new(db);
+        self.indexes.install_db(index, Arc::clone(&db));
+        Ok(Some(db))
+    }
+
+    /// The held file of an index whose writer the caller holds. A writer is closed together with
+    /// its file, so no file means the index was dropped while the caller waited for the writer:
+    /// retried, the write finds out.
+    fn writer_db(&self, index: &str) -> Result<Arc<Database>, StoreError> {
+        self.indexes
+            .db(index)
+            .ok_or_else(|| StoreError::WriterClosed(index.to_string()))
+    }
+
+    /// Run `f` on `index`'s redb file: the held one when the index is open, otherwise one opened
+    /// for this call alone, which leaves the open set as it was. `None`, without running `f`,
+    /// when the index has no file and `create` is false.
+    ///
+    /// What writes about an index use when it may be closed — its schema row, its checkpoint,
+    /// the durability barrier — so that they do not evict the indexes in use. Reads go through
+    /// [`Self::read_index`], which writes nothing to the file. A file created here holds what `f`
+    /// wrote before it is registered.
+    pub(crate) fn with_index_db<R>(
+        &self,
+        index: &str,
+        create: bool,
+        f: impl FnOnce(&Database) -> Result<R, StoreError>,
+    ) -> Result<Option<R>, StoreError> {
+        if let Some(db) = self.indexes.db(index) {
+            return f(&db).map(Some);
+        }
+        let path = self.index_store_path(index)?;
+        if !create && !path.exists() {
+            return Ok(None);
+        }
+        let file = self.indexes.lock(index, IndexLock::File);
+        self.with_index_db_locked(index, create, &file, f)
+    }
+
+    /// [`Self::with_index_db`] for a caller that holds the index's file lock.
+    fn with_index_db_locked<R>(
+        &self,
+        index: &str,
+        create: bool,
+        file: &IndexLockGuard<'_>,
+        f: impl FnOnce(&Database) -> Result<R, StoreError>,
+    ) -> Result<Option<R>, StoreError> {
+        if let Some(db) = self.indexes.db(index) {
+            return f(&db).map(Some);
+        }
+        let path = self.index_store_path(index)?;
+        match self.open_index_file(index, &path, create, TRANSIENT_CACHE_BYTES, file)? {
+            Some(db) => f(&db).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Run `f` in a read transaction on `index`'s redb file: the held one when the index is open,
+    /// otherwise one opened read-only for this call alone. `None`, without running `f`, when the
+    /// index has no file.
+    ///
+    /// What reads about an index use — its schema, its WAL tail, its counts — and every read that
+    /// goes over all of a shard's indexes. A read-write open is no place for them: redb writes and
+    /// flushes the file's header when it opens one and again when it closes it, so a listing, a
+    /// schema survey or boot's WAL scan over thousands of indexes was thousands of flushes. A
+    /// read-only open writes nothing, and leaves the open set as it was. A file that was not
+    /// closed cleanly cannot be opened read-only; it is opened read-write once, which repairs it.
+    pub(crate) fn read_index<R>(
+        &self,
+        index: &str,
+        f: impl FnOnce(&redb::ReadTransaction) -> Result<R, StoreError>,
+    ) -> Result<Option<R>, StoreError> {
+        if let Some(db) = self.indexes.db(index) {
+            return f(&db.begin_read()?).map(Some);
+        }
+        if !self.index_store_path(index)?.exists() {
+            return Ok(None);
+        }
+        let file = self.indexes.lock(index, IndexLock::File);
+        self.read_index_locked(index, &file, f)
+    }
+
+    /// [`Self::read_index`] for a caller that holds the index's file lock.
+    fn read_index_locked<R>(
+        &self,
+        index: &str,
+        _file: &IndexLockGuard<'_>,
+        f: impl FnOnce(&redb::ReadTransaction) -> Result<R, StoreError>,
+    ) -> Result<Option<R>, StoreError> {
+        if let Some(db) = self.indexes.db(index) {
+            return f(&db.begin_read()?).map(Some);
+        }
+        let path = self.index_store_path(index)?;
+        let mut builder = redb::Builder::new();
+        builder.set_cache_size(TRANSIENT_CACHE_BYTES);
+        match builder.open_read_only(&path) {
+            Ok(db) => f(&db.begin_read()?).map(Some),
+            Err(redb::DatabaseError::Storage(redb::StorageError::Io(e)))
+                if e.kind() == std::io::ErrorKind::NotFound =>
+            {
+                Ok(None)
+            }
+            Err(redb::DatabaseError::RepairAborted) => {
+                let db = open_redb_file(&path, TRANSIENT_CACHE_BYTES, false)?;
+                f(&db.begin_read()?).map(Some)
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Open `index`'s file at `path`, or create it when `create`; `None` when it does not exist
+    /// and `create` is false. A file created is registered before this returns, so the index
+    /// exists from then on, and a start that finds it unregistered deletes it: it was not done.
+    fn open_index_file(
+        &self,
+        index: &str,
+        path: &Path,
+        create: bool,
+        cache_bytes: usize,
+        _file: &IndexLockGuard<'_>,
+    ) -> Result<Option<Database>, StoreError> {
+        if path.exists() {
+            let db = open_redb_file(path, cache_bytes, false)?;
+            if create {
+                self.registry.register(index)?;
+            }
+            return Ok(Some(db));
+        }
+        if !create {
+            return Ok(None);
+        }
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        let db = open_redb_file(path, cache_bytes, true)?;
+        self.registry.register(index)?;
+        Ok(Some(db))
+    }
+
+    /// Make every redb commit so far on `index`'s file durable, ahead of a Tantivy commit that
+    /// may cite it.
     ///
     /// With `wal_sync` off, writes commit at `Durability::None`: visible, not yet on disk. A
     /// Tantivy commit is durable when it returns, so without this a crash after one could keep
@@ -687,14 +841,13 @@ impl HybridStore {
     /// its source, which replay cannot repair because it only ever replays forward (ROADMAP
     /// O1). redb makes every non-durable commit durable with the next durable one, so an empty
     /// `Immediate` transaction is the whole barrier: one flush per Tantivy commit, not one per
-    /// write. With `wal_sync` on every write is durable already, and this does nothing.
-    pub(crate) fn durability_barrier(&self) -> Result<(), StoreError> {
+    /// write. With `wal_sync` on every write is durable already, and this does nothing. Each
+    /// index has a file of its own, so the flush covers this index's writes and no other's.
+    pub(crate) fn durability_barrier(&self, index: &str) -> Result<(), StoreError> {
         if self.config.wal_sync {
             return Ok(());
         }
-        let mut txn = self.begin_write()?;
-        txn.set_durability(Durability::Immediate)?;
-        txn.commit()?;
+        self.with_index_db(index, false, |db| flush_db(db, self.config.quick_repair))?;
         Ok(())
     }
 
@@ -753,22 +906,17 @@ impl HybridStore {
         // merge threads, so that cost lands here — inside the caller's shutdown timeout —
         // instead of on whichever thread outlives it. Dropped after the map's locks are
         // released, as an eviction drops them.
-        drop(self.indexes.take_all());
+        let held = self.indexes.take_all();
 
-        // Force a final redb fsync/flush to reduce WAL replay on startup
+        // A final durable commit on every open index's file before it closes, so the next start
+        // finds each one closed cleanly and replays nothing it need not.
         let redb_start = std::time::Instant::now();
-        match self.begin_write() {
-            Ok(mut txn) => {
-                if let Err(e) = txn.set_durability(Durability::Immediate) {
-                    tracing::warn!(error = %e, "Failed to set durability on shutdown flush");
-                } else if let Err(e) = txn.commit() {
-                    tracing::warn!(error = %e, "Failed to commit shutdown flush transaction");
-                }
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "Failed to open shutdown flush transaction");
+        for db in held.iter().filter_map(|held| held.db()) {
+            if let Err(e) = flush_db(db, self.config.quick_repair) {
+                tracing::warn!(error = %e, "Failed to flush an index's file at shutdown");
             }
         }
+        drop(held);
         let redb_elapsed = redb_start.elapsed();
         if redb_elapsed > std::time::Duration::from_secs(10) {
             tracing::warn!(elapsed = ?redb_elapsed, "Redb shutdown flush exceeded 10s");
@@ -825,11 +973,37 @@ impl HybridStore {
     /// before this, and its reader goes with the rest, or starts after it; without that, a
     /// reader opened before a drop was cached after it, on the dropped index's schema.
     ///
-    /// Callers that are *evicting* must commit first — see `close_index`. Callers that are
-    /// *deleting* must not, and call this directly.
-    fn drop_index_caches(&self, index: &str, _reload: &IndexLockGuard<'_>) {
+    /// The caller holds the index's file lock (`_file`) as well, until what was held is dropped
+    /// here: the file is closed before any open of it can start, which redb would refuse while
+    /// this process still has it open.
+    ///
+    /// Callers that are *evicting* must commit first, and use [`Self::close_index_caches`].
+    /// Callers that are *deleting* must not, and call this directly.
+    fn drop_index_caches(
+        &self,
+        index: &str,
+        _reload: &IndexLockGuard<'_>,
+        _file: &IndexLockGuard<'_>,
+    ) {
         // Dropped here, outside the map's lock: the last reference to a writer joins its threads.
         drop(self.indexes.take(index));
+    }
+
+    /// [`Self::drop_index_caches`] for an eviction: nothing is taken, and `false` returned, while
+    /// a read still holds the index's file, which would otherwise stay open past the close.
+    fn close_index_caches(
+        &self,
+        index: &str,
+        _reload: &IndexLockGuard<'_>,
+        _file: &IndexLockGuard<'_>,
+    ) -> bool {
+        match self.indexes.take_unshared(index) {
+            Some(held) => {
+                drop(held);
+                true
+            }
+            None => false,
+        }
     }
 
     /// This shard's share of the node-wide open-index cap.
@@ -966,7 +1140,12 @@ impl HybridStore {
             let Some(reload) = self.indexes.try_lock(index, IndexLock::Reload) else {
                 return false;
             };
-            self.drop_index_caches(index, &reload);
+            let Some(file) = self.indexes.try_lock(index, IndexLock::File) else {
+                return false;
+            };
+            if !self.close_index_caches(index, &reload, &file) {
+                return false;
+            }
             tracing::debug!(index = %index, "Index closed");
             return true;
         };
@@ -1002,7 +1181,13 @@ impl HybridStore {
         let Some(reload) = self.indexes.try_lock(index, IndexLock::Reload) else {
             return false;
         };
-        self.drop_index_caches(index, &reload);
+        // Busy means the file is being opened, or read without the index being open.
+        let Some(file) = self.indexes.try_lock(index, IndexLock::File) else {
+            return false;
+        };
+        if !self.close_index_caches(index, &reload, &file) {
+            return false;
+        }
         drop(writer);
         tracing::debug!(index = %index, "Index closed");
         true
@@ -1235,8 +1420,9 @@ impl HybridStore {
             "Replaying the WAL tail redb committed after Tantivy's last commit"
         );
 
-        // Start a read transaction on Redb
-        let read_txn = self.kv.begin_read()?;
+        // A read transaction on the index's file, opened with its writer.
+        let db = self.writer_db(index)?;
+        let read_txn = db.begin_read()?;
         let wal_table_name = format!("wal_{}", index);
         let wal_table_def = TableDefinition::<u64, &[u8]>::new(&wal_table_name);
 
@@ -1356,7 +1542,7 @@ impl HybridStore {
                 );
                 // Replay reads committed rows, which on an index reopened in a running process
                 // can still be non-durable ones.
-                self.durability_barrier()?;
+                self.durability_barrier(index)?;
                 commit_writer_at(writer, seq_id)?;
                 replayed_since_commit = 0;
                 replayed_bytes_since_commit = 0;
@@ -1723,15 +1909,16 @@ impl HybridStore {
         }
     }
 
-    /// On-disk Tantivy directory for `index`, validated to stay inside this
-    /// shard's `indices/` directory.
+    /// The directory of `index` in this shard: its redb file and its Tantivy segments, side by
+    /// side, directly in the shard's directory (ROADMAP F13).
     ///
     /// Every path derived from an index name goes through here rather than joining
-    /// directly, so that a name containing `..` or a path separator can never escape the
-    /// shard. That includes names read back from redb or the filesystem, which are
-    /// already trusted — one construction site is what keeps the guarantee checkable.
+    /// directly, so that a name the index-name rule refuses — one with `..` or a path
+    /// separator, or one starting with the `_` of the shard's own files — can never become a
+    /// path. That includes names read back from the registry or the filesystem: one
+    /// construction site is what keeps the guarantee checkable.
     pub fn index_dir(&self, index: &str) -> Result<PathBuf, StoreError> {
-        resolve_index_dir(&self.config.shard_path.join("indices"), index)
+        resolve_index_dir(&self.config.shard_path, index)
     }
 
     /// Opens `index`'s Tantivy index and writer, creating them from the stored schema if this
@@ -1819,10 +2006,15 @@ impl HybridStore {
         }
 
         // Create index directory and Tantivy index if it doesn't exist.
-        // `index_dir` rejects any name that is not a single path component, so a
-        // traversal attempt cannot reach the `create_dir_all` below.
+        // `index_dir` rejects any name the index-name rule does, so a traversal attempt cannot
+        // reach the `create_dir_all` below.
         let index_path = self.index_dir(index)?;
         let init_start = Instant::now();
+
+        // The index's file first, created and registered if this is a new index: the replay
+        // below reads its WAL tail, and every write the writer takes goes to it. Opening it
+        // admits the index to the open set.
+        self.open_index_db(index, true, true)?;
 
         // Determine schema for this index
         let index_schema = self
@@ -1992,8 +2184,8 @@ impl HybridStore {
 
         let writer_arc = Arc::new(Mutex::new(writer));
 
-        // Admitted here rather than on the way in: immediately before the insert it accounts
-        // for, so a failure anywhere above leaves nothing counted as open that is not.
+        // Opening the file admitted the index, and the init lock held here keeps any close off
+        // it; this stamps it as just used.
         self.admit_open_index(index, true);
 
         // Store in cache
@@ -2261,7 +2453,7 @@ impl HybridStore {
         let committed_seq = self.indexes.seq(index);
         // Every write in this writer committed its rows to redb before its document was added,
         // so with the lock held, making redb durable now covers everything this commit publishes.
-        self.durability_barrier()?;
+        self.durability_barrier(index)?;
         // Stamp the sequence into the commit itself, so the checkpoint lands atomically with
         // the segments rather than in a second write that a crash can separate them from.
         match committed_seq {
@@ -2312,8 +2504,9 @@ impl HybridStore {
         let wal_table_name = format!("wal_{}", index);
         let wal_table_def = TableDefinition::<u64, &[u8]>::new(&wal_table_name);
 
-        let mut write_txn = self.begin_write()?;
-        {
+        // No file means the index was dropped since its commit: nothing is left to checkpoint.
+        self.with_index_db(index, false, |db| {
+            let mut write_txn = self.begin_write(db)?;
             write_txn.set_durability(Durability::Immediate)?;
 
             let mut deleted_count = 0usize;
@@ -2325,9 +2518,10 @@ impl HybridStore {
                     false
                 })?;
             }
-
-            let mut meta_table = write_txn.open_table(TABLE_RECOVERY_META)?;
-            meta_table.insert(index, committed_seq)?;
+            {
+                let mut meta_table = write_txn.open_table(TABLE_RECOVERY_META)?;
+                meta_table.insert(index, committed_seq)?;
+            }
 
             if deleted_count > 0 {
                 tracing::debug!(
@@ -2337,8 +2531,9 @@ impl HybridStore {
                     "Checkpointed committed sequence and truncated WAL"
                 );
             }
-        }
-        write_txn.commit()?;
+            write_txn.commit()?;
+            Ok(())
+        })?;
 
         Ok(())
     }
@@ -2409,32 +2604,22 @@ impl HybridStore {
         Ok((seq_id, committed))
     }
 
-    /// Whether this name's schema records that its index was dropped.
+    /// Whether this name's index was dropped: the shard keeps a drop marker for it.
     ///
-    /// Answered from the schema cache in the ordinary case, so a write pays a redb read only
+    /// Answered from the schema cache in the ordinary case, so a write pays a registry read only
     /// for a name this shard has not touched since it opened.
     pub(crate) fn index_was_dropped(&self, index: &str) -> bool {
         if let Some(cached) = self.indexes.schema(index) {
             return cached.state == SchemaState::Dropped;
         }
-        let Ok(read_txn) = self.kv.begin_read() else {
-            return false;
-        };
-        match read_txn.open_table(TABLE_SCHEMA) {
-            Ok(schema_table) => match schema_table.get(index) {
-                Ok(Some(bytes)) => schema_records_a_deletion(bytes.value()),
-                _ => false,
-            },
-            Err(_) => false,
-        }
+        matches!(self.registry.dropped_version(index), Ok(Some(_)))
     }
 
-    /// Whether this shard knows `index` at all, without opening or creating anything.
+    /// Whether this shard holds `index`, without opening or creating anything.
     ///
-    /// The schema table is the registry — `get_index_names` enumerates exactly it — so a row
-    /// there means the index was created, whether or not a document has ever been written to
-    /// it, unless that row records a deletion. The schema cache is checked first because it
-    /// answers both questions at once and costs no transaction.
+    /// The registry lists an index from the moment its file is complete, whether or not a
+    /// document has ever been written to it, until its drop. The schema cache is checked first
+    /// because it answers both questions at once and costs no transaction.
     pub fn index_exists(&self, index: &str) -> bool {
         if let Some(cached) = self.indexes.schema(index) {
             return cached.state == SchemaState::Active;
@@ -2442,20 +2627,7 @@ impl HybridStore {
         if self.indexes.has_writer(index) {
             return true;
         }
-        let Ok(read_txn) = self.kv.begin_read() else {
-            return false;
-        };
-        match read_txn.open_table(TABLE_SCHEMA) {
-            // A row recording a deletion is not an index.
-            Ok(schema_table) => match schema_table.get(index) {
-                Ok(Some(bytes)) => serde_json::from_slice::<IndexSchema>(bytes.value())
-                    .map(|schema| schema.state == SchemaState::Active)
-                    .unwrap_or(true),
-                _ => false,
-            },
-            // No schema table yet, so no index has ever been created here.
-            Err(_) => false,
-        }
+        self.registry.is_live(index).unwrap_or(false)
     }
 
     /// Apply one write: a batch of one, so a single write and a batch cannot differ in what
@@ -2595,153 +2767,174 @@ impl HybridStore {
     /// Documents the index holds on this store, read from its data table: exact, and as cheap as
     /// one table's length. Zero when the index has never held one.
     pub fn document_count(&self, index: &str) -> Result<u64, StoreError> {
-        let read_txn = self.kv.begin_read()?;
         let data_table_name = format!("data_{}", index);
         let data_table_def = TableDefinition::<&str, &[u8]>::new(&data_table_name);
-        match read_txn.open_table(data_table_def) {
-            Ok(table) => Ok(table.len()?),
-            Err(redb::TableError::TableDoesNotExist(_)) => Ok(0),
-            Err(err) => Err(err.into()),
-        }
+        let count = self.read_index(index, |read_txn| {
+            match read_txn.open_table(data_table_def) {
+                Ok(table) => Ok(table.len()?),
+                Err(redb::TableError::TableDoesNotExist(_)) => Ok(0),
+                Err(err) => Err(err.into()),
+            }
+        })?;
+        Ok(count.unwrap_or(0))
     }
 
-    /// Delete all data for an index using redb's efficient delete_table() function.
-    /// If delete_schema is true, also removes schema metadata from TABLE_SCHEMA.
+    /// Delete an index's data: with `delete_schema`, the index itself; without, its documents.
+    ///
+    /// **A drop** (`delete_schema`) takes two steps. The registry records it durably — the index
+    /// no longer listed, and a drop marker kept at a version above its schema's — and then the
+    /// index's directory is deleted, its file and its segments with it. A start that finds the
+    /// directory of an index the registry does not list finishes the delete.
+    ///
+    /// **Without** `delete_schema`, the index stays, with its schema: its file loses the
+    /// documents, the WAL, the dictionary and the recovery checkpoint in one transaction, and
+    /// the Tantivy files go, so the next write builds the index afresh.
     pub fn delete_index_data(&self, index: &str, delete_schema: bool) -> Result<(), StoreError> {
         // Resolve (and validate) the directory before mutating any state, so an
         // invalid name cannot drop caches or redb tables on its way to failing.
         let index_path = self.index_dir(index)?;
 
         // Held until the directory is gone, so a reader's open either finished first, and is
-        // dropped with the rest, or finds no index to open.
+        // dropped with the rest, or finds no index to open; and so is the file lock, so that no
+        // read opens the file meanwhile.
         let reload = self.indexes.lock(index, IndexLock::Reload);
+        let file = self.indexes.lock(index, IndexLock::File);
 
-        // Remove from caches first — everything an eviction drops, and deliberately without the
-        // commit that precedes one: this data is about to stop existing.
-        self.drop_index_caches(index, &reload);
+        if delete_schema {
+            // The schema as stored, read before the file closes: the marker goes above it. A
+            // file that cannot be read does not stop its own drop; the cached schema stands in.
+            let cached = self.indexes.schema(index);
+            let stored = match self
+                .read_index_locked(index, &file, |txn| read_schema_row(txn, index))
+            {
+                Ok(stored) => stored.flatten(),
+                Err(e) => {
+                    tracing::warn!(
+                        index = %index,
+                        error = %e,
+                        "Could not read the schema of the index being dropped; dropping it anyway"
+                    );
+                    None
+                }
+            };
+            let previous = stored.or_else(|| {
+                cached
+                    .filter(|schema| schema.state == SchemaState::Active)
+                    .map(|schema| (*schema).clone())
+            });
 
-        // Held past the transaction so the cache can take it, which is what lets
-        // `index_was_dropped` answer from memory.
-        let mut tombstone: Option<IndexSchema> = None;
+            // Remove from caches first — everything an eviction drops, and deliberately without
+            // the commit that precedes one: this data is about to stop existing.
+            self.drop_index_caches(index, &reload, &file);
 
-        // Delete redb tables completely using delete_table() for efficiency
-        let mut write_txn = self.begin_write()?;
-        {
-            // Index deletion always uses Immediate durability for critical metadata operations
+            // Above the dropped schema's version, so a write still carrying it cannot install
+            // it over the marker.
+            let tombstone = previous
+                .map(|previous| IndexSchema::drop_marker(previous.version.saturating_add(1)));
+            self.registry
+                .record_drop(index, tombstone.as_ref().map(|marker| marker.version))?;
+            self.forget_doc_dict(index);
+            if let Some(tombstone) = tombstone {
+                tracing::debug!(
+                    index = %index,
+                    version = tombstone.version,
+                    "Index dropped; its marker is in the registry"
+                );
+                // What lets `index_was_dropped` answer from memory.
+                self.indexes.set_schema(index, Arc::new(tombstone));
+            }
+
+            if index_path.exists() {
+                fs::remove_dir_all(&index_path)?;
+            }
+            return Ok(());
+        }
+
+        // The documents only. The file is cleared through the handle the index holds, kept
+        // past the caches it is dropped with, or opened for this alone if it holds none.
+        let held = self.indexes.db(index);
+        self.drop_index_caches(index, &reload, &file);
+        let clear = |db: &Database| -> Result<(), StoreError> {
+            let mut write_txn = self.begin_write(db)?;
             write_txn.set_durability(Durability::Immediate)?;
-            tracing::trace!(index = %index, durability = "Immediate", "Index deletion durability set");
-
             let data_table_name = format!("data_{}", index);
             let wal_table_name = format!("wal_{}", index);
-            let data_table_def = TableDefinition::<&str, &[u8]>::new(&data_table_name);
-            let wal_table_def = TableDefinition::<u64, &[u8]>::new(&wal_table_name);
-
-            // Delete tables using redb's delete_table function (more efficient than manual clearing)
-            // Note: delete_table returns bool indicating if table existed, we ignore the result
-            let _ = write_txn.delete_table(data_table_def)?;
-            let _ = write_txn.delete_table(wal_table_def)?;
-
+            let _ =
+                write_txn.delete_table(TableDefinition::<&str, &[u8]>::new(&data_table_name))?;
+            let _ = write_txn.delete_table(TableDefinition::<u64, &[u8]>::new(&wal_table_name))?;
             // The dictionary goes with the rows compressed against it: the name's next rows
             // start one of their own.
             {
                 let mut dict_table = write_txn.open_table(TABLE_DOC_DICT)?;
                 let _ = dict_table.remove(index)?;
             }
-
-            // Drop the recovery checkpoint together with the data it describes. A stale
-            // checkpoint outlives the deleted index and, once the name is recreated, reads
-            // as "already synced" far beyond the new WAL — which would skip recovery for an
-            // index that genuinely needs it.
+            // And the recovery checkpoint with the data it describes: kept, it would read as
+            // "already synced" far beyond the new WAL, and skip a replay the index needs.
             {
                 let mut meta_table = write_txn.open_table(TABLE_RECOVERY_META)?;
                 let _ = meta_table.remove(index)?;
             }
-
-            // Dropping the schema records the deletion rather than removing the row. The
-            // fields go, so the next write samples afresh; the row stays, so a write already
-            // in flight reads that the index is gone.
-            if delete_schema {
-                let mut schema_table = write_txn.open_table(TABLE_SCHEMA)?;
-                let previous = schema_table
-                    .get(index)?
-                    .and_then(|bytes| serde_json::from_slice::<IndexSchema>(bytes.value()).ok());
-                if let Some(previous) = previous {
-                    let mut new_tombstone = IndexSchema {
-                        state: SchemaState::Dropped,
-                        // Above the dropped schema's, so a write still carrying it cannot
-                        // install it over this row.
-                        version: previous.version.saturating_add(1),
-                        ..IndexSchema::default()
-                    };
-                    new_tombstone.fields.clear();
-                    let encoded = serde_json::to_vec(&new_tombstone)
-                        .map_err(|e| StoreError::Serialization(e.to_string()))?;
-                    schema_table.insert(index, encoded.as_slice())?;
-                    tracing::debug!(
-                        index = %index,
-                        version = new_tombstone.version,
-                        "Schema dropped; recorded the deletion in TABLE_SCHEMA"
-                    );
-                    tombstone = Some(new_tombstone);
-                }
-            } else {
-                tracing::debug!(index = %index, "Keeping schema metadata in TABLE_SCHEMA");
+            write_txn.commit()?;
+            Ok(())
+        };
+        match held {
+            Some(db) => clear(&db)?,
+            None => {
+                self.with_index_db_locked(index, false, &file, clear)?;
             }
         }
-        write_txn.commit()?;
         self.forget_doc_dict(index);
+        tracing::debug!(index = %index, "Index cleared; its schema is kept");
 
-        if let Some(tombstone) = tombstone {
-            self.indexes.set_schema(index, Arc::new(tombstone));
-        }
-
-        // Remove tantivy directory
+        // The Tantivy files: everything in the directory but the index's own file.
         if index_path.exists() {
-            fs::remove_dir_all(&index_path)?;
+            for entry in fs::read_dir(&index_path)? {
+                let entry = entry?;
+                if entry.file_name() == INDEX_STORE_FILE {
+                    continue;
+                }
+                if entry.file_type()?.is_dir() {
+                    fs::remove_dir_all(entry.path())?;
+                } else {
+                    fs::remove_file(entry.path())?;
+                }
+            }
         }
-
         Ok(())
     }
 
-    /// Store schema for an index
+    /// Store schema for an index, creating the index's file if it has none.
     pub fn store_schema(&self, index_name: &str, schema: &IndexSchema) -> Result<(), StoreError> {
         let schema_bytes =
             serde_json::to_vec(schema).map_err(|e| StoreError::Serialization(e.to_string()))?;
 
-        let mut write_txn = self.begin_write()?;
-        {
+        self.with_index_db(index_name, true, |db| {
+            let mut write_txn = self.begin_write(db)?;
             // Schema changes always use Immediate durability for critical metadata
             write_txn.set_durability(Durability::Immediate)?;
-            tracing::trace!(index = %index_name, durability = "Immediate", "Schema persistence durability set");
-
-            let mut schema_table = write_txn.open_table(TABLE_SCHEMA)?;
-            schema_table.insert(index_name, schema_bytes.as_slice())?;
-        }
-        write_txn.commit()?;
-
+            {
+                let mut schema_table = write_txn.open_table(TABLE_SCHEMA)?;
+                schema_table.insert(index_name, schema_bytes.as_slice())?;
+            }
+            write_txn.commit()?;
+            Ok(())
+        })?;
         Ok(())
     }
 
-    /// Get schema for an index
     /// The query-cost policy this store applies — the node's `[security.limits]` query bounds.
     pub fn query_policy(&self) -> &QueryPolicy {
         &self.config.query
     }
 
+    /// The schema an index's file stores, or its drop marker when the index was dropped.
     pub fn get_schema(&self, index_name: &str) -> Result<Option<IndexSchema>, StoreError> {
-        let read_txn = self.kv.begin_read()?;
-
-        match read_txn.open_table(TABLE_SCHEMA) {
-            Ok(schema_table) => match schema_table.get(index_name)? {
-                Some(value) => {
-                    let schema: IndexSchema = serde_json::from_slice(value.value())
-                        .map_err(|e| StoreError::Serialization(e.to_string()))?;
-                    Ok(Some(schema))
-                }
-                None => Ok(None),
-            },
-            Err(_) => Ok(None), // Table doesn't exist yet
+        if let Some(version) = self.registry.dropped_version(index_name)? {
+            return Ok(Some(IndexSchema::drop_marker(version)));
         }
+        Ok(self
+            .read_index(index_name, |txn| read_schema_row(txn, index_name))?
+            .flatten())
     }
 
     /// Get schema from cache, or load from Tantivy and cache it
@@ -2759,7 +2952,9 @@ impl HybridStore {
         // Always load stored schema first (may contain non-indexed fields)
         let stored_schema = self.get_schema(index)?;
 
-        if index_path.exists() {
+        // A Tantivy index, not just the directory: the index's file is in the directory from
+        // before its first segment.
+        if index_path.join("meta.json").exists() {
             let tantivy_index = open_tantivy_index(&index_path)?;
 
             // Derive schema from Tantivy (indexed fields only, excludes 'id')
@@ -2894,43 +3089,23 @@ impl HybridStore {
         let wal_table_name = format!("wal_{}", index);
         let wal_table_def = TableDefinition::<u64, &[u8]>::new(&wal_table_name);
 
-        let read_txn = self.kv.begin_read()?;
-        match read_txn.open_table(wal_table_def) {
-            Ok(table) => Ok(table.len()?),
-            // No table at all: the index has never been written to.
-            Err(_) => Ok(0),
-        }
+        let pending = self.read_index(index, |read_txn| {
+            match read_txn.open_table(wal_table_def) {
+                Ok(table) => Ok(table.len()?),
+                // No table at all: the index has never been written to.
+                Err(_) => Ok(0),
+            }
+        })?;
+        Ok(pending.unwrap_or(0))
     }
 
-    /// Get max WAL ID for a specific index
-    /// Uses B-tree last() for O(log n) access instead of O(n) full table scan
+    /// The highest sequence in `index`'s WAL, or 0 when its WAL is empty.
     pub(crate) fn get_max_wal_id_for_index(&self, index: &str) -> Result<u64, StoreError> {
-        let wal_table_name = format!("wal_{}", index);
-        let wal_table_def = TableDefinition::<u64, &[u8]>::new(&wal_table_name);
-
-        let read_txn = self.kv.begin_read()?;
-
-        match read_txn.open_table(wal_table_def) {
-            Ok(wal_table) => {
-                // redb B-tree stores keys in sorted order; last() is O(log n)
-                if let Some(result) = wal_table.last()? {
-                    let max_id = result.0.value();
-                    tracing::debug!(
-                        index = %index,
-                        max_wal_id = max_id,
-                        "Retrieved max WAL ID from redb (B-tree last)"
-                    );
-                    Ok(max_id)
-                } else {
-                    tracing::debug!(index = %index, "WAL table is empty, returning 0");
-                    Ok(0)
-                }
-            }
-            Err(_) => {
-                tracing::debug!(index = %index, "WAL table does not exist, returning 0");
-                Ok(0) // Table doesn't exist yet
-            }
-        }
+        let max_id = self
+            .read_index(index, |txn| wal_tail_end(txn, index))?
+            .unwrap_or(0);
+        tracing::debug!(index = %index, max_wal_id = max_id, "Read the end of the WAL");
+        Ok(max_id)
     }
 
     /// Record `seq` in the recovery metadata table on its own.
@@ -2939,13 +3114,16 @@ impl HybridStore {
     /// the same table through [`Self::checkpoint_committed`], together with the WAL truncation
     /// the checkpoint authorises, so that the two can never be separated by a crash.
     pub(crate) fn persist_committed_seq(&self, index: &str, seq: u64) -> Result<(), StoreError> {
-        let mut write_txn = self.begin_write()?;
-        {
+        self.with_index_db(index, false, |db| {
+            let mut write_txn = self.begin_write(db)?;
             write_txn.set_durability(Durability::Immediate)?;
-            let mut meta_table = write_txn.open_table(TABLE_RECOVERY_META)?;
-            meta_table.insert(index, seq)?;
-        }
-        write_txn.commit()?;
+            {
+                let mut meta_table = write_txn.open_table(TABLE_RECOVERY_META)?;
+                meta_table.insert(index, seq)?;
+            }
+            write_txn.commit()?;
+            Ok(())
+        })?;
         Ok(())
     }
 
@@ -2958,14 +3136,13 @@ impl HybridStore {
         &self,
         index: &str,
     ) -> Result<Option<u64>, StoreError> {
-        let read_txn = self.kv.begin_read()?;
-        match read_txn.open_table(TABLE_RECOVERY_META) {
-            Ok(meta_table) => match meta_table.get(index)? {
-                Some(guard) => Ok(Some(guard.value())),
-                None => Ok(None),
-            },
-            Err(_) => Ok(None), // Table doesn't exist yet
-        }
+        let persisted = self.read_index(index, |read_txn| {
+            match read_txn.open_table(TABLE_RECOVERY_META) {
+                Ok(meta_table) => Ok(meta_table.get(index)?.map(|guard| guard.value())),
+                Err(_) => Ok(None), // Table doesn't exist yet
+            }
+        })?;
+        Ok(persisted.flatten())
     }
 
     /// Warm one index so the first query does not pay cold-start costs.
@@ -3140,6 +3317,9 @@ impl HybridStore {
             return self.apply_batch_attempt(index, ops, attempt + 1);
         };
         drop(init_guard);
+        // The file the index holds while its writer is held, taken before any sequence is
+        // reserved: a writer still live has its file.
+        let db = self.writer_db(index)?;
 
         // Read before the transaction: evolution, shadow filtering and the Tantivy documents all
         // need it, and none of them needs the txn.
@@ -3332,8 +3512,8 @@ impl HybridStore {
             }
         }
 
-        // Single transaction for all operations
-        let mut write_txn = self.begin_write()?;
+        // Single transaction for all operations.
+        let mut write_txn = self.begin_write(&db)?;
         let batch_size = ops_len as u64;
 
         /// The last operation for an id in this batch. A batch may name the same id several
@@ -3694,6 +3874,51 @@ impl HybridStore {
         (recovered, failed)
     }
 
+    /// Whether each of `indexes` has a WAL tail, in their order: each index's file opened for
+    /// the look and closed after it unless the index is already open, by as many threads as
+    /// [`RECOVERY_GATE`] lets read at once.
+    fn scan_wal_tails(&self, indexes: &[String]) -> Vec<bool> {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let found: Vec<std::sync::OnceLock<bool>> =
+            indexes.iter().map(|_| std::sync::OnceLock::new()).collect();
+        let workers = std::thread::available_parallelism()
+            .map(|p| p.get())
+            .unwrap_or(4)
+            .clamp(1, 4)
+            .min(indexes.len());
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| {
+                    loop {
+                        let at = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(index) = indexes.get(at) else {
+                            break;
+                        };
+                        let _permit = RECOVERY_GATE.acquire();
+                        let has_tail = match self.read_index(index, |txn| wal_tail_end(txn, index))
+                        {
+                            Ok(end) => end.unwrap_or(0) > 0,
+                            Err(e) => {
+                                tracing::warn!(
+                                    index = %index,
+                                    error = %e,
+                                    "Could not read the WAL tail; recovery will try the index"
+                                );
+                                true
+                            }
+                        };
+                        let _ = found[at].set(has_tail);
+                    }
+                });
+            }
+        });
+        // A worker that panicked left its index unread: recovery tries it, as a read error does.
+        found
+            .into_iter()
+            .map(|has_tail| has_tail.into_inner().unwrap_or(true))
+            .collect()
+    }
+
     /// Phase 1 of startup: replay the WAL tail of every index that has one.
     ///
     /// redb and Tantivy have each finished their own recovery before this runs — redb by
@@ -3701,12 +3926,15 @@ impl HybridStore {
     /// published. Neither costs time proportional to the data it holds. All that is left is
     /// the gap between them, and this closes it.
     ///
-    /// Finding the indices in that gap costs one redb read transaction for the whole shard.
-    /// A commit deletes the WAL entries it covers, so a non-empty `wal_<index>` is exactly
-    /// the set of writes Tantivy may be missing, and an empty one means the index is in sync:
-    /// no Tantivy open, no metadata lookup, no searcher. That is what keeps boot bounded by
-    /// how much was in flight when the process stopped rather than by how much data the node
-    /// holds — an idle 30 TB index is one B-tree descent, the same as an empty one.
+    /// Finding the indices in that gap means opening every index's file and looking at its
+    /// WAL: one B-tree descent each, in parallel, as many at once as [`RECOVERY_GATE`] allows
+    /// (ROADMAP F13, question 1). A commit deletes the WAL entries it covers, so a non-empty
+    /// `wal_<index>` is exactly the set of writes Tantivy may be missing, and an empty one means
+    /// the index is in sync: its file is closed again, and no Tantivy open, no metadata lookup,
+    /// no searcher follows. That is what keeps boot bounded by how much was in flight when the
+    /// process stopped rather than by how much data the node holds — an idle 30 TB index costs
+    /// what an empty one does. A file that cannot be read is counted as having a tail, so its
+    /// recovery fails, and says why, where it would otherwise be skipped.
     ///
     /// Returns the plan for phase 2. Recovery and warmup are deliberately split: recovery
     /// is a correctness requirement and blocks, warmup is a latency optimization and does
@@ -3720,31 +3948,16 @@ impl HybridStore {
             return Ok(WarmupPlan::default());
         }
 
-        // One read transaction for the whole partition. Per-index transactions were a long
-        // tail of small redb operations at high index counts, and there is nothing to gain
-        // from them: this is a point-in-time question, and a single snapshot answers it for
-        // every index at once.
+        let has_tail = self.scan_wal_tails(&index_names);
         let mut needs_recovery = Vec::new();
-        {
-            let read_txn = self.kv.begin_read()?;
-            for index_name in &index_names {
-                let wal_table_name = format!("wal_{}", index_name);
-                let wal_table_def = TableDefinition::<u64, &[u8]>::new(&wal_table_name);
-                let has_tail = match read_txn.open_table(wal_table_def) {
-                    // `last()` descends to the rightmost leaf; it does not scan the table.
-                    Ok(table) => table.last()?.is_some(),
-                    // No table at all: the index has never been written to.
-                    Err(_) => false,
-                };
-
-                if has_tail {
-                    self.indexes
-                        .set_warmup_state(index_name, IndexWarmupState::Recovering);
-                    needs_recovery.push(index_name.clone());
-                } else {
-                    self.indexes
-                        .set_warmup_state(index_name, IndexWarmupState::Cold);
-                }
+        for (index_name, has_tail) in index_names.iter().zip(has_tail) {
+            if has_tail {
+                self.indexes
+                    .set_warmup_state(index_name, IndexWarmupState::Recovering);
+                needs_recovery.push(index_name.clone());
+            } else {
+                self.indexes
+                    .set_warmup_state(index_name, IndexWarmupState::Cold);
             }
         }
 

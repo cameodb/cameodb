@@ -542,7 +542,7 @@ first written down here, so the chronology stays visible under the cost ordering
 | [F10](#f10--fast-field-projection-the-pages-fields-answered-from-the-columns) | Fast-field projection — the page's fields answered from the columns, and the fetch phase skipped when they can be; the last layer of the search-economics work opened by the TS5 outage — deferred: the gain over the two-phase search is small for today's workloads, and the design is filed so it can be picked up | — | 2026-10-09 | 💭 |
 | [F11](docs/ROADMAP-ARCHIVE.md#f11--the-disk-a-delete-frees-was-never-returned) | The disk a delete frees was never returned — `cameodb compact` and `--rewrite` (redb, offline), `POST /_admin/index/{index}/merge` (Tantivy, online), and `[search] reclaim_deleted_ratio` rewriting a segment past a deleted share without asking, done 2026-11-09 | — | 2026-10-16 | ✅ |
 | [F12](#f12--times-reported-to-the-microsecond) | Times reported to the microsecond — a decimal `took_ms` and stage timings — deferred 2026-12-07: milliseconds stay the resolution for now, and the design is filed | — | 2026-11-30 | 💭 |
-| [F13](#f13--one-redb-file-per-index-in-the-indexs-directory) | One redb file per index, in the index's directory — a per-shard `_registry.redb` for names and drop markers, a drop as a file deletion, the old layout split in place (a single-index shard file moved by rename), index directories in the shard's directory with no `indices/` level; in 0.4.0 ahead of V2, decided 2026-12-14 | — | 2026-12-08 | 📋 |
+| [F13](#f13--one-redb-file-per-index-in-the-indexs-directory) | One redb file per index, in the index's directory — a per-shard `_registry.redb` for names and drop markers, a drop as a file deletion, the old layout split in place (a single-index shard file moved by rename), index directories in the shard's directory with no `indices/` level; in 0.4.0 ahead of V2, decided 2026-12-14 | — | 2026-12-08 | ◐ |
 | [P1](docs/ROADMAP-ARCHIVE.md#p1--a-hits-arrays-are-capped-the-way-its-hits-are) | A hit's arrays are capped the way its hits are — `[search] default_array_limit`, `[security.limits] max_array_limit`, `array N` per request; found validating 0.3.7 on the threat-intel dataset, where one field carries a few hundred thousand addresses | — | 2026-10-19 | ✅ |
 | [P2](docs/ROADMAP-ARCHIVE.md#p2--one-declaration-of-an-indexs-default-fields) | One declaration of an index's default fields — `default_fields` is the only list, each field's `default_search` the effective set; `searched_by_default` dropped, and `data load --id` keeps a declared list | — | 2026-10-20 | ✅ |
 | [P3](docs/ROADMAP-ARCHIVE.md#p3--a-schema-read-is-a-schema-write) | A schema read is a schema write — `PUT /_config` takes a `GET /_config` as it is, and the read reports the record option, `learned` and the routing field it lacked, so a saved read restores its index and the thumbprint proves it | — | 2026-10-21 | ✅ |
@@ -1645,11 +1645,29 @@ node read from decimals.
 
 ### F13 — One redb file per index, in the index's directory
 
-📋 **Planned** 2026-12-08; in 0.4.0, ahead of [V2](#v2--document-versions-and-delete-markers),
+◐ **Partial** — planned 2026-12-08; in 0.4.0, ahead of [V2](#v2--document-versions-and-delete-markers),
 decided 2026-12-14 with the five questions below.
+
+**Built 2026-12-14:** the layout (no `indices/` level, shard-level names starting with `_`, the
+name rule in the storage crate), `_registry.redb` with its drop markers, a drop as a marker then
+the directory deleted (finished at the next start if stopped between), the index's file owned by
+its `IndexState`, opened with the index and closed on eviction, boot's partition step opening
+every file read-only in parallel under the replay semaphore and closing those with no tail
+(reads over closed indexes — schemas, counts, listings — open them read-only too: a read-write
+open writes and flushes the header on open and close, which the cluster suite showed as
+timeouts at about 4,000 indexes a shard), the in-place
+upgrade of a 0.3 shard on start and as `cameodb migrate`, `cameodb compact` enumerating the
+per-index files and the registry, the index size read from the file, and the docs (ARCHITECTURE,
+DEPLOYMENT, the upgrade note). Tests: `crates/storage/tests/shard_layout_test.rs`, all of the list
+below up to the cache budget, except the node digest across the split (rows, schema records and
+counts are compared instead). **Still to do:** `cameodb compact --index`; the cache budget below
+— redb's cache is provisionally B ÷ N per open file, clamped to 1–256 MB, with no pool, no √
+target and no resizing — with its tests and measurements; the "several indexes, one large"
+variant (question 3), measured.
+
 Feasibility measured 2026-10-16 on redb 4.4; the figures below are from that run.
 
-**Today.** A shard is `shard-<uuid>/` holding one `store.redb` for every index, plus
+**Before F13** (0.3). A shard is `shard-<uuid>/` holding one `store.redb` for every index, plus
 `indices/<index>/` with that index's Tantivy files. `store.redb` holds `data_<index>` and
 `wal_<index>` for each index, and three shared tables keyed by index name: `schema`,
 `_recovery_meta` and `_doc_dict` (X1). `HybridStore` opens it as one `kv: Database`
@@ -1892,6 +1910,8 @@ Later improvements:
 - An evicted index closes its file, and reopens it on the next search.
 - A crash with a WAL tail in one index replays that index alone, and boot leaves no other
   index's file open.
+- Boot's scan, a listing, schema reads and counts of closed indexes leave their files byte for
+  byte as they were (read-only opens).
 - The grants of the open files never add up to more than B, with N indexes open and more being
   opened.
 - A new index is granted `base`. A file whose size moves past 2× of its target is reopened at

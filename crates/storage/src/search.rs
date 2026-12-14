@@ -17,7 +17,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
-use redb::{ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
+use redb::{ReadableDatabase, TableDefinition};
 use serde_json::Value as JsonValue;
 use tantivy::schema::{Document, Value as TantivyValue};
 use tantivy::{Index, IndexReader};
@@ -204,11 +204,14 @@ pub(crate) const TANTIVY_DATA_FILE_EXTENSIONS: &[&str] =
 
 /// Measure the on-disk size of a Tantivy index.
 ///
-/// Callers pass the index directory (`<shard>/indices/<name>`). `fs::metadata(dir).len()`
+/// Callers pass the index directory (`<shard>/<name>`). `fs::metadata(dir).len()`
 /// reports the size of the directory entry itself — a couple of KB regardless of contents —
 /// so summing the files inside is the only way to size an index. Tantivy lays its segment
 /// files out flat, so one non-recursive `read_dir` suffices: a `getdents` plus a `stat`
 /// per file.
+///
+/// The index's redb file shares the directory and is not counted: this is the Tantivy index's
+/// size, which is what sizes its writer.
 ///
 /// A plain file path is measured directly, so the function is meaningful for any path a
 /// caller might reasonably hand it.
@@ -222,6 +225,13 @@ pub(crate) fn index_size_bytes(index_path: &Path) -> Option<u64> {
 
     let mut total = 0u64;
     for entry in fs::read_dir(index_path).ok()?.flatten() {
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(crate::store::INDEX_STORE_FILE)
+        {
+            continue;
+        }
         if let Ok(entry_meta) = entry.metadata()
             && entry_meta.is_file()
         {
@@ -414,18 +424,16 @@ impl HybridStore {
 
     /// Get document by key from specific index
     pub fn get_by_key(&self, index: &str, key: &str) -> Result<Option<Vec<u8>>, StoreError> {
-        // A key lookup opens nothing — redb's tables are shared and this reads one directly —
-        // but it is still a reference to this index, and the eviction order is "least recently
-        // used", not "least recently opened". An index answering lookups all day would
-        // otherwise read as the coldest thing on the shard and be evicted out from under a
-        // tenant who is plainly using it. `touch_open_index` only stamps an index that is
-        // already open, so this cannot admit one.
-        self.touch_open_index(index);
+        // A lookup opens the index's file, and holds it as a search's reader would: an index
+        // answering lookups all day is in use, and LRU orders by use.
+        let Some(db) = self.open_index_db(index, false, false)? else {
+            return Ok(None);
+        };
 
         let data_table_name = format!("data_{}", index);
         let data_table_def = TableDefinition::<&str, &[u8]>::new(&data_table_name);
 
-        let read_txn = self.kv.begin_read()?;
+        let read_txn = db.begin_read()?;
 
         match read_txn.open_table(data_table_def) {
             Ok(data_table) => match data_table.get(key)? {
@@ -469,8 +477,13 @@ impl HybridStore {
         let data_table_name = format!("data_{}", index);
         let data_table_def = TableDefinition::<&str, &[u8]>::new(&data_table_name);
 
+        // The index's file, opened and held as a search's reader is: this is the fetch of the
+        // search's page.
+        let Some(db) = self.open_index_db(index, false, false)? else {
+            return Ok(Vec::new());
+        };
         // Single read transaction for all keys.
-        let read_txn = self.kv.begin_read()?;
+        let read_txn = db.begin_read()?;
         let data_table = match read_txn.open_table(data_table_def) {
             Ok(table) => table,
             // An index never written holds nothing. Any other failure is the store's, and
@@ -517,9 +530,12 @@ impl HybridStore {
     ) -> Result<Vec<bool>, StoreError> {
         let data_table_name = format!("data_{}", index);
         let data_table_def = TableDefinition::<&str, &[u8]>::new(&data_table_name);
+        let Some(db) = self.open_index_db(index, false, false)? else {
+            return Ok(vec![false; keys.len()]);
+        };
         let mut present = Vec::with_capacity(keys.len());
         for chunk in keys.chunks(PRESENCE_TXN_KEYS) {
-            let read_txn = self.kv.begin_read()?;
+            let read_txn = db.begin_read()?;
             let data_table = match read_txn.open_table(data_table_def) {
                 Ok(table) => table,
                 // An index never written holds none of them. Any other failure is the store's,
@@ -598,6 +614,9 @@ impl HybridStore {
         // only writers would leave a search-only workload unbounded. Admitted as a reader: it may close only indexes
         // that hold no writer, so a search never pays another index's commit.
         self.admit_open_index(index, false);
+        // Its redb file is not opened here: the fetch that reads a page's documents opens it,
+        // and a warmup of every reader, or a search of counts alone, never does. Each open and
+        // close of a redb file writes and flushes its header.
 
         // An open is a reload's equal: it reads `meta.json` and publishes a searcher. Under
         // the reload lock, a commit's reload either finds the reader this puts in the map or
@@ -1748,11 +1767,12 @@ impl HybridStore {
         let fetch_start = Instant::now();
         let data_table_name = format!("data_{index}");
         let data_table_def = TableDefinition::<&str, &[u8]>::new(&data_table_name);
-        let read_txn = self.kv.begin_read()?;
-        let data_table = match read_txn.open_table(data_table_def) {
-            Ok(table) => Some(table),
-            Err(redb::TableError::TableDoesNotExist(_)) => None,
-            Err(err) => return Err(err.into()),
+        let db = self.open_index_db(index, false, false)?;
+        let read_txn = db.as_ref().map(|db| db.begin_read()).transpose()?;
+        let data_table = match read_txn.as_ref().map(|txn| txn.open_table(data_table_def)) {
+            Some(Ok(table)) => Some(table),
+            None | Some(Err(redb::TableError::TableDoesNotExist(_))) => None,
+            Some(Err(err)) => return Err(err.into()),
         };
         let mut doc_dict = None;
         let mut verified: HashMap<tantivy::index::SegmentId, Vec<tantivy::DocId>> = HashMap::new();
@@ -1975,113 +1995,19 @@ impl HybridStore {
         ))
     }
 
-    /// Get adaptive sample count based on table size.
-    /// Larger tables get more samples for better statistical accuracy,
-    /// while maintaining O(1) fixed cost (not O(N)).
-    pub(crate) fn get_adaptive_sample_count(table_count: u64) -> u64 {
-        match table_count {
-            0..=200 => table_count,     // Exact for tiny tables
-            201..=10_000 => 200,        // 200 samples for small tables
-            10_001..=100_000 => 300,    // 300 samples for medium tables
-            100_001..=1_000_000 => 400, // 400 samples for large tables
-            _ => 500,                   // 500 samples for huge tables (millions+)
-        }
-    }
-
-    /// Calculate table size using Hybrid Exact/Sampling Estimation algorithm
-    ///
-    /// Uses adaptive sampling: larger tables get more samples for better accuracy.
-    /// - Tiny tables (≤200): Exact calculation by iterating all records
-    /// - Small tables (≤10K): 200 samples
-    /// - Medium tables (≤100K): 300 samples
-    /// - Large tables (≤1M): 400 samples
-    /// - Huge tables (>1M): 500 samples
-    ///
-    /// Returns (raw_size, is_estimated) where raw_size is the calculated/estimated size
-    /// and is_estimated indicates whether sampling was used
-    pub(crate) fn calculate_table_size_estimated(
-        &self,
-        table: &redb::ReadOnlyTable<&str, &[u8]>,
-    ) -> Result<(u64, bool), StoreError> {
-        let count = table.len()?;
-        let sample_count = Self::get_adaptive_sample_count(count);
-
-        if count <= sample_count {
-            // Exact calculation for small tables
-            let mut total_size = 0u64;
-            for result in table.iter()? {
-                let (key, value): (redb::AccessGuard<&str>, redb::AccessGuard<&[u8]>) = result?;
-                total_size += key.value().len() as u64 + value.value().len() as u64;
-            }
-            Ok((total_size, false))
-        } else {
-            // Sample-based estimation for large tables
-            let mut sample_size = 0u64;
-            let mut actual_samples = 0u64;
-
-            for result in table.iter()?.take(sample_count as usize) {
-                let (key, value): (redb::AccessGuard<&str>, redb::AccessGuard<&[u8]>) = result?;
-                sample_size += key.value().len() as u64 + value.value().len() as u64;
-                actual_samples += 1;
-            }
-
-            let average_row_size = if actual_samples > 0 {
-                sample_size as f64 / actual_samples as f64
-            } else {
-                0.0
-            };
-
-            let estimated_raw_size = (average_row_size * count as f64) as u64;
-
-            tracing::trace!(
-                table_count = count,
-                sample_count = actual_samples,
-                avg_row_size = average_row_size as u64,
-                estimated_size = estimated_raw_size,
-                "Adaptive sampling used for table size estimation"
-            );
-
-            Ok((estimated_raw_size, true))
-        }
-    }
-
     /// Gather per-index statistics and timing information for this shard.
     ///
-    /// PERFORMANCE: This function now uses batch measurement to avoid N² complexity.
-    /// All indexes are measured once in a single pass, reusing a single transaction.
+    /// Every index the registry lists is measured once, in one pass, and each measurement is
+    /// cached; see [`Self::batch_measure_all_indexes`].
     pub fn gather_index_stats(
         &self,
         include_data_size: bool,
     ) -> Result<ShardStatsSnapshot, StoreError> {
         let mut per_index = HashMap::new();
 
-        let mut index_names: HashSet<String> = HashSet::new();
         let redb_phase_start = Instant::now();
-        let read_txn = self.kv.begin_read()?;
-
-        if let Ok(schema_table) = read_txn.open_table(TABLE_SCHEMA) {
-            for result in schema_table.iter()? {
-                let (index_name, bytes) = result?;
-                if schema_records_a_deletion(bytes.value()) {
-                    continue;
-                }
-                index_names.insert(index_name.value().to_string());
-            }
-        }
-
-        let indices_dir = self.config.shard_path.join("indices");
-        if indices_dir.exists() {
-            for entry in fs::read_dir(&indices_dir)? {
-                let entry = entry?;
-                if entry.file_type()?.is_dir() {
-                    index_names.insert(entry.file_name().to_string_lossy().to_string());
-                }
-            }
-        }
-
-        // Batch measure all indexes once (eliminates N² pattern)
-        let all_sizes =
-            self.batch_measure_all_indexes(&index_names, &read_txn, include_data_size)?;
+        let index_names: HashSet<String> = self.registry.live_names()?.into_iter().collect();
+        let all_sizes = self.batch_measure_all_indexes(&index_names, include_data_size)?;
 
         // Build result from batch measurements
         for index_name in &index_names {
@@ -2111,7 +2037,6 @@ impl HybridStore {
             }
         }
         let redb_duration = redb_phase_start.elapsed();
-        drop(read_txn);
 
         Ok(ShardStatsSnapshot {
             per_index,
@@ -2301,44 +2226,30 @@ impl HybridStore {
         listed
     }
 
-    /// Get list of index names from redb schema table only
+    /// The indexes this shard holds, in name order, from its registry: no index file is opened,
+    /// and no Tantivy index loaded.
     pub fn get_index_names(&self) -> Result<Vec<String>, StoreError> {
-        let mut index_names = Vec::new();
-
-        let read_txn = self.kv.begin_read()?;
-
-        // Only check redb schema table - no filesystem access, no Tantivy loading
-        match read_txn.open_table(TABLE_SCHEMA) {
-            Ok(schema_table) => {
-                for result in schema_table.iter()? {
-                    let (index_name, bytes) = result?;
-                    if schema_records_a_deletion(bytes.value()) {
-                        continue;
-                    }
-                    index_names.push(index_name.value().to_string());
-                }
-            }
-            Err(_) => {
-                // Schema table doesn't exist yet - return empty list
-            }
-        }
-
-        Ok(index_names)
+        self.registry.live_names()
     }
 
-    /// What this store holds for every index, a dropped index's record included.
+    /// What this store holds for every index, a dropped index's record included, in name order.
+    ///
+    /// A live index's record is its file's schema row, so every index file is read, each opened
+    /// for the read unless its index is open; a dropped index's is its marker in the registry.
     pub fn schema_records(&self) -> Result<Vec<SchemaRecord>, StoreError> {
-        let read_txn = self.kv.begin_read()?;
-        let Ok(schema_table) = read_txn.open_table(TABLE_SCHEMA) else {
-            return Ok(Vec::new());
-        };
         let mut records = Vec::new();
-        for result in schema_table.iter()? {
-            let (name, bytes) = result?;
-            let schema: IndexSchema = serde_json::from_slice(bytes.value())
-                .map_err(|e| StoreError::Serialization(e.to_string()))?;
-            records.push(SchemaRecord::of(name.value().to_string(), &schema));
+        for index in self.registry.live_names()? {
+            if let Some(schema) = self
+                .read_index(&index, |txn| read_schema_row(txn, &index))?
+                .flatten()
+            {
+                records.push(SchemaRecord::of(index, &schema));
+            }
         }
+        for (index, version) in self.registry.markers()? {
+            records.push(SchemaRecord::of(index, &IndexSchema::drop_marker(version)));
+        }
+        records.sort_by(|a, b| a.index.cmp(&b.index));
         Ok(records)
     }
 
@@ -2365,29 +2276,18 @@ impl HybridStore {
         Ok(total_size)
     }
 
-    /// Measure redb stats using an existing transaction (avoids opening new transaction).
-    /// This is more efficient when measuring multiple indexes.
-    pub(crate) fn measure_redb_stats_with_txn(
-        &self,
-        index_name: &str,
-        read_txn: &redb::ReadTransaction,
-    ) -> Result<(u64, u64), StoreError> {
-        let data_table_name = format!("data_{}", index_name);
-        let data_table_def = TableDefinition::<&str, &[u8]>::new(&data_table_name);
-
-        let (doc_count, raw_bytes) = match read_txn.open_table(data_table_def) {
-            Ok(data_table) => {
-                let doc_count = data_table.len().unwrap_or(0);
-                let (raw_size, _) = self.calculate_table_size_estimated(&data_table)?;
-                (doc_count, raw_size)
-            }
-            Err(_) => (0, 0),
-        };
-
-        Ok((doc_count, raw_bytes))
+    /// The size of `index`'s redb file on disk: exact, its data, WAL and metadata, with the
+    /// free pages it has not given back yet. Zero when it has no file.
+    pub(crate) fn measure_redb_bytes(&self, index: &str) -> Result<u64, StoreError> {
+        match fs::metadata(self.index_store_path(index)?) {
+            Ok(metadata) => Ok(metadata.len()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+            Err(e) => Err(e.into()),
+        }
     }
 
-    /// The document count an index listing reports, without opening the index.
+    /// The document count an index listing reports, without admitting the index to the open
+    /// set.
     ///
     /// The listing used [`Self::get_document_count_from_tantivy`], which opens a reader for an
     /// index that is not open and so admits it to the open set: under `max_open_indexes`, one
@@ -2397,27 +2297,18 @@ impl HybridStore {
     /// - a cached reader answers, read without stamping the index as used;
     /// - an index open only for writing opens its reader, which admits nothing new, so the count
     ///   still follows its commits;
-    /// - a closed index answers from its redb data table. Closing commits it, so that is the
-    ///   count it would report open — and on a restart before its WAL tail is replayed it is the
-    ///   truer one, since redb already holds those documents.
-    pub(crate) fn listed_document_count(
-        &self,
-        index_name: &str,
-        read_txn: &redb::ReadTransaction,
-    ) -> Result<u64, StoreError> {
+    /// - a closed index answers from its redb data table, its file opened for the read alone.
+    ///   Closing commits it, so that is the count it would report open — and on a restart
+    ///   before its WAL tail is replayed it is the truer one, since redb already holds those
+    ///   documents.
+    pub(crate) fn listed_document_count(&self, index_name: &str) -> Result<u64, StoreError> {
         if let Some(reader) = self.indexes.reader(index_name) {
             return Ok(reader.searcher().num_docs());
         }
         if self.indexes.is_open(index_name) {
             return self.get_document_count_from_tantivy(index_name);
         }
-        let data_table_name = format!("data_{}", index_name);
-        let data_table_def = TableDefinition::<&str, &[u8]>::new(&data_table_name);
-        match read_txn.open_table(data_table_def) {
-            Ok(table) => Ok(table.len()?),
-            Err(redb::TableError::TableDoesNotExist(_)) => Ok(0),
-            Err(err) => Err(err.into()),
-        }
+        self.document_count(index_name)
     }
 
     /// Get document count from Tantivy index (O(1) operation).
@@ -2448,20 +2339,16 @@ impl HybridStore {
         self.indexes.forget_sizes(index);
     }
 
-    /// Batch measure all indexes in a single pass with shared transaction.
-    /// This eliminates the N² complexity of the old approach where get_index_sizes_cached
-    /// was called once per index, and each call measured ALL indexes.
+    /// Measure every index in `index_names` once, each from the cache while its entry is fresh.
     ///
     /// Returns a HashMap of index_name -> IndexSizes for all indexes.
     pub(crate) fn batch_measure_all_indexes(
         &self,
         index_names: &HashSet<String>,
-        read_txn: &redb::ReadTransaction,
         include_data_size: bool,
     ) -> Result<HashMap<String, IndexSizes>, StoreError> {
         let mut results = HashMap::new();
 
-        // Check cache first for all indexes
         for index_name in index_names {
             if let Some(entry) = self.indexes.cached_size(index_name, include_data_size)
                 && entry.timestamp.elapsed() < self.index_cache_expiry
@@ -2474,111 +2361,52 @@ impl HybridStore {
                         document_count: entry.document_count,
                     },
                 );
-            }
-        }
-
-        // If all cached, return early
-        if results.len() == index_names.len() {
-            tracing::debug!(
-                shard = %self.config.shard_path.display(),
-                cached_count = results.len(),
-                "All index sizes retrieved from cache"
-            );
-            return Ok(results);
-        }
-
-        // Measure uncached indexes
-        let mut per_index_stats = Vec::new();
-        let mut total_raw_redb_size = 0u64;
-
-        for idx_name in index_names {
-            if results.contains_key(idx_name) {
-                continue; // Skip cached
+                continue;
             }
 
-            let tantivy_bytes = self.measure_tantivy_bytes(idx_name)?;
-
-            let (doc_count, raw_redb_bytes) = if include_data_size {
-                // When calculating data size, get count from redb for consistency
-                self.measure_redb_stats_with_txn(idx_name, read_txn)?
+            let tantivy_bytes = self.measure_tantivy_bytes(index_name)?;
+            let (document_count, redb_bytes) = if include_data_size {
+                // With the data size, the count from redb too, so the two describe one store.
+                (
+                    self.document_count(index_name)?,
+                    self.measure_redb_bytes(index_name)?,
+                )
             } else {
-                (self.listed_document_count(idx_name, read_txn)?, 0)
+                (self.listed_document_count(index_name)?, 0)
             };
 
-            per_index_stats.push((idx_name.clone(), tantivy_bytes, doc_count, raw_redb_bytes));
-            total_raw_redb_size = total_raw_redb_size.saturating_add(raw_redb_bytes);
-        }
-
-        tracing::debug!(
-            shard = %self.config.shard_path.display(),
-            uncached_count = per_index_stats.len(),
-            cached_count = results.len(),
-            "Measured uncached indexes"
-        );
-
-        // Calculate correction factor (only when include_data_size is true)
-        let correction_factor = if include_data_size && total_raw_redb_size > 0 {
-            let physical_db_size =
-                match std::fs::metadata(self.config.shard_path.join("store.redb")) {
-                    Ok(metadata) => metadata.len(),
-                    Err(e) => {
-                        tracing::warn!(
-                            error = %e,
-                            "Failed to get database file size, using raw estimation"
-                        );
-                        total_raw_redb_size
-                    }
-                };
-            physical_db_size as f64 / total_raw_redb_size as f64
-        } else {
-            1.0
-        };
-
-        // Cache and build results for uncached indexes
-        // OPTIMIZATION: Populate BOTH fast and full cache entries to enable cache sharing
-        {
-            for (idx_name, tantivy_bytes, doc_count, raw_redb_bytes) in per_index_stats {
-                let corrected_redb_bytes = if include_data_size {
-                    (raw_redb_bytes as f64 * correction_factor) as u64
-                } else {
-                    0
-                };
-
-                // Always cache the "fast" entry (tantivy bytes + doc count, no redb size)
+            // The "fast" entry always, and the "full" one when the redb size was measured: the
+            // fast one is then the same measurement less a number.
+            self.indexes.cache_size(
+                index_name,
+                false,
+                IndexSizeCache {
+                    tantivy_bytes,
+                    redb_bytes: 0,
+                    document_count,
+                    timestamp: Instant::now(),
+                },
+            );
+            if include_data_size {
                 self.indexes.cache_size(
-                    &idx_name,
-                    false,
+                    index_name,
+                    true,
                     IndexSizeCache {
                         tantivy_bytes,
-                        redb_bytes: 0,
-                        document_count: doc_count,
+                        redb_bytes,
+                        document_count,
                         timestamp: Instant::now(),
                     },
                 );
-
-                // When we have redb data, also cache the "full" entry
-                if include_data_size {
-                    self.indexes.cache_size(
-                        &idx_name,
-                        true,
-                        IndexSizeCache {
-                            tantivy_bytes,
-                            redb_bytes: corrected_redb_bytes,
-                            document_count: doc_count,
-                            timestamp: Instant::now(),
-                        },
-                    );
-                }
-
-                results.insert(
-                    idx_name.clone(),
-                    IndexSizes {
-                        tantivy_bytes,
-                        redb_bytes: corrected_redb_bytes,
-                        document_count: doc_count,
-                    },
-                );
             }
+            results.insert(
+                index_name.clone(),
+                IndexSizes {
+                    tantivy_bytes,
+                    redb_bytes,
+                    document_count,
+                },
+            );
         }
 
         Ok(results)

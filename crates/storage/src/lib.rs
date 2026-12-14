@@ -1,27 +1,28 @@
 //! # Multi-Tenant Hybrid Storage Engine - CameoDB
 //!
 //! This crate provides a production-grade multi-tenant hybrid storage engine that combines:
-//! - **redb**: ACID-compliant shared key-value storage for durability and consistency
-//! - **tantivy**: Per-index full-text search indexing for query capabilities
+//! - **redb**: ACID key-value storage, one file per index, for durability and consistency
+//! - **tantivy**: per-index full-text search indexing for query capabilities
 //!
 //! ## Multi-Tenant Architecture
 //!
 //! ```text
-//! ┌─────────────────────────────────────────┐
-//! │           HybridStore                   │
-//! ├─────────────────────────────────────────┤
-//! │ Shared redb Database                    │
-//! │ ├── data_index1 table                   │
-//! │ ├── wal_index1 table                    │
-//! │ ├── data_index2 table                   │
-//! │ ├── wal_index2 table                    │
-//! │ └── schema table (shared)               │
-//! │                                         │
-//! │ Per-Index Tantivy Indices               │
-//! │ ├── indices/index1/                     │
-//! │ └── indices/index2/                     │
-//! └─────────────────────────────────────────┘
+//! <shard>/
+//! ├── _registry.redb        live index names and drop markers
+//! ├── index1/
+//! │   ├── store.redb        data_index1, wal_index1, and index1's rows of the
+//! │   │                     schema, _recovery_meta and _doc_dict tables
+//! │   ├── meta.json         Tantivy
+//! │   └── *.idx, *.store, …
+//! └── index2/
+//!     ├── store.redb
+//!     └── …
 //! ```
+//!
+//! An index's `store.redb` opens when the index does and closes when it is evicted; a drop is
+//! a marker in the registry, then its directory deleted. A shard in the layout before this one
+//! (one `store.redb` for every index, Tantivy under `indices/`) is upgraded in place when it
+//! opens; see [`upgrade_shard`].
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -41,12 +42,14 @@ mod ghost_fn;
 pub mod grep;
 mod index_state;
 mod json_sort;
+mod layout;
 mod leading_wildcard;
 mod matched;
 mod merge;
 mod metrics;
 mod projection;
 mod query;
+mod registry;
 mod schema;
 mod search;
 mod store;
@@ -63,6 +66,7 @@ pub use analysis::TOKENIZERS;
 pub use deadline::{DeadlineQuery, SearchDeadline};
 pub use delete_query::{DeleteCount, DeleteMatches};
 pub use ghost_fn::GhostFn;
+pub use layout::{index_name_problem, upgrade_shard};
 pub use merge::MergeStarted;
 pub use metrics::{
     DEFAULT_VALUES_TOP, FieldMetrics, MAX_VALUES_TOP, MetricValue, MetricsSpec, SOURCE_VALUES,
@@ -91,7 +95,9 @@ pub use store::{CommitDue, HybridStore};
 // Inside the crate every module reaches its siblings through `crate::*`, so these stay globs —
 // scoped to the crate and no wider, which is what makes the lists above the whole public surface.
 pub(crate) use analysis::*;
+pub(crate) use layout::resolve_index_dir;
 pub(crate) use query::*;
+pub(crate) use registry::Registry;
 pub(crate) use schema::*;
 pub(crate) use search::*;
 pub(crate) use store::*;

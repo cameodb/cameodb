@@ -34,14 +34,14 @@ fn test_storage_engine_basics() {
     // Test store creation (single shard for test)
     let store = HybridStore::new(config, 1).expect("Failed to create HybridStore");
 
-    // Test that directories are created
+    // The shard holds its registry, and nothing of any index yet.
     assert!(
-        temp_dir.path().join("store.redb").exists(),
-        "Redb file should be created"
+        temp_dir.path().join("_registry.redb").exists(),
+        "The registry should be created"
     );
     assert!(
-        temp_dir.path().join("indices").exists(),
-        "Indices directory should be created"
+        !temp_dir.path().join("store.redb").exists() && !temp_dir.path().join("indices").exists(),
+        "No shard-wide store or indices directory"
     );
 
     // Test index listing (empty initially)
@@ -49,7 +49,7 @@ fn test_storage_engine_basics() {
     assert_eq!(index_names.len(), 0, "Should start with no indexes");
 
     // Test index creation (directories are created lazily)
-    let index_path = temp_dir.path().join("indices").join("test_index");
+    let index_path = temp_dir.path().join("test_index");
     assert!(!index_path.exists(), "Index directory should not exist yet");
 
     // Create and store a schema for the index
@@ -140,14 +140,10 @@ fn test_storage_configuration() {
     // Test store creation with custom config (single shard for test)
     let store = HybridStore::new(config, 1).expect("Failed to create HybridStore");
 
-    // Verify directories are created
+    // The shard holds its registry.
     assert!(
-        temp_dir.path().join("store.redb").exists(),
-        "Redb file should be created"
-    );
-    assert!(
-        temp_dir.path().join("indices").exists(),
-        "Indices directory should be created"
+        temp_dir.path().join("_registry.redb").exists(),
+        "The registry should be created"
     );
 
     // Test that multiple indexes can be created

@@ -1,4 +1,4 @@
-//! What redb has to do to reopen a shard's store after an unclean stop.
+//! What redb has to do to reopen an index's file after an unclean stop.
 //!
 //! redb marks its file as needing recovery while it is open and clears the mark on a clean
 //! close. Opened again without the mark cleared, it either loads the allocator state the last
@@ -68,7 +68,8 @@ fn repair_calls_after_crash(quick_repair: bool) -> usize {
     // A commit writes the checkpoint transaction too, so every kind of write transaction the
     // store makes has run before the copy.
     store.commit_index(index).expect("commit");
-    std::fs::copy(shard_path.join("store.redb"), &crashed).expect("copy the open store");
+    std::fs::copy(shard_path.join(index).join("store.redb"), &crashed)
+        .expect("copy the open store");
     drop(store);
 
     let calls = Arc::new(AtomicUsize::new(0));

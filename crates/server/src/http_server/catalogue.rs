@@ -16,44 +16,16 @@ use crate::node::ClientOp;
 use crate::state::AppState;
 use storage::IndexSchema;
 
-/// Validate an index name.
+/// Validate an index name, by the storage crate's rule ([`storage::index_name_problem`]).
 ///
-/// Rejects names that could escape the `shard_path/indices/` directory via path
-/// traversal (`..`, `/`, `\`), empty names, names exceeding 255 bytes, and names
-/// that don't start with an alphanumeric character. Called from the authorize
-/// middleware on every route that carries an `{index}` segment, so the strict
-/// check that `PUT /_config` always had is now the one every path gets.
+/// Called from the authorize middleware on every route that carries an `{index}` segment, so
+/// a bad name is answered with `400` before anything runs. The storage crate checks the same
+/// rule again, for names that reach it from peers and from the command-line tools.
 pub(crate) fn validate_index_name(index: &str) -> Result<(), AppError> {
-    if index.is_empty() {
-        return Err(AppError::bad_request("index name must not be empty"));
+    match storage::index_name_problem(index) {
+        Some(problem) => Err(AppError::bad_request(problem)),
+        None => Ok(()),
     }
-    if index.len() > 255 {
-        return Err(AppError::bad_request(
-            "index name must not exceed 255 characters",
-        ));
-    }
-    if !index.starts_with(|c: char| c.is_ascii_alphanumeric()) {
-        return Err(AppError::bad_request(
-            "index name must start with an alphanumeric character",
-        ));
-    }
-    if index.contains("..") {
-        return Err(AppError::bad_request("index name must not contain '..'"));
-    }
-    if index.contains('/') || index.contains('\\') {
-        return Err(AppError::bad_request(
-            "index name must not contain path separators",
-        ));
-    }
-    if !index
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
-    {
-        return Err(AppError::bad_request(
-            "index name contains invalid characters (allowed: a-z, A-Z, 0-9, _, -, .)",
-        ));
-    }
-    Ok(())
 }
 
 /// Schema update request payload for maintenance API

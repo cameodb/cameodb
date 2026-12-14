@@ -7,7 +7,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+**Upgrading from 0.3: the data directory is upgraded in place, and a 0.3 node cannot read it
+afterwards.** Each shard's one `store.redb` becomes a file per index, in the index's directory,
+and the index directories move up out of `indices/`. The node does this itself on its first
+start, shard by shard, or ahead of it with the node stopped, by `cameodb migrate`. A shard holding
+one index is upgraded by a rename. A shard holding several copies each index into its own file,
+so it needs free disk for the copies until the original is deleted. Stopped at any point, the
+upgrade carries on at the next start. Take a backup with the node stopped if you may need to go
+back. The layout is each node's own, so a cluster can be upgraded one node at a time. See
+DEPLOYMENT, "Upgrading data from 0.3: one file per index".
+
+### Added
+
+- **`cameodb migrate`** upgrades a stopped node's data to this build's layout, ahead of the
+  node's first start, and reports each shard it upgraded. It claims the data directories as the
+  node does, so it refuses while a node holds them.
+
 ### Changed
+
+- **One redb file per index** (`shard-<uuid>/<index>/store.redb`, beside the index's Tantivy
+  segments), with a per-shard `_registry.redb` listing the indexes and the drop markers. Before,
+  one file per shard held every index.
+  - **Dropping an index gives its disk back at once:** the drop is a marker in the registry,
+    then the index's directory is deleted. Its pages used to stay in the shard's file until an
+    offline `cameodb compact`.
+  - **A durable commit flushes only its own index**, where it flushed every index in the shard.
+  - **An index's file opens with the index and closes when the open-index cap evicts it.** At
+    start the node opens every index's file read-only, a few at a time, to see whether it has
+    writes to replay, and closes those that have none. Listings, schema reads and counts of an
+    index that is not open read its file read-only as well, writing nothing to it.
+  - **An index's `data_size_bytes` is the size of its redb files**, read from the file system,
+    where it was an estimate sampled from its tables and scaled to the shard's file. The size
+    quotas count the same bytes.
+  - **redb's cache is sized per open index:** the share of memory redb's caches had, divided by
+    the open-index cap, from 1 MB to 256 MB per file. Each shard used to take at least 32 MB.
+  - **`cameodb compact`** works on each index's file and on the registry.
+  - **The storage engine refuses an index name the HTTP API refuses**, so a name from a peer or
+    a tool cannot reach the shard's own files (`_registry.redb`).
 
 - **`[search] default_search_limit = 0` is refused at startup**, as `max_search_limit = 0`
   already is. It was changed to 1 on load with a warning, so the node ran with a number the

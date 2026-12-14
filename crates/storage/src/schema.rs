@@ -1160,16 +1160,6 @@ impl SchemaFieldUpdate {
     }
 }
 
-/// Whether a stored schema row records a deletion rather than describing a live index.
-///
-/// A row that will not decode counts as live, so an index whose metadata cannot be read stays
-/// in the listings rather than dropping out of them.
-pub(crate) fn schema_records_a_deletion(bytes: &[u8]) -> bool {
-    serde_json::from_slice::<IndexSchema>(bytes)
-        .map(|schema| schema.state == SchemaState::Dropped)
-        .unwrap_or(false)
-}
-
 /// One node's record of one index's schema, as drops are judged: its version, and whether it
 /// records a drop. A schema and the summary [`SchemaRecord`] nodes trade are both judged by the
 /// same rule, [`SchemaVersion::dropped_by`].
@@ -1509,6 +1499,18 @@ impl Default for IndexSchema {
 }
 
 impl IndexSchema {
+    /// What a dropped index's schema reads as: the drop and its version, with no fields. Kept in
+    /// the shard's registry as the version alone.
+    pub(crate) fn drop_marker(version: u64) -> Self {
+        let mut marker = IndexSchema {
+            state: SchemaState::Dropped,
+            version,
+            ..IndexSchema::default()
+        };
+        marker.fields.clear();
+        marker
+    }
+
     /// Normalize schema after deserialization from external sources (e.g. Python scripts).
     /// - Populates field `name` from the map key if empty
     /// - Enriches indexed fields with proper Tantivy defaults (tokenizer, fast, etc.)

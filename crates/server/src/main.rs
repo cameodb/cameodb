@@ -23,6 +23,7 @@ mod http_server;
 mod key_watch;
 mod logging;
 mod mcp;
+mod migrate;
 mod node;
 mod oauth;
 mod posture;
@@ -225,6 +226,11 @@ async fn run(args: Vec<String>) -> Result<()> {
         return compact::run(args.into_iter().skip(2)).await;
     }
 
+    // Offline too, under the same claim: the upgrade a node would make on its first start.
+    if subcommand == "migrate" {
+        return migrate::run(args.into_iter().skip(2));
+    }
+
     // Posture check without starting the node: the manual equivalent of a CI gate, so a
     // config can be verified before it is deployed rather than by watching a server boot.
     if subcommand == "check-config" {
@@ -384,6 +390,7 @@ async fn run(args: Vec<String>) -> Result<()> {
              cameodb check-config [-c <PATH>] [--allow-unauthenticated]\n  \
              cameodb keygen --role <admin|writer|reader>\n  \
              cameodb compact [-c <PATH>] [--dry-run] [--jobs <N>] [--rewrite [--keep]]\n  \
+             cameodb migrate [-c <PATH>]\n  \
              cameodb unlock <DATA PATH>...\n  \
              cameodb service run [OPTIONS]                (Windows)\n  \
              cameodb client <subcommand>\n\n\
@@ -402,6 +409,8 @@ async fn run(args: Vec<String>) -> Result<()> {
              \u{20}                 --dry-run reports what each file would give back and changes nothing;\n  \
              \u{20}                 every file at once unless --jobs N limits it; --rewrite copies each\n  \
              \u{20}                 file into a new one instead, --keep keeping the original\n  \
+             migrate          With the node stopped, upgrade its data to this build's layout, as\n  \
+             \u{20}                 its first start would\n  \
              unlock           Remove the record that claims a data directory for a process that is\n  \
              \u{20}                 gone: one on another host, such as a removed container\n  \
              service          Windows: what the installed CameoDB service runs; not for a console\n  \

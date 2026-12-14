@@ -3,7 +3,7 @@
 //!
 //! It used to be eighteen fields of [`HybridStore`](crate::HybridStore), each a map keyed by
 //! the same name. An eviction listed them by hand, shutdown cleared a different subset, and the
-//! three locks (opening, the schema row, reader reloads) were never removed — so they grew with
+//! locks (opening, the schema row, reader reloads, and since F13 the redb file) were never removed — so they grew with
 //! every index name ever used, and tenants choose index names. Here an index's state is one
 //! entry: what it holds ([`Held`]) is taken out as a whole, and the entry itself goes once
 //! nothing is held and none of its locks is in use.
@@ -21,6 +21,7 @@ use std::sync::{Arc, Mutex};
 
 use dashmap::DashMap;
 use parking_lot::ArcMutexGuard;
+use redb::Database;
 use tantivy::{IndexReader, IndexWriter};
 
 use crate::doc_codec::DocDict;
@@ -35,7 +36,7 @@ pub(crate) type WriterArc = Arc<Mutex<IndexWriter>>;
 /// anyone holds or waits on it, past an eviction or a drop of what the index held.
 type NameLock = Arc<parking_lot::Mutex<()>>;
 
-/// Which of an index's three locks.
+/// Which of an index's four locks.
 #[derive(Clone, Copy)]
 pub(crate) enum IndexLock {
     /// Serializes opening the index, and — held into the write that follows the open — its
@@ -46,6 +47,10 @@ pub(crate) enum IndexLock {
     Schema,
     /// Serializes the reader's reloads and its first open; see `HybridStore::reload_lock`.
     Reload,
+    /// Serializes opening, creating and deleting the index's redb file; see
+    /// `HybridStore::with_index_db`. Taken last: whoever holds it takes no other lock of any
+    /// index, so it can be taken while holding any of the others.
+    File,
 }
 
 /// Every index's state on this shard, and the open-index bookkeeping the LRU cap reads.
@@ -67,6 +72,7 @@ struct IndexState {
     init: NameLock,
     schema: NameLock,
     reload: NameLock,
+    file: NameLock,
     /// `None` when nothing is held. An entry whose `held` is `None` and whose locks nobody
     /// holds or waits on is removed.
     held: Option<Held>,
@@ -78,6 +84,7 @@ impl IndexState {
             init: NameLock::default(),
             schema: NameLock::default(),
             reload: NameLock::default(),
+            file: NameLock::default(),
             held: None,
         }
     }
@@ -87,13 +94,14 @@ impl IndexState {
             IndexLock::Init => &self.init,
             IndexLock::Schema => &self.schema,
             IndexLock::Reload => &self.reload,
+            IndexLock::File => &self.file,
         }
     }
 
     /// Whether only this entry refers to its locks. Every other reference is a clone taken
     /// under the map's shard lock, so with that lock held for writing this cannot change.
     fn locks_unused(&self) -> bool {
-        [&self.init, &self.schema, &self.reload]
+        [&self.init, &self.schema, &self.reload, &self.file]
             .into_iter()
             .all(|lock| Arc::strong_count(lock) == 1)
     }
@@ -111,9 +119,12 @@ impl IndexState {
 /// evicted, dropped or the store shuts down, so nothing is left behind by a list that missed it.
 #[derive(Default)]
 pub(crate) struct Held {
-    /// Set while the index is open — a writer or a reader was opened for it — to the tick of
-    /// its last use; what LRU orders by.
+    /// Set while the index is open — its file, a writer or a reader was opened for it — to the
+    /// tick of its last use; what LRU orders by.
     last_used: Option<AtomicU64>,
+    /// The index's redb file, held while the index is open, and only then: closing the index
+    /// closes it.
+    db: Option<Arc<Database>>,
     writer: Option<WriterArc>,
     reader: Option<IndexReader>,
     /// What the reader last saw of the index's `meta.json`; see
@@ -142,6 +153,13 @@ pub(crate) struct Held {
     warmup_state: Option<IndexWarmupState>,
     /// The cached sizes, `[fast, full]`: without and with the redb data size.
     sizes: [Option<IndexSizeCache>; 2],
+}
+
+impl Held {
+    /// The index's redb file, if it was open.
+    pub(crate) fn db(&self) -> Option<&Arc<Database>> {
+        self.db.as_ref()
+    }
 }
 
 /// One of an index's locks, held. Releasing it removes the index's entry if that leaves the
@@ -258,6 +276,32 @@ impl IndexStates {
         taken
     }
 
+    /// [`Self::take`], unless someone else is using the index's file: then nothing is taken,
+    /// and `None` is returned. What closing an index takes: redb refuses to open a file this
+    /// process already has open, so a file closed while a read still held it could not be
+    /// opened again until that read ended.
+    pub(crate) fn take_unshared(&self, index: &str) -> Option<Option<Held>> {
+        let mut taken = Some(None);
+        self.map.remove_if_mut(index, |_, state| {
+            let shared = state
+                .held
+                .as_ref()
+                .and_then(|held| held.db.as_ref())
+                .is_some_and(|db| Arc::strong_count(db) > 1);
+            if shared {
+                taken = None;
+                return false;
+            }
+            let held = state.held.take();
+            if held.as_ref().is_some_and(|held| held.last_used.is_some()) {
+                self.open.fetch_sub(1, Ordering::Relaxed);
+            }
+            taken = Some(held);
+            state.locks_unused()
+        });
+        taken
+    }
+
     /// Take out everything held for every index, as [`Self::take`] does for one.
     pub(crate) fn take_all(&self) -> Vec<Held> {
         let mut taken = Vec::new();
@@ -340,6 +384,31 @@ impl IndexStates {
             }
         }
         coldest.map(|(_, name)| name)
+    }
+
+    // ---- The file ----------------------------------------------------------------------------
+
+    /// The index's redb file, if it is open.
+    pub(crate) fn db(&self, index: &str) -> Option<Arc<Database>> {
+        self.read(index, |held| held.db.clone())
+    }
+
+    /// Hold `db` as the index's file, and mark the index open if it is not: a held file is
+    /// what closing the index closes, so it is never held by an index outside the open set.
+    /// The caller holds the index's file lock, so no other file can be installed meanwhile.
+    pub(crate) fn install_db(&self, index: &str, db: Arc<Database>) {
+        let tick = self.tick.fetch_add(1, Ordering::Relaxed);
+        let replaced = self.write(index, |held| {
+            match &held.last_used {
+                Some(last) => last.store(tick, Ordering::Relaxed),
+                None => {
+                    held.last_used = Some(AtomicU64::new(tick));
+                    self.open.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            held.db.replace(db)
+        });
+        drop(replaced);
     }
 
     // ---- The writer --------------------------------------------------------------------------

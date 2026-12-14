@@ -1,0 +1,583 @@
+//! Where a shard keeps its files, and which index names may become a path in it.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use redb::{
+    Database, Key, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition,
+    TableHandle, Value,
+};
+
+use crate::{IndexSchema, Registry, SchemaState, StoreError};
+
+/// What is wrong with `index` as an index name, or `None` when it may be one.
+///
+/// The one rule for every name, wherever it comes from: the HTTP routes answer with this
+/// message, and the storage crate refuses a name it rejects before deriving any path from it,
+/// because names also arrive from peers and from the command-line tools. A name starts with a
+/// letter or a digit, holds only letters, digits, `_`, `-` and `.`, has no `..`, and is at
+/// most 255 bytes. So it is always one normal path component, and never starts with `_`, the
+/// prefix a shard keeps for its own files.
+pub fn index_name_problem(index: &str) -> Option<&'static str> {
+    if index.is_empty() {
+        return Some("index name must not be empty");
+    }
+    if index.len() > 255 {
+        return Some("index name must not exceed 255 characters");
+    }
+    if !index.starts_with(|c: char| c.is_ascii_alphanumeric()) {
+        return Some("index name must start with an alphanumeric character");
+    }
+    if index.contains("..") {
+        return Some("index name must not contain '..'");
+    }
+    if index.contains('/') || index.contains('\\') {
+        return Some("index name must not contain path separators");
+    }
+    if !index
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
+    {
+        return Some("index name contains invalid characters (allowed: a-z, A-Z, 0-9, _, -, .)");
+    }
+    None
+}
+
+/// Resolve an index name to its on-disk directory under `base`.
+///
+/// Refuses any name [`index_name_problem`] refuses. That is a purely lexical check, so it holds
+/// for indexes that do not exist yet, the case where a traversal attempt would otherwise
+/// create a directory outside the shard.
+pub(crate) fn resolve_index_dir(base: &Path, index: &str) -> Result<PathBuf, StoreError> {
+    if let Some(problem) = index_name_problem(index) {
+        return Err(StoreError::InvalidIndexName(format!(
+            "'{index}': {problem}"
+        )));
+    }
+    Ok(base.join(index))
+}
+
+// ---- The shard's directory ---------------------------------------------------------------------
+
+/// The single-file layout's shard file, while an upgrade splits it: renamed first, out of the
+/// way of an index named `store.redb`.
+const OLD_SHARD_FILE: &str = "_store.redb";
+
+/// The single-file layout's directory of Tantivy indexes.
+const OLD_INDICES_DIR: &str = "indices";
+
+/// `indices/` while an upgrade moves the index directories out of it: renamed first, out of the
+/// way of an index named `indices`.
+const MIGRATING_DIR: &str = "_migrating";
+
+/// An index's file while the upgrade copies it, in the index's directory.
+const SPLIT_PART_FILE: &str = "store.redb.split";
+
+/// The cache the single-file layout's shard file is read with while it is split.
+const SPLIT_CACHE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Rows copied into an index's new file per transaction during the split.
+const SPLIT_BATCH_BYTES: usize = 64 * 1024 * 1024;
+
+/// Upgrade a shard kept in the single-file layout to one file per index (ROADMAP F13), in place
+/// and before the shard opens; a shard already upgraded is left as it is.
+///
+/// The single-file layout keeps every index's tables in `<shard>/store.redb`, and their Tantivy
+/// indexes in `<shard>/indices/<index>/`. The upgrade:
+///
+/// 1. renames the file to `_store.redb`, then `indices/` to `_migrating/`, then each
+///    `_migrating/<index>` to `<index>`, and removes `_migrating/`: each step one atomic rename
+///    in the shard's directory, and each name it frees out of the way of an index of that name;
+/// 2. records in a new registry which indexes the file holds, and the drop markers it keeps;
+/// 3. splits the file: with one index, it is renamed into the index's directory, the drop
+///    markers taken out of it first; with several, each index's tables are copied into a file of
+///    its own, row counts checked, and the original deleted once every copy is in place; with
+///    none, it is deleted.
+///
+/// Run again after a stop at any point, it carries on: what a step finds already done, it skips.
+/// Whether there was anything to upgrade. [`HybridStore::new`](crate::HybridStore::new) runs it
+/// on every start; `cameodb migrate` runs it ahead of one.
+pub fn upgrade_shard(shard: &Path, quick_repair: bool) -> Result<bool, StoreError> {
+    let in_place_file = shard.join(crate::store::INDEX_STORE_FILE);
+    let old_file = shard.join(OLD_SHARD_FILE);
+    let indices = shard.join(OLD_INDICES_DIR);
+    let migrating = shard.join(MIGRATING_DIR);
+    // An index named `store.redb` or `indices` has a directory of that name once upgraded: only a
+    // `store.redb` file, or an `indices/` with no `store.redb` file in it, is the old layout
+    // (`indices/store.redb/` is the old layout's directory of an index named `store.redb`).
+    let old_layout = in_place_file.is_file()
+        || old_file.exists()
+        || migrating.exists()
+        || (indices.is_dir() && !indices.join(crate::store::INDEX_STORE_FILE).is_file());
+    if !old_layout {
+        return Ok(false);
+    }
+
+    let started = std::time::Instant::now();
+    println!(
+        "Upgrading {} to one storage file per index",
+        shard.display()
+    );
+    tracing::warn!(
+        shard = %shard.display(),
+        "Upgrading the shard to one storage file per index (ROADMAP F13)"
+    );
+
+    if in_place_file.is_file() {
+        if old_file.exists() {
+            return Err(upgrade_error(
+                shard,
+                "both store.redb and _store.redb exist",
+            ));
+        }
+        fs::rename(&in_place_file, &old_file)?;
+        sync_dir(shard)?;
+    }
+    if indices.is_dir() && !indices.join(crate::store::INDEX_STORE_FILE).is_file() {
+        if migrating.exists() {
+            return Err(upgrade_error(shard, "both indices/ and _migrating/ exist"));
+        }
+        fs::rename(&indices, &migrating)?;
+        sync_dir(shard)?;
+    }
+    if migrating.is_dir() {
+        for entry in fs::read_dir(&migrating)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(name) = name
+                .to_str()
+                .filter(|name| index_name_problem(name).is_none())
+            else {
+                return Err(upgrade_error(
+                    shard,
+                    &format!(
+                        "_migrating/{} is not a valid index name; move it out of the shard's \
+                         directory and start again",
+                        entry.file_name().to_string_lossy()
+                    ),
+                ));
+            };
+            let target = shard.join(name);
+            if target.exists() {
+                return Err(upgrade_error(
+                    shard,
+                    &format!("{name} exists both in _migrating/ and in the shard's directory"),
+                ));
+            }
+            fs::rename(entry.path(), &target)?;
+        }
+        sync_dir(shard)?;
+        fs::remove_dir(&migrating)?;
+        sync_dir(shard)?;
+    }
+    if old_file.exists() {
+        split_shard_file(shard, &old_file, quick_repair)?;
+    }
+
+    println!("Upgraded {} in {:.1?}", shard.display(), started.elapsed());
+    tracing::warn!(
+        shard = %shard.display(),
+        elapsed_ms = started.elapsed().as_millis(),
+        "Shard upgraded to one storage file per index"
+    );
+    Ok(true)
+}
+
+fn upgrade_error(shard: &Path, what: &str) -> StoreError {
+    StoreError::CorruptIndex(format!(
+        "upgrading {} to one storage file per index: {what}",
+        shard.display()
+    ))
+}
+
+/// What the single-file layout's shard file holds: the live indexes, and the drop markers.
+struct OldShardFile {
+    live: Vec<String>,
+    dropped: Vec<(String, u64)>,
+    /// Tables that belong to no live index and are not one of the shared three.
+    unclaimed: Vec<String>,
+}
+
+/// Read which indexes `db` holds. An index is live when its schema row says so, or when it has
+/// a data or WAL table, or a directory in the shard, and no schema row at all: whatever the
+/// file holds of an index is kept. A schema row recording a drop is a drop marker.
+fn read_old_shard_file(shard: &Path, db: &Database) -> Result<OldShardFile, StoreError> {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let txn = db.begin_read()?;
+    let mut rows: BTreeMap<String, Option<u64>> = BTreeMap::new();
+    match txn.open_table(crate::store::TABLE_SCHEMA) {
+        Ok(table) => {
+            for row in table.iter()? {
+                let (name, bytes) = row?;
+                let dropped = serde_json::from_slice::<IndexSchema>(bytes.value())
+                    .ok()
+                    .filter(|schema| schema.state == SchemaState::Dropped)
+                    .map(|schema| schema.version);
+                rows.insert(name.value().to_string(), dropped);
+            }
+        }
+        Err(redb::TableError::TableDoesNotExist(_)) => {}
+        Err(err) => return Err(err.into()),
+    }
+
+    let mut live: BTreeSet<String> = rows
+        .iter()
+        .filter(|(_, dropped)| dropped.is_none())
+        .map(|(name, _)| name.clone())
+        .collect();
+    let mut tables = Vec::new();
+    for table in txn.list_tables()? {
+        tables.push(table.name().to_string());
+    }
+    for name in &tables {
+        if let Some(index) = name
+            .strip_prefix("data_")
+            .or_else(|| name.strip_prefix("wal_"))
+            && !rows.contains_key(index)
+        {
+            live.insert(index.to_string());
+        }
+    }
+    for entry in fs::read_dir(shard)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir()
+            && let Some(name) = entry.file_name().to_str()
+            && index_name_problem(name).is_none()
+            && !rows.contains_key(name)
+        {
+            live.insert(name.to_string());
+        }
+    }
+    for index in &live {
+        if let Some(problem) = index_name_problem(index) {
+            return Err(upgrade_error(
+                shard,
+                &format!("the file holds an index named '{index}': {problem}"),
+            ));
+        }
+    }
+
+    let shared = [
+        crate::store::TABLE_SCHEMA.name(),
+        crate::store::TABLE_RECOVERY_META.name(),
+        crate::doc_codec::TABLE_DOC_DICT.name(),
+    ];
+    let unclaimed = tables
+        .into_iter()
+        .filter(|name| !shared.contains(&name.as_str()))
+        .filter(|name| {
+            let index = name
+                .strip_prefix("data_")
+                .or_else(|| name.strip_prefix("wal_"));
+            index.is_none_or(|index| !live.contains(index))
+        })
+        .collect();
+    let dropped = rows
+        .into_iter()
+        .filter_map(|(name, dropped)| Some((name, dropped?)))
+        .collect();
+    Ok(OldShardFile {
+        live: live.into_iter().collect(),
+        dropped,
+        unclaimed,
+    })
+}
+
+/// Split the single-file layout's shard file at `old` into one file per index; see
+/// [`upgrade_shard`].
+fn split_shard_file(shard: &Path, old: &Path, quick_repair: bool) -> Result<(), StoreError> {
+    let db = crate::store::open_redb_file(old, SPLIT_CACHE_BYTES, false)?;
+    let held = read_old_shard_file(shard, &db)?;
+    if !held.unclaimed.is_empty() {
+        tracing::warn!(
+            shard = %shard.display(),
+            tables = ?held.unclaimed,
+            "The shard file holds tables of no index; the upgrade does not keep them"
+        );
+    }
+
+    // The registry first, so a stop from here on finds every index and marker recorded.
+    let (registry, _) = Registry::open(shard, quick_repair)?;
+    registry.register_all(&held.live, &held.dropped)?;
+
+    match held.live.as_slice() {
+        [] => {
+            drop(db);
+            fs::remove_file(old)?;
+        }
+        [index] => {
+            // What belongs to no other index stays in the file, which becomes this index's.
+            let txn = crate::store::begin_write_on(&db, quick_repair)?;
+            {
+                for (table, keyed) in [
+                    (crate::store::TABLE_SCHEMA, true),
+                    (crate::doc_codec::TABLE_DOC_DICT, true),
+                ] {
+                    debug_assert!(keyed);
+                    let mut table = txn.open_table(table)?;
+                    table.retain(|name, _| name == index.as_str())?;
+                }
+                let mut meta = txn.open_table(crate::store::TABLE_RECOVERY_META)?;
+                meta.retain(|name, _| name == index.as_str())?;
+            }
+            txn.commit()?;
+            drop(db);
+            let dir = shard.join(index);
+            fs::create_dir_all(&dir)?;
+            let target = dir.join(crate::store::INDEX_STORE_FILE);
+            if target.exists() {
+                return Err(upgrade_error(
+                    shard,
+                    &format!("{index}/store.redb exists beside the shard file it would replace"),
+                ));
+            }
+            move_file(old, &target)?;
+        }
+        several => {
+            for index in several {
+                let dir = shard.join(index);
+                let target = dir.join(crate::store::INDEX_STORE_FILE);
+                if target.is_file() {
+                    continue;
+                }
+                fs::create_dir_all(&dir)?;
+                let part = dir.join(SPLIT_PART_FILE);
+                remove_if_present(&part)?;
+                if let Err(err) = copy_index(&db, index, &part, quick_repair) {
+                    // A copy that failed, for lack of disk most likely, gives its space back;
+                    // the original is untouched, and the next run copies this index again.
+                    let _ = fs::remove_file(&part);
+                    return Err(err);
+                }
+                fs::rename(&part, &target)?;
+                sync_dir(&dir)?;
+            }
+            drop(db);
+            fs::remove_file(old)?;
+        }
+    }
+    sync_dir(shard)?;
+    tracing::info!(
+        shard = %shard.display(),
+        indexes = held.live.len(),
+        dropped = held.dropped.len(),
+        "Shard file split into one file per index"
+    );
+    Ok(())
+}
+
+/// Copy `index`'s tables and rows from the shard file `src` into a new file at `dest`, and check
+/// each table's row count.
+fn copy_index(
+    src: &Database,
+    index: &str,
+    dest: &Path,
+    quick_repair: bool,
+) -> Result<(), StoreError> {
+    let mut dst = crate::store::open_redb_file(dest, crate::store::TRANSIENT_CACHE_BYTES, true)?;
+    let txn = src.begin_read()?;
+
+    let data = format!("data_{index}");
+    copy_table(
+        &txn,
+        &dst,
+        TableDefinition::<&str, &[u8]>::new(&data),
+        quick_repair,
+    )?;
+    let wal = format!("wal_{index}");
+    copy_table(
+        &txn,
+        &dst,
+        TableDefinition::<u64, &[u8]>::new(&wal),
+        quick_repair,
+    )?;
+
+    // The index's rows of the three shared tables, in one transaction.
+    let out = crate::store::begin_write_on(&dst, quick_repair)?;
+    for def in [crate::store::TABLE_SCHEMA, crate::doc_codec::TABLE_DOC_DICT] {
+        match txn.open_table(def) {
+            Ok(table) => {
+                if let Some(value) = table.get(index)? {
+                    out.open_table(def)?.insert(index, value.value())?;
+                }
+            }
+            Err(redb::TableError::TableDoesNotExist(_)) => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+    match txn.open_table(crate::store::TABLE_RECOVERY_META) {
+        Ok(table) => {
+            if let Some(value) = table.get(index)? {
+                out.open_table(crate::store::TABLE_RECOVERY_META)?
+                    .insert(index, value.value())?;
+            }
+        }
+        Err(redb::TableError::TableDoesNotExist(_)) => {}
+        Err(err) => return Err(err.into()),
+    }
+    out.commit()?;
+    drop(txn);
+
+    // Each batch commit frees the pages it rewrote, so the copy grows past what it holds;
+    // compacting it gives that back before the original is deleted.
+    while dst.compact().map_err(redb::Error::from)? {}
+    Ok(())
+}
+
+/// Copy table `def` from `src` into `dst` in batches, if `src` has it, and check the row count.
+fn copy_table<K: Key + 'static, V: Value + 'static>(
+    src: &redb::ReadTransaction,
+    dst: &Database,
+    def: TableDefinition<K, V>,
+    quick_repair: bool,
+) -> Result<(), StoreError> {
+    let table = match src.open_table(def) {
+        Ok(table) => table,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(()),
+        Err(err) => return Err(err.into()),
+    };
+    let expected = table.len()?;
+    let mut rows = table.iter()?;
+    let mut copied = 0u64;
+    loop {
+        let txn = crate::store::begin_write_on(dst, quick_repair)?;
+        let mut done = false;
+        {
+            // Opened even when there is nothing to copy, so an empty table is kept too.
+            let mut out = txn.open_table(def)?;
+            let mut bytes = 0;
+            while bytes < SPLIT_BATCH_BYTES {
+                let Some(row) = rows.next() else {
+                    done = true;
+                    break;
+                };
+                let (key, value) = row?;
+                let (key, value) = (key.value(), value.value());
+                bytes += K::as_bytes(&key).as_ref().len() + V::as_bytes(&value).as_ref().len();
+                out.insert(key, value)?;
+                copied += 1;
+            }
+        }
+        txn.commit()?;
+        if done {
+            break;
+        }
+    }
+    if copied != expected {
+        return Err(StoreError::CorruptIndex(format!(
+            "copying {}: {copied} rows of the {expected} it holds",
+            def.name()
+        )));
+    }
+    Ok(())
+}
+
+/// Move `from` to `to`: one rename on the same file system, or a copy, synced, then a delete
+/// when `to` is on another one.
+fn move_file(from: &Path, to: &Path) -> Result<(), StoreError> {
+    match fs::rename(from, to) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {
+            let part = to.with_file_name(SPLIT_PART_FILE);
+            fs::copy(from, &part)?;
+            fs::File::open(&part)?.sync_all()?;
+            fs::rename(&part, to)?;
+            if let Some(dir) = to.parent() {
+                sync_dir(dir)?;
+            }
+            fs::remove_file(from)?;
+            Ok(())
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn remove_if_present(path: &Path) -> Result<(), StoreError> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+        _ => Ok(()),
+    }
+}
+
+/// Make the renames in directory `dir` durable. On Unix that is an fsync of the directory.
+/// Windows cannot open a directory as a file, and NTFS journals the rename itself.
+#[cfg(unix)]
+pub(crate) fn sync_dir(dir: &Path) -> Result<(), StoreError> {
+    fs::File::open(dir)?.sync_all()?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub(crate) fn sync_dir(_dir: &Path) -> Result<(), StoreError> {
+    Ok(())
+}
+
+/// Finish what a stop interrupted in a shard's directory, before the shard opens.
+///
+/// A directory of an index the registry does not list is a drop whose directory delete did not
+/// finish, or a create that did not reach its registration — the caller was never told it
+/// succeeded — and is deleted. Only a directory that looks like an index's is: one holding an
+/// index file, a Tantivy index, or nothing; anything else is left, with a warning. When the
+/// registry was only just `created`, it has never listed anything: each directory holding an
+/// index file is taken as the index it is, rather than deleted.
+pub(crate) fn settle_shard(
+    shard: &Path,
+    registry: &Registry,
+    created: bool,
+) -> Result<(), StoreError> {
+    let live: std::collections::HashSet<String> = registry.live_names()?.into_iter().collect();
+    let mut adopted = Vec::new();
+    for entry in fs::read_dir(shard)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let Some(name) = entry
+            .file_name()
+            .to_str()
+            .filter(|name| index_name_problem(name).is_none())
+            .map(str::to_string)
+        else {
+            continue;
+        };
+        if live.contains(&name) {
+            continue;
+        }
+        let dir = entry.path();
+        let has_file = dir.join(crate::store::INDEX_STORE_FILE).exists();
+        if created && has_file {
+            adopted.push(name);
+            continue;
+        }
+        let looks_like_an_index = has_file
+            || dir.join("meta.json").exists()
+            || dir.join(".managed.json").exists()
+            || fs::read_dir(&dir)?.next().is_none();
+        if !looks_like_an_index {
+            tracing::warn!(
+                shard = %shard.display(),
+                directory = %name,
+                "A directory in the shard is no index this shard holds and does not look like \
+                 one; it is left as it is"
+            );
+            continue;
+        }
+        tracing::warn!(
+            shard = %shard.display(),
+            index = %name,
+            "Finishing an interrupted drop or create: deleting the directory of an index the \
+             registry does not list"
+        );
+        fs::remove_dir_all(&dir)?;
+    }
+    if !adopted.is_empty() {
+        tracing::warn!(
+            shard = %shard.display(),
+            indexes = ?adopted,
+            "The shard had no registry; its index directories are registered as found"
+        );
+        registry.register_all(&adopted, &[])?;
+    }
+    Ok(())
+}

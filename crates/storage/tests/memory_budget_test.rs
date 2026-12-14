@@ -90,7 +90,7 @@ fn test_optimal_memory_budget_by_index_size() {
 
 /// Budgets must be derived from the *contents* of an index directory.
 ///
-/// Production always passes `<shard>/indices/<name>`, a directory. Sizing it with
+/// Production always passes `<shard>/<name>`, a directory. Sizing it with
 /// `metadata(dir).len()` reports the directory entry itself (a couple of KB), which pinned
 /// every index to the minimum budget and flattened the whole size ladder to a no-op.
 #[test]

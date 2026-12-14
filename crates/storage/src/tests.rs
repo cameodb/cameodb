@@ -56,6 +56,44 @@ mod index_dir_tests {
         }
     }
 
+    /// Every name the HTTP routes refuse is refused here too: names reach storage from peers
+    /// and the command-line tools as well. A name starting with `_` would sit beside the
+    /// shard's own files, which start with `_`.
+    #[test]
+    fn refuses_what_the_http_rule_refuses() {
+        let long = "a".repeat(256);
+        for name in [
+            "_registry.redb",
+            "_migrating",
+            "-bad",
+            ".bad",
+            "a..b",
+            "a b",
+            "a;b",
+            "a:b",
+            "C:",
+            "a\\b",
+            long.as_str(),
+        ] {
+            let err =
+                resolve_index_dir(base(), name).expect_err(&format!("'{name}' must be rejected"));
+            assert!(
+                matches!(err, StoreError::InvalidIndexName(_)),
+                "'{name}' produced the wrong error: {err:?}"
+            );
+        }
+        assert!(resolve_index_dir(base(), &"a".repeat(255)).is_ok());
+        for name in [
+            "indices",
+            "registry.redb",
+            "store.redb",
+            "0start",
+            "x_y-z.1",
+        ] {
+            assert!(resolve_index_dir(base(), name).is_ok(), "'{name}' is valid");
+        }
+    }
+
     /// A rejected name must never yield a path outside the base, and an accepted
     /// one must always stay directly beneath it.
     #[test]
@@ -450,7 +488,7 @@ mod tests {
     fn deleting_from_an_unknown_index_creates_nothing() {
         let temp_dir = TempDir::new().unwrap();
         let store = HybridStore::new(small_store_config(&temp_dir), 1).unwrap();
-        let indices = temp_dir.path().join("indices");
+        let indices = temp_dir.path();
 
         for op in [
             WalOp::Delete {
@@ -1534,8 +1572,8 @@ mod tests {
         assert_eq!(seq2, 1); // Independent sequence
 
         // Verify directories exist
-        let index1_path = temp_dir.path().join("indices").join("index1");
-        let index2_path = temp_dir.path().join("indices").join("index2");
+        let index1_path = temp_dir.path().join("index1");
+        let index2_path = temp_dir.path().join("index2");
         assert!(index1_path.exists());
         assert!(index2_path.exists());
 
@@ -3727,7 +3765,7 @@ mod durability_barrier {
                 .expect("write");
         }
         before_copy(&store);
-        std::fs::copy(shard.join("store.redb"), &crashed).expect("copy the open store");
+        std::fs::copy(shard.join(INDEX).join("store.redb"), &crashed).expect("copy the open store");
         drop(store);
 
         let db = redb::Database::open(&crashed).expect("open the crashed copy");
@@ -3753,7 +3791,9 @@ mod durability_barrier {
     #[test]
     fn the_barrier_makes_every_unsynced_write_durable() {
         assert_eq!(
-            rows_a_crash_keeps(20, |store| store.durability_barrier().expect("barrier")),
+            rows_a_crash_keeps(20, |store| store
+                .durability_barrier(INDEX)
+                .expect("barrier")),
             20
         );
     }

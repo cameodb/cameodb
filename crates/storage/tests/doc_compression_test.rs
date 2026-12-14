@@ -70,7 +70,8 @@ fn stored_body(store: &HybridStore, index: &str, n: u32) -> Option<Value> {
 /// What the file holds for `index`: each row's stored length and the dictionary length it
 /// names, and the dictionary's own length.
 fn on_disk(shard_path: &std::path::Path, index: &str) -> (Vec<(usize, usize)>, usize) {
-    let db = redb::Database::open(shard_path.join("store.redb")).expect("open the file");
+    let db =
+        redb::Database::open(shard_path.join(index).join("store.redb")).expect("open the file");
     let read = db.begin_read().expect("read");
     let name = format!("data_{index}");
     let table = read
@@ -205,7 +206,7 @@ fn rows_written_before_compression_read_beside_compressed_ones() {
     }
     // What an older build left behind: the document as JSON, nothing in front of it.
     {
-        let db = redb::Database::create(dir.path().join("store.redb")).unwrap();
+        let db = redb::Database::create(dir.path().join(INDEX).join("store.redb")).unwrap();
         let txn = db.begin_write().unwrap();
         {
             let name = format!("data_{INDEX}");
@@ -335,7 +336,8 @@ fn readers_decode_while_writers_fill_the_dictionary() {
 
 /// The first byte of every row of `index` in the file, in key order.
 fn row_tags(shard_path: &std::path::Path, index: &str) -> Vec<u8> {
-    let db = redb::Database::open(shard_path.join("store.redb")).expect("open the file");
+    let db =
+        redb::Database::open(shard_path.join(index).join("store.redb")).expect("open the file");
     let read = db.begin_read().expect("read");
     let name = format!("data_{index}");
     let table = read

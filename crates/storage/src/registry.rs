@@ -1,0 +1,151 @@
+//! A shard's `_registry.redb`: which indexes it holds, and the drop markers of those it no
+//! longer holds (ROADMAP F13).
+//!
+//! Each index keeps its own data in `<shard>/<index>/store.redb`. What is left for the shard is
+//! the list: an index is in it from the moment its file is complete until the moment its drop
+//! is decided, so a directory the list does not name is a create or a drop that did not finish,
+//! and the next start removes it. A drop marker keeps the version of the schema the index was
+//! dropped at, which a later index of the same name has to go above.
+
+use std::path::Path;
+
+use redb::{Database, Durability, ReadableDatabase, ReadableTable, TableDefinition};
+
+use crate::StoreError;
+
+/// The indexes this shard holds.
+const TABLE_LIVE: TableDefinition<&str, ()> = TableDefinition::new("indexes");
+
+/// The indexes dropped from this shard, each with the version of its drop marker.
+const TABLE_DROPPED: TableDefinition<&str, u64> = TableDefinition::new("dropped");
+
+/// The registry file's name in the shard's directory. A shard's own names start with `_`,
+/// which no index name may.
+pub(crate) const REGISTRY_FILE: &str = "_registry.redb";
+
+/// Cache for the registry file: it holds one short row per index.
+const REGISTRY_CACHE_BYTES: usize = 1024 * 1024;
+
+pub(crate) struct Registry {
+    db: Database,
+    quick_repair: bool,
+}
+
+impl Registry {
+    /// Open the shard's registry, creating it if there is none; whether it was created.
+    pub(crate) fn open(shard_path: &Path, quick_repair: bool) -> Result<(Self, bool), StoreError> {
+        let path = shard_path.join(REGISTRY_FILE);
+        let created = !path.exists();
+        let db = crate::store::open_redb_file(&path, REGISTRY_CACHE_BYTES, true)?;
+        Ok((Self { db, quick_repair }, created))
+    }
+
+    fn begin_write(&self) -> Result<redb::WriteTransaction, StoreError> {
+        let mut txn = self.db.begin_write()?;
+        txn.set_quick_repair(self.quick_repair);
+        txn.set_durability(Durability::Immediate)?;
+        Ok(txn)
+    }
+
+    /// The names of every index this shard holds, in name order.
+    pub(crate) fn live_names(&self) -> Result<Vec<String>, StoreError> {
+        let txn = self.db.begin_read()?;
+        let table = match txn.open_table(TABLE_LIVE) {
+            Ok(table) => table,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
+            Err(err) => return Err(err.into()),
+        };
+        let mut names = Vec::new();
+        for row in table.iter()? {
+            names.push(row?.0.value().to_string());
+        }
+        Ok(names)
+    }
+
+    /// Whether this shard holds `index`.
+    pub(crate) fn is_live(&self, index: &str) -> Result<bool, StoreError> {
+        let txn = self.db.begin_read()?;
+        match txn.open_table(TABLE_LIVE) {
+            Ok(table) => Ok(table.get(index)?.is_some()),
+            Err(redb::TableError::TableDoesNotExist(_)) => Ok(false),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    /// The version `index` was dropped at, if a drop marker for it is kept.
+    pub(crate) fn dropped_version(&self, index: &str) -> Result<Option<u64>, StoreError> {
+        let txn = self.db.begin_read()?;
+        match txn.open_table(TABLE_DROPPED) {
+            Ok(table) => Ok(table.get(index)?.map(|version| version.value())),
+            Err(redb::TableError::TableDoesNotExist(_)) => Ok(None),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    /// Every drop marker, in name order.
+    pub(crate) fn markers(&self) -> Result<Vec<(String, u64)>, StoreError> {
+        let txn = self.db.begin_read()?;
+        let table = match txn.open_table(TABLE_DROPPED) {
+            Ok(table) => table,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
+            Err(err) => return Err(err.into()),
+        };
+        let mut markers = Vec::new();
+        for row in table.iter()? {
+            let (name, version) = row?;
+            markers.push((name.value().to_string(), version.value()));
+        }
+        Ok(markers)
+    }
+
+    /// Record that this shard holds `index`, and forget any drop marker for its name: what is
+    /// written there now is a new index. Durable before it returns; a name already listed with
+    /// no marker writes nothing.
+    pub(crate) fn register(&self, index: &str) -> Result<(), StoreError> {
+        if self.is_live(index)? && self.dropped_version(index)?.is_none() {
+            return Ok(());
+        }
+        self.register_all(&[index.to_string()], &[])
+    }
+
+    /// Record `live` as held and `dropped` as dropped at their versions, in one durable
+    /// transaction. What the upgrade from the single-file layout writes first.
+    pub(crate) fn register_all(
+        &self,
+        live: &[String],
+        dropped: &[(String, u64)],
+    ) -> Result<(), StoreError> {
+        let txn = self.begin_write()?;
+        {
+            let mut live_table = txn.open_table(TABLE_LIVE)?;
+            let mut dropped_table = txn.open_table(TABLE_DROPPED)?;
+            for index in live {
+                live_table.insert(index.as_str(), ())?;
+                dropped_table.remove(index.as_str())?;
+            }
+            for (index, version) in dropped {
+                live_table.remove(index.as_str())?;
+                dropped_table.insert(index.as_str(), *version)?;
+            }
+        }
+        txn.commit()?;
+        Ok(())
+    }
+
+    /// Record that `index` is dropped: no longer held, and with a marker at `marker` when its
+    /// schema is to be remembered. Durable before it returns, and before its directory is
+    /// deleted: a start that finds the directory finishes the delete.
+    pub(crate) fn record_drop(&self, index: &str, marker: Option<u64>) -> Result<(), StoreError> {
+        let txn = self.begin_write()?;
+        {
+            let mut live_table = txn.open_table(TABLE_LIVE)?;
+            live_table.remove(index)?;
+            if let Some(version) = marker {
+                let mut dropped_table = txn.open_table(TABLE_DROPPED)?;
+                dropped_table.insert(index, version)?;
+            }
+        }
+        txn.commit()?;
+        Ok(())
+    }
+}

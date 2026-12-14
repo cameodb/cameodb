@@ -115,11 +115,21 @@ To solve the trade-off between Search (Tantivy) and Retrieval (Redb), both engin
 **Directory Structure:**
 ```text
 /data/cameodb/shard-{uuid}/
-├── store.redb         # Redb database for KV data and WAL
-└── indices/           # Root for multi-tenant Tantivy indices
-    ├── {index_name_1}/  # Separate directory for each index
-    └── {index_name_2}/  # ...
+├── _registry.redb     # The indexes the shard holds, and the drop markers
+├── {index_name_1}/     # One directory per index
+│   ├── store.redb     # The index's redb file: data, WAL, schema row, checkpoint, dictionary
+│   └── meta.json, …   # Its Tantivy segments, beside it
+└── {index_name_2}/
+    └── …
 ```
+
+Each index has its own redb file, so a drop is a marker in the registry followed by deleting the
+index's directory, an index's size is the size of its files, and a durable commit flushes only
+its own index. A file opens with the index's writer or reader and closes when the open-index
+cap evicts it. A name at the shard level that starts with `_` is the shard's own; an index name
+starts with a letter or a digit, and the storage crate refuses any other. A shard kept in the
+0.3 layout (one `store.redb` for every index, the Tantivy indexes under `indices/`) is upgraded
+in place on the first start of a 0.4 node, or ahead of it by `cameodb migrate`.
 
 ### 4.1. The Atomic Write Transaction
 Writes are durable only if committed to Redb. Tantivy is treated as a "View."
@@ -356,10 +366,13 @@ then deleted inside one tail, or updated twenty times, resolves in a single Tant
 
 Those facts give boot its cheap test:
 
-1.  **Partition** — one redb read transaction per shard. For each index, look at whether
-    `wal_<index>` has a last entry. Empty means every write it ever took is in Tantivy, so the
-    index is skipped without opening Tantivy at all. A 30 TB index that was idle costs one
-    B-tree descent, the same as an empty one.
+1.  **Partition** — every index's redb file opened read-only, a few at a time per shard, for
+    one read transaction each that looks at whether `wal_<index>` has a last entry. Empty means
+    every write it ever took is in Tantivy, so the index is skipped without opening Tantivy at
+    all, and its file is closed again. A read-only open writes nothing, where a read-write one
+    writes and flushes the file's header on open and on close; a file not closed cleanly is
+    opened read-write once, which repairs it. A 30 TB index that was idle costs a file open and
+    one B-tree descent, the same as an empty one.
 2.  **Replay** — only for indices with a tail. Read the sequence from the Tantivy commit
     payload, then for each distinct id in `wal_<index>` above it, apply that id's committed
     row. Replay is idempotent (each put deletes its `id` term before adding), so a checkpoint
