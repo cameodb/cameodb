@@ -129,16 +129,19 @@ pub async fn run(args: impl Iterator<Item = String>) -> Result<()> {
 cameodb compact — return the disk a delete freed inside the redb files
 
 Usage:
-  cameodb compact [-c <PATH>] [--dry-run] [--jobs <N>]
-  cameodb compact --rewrite [--keep] [-c <PATH>] [--dry-run] [--jobs <N>]
+  cameodb compact [-c <PATH>] [--index <NAME>]... [--dry-run] [--jobs <N>]
+  cameodb compact --rewrite [--keep] [-c <PATH>] [--index <NAME>]... [--dry-run] [--jobs <N>]
 
 Run it with the node stopped: it claims the data directories as the node does, and refuses
 while a node, or another compaction, holds them. It works on every redb file under the
 configured data paths: each shard's _registry.redb and each index's store.redb, and
-metadata.redb.
+metadata.redb. With --index, on that index's store.redb in each shard, and nothing else.
 
 Options:
   -c, --config <PATH>   The node's config file, for its data paths
+  --index <NAME>        Only this index's files, one in each shard holding it. Give it
+                        again for more indexes. Data a 0.3 node left must be upgraded
+                        first (cameodb migrate): there every index shares one file.
   --dry-run             Report the size each file would come down to, and change nothing
   --jobs <N>            Files worked on at once (default: every file; with --rewrite, 1)
   --rewrite             Copy each file into a new one beside it, then switch to the copy.
@@ -162,6 +165,7 @@ originals are as they were. Running the command again continues either way.";
     let mut rewrite = false;
     let mut keep_old = false;
     let mut jobs: Option<usize> = None;
+    let mut indexes: Vec<String> = Vec::new();
     // Taken off before the override parser sees them, which rejects a flag it does not know.
     let mut rest = Vec::new();
     let mut args = args.into_iter();
@@ -184,13 +188,23 @@ originals are as they were. Running the command again continues either way.";
                 continue;
             }
             "--jobs" => args.next(),
-            _ => match arg.strip_prefix("--jobs=") {
-                Some(v) => Some(v.to_string()),
-                None => {
-                    rest.push(arg);
+            "--index" => {
+                indexes.push(args.next().context("--index takes the name of an index")?);
+                continue;
+            }
+            _ => {
+                if let Some(name) = arg.strip_prefix("--index=") {
+                    indexes.push(name.to_string());
                     continue;
                 }
-            },
+                match arg.strip_prefix("--jobs=") {
+                    Some(v) => Some(v.to_string()),
+                    None => {
+                        rest.push(arg);
+                        continue;
+                    }
+                }
+            }
         };
         jobs = Some(
             value
@@ -203,6 +217,13 @@ originals are as they were. Running the command again continues either way.";
     if keep_old && !rewrite {
         bail!("--keep goes with --rewrite: in-place compaction leaves no original to keep");
     }
+    for name in &indexes {
+        if let Some(problem) = storage::index_name_problem(name) {
+            bail!("--index {name:?}: {problem}");
+        }
+    }
+    indexes.sort();
+    indexes.dedup();
     let overrides = config::CliOverrides::parse(rest)?;
     let config = CameoDbConfig::load_unvalidated(&overrides)?;
     let mode = if rewrite {
@@ -228,7 +249,11 @@ originals are as they were. Running the command again continues either way.";
         .collect();
     let _data_lock = crate::data_lock::DataDirLock::acquire(&existing, "compact")?;
 
-    let files = redb_files(&config);
+    let files = if indexes.is_empty() {
+        redb_files(&config)
+    } else {
+        index_files(&config, &indexes)?
+    };
     if files.is_empty() {
         bail!(
             "no redb files under {:?}: is this the data path the node runs with?",
@@ -505,6 +530,73 @@ pub(crate) fn compact_all(
 /// way twice.
 pub(crate) fn redb_files(config: &CameoDbConfig) -> Vec<PathBuf> {
     let mut files = Vec::new();
+    for shard in shard_dirs(config) {
+        files.extend(shard_redb_files(&shard));
+    }
+    if let Some(primary) = config.storage.primary_path() {
+        let metadata = primary.join("metadata.redb");
+        if metadata.is_file() {
+            files.push(metadata);
+        }
+    }
+    files
+}
+
+/// The `store.redb` of each of `indexes` in every shard under the data paths, sorted by shard
+/// then index.
+///
+/// Fails if a shard still has the layout before 0.4, where an index's rows sit in the one file
+/// every index of the shard shares, and if a name has a file in no shard: a mistyped name would
+/// otherwise compact nothing and say so only in the totals.
+pub(crate) fn index_files(config: &CameoDbConfig, indexes: &[String]) -> Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    let mut found = vec![false; indexes.len()];
+    let mut old_layout = Vec::new();
+    for shard in shard_dirs(config) {
+        if shard.join("store.redb").is_file() {
+            old_layout.push(shard);
+            continue;
+        }
+        for (i, index) in indexes.iter().enumerate() {
+            let file = shard.join(index).join("store.redb");
+            if file.is_file() {
+                found[i] = true;
+                files.push(file);
+            }
+        }
+    }
+    if let Some(shard) = old_layout.first() {
+        bail!(
+            "{} has the layout of 0.3, where every index of a shard shares one file{}: run \
+             `cameodb migrate` (or start the node once) to give each index its own, then \
+             compact by index",
+            shard.display(),
+            match old_layout.len() {
+                1 => String::new(),
+                n => format!(" (and {} other shard(s))", n - 1),
+            }
+        );
+    }
+    let missing: Vec<&str> = indexes
+        .iter()
+        .zip(&found)
+        .filter(|(_, found)| !**found)
+        .map(|(index, _)| index.as_str())
+        .collect();
+    if !missing.is_empty() {
+        bail!(
+            "no shard under {:?} holds a file for {}",
+            config.storage.data_paths,
+            missing.join(", ")
+        );
+    }
+    Ok(files)
+}
+
+/// Every shard directory under the data paths, sorted within each path. A name without a uuid
+/// is not a shard: the node would not open it either.
+fn shard_dirs(config: &CameoDbConfig) -> Vec<PathBuf> {
+    let mut all = Vec::new();
     for base in &config.storage.data_paths {
         let Ok(entries) = std::fs::read_dir(base) else {
             continue;
@@ -520,17 +612,9 @@ pub(crate) fn redb_files(config: &CameoDbConfig) -> Vec<PathBuf> {
             })
             .collect();
         shards.sort();
-        for shard in shards {
-            files.extend(shard_redb_files(&shard));
-        }
+        all.extend(shards);
     }
-    if let Some(primary) = config.storage.primary_path() {
-        let metadata = primary.join("metadata.redb");
-        if metadata.is_file() {
-            files.push(metadata);
-        }
-    }
-    files
+    all
 }
 
 /// The redb files of one shard's directory, sorted: its registry, its indexes' files, and the
@@ -1390,6 +1474,57 @@ mod tests {
             redb_files(&config),
             vec![registry, docs, logs, b, first.path().join("metadata.redb")]
         );
+    }
+
+    #[test]
+    fn by_index_the_files_are_that_index_in_every_shard_and_nothing_else() {
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let file = |path: PathBuf| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, b"").unwrap();
+            path
+        };
+        let a = first
+            .path()
+            .join("shard-2969b294-be91-4052-9fde-2639c199ec40");
+        let b = second
+            .path()
+            .join("shard-5f725b24-f2bf-4460-988d-c3fe70c11ffc");
+        file(a.join("_registry.redb"));
+        let docs_a = file(a.join("docs").join("store.redb"));
+        file(a.join("logs").join("store.redb"));
+        let docs_b = file(b.join("docs").join("store.redb"));
+        let notes_b = file(b.join("notes").join("store.redb"));
+        file(b.join("_registry.redb"));
+        std::fs::write(first.path().join("metadata.redb"), b"").unwrap();
+
+        let mut config = CameoDbConfig::default();
+        config.storage.data_paths = vec![first.path().to_path_buf(), second.path().to_path_buf()];
+        let names = |n: &[&str]| n.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+
+        assert_eq!(
+            index_files(&config, &names(&["docs"])).unwrap(),
+            vec![docs_a.clone(), docs_b.clone()]
+        );
+        // An index that one shard holds and another does not.
+        assert_eq!(
+            index_files(&config, &names(&["docs", "notes"])).unwrap(),
+            vec![docs_a, docs_b, notes_b]
+        );
+
+        let err = index_files(&config, &names(&["docs", "nope"])).unwrap_err();
+        assert!(format!("{err:#}").contains("nope"), "{err:#}");
+
+        // A shard a 0.3 node left keeps every index in one file: none of it is one index's.
+        file(
+            second
+                .path()
+                .join("shard-80027ede-d143-4f70-912a-862dc7c8c69b")
+                .join("store.redb"),
+        );
+        let err = index_files(&config, &names(&["docs"])).unwrap_err();
+        assert!(format!("{err:#}").contains("cameodb migrate"), "{err:#}");
     }
 
     /// The tables a shard store holds, under the types the node gives them.

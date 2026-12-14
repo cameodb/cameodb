@@ -26,9 +26,9 @@ of that start. Run it with the node stopped: it claims the data directories as t
 does, and refuses while a node holds them.
 
 From 0.3: each shard's one store.redb is split into a file per index, in the index's
-directory, and the index directories move up out of indices/. A shard holding one index
-is upgraded by renaming its file; one holding several copies each index into a file of its
-own, so it needs free disk for the copies until the original is deleted.
+directory, and the index directories move up out of indices/. The file becomes the file of
+the index with the most rows, by a rename; every other index is copied into a file of its
+own, so the upgrade needs free disk for those copies only.
 
 Options:
   -c, --config <PATH>   The node's config file, for its data paths

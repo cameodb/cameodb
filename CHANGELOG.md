@@ -10,9 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 **Upgrading from 0.3: the data directory is upgraded in place, and a 0.3 node cannot read it
 afterwards.** Each shard's one `store.redb` becomes a file per index, in the index's directory,
 and the index directories move up out of `indices/`. The node does this itself on its first
-start, shard by shard, or ahead of it with the node stopped, by `cameodb migrate`. A shard holding
-one index is upgraded by a rename. A shard holding several copies each index into its own file,
-so it needs free disk for the copies until the original is deleted. Stopped at any point, the
+start, shard by shard, or ahead of it with the node stopped, by `cameodb migrate`. Each shard's
+file becomes the file of its largest index by a rename; the other indexes are copied into files
+of their own, so the upgrade needs free disk for those copies only. Stopped at any point, the
 upgrade carries on at the next start. Take a backup with the node stopped if you may need to go
 back. The layout is each node's own, so a cluster can be upgraded one node at a time. See
 DEPLOYMENT, "Upgrading data from 0.3: one file per index".
@@ -41,7 +41,8 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
     quotas count the same bytes.
   - **redb's cache is sized per open index:** the share of memory redb's caches had, divided by
     the open-index cap, from 1 MB to 256 MB per file. Each shard used to take at least 32 MB.
-  - **`cameodb compact`** works on each index's file and on the registry.
+  - **`cameodb compact`** works on each index's file and on the registry, and `--index <NAME>`
+    limits it to one index's files, in every shard.
   - **The storage engine refuses an index name the HTTP API refuses**, so a name from a peer or
     a tool cannot reach the shard's own files (`_registry.redb`).
 

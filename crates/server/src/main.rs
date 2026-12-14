@@ -389,7 +389,7 @@ async fn run(args: Vec<String>) -> Result<()> {
              cameodb generate-config\n  \
              cameodb check-config [-c <PATH>] [--allow-unauthenticated]\n  \
              cameodb keygen --role <admin|writer|reader>\n  \
-             cameodb compact [-c <PATH>] [--dry-run] [--jobs <N>] [--rewrite [--keep]]\n  \
+             cameodb compact [-c <PATH>] [--index <NAME>]... [--dry-run] [--jobs <N>] [--rewrite [--keep]]\n  \
              cameodb migrate [-c <PATH>]\n  \
              cameodb unlock <DATA PATH>...\n  \
              cameodb service run [OPTIONS]                (Windows)\n  \
@@ -408,7 +408,8 @@ async fn run(args: Vec<String>) -> Result<()> {
              \u{20}                 A delete frees space inside a file but never returns it to disk;\n  \
              \u{20}                 --dry-run reports what each file would give back and changes nothing;\n  \
              \u{20}                 every file at once unless --jobs N limits it; --rewrite copies each\n  \
-             \u{20}                 file into a new one instead, --keep keeping the original\n  \
+             \u{20}                 file into a new one instead, --keep keeping the original; --index\n  \
+             \u{20}                 NAME limits it to one index's files\n  \
              migrate          With the node stopped, upgrade its data to this build's layout, as\n  \
              \u{20}                 its first start would\n  \
              unlock           Remove the record that claims a data directory for a process that is\n  \

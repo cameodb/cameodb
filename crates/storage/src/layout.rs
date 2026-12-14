@@ -89,10 +89,12 @@ const SPLIT_BATCH_BYTES: usize = 64 * 1024 * 1024;
 ///    `_migrating/<index>` to `<index>`, and removes `_migrating/`: each step one atomic rename
 ///    in the shard's directory, and each name it frees out of the way of an index of that name;
 /// 2. records in a new registry which indexes the file holds, and the drop markers it keeps;
-/// 3. splits the file: with one index, it is renamed into the index's directory, the drop
-///    markers taken out of it first; with several, each index's tables are copied into a file of
-///    its own, row counts checked, and the original deleted once every copy is in place; with
-///    none, it is deleted.
+/// 3. splits the file: every index but the one with the most rows is copied into a file of its
+///    own, row counts checked; then everything else is deleted from the file in one transaction
+///    — the other indexes' tables and rows, the drop markers, tables of no index — and the file
+///    is renamed into that index's directory. A shard of one index is only the rename; one of
+///    none has its file deleted. The space the deleted tables held stays in the file, as pages
+///    the index reuses for its own writes, until `cameodb compact`.
 ///
 /// Run again after a stop at any point, it carries on: what a step finds already done, it skips.
 /// Whether there was anything to upgrade. [`HybridStore::new`](crate::HybridStore::new) runs it
@@ -301,62 +303,86 @@ fn split_shard_file(shard: &Path, old: &Path, quick_repair: bool) -> Result<(), 
     let (registry, _) = Registry::open(shard, quick_repair)?;
     registry.register_all(&held.live, &held.dropped)?;
 
-    match held.live.as_slice() {
-        [] => {
-            drop(db);
-            fs::remove_file(old)?;
+    let Some(keep) = largest(&db, &held.live)? else {
+        drop(db);
+        fs::remove_file(old)?;
+        sync_dir(shard)?;
+        return Ok(());
+    };
+
+    // Every other index is copied into a file of its own. One copied before a stop is skipped:
+    // its file is renamed into place only once complete.
+    for index in held.live.iter().filter(|index| **index != keep) {
+        let dir = shard.join(index);
+        let target = dir.join(crate::store::INDEX_STORE_FILE);
+        if target.is_file() {
+            continue;
         }
-        [index] => {
-            // What belongs to no other index stays in the file, which becomes this index's.
-            let txn = crate::store::begin_write_on(&db, quick_repair)?;
-            {
-                for (table, keyed) in [
-                    (crate::store::TABLE_SCHEMA, true),
-                    (crate::doc_codec::TABLE_DOC_DICT, true),
-                ] {
-                    debug_assert!(keyed);
-                    let mut table = txn.open_table(table)?;
-                    table.retain(|name, _| name == index.as_str())?;
-                }
-                let mut meta = txn.open_table(crate::store::TABLE_RECOVERY_META)?;
-                meta.retain(|name, _| name == index.as_str())?;
-            }
-            txn.commit()?;
-            drop(db);
-            let dir = shard.join(index);
-            fs::create_dir_all(&dir)?;
-            let target = dir.join(crate::store::INDEX_STORE_FILE);
-            if target.exists() {
-                return Err(upgrade_error(
-                    shard,
-                    &format!("{index}/store.redb exists beside the shard file it would replace"),
-                ));
-            }
-            move_file(old, &target)?;
+        fs::create_dir_all(&dir)?;
+        let part = dir.join(SPLIT_PART_FILE);
+        remove_if_present(&part)?;
+        if let Err(err) = copy_index(&db, index, &part, quick_repair) {
+            // A copy that failed, for lack of disk most likely, gives its space back; the
+            // original is untouched, and the next run copies this index again.
+            let _ = fs::remove_file(&part);
+            return Err(err);
         }
-        several => {
-            for index in several {
-                let dir = shard.join(index);
-                let target = dir.join(crate::store::INDEX_STORE_FILE);
-                if target.is_file() {
-                    continue;
-                }
-                fs::create_dir_all(&dir)?;
-                let part = dir.join(SPLIT_PART_FILE);
-                remove_if_present(&part)?;
-                if let Err(err) = copy_index(&db, index, &part, quick_repair) {
-                    // A copy that failed, for lack of disk most likely, gives its space back;
-                    // the original is untouched, and the next run copies this index again.
-                    let _ = fs::remove_file(&part);
-                    return Err(err);
-                }
-                fs::rename(&part, &target)?;
-                sync_dir(&dir)?;
+        fs::rename(&part, &target)?;
+        sync_dir(&dir)?;
+    }
+
+    // Then the file becomes `keep`'s: in one transaction, everything of every other index, the
+    // drop markers and the tables of no index go, and what is `keep`'s stays as it was. A stop
+    // after it finds a file holding one index, which this function moves.
+    let txn = crate::store::begin_write_on(&db, quick_repair)?;
+    {
+        use redb::TableHandle;
+        let present: Vec<redb::UntypedTableHandle> = txn.list_tables()?.collect();
+        let shared = [
+            crate::store::TABLE_SCHEMA.name(),
+            crate::store::TABLE_RECOVERY_META.name(),
+            crate::doc_codec::TABLE_DOC_DICT.name(),
+        ];
+        let mut has = Vec::new();
+        for table in present {
+            let name = table.name().to_string();
+            let keeps = name
+                .strip_prefix("data_")
+                .or_else(|| name.strip_prefix("wal_"))
+                .is_some_and(|index| index == keep);
+            if shared.contains(&name.as_str()) {
+                has.push(name);
+            } else if !keeps {
+                txn.delete_table(table)?;
             }
-            drop(db);
-            fs::remove_file(old)?;
+        }
+        let has = |name: &str| has.iter().any(|p| p == name);
+        // Only the tables the file has: opening one in a write transaction creates it.
+        for table in [crate::store::TABLE_SCHEMA, crate::doc_codec::TABLE_DOC_DICT] {
+            if has(table.name()) {
+                txn.open_table(table)?
+                    .retain(|name, _| name == keep.as_str())?;
+            }
+        }
+        if has(crate::store::TABLE_RECOVERY_META.name()) {
+            txn.open_table(crate::store::TABLE_RECOVERY_META)?
+                .retain(|name, _| name == keep.as_str())?;
         }
     }
+    txn.commit()?;
+    drop(db);
+    let dir = shard.join(&keep);
+    fs::create_dir_all(&dir)?;
+    let target = dir.join(crate::store::INDEX_STORE_FILE);
+    if target.exists() {
+        return Err(upgrade_error(
+            shard,
+            &format!("{keep}/store.redb exists beside the shard file it would replace"),
+        ));
+    }
+    // A copy of it a run before this one began, when it was not the one to keep, if any.
+    remove_if_present(&dir.join(SPLIT_PART_FILE))?;
+    move_file(old, &target)?;
     sync_dir(shard)?;
     tracing::info!(
         shard = %shard.display(),
@@ -367,6 +393,29 @@ fn split_shard_file(shard: &Path, old: &Path, quick_repair: bool) -> Result<(), 
     Ok(())
 }
 
+/// The index of `live` whose file the shard file becomes: the one with the most rows in its data
+/// and WAL tables, so the most data stays where it is. A tie goes to the last name, so a run
+/// after a stop picks the same one: the indexes copied out by then have no tables left in the
+/// file, and count none. `None` when there is no live index.
+fn largest(db: &Database, live: &[String]) -> Result<Option<String>, StoreError> {
+    let txn = db.begin_read()?;
+    let rows = |name: String| -> Result<u64, StoreError> {
+        match txn.open_untyped_table(redb::TableDefinition::<&str, &[u8]>::new(&name)) {
+            Ok(table) => Ok(redb::ReadableTableMetadata::len(&table)?),
+            Err(redb::TableError::TableDoesNotExist(_)) => Ok(0),
+            Err(err) => Err(err.into()),
+        }
+    };
+    let mut best: Option<(u64, &String)> = None;
+    for index in live {
+        let n = rows(format!("data_{index}"))? + rows(format!("wal_{index}"))?;
+        if best.is_none_or(|(most, _)| n >= most) {
+            best = Some((n, index));
+        }
+    }
+    Ok(best.map(|(_, index)| index.clone()))
+}
+
 /// Copy `index`'s tables and rows from the shard file `src` into a new file at `dest`, and check
 /// each table's row count.
 fn copy_index(
@@ -375,7 +424,7 @@ fn copy_index(
     dest: &Path,
     quick_repair: bool,
 ) -> Result<(), StoreError> {
-    let mut dst = crate::store::open_redb_file(dest, crate::store::TRANSIENT_CACHE_BYTES, true)?;
+    let dst = crate::store::open_redb_file(dest, crate::store::TRANSIENT_CACHE_BYTES, true)?;
     let txn = src.begin_read()?;
 
     let data = format!("data_{index}");
@@ -417,11 +466,10 @@ fn copy_index(
         Err(err) => return Err(err.into()),
     }
     out.commit()?;
-    drop(txn);
-
-    // Each batch commit frees the pages it rewrote, so the copy grows past what it holds;
-    // compacting it gives that back before the original is deleted.
-    while dst.compact().map_err(redb::Error::from)? {}
+    // Not compacted: measured on a 5.6 GB index, compaction took four times as long as the copy
+    // and gave back 14 MB of disk. The rest of what it trims is the tail redb leaves when it
+    // doubles a file, sparse on Linux and macOS, as in any file the node grows itself; `cameodb
+    // compact` trims it.
     Ok(())
 }
 

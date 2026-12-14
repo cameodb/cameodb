@@ -15,9 +15,12 @@
 //! The fixtures are never rewritten by a test: each run opens a copy.
 
 use serde_json::Value as JsonValue;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use storage::{HybridStore, MetricValue, MetricsSpec, SearchOptions, StorageConfig, WalOp};
+use storage::{
+    HybridStore, IndexSchema, MetricValue, MetricsSpec, SchemaRecord, SearchOptions, StorageConfig,
+    WalOp,
+};
 use tempfile::TempDir;
 
 const INDEX: &str = "compat";
@@ -215,4 +218,102 @@ fn a_shard_written_by_0_3_9_opens() {
     let shard = shard_copy("v0.3.9");
     let (store, _) = open(shard.path());
     assert_eq!(ids(&store, "body_en:run"), set(&["d2", "d6", "t2"]));
+}
+
+/// One row of a redb table: its key and value, as bytes.
+type Row = (Vec<u8>, Vec<u8>);
+
+/// Every row of every table in the redb file at `path`, as bytes, by table name. A table of a
+/// name this does not know fails the test: a new table is one this test has to learn to compare.
+fn rows(path: &Path) -> BTreeMap<String, Vec<Row>> {
+    use redb::{ReadableDatabase, ReadableTable, TableDefinition, TableHandle};
+    fn all<K: redb::Key + 'static, V: redb::Value + 'static>(
+        txn: &redb::ReadTransaction,
+        name: &str,
+        key: impl Fn(K::SelfType<'_>) -> Vec<u8>,
+        value: impl Fn(V::SelfType<'_>) -> Vec<u8>,
+    ) -> Vec<Row> {
+        let table = txn
+            .open_table(TableDefinition::<K, V>::new(name))
+            .unwrap_or_else(|e| panic!("open {name}: {e}"));
+        table
+            .iter()
+            .expect("iterate")
+            .map(|row| {
+                let (k, v) = row.expect("row");
+                (key(k.value()), value(v.value()))
+            })
+            .collect()
+    }
+    let db = redb::Database::open(path).expect("open the file");
+    let txn = db.begin_read().expect("read");
+    assert_eq!(
+        txn.list_multimap_tables().expect("list").count(),
+        0,
+        "a shard store holds no multimap table"
+    );
+    let str_key = |k: &str| k.as_bytes().to_vec();
+    let bytes = |v: &[u8]| v.to_vec();
+    txn.list_tables()
+        .expect("list tables")
+        .map(|handle| {
+            let name = handle.name().to_string();
+            let rows = match name.as_str() {
+                "schema" | "_doc_dict" => all::<&str, &[u8]>(&txn, &name, str_key, bytes),
+                "_recovery_meta" => {
+                    all::<&str, u64>(&txn, &name, str_key, |v| v.to_be_bytes().to_vec())
+                }
+                n if n.starts_with("data_") => all::<&str, &[u8]>(&txn, &name, str_key, bytes),
+                n if n.starts_with("wal_") => {
+                    all::<u64, &[u8]>(&txn, &name, |k| k.to_be_bytes().to_vec(), bytes)
+                }
+                other => panic!("a table this test does not know: {other}"),
+            };
+            (name, rows)
+        })
+        .collect()
+}
+
+/// The upgrade to one file per index (ROADMAP F13), on a shard 0.3.9 itself wrote: the index's
+/// file is the shard's file renamed, every row of every table as it was, and the schema record
+/// the node reports to its peers — version, drop, thumbprint — the one the old row gives.
+#[test]
+fn a_shard_written_by_0_3_9_upgrades_with_every_row_and_its_schema_record_unchanged() {
+    let shard = shard_copy("v0.3.9");
+    // Read from a second copy: the upgrade opens the file itself, and 0.3.9 left it unclosed,
+    // so whichever opens it first repairs it.
+    let before_copy = shard_copy("v0.3.9");
+    let before = rows(&before_copy.path().join("store.redb"));
+    assert!(before.contains_key(&format!("data_{INDEX}")), "{before:?}");
+    assert!(before.contains_key(&format!("wal_{INDEX}")), "{before:?}");
+    let old_schema: IndexSchema = serde_json::from_slice(
+        &before["schema"]
+            .iter()
+            .find(|(k, _)| k == INDEX.as_bytes())
+            .expect("the old file holds the index's schema row")
+            .1,
+    )
+    .expect("the old schema row decodes");
+
+    assert!(
+        storage::upgrade_shard(shard.path(), true).expect("the upgrade runs"),
+        "an old-layout shard is upgraded"
+    );
+    assert!(!shard.path().join("store.redb").exists());
+    assert!(!shard.path().join("indices").exists());
+    assert_eq!(rows(&shard.path().join(INDEX).join("store.redb")), before);
+
+    let store = HybridStore::new(
+        StorageConfig {
+            shard_path: shard.path().to_path_buf(),
+            default_batch_size: 100_000,
+            ..StorageConfig::default()
+        },
+        1,
+    )
+    .expect("the upgraded shard opens");
+    assert_eq!(
+        store.schema_records().expect("schema records"),
+        [SchemaRecord::of(INDEX.to_string(), &old_schema)]
+    );
 }

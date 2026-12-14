@@ -328,6 +328,86 @@ fn a_shard_of_one_index_is_split_by_renaming_its_file() {
     assert_eq!(names, ["solo"]);
 }
 
+/// The names of the tables in the redb file at `path`, and the keys of its `schema` table.
+fn tables_and_schema_rows(path: &Path) -> (Vec<String>, Vec<String>) {
+    use redb::TableHandle;
+    let db = Database::open(path).unwrap();
+    let txn = db.begin_read().unwrap();
+    let mut tables: Vec<String> = txn
+        .list_tables()
+        .unwrap()
+        .map(|t| t.name().to_string())
+        .collect();
+    tables.sort();
+    let rows = txn
+        .open_table(SCHEMA)
+        .unwrap()
+        .iter()
+        .unwrap()
+        .map(|row| row.unwrap().0.value().to_string())
+        .collect();
+    (tables, rows)
+}
+
+#[cfg(unix)]
+#[test]
+fn of_several_indexes_the_largest_keeps_the_shards_file_and_the_others_are_copied() {
+    use std::os::unix::fs::MetadataExt;
+
+    let temp = TempDir::new().unwrap();
+    let shard = temp.path();
+    let indexes = ["alpha", "beta", "gamma"];
+    let before = {
+        let store = open(shard);
+        fill(&store, "alpha", 30);
+        fill(&store, "beta", 400);
+        fill(&store, "gamma", 20);
+        fill(&store, "gone", 5);
+        store.delete_index_data("gone", true).expect("drop gone");
+        let before = snapshot(&store, &indexes, 20);
+        store.shutdown().expect("shutdown");
+        before
+    };
+    fold_into_old_layout(shard);
+    let inode = std::fs::metadata(shard.join("store.redb")).unwrap().ino();
+
+    let store = open(shard);
+    assert_new_layout(shard, &indexes);
+    let inode_of = |index: &str| {
+        std::fs::metadata(shard.join(index).join("store.redb"))
+            .unwrap()
+            .ino()
+    };
+    assert_eq!(
+        inode_of("beta"),
+        inode,
+        "beta, the largest, kept the shard's file"
+    );
+    assert_ne!(inode_of("alpha"), inode);
+    assert_ne!(inode_of("gamma"), inode);
+    assert_eq!(snapshot(&store, &indexes, 20), before);
+    assert_eq!(hits(&store, "alpha", "*"), 30);
+    assert_eq!(hits(&store, "beta", "*"), 400);
+    assert_eq!(hits(&store, "gamma", "*"), 20);
+    let gone = store.get_schema("gone").unwrap().expect("gone's record");
+    assert_eq!(gone.state, SchemaState::Dropped);
+    store.shutdown().expect("shutdown");
+
+    // Each file holds its own index and nothing of another's: the moved one no longer has the
+    // copied indexes' tables, nor the dropped index's marker.
+    for index in indexes {
+        let (tables, rows) = tables_and_schema_rows(&shard.join(index).join("store.redb"));
+        assert!(
+            tables.iter().all(|t| t
+                .strip_prefix("data_")
+                .or_else(|| t.strip_prefix("wal_"))
+                .is_none_or(|of| of == index)),
+            "{index}: {tables:?}"
+        );
+        assert_eq!(rows, [index], "{index}");
+    }
+}
+
 #[test]
 fn indexes_named_like_the_old_layouts_files_each_get_their_own_directory() {
     let temp = TempDir::new().unwrap();
@@ -363,6 +443,7 @@ fn an_upgrade_stopped_at_any_step_finishes_on_the_next_start() {
         OneDirectoryMoved,
         EveryDirectoryMoved,
         OneIndexCopied,
+        OthersDeletedFromTheFile,
     }
     for stop in [
         Stop::FileRenamed,
@@ -370,6 +451,7 @@ fn an_upgrade_stopped_at_any_step_finishes_on_the_next_start() {
         Stop::OneDirectoryMoved,
         Stop::EveryDirectoryMoved,
         Stop::OneIndexCopied,
+        Stop::OthersDeletedFromTheFile,
     ] {
         let temp = TempDir::new().unwrap();
         let shard = temp.path();
@@ -390,19 +472,38 @@ fn an_upgrade_stopped_at_any_step_finishes_on_the_next_start() {
         if !matches!(stop, Stop::FileRenamed) {
             std::fs::rename(shard.join("indices"), shard.join("_migrating")).unwrap();
         }
-        if matches!(
-            stop,
-            Stop::OneDirectoryMoved | Stop::EveryDirectoryMoved | Stop::OneIndexCopied
-        ) {
+        let copied = matches!(stop, Stop::OneIndexCopied | Stop::OthersDeletedFromTheFile);
+        if matches!(stop, Stop::OneDirectoryMoved | Stop::EveryDirectoryMoved) || copied {
             std::fs::rename(shard.join("_migrating/alpha"), shard.join("alpha")).unwrap();
         }
-        if matches!(stop, Stop::EveryDirectoryMoved | Stop::OneIndexCopied) {
+        if matches!(stop, Stop::EveryDirectoryMoved) || copied {
             std::fs::rename(shard.join("_migrating/beta"), shard.join("beta")).unwrap();
             std::fs::remove_dir(shard.join("_migrating")).unwrap();
         }
-        if matches!(stop, Stop::OneIndexCopied) {
+        if copied {
+            // alpha copied out; beta, a tie the last name wins, is the one the file becomes.
             std::fs::rename(&saved, shard.join("alpha/store.redb")).unwrap();
+            // A partial copy of the index to keep, as a run that chose otherwise would leave.
             std::fs::write(shard.join("beta/store.redb.split"), b"half a copy").unwrap();
+        }
+        if matches!(stop, Stop::OthersDeletedFromTheFile) {
+            let db = Database::open(shard.join("_store.redb")).unwrap();
+            let txn = db.begin_write().unwrap();
+            txn.delete_table(TableDefinition::<&str, &[u8]>::new("data_alpha"))
+                .unwrap();
+            txn.delete_table(TableDefinition::<u64, &[u8]>::new("wal_alpha"))
+                .unwrap();
+            for def in [SCHEMA, DOC_DICT] {
+                txn.open_table(def)
+                    .unwrap()
+                    .retain(|name, _| name == "beta")
+                    .unwrap();
+            }
+            txn.open_table(RECOVERY)
+                .unwrap()
+                .retain(|name, _| name == "beta")
+                .unwrap();
+            txn.commit().unwrap();
         }
 
         let store = open(shard);

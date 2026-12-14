@@ -542,7 +542,7 @@ first written down here, so the chronology stays visible under the cost ordering
 | [F10](#f10--fast-field-projection-the-pages-fields-answered-from-the-columns) | Fast-field projection — the page's fields answered from the columns, and the fetch phase skipped when they can be; the last layer of the search-economics work opened by the TS5 outage — deferred: the gain over the two-phase search is small for today's workloads, and the design is filed so it can be picked up | — | 2026-10-09 | 💭 |
 | [F11](docs/ROADMAP-ARCHIVE.md#f11--the-disk-a-delete-frees-was-never-returned) | The disk a delete frees was never returned — `cameodb compact` and `--rewrite` (redb, offline), `POST /_admin/index/{index}/merge` (Tantivy, online), and `[search] reclaim_deleted_ratio` rewriting a segment past a deleted share without asking, done 2026-11-09 | — | 2026-10-16 | ✅ |
 | [F12](#f12--times-reported-to-the-microsecond) | Times reported to the microsecond — a decimal `took_ms` and stage timings — deferred 2026-12-07: milliseconds stay the resolution for now, and the design is filed | — | 2026-11-30 | 💭 |
-| [F13](#f13--one-redb-file-per-index-in-the-indexs-directory) | One redb file per index, in the index's directory — a per-shard `_registry.redb` for names and drop markers, a drop as a file deletion, the old layout split in place (a single-index shard file moved by rename), index directories in the shard's directory with no `indices/` level; in 0.4.0 ahead of V2, decided 2026-12-14 | — | 2026-12-08 | ◐ |
+| [F13](#f13--one-redb-file-per-index-in-the-indexs-directory) | One redb file per index, in the index's directory — a per-shard `_registry.redb` for names and drop markers, a drop as a file deletion, the old layout split in place (the largest index keeps the shard file, by rename), index directories in the shard's directory with no `indices/` level; in 0.4.0 ahead of V2, decided 2026-12-14 | — | 2026-12-08 | ◐ |
 | [P1](docs/ROADMAP-ARCHIVE.md#p1--a-hits-arrays-are-capped-the-way-its-hits-are) | A hit's arrays are capped the way its hits are — `[search] default_array_limit`, `[security.limits] max_array_limit`, `array N` per request; found validating 0.3.7 on the threat-intel dataset, where one field carries a few hundred thousand addresses | — | 2026-10-19 | ✅ |
 | [P2](docs/ROADMAP-ARCHIVE.md#p2--one-declaration-of-an-indexs-default-fields) | One declaration of an index's default fields — `default_fields` is the only list, each field's `default_search` the effective set; `searched_by_default` dropped, and `data load --id` keeps a declared list | — | 2026-10-20 | ✅ |
 | [P3](docs/ROADMAP-ARCHIVE.md#p3--a-schema-read-is-a-schema-write) | A schema read is a schema write — `PUT /_config` takes a `GET /_config` as it is, and the read reports the record option, `learned` and the routing field it lacked, so a saved read restores its index and the thumbprint proves it | — | 2026-10-21 | ✅ |
@@ -1659,11 +1659,12 @@ timeouts at about 4,000 indexes a shard), the in-place
 upgrade of a 0.3 shard on start and as `cameodb migrate`, `cameodb compact` enumerating the
 per-index files and the registry, the index size read from the file, and the docs (ARCHITECTURE,
 DEPLOYMENT, the upgrade note). Tests: `crates/storage/tests/shard_layout_test.rs`, all of the list
-below up to the cache budget, except the node digest across the split (rows, schema records and
-counts are compared instead). **Still to do:** `cameodb compact --index`; the cache budget below
-— redb's cache is provisionally B ÷ N per open file, clamped to 1–256 MB, with no pool, no √
-target and no resizing — with its tests and measurements; the "several indexes, one large"
-variant (question 3), measured.
+below up to the cache budget. Built the same day after it: `cameodb compact --index <NAME>`;
+the upgrade moving the largest index's file instead of copying every index (question 3, decided
+on its measurement); the node's schema records and every row of a shard 0.3.9 wrote compared
+across the upgrade (`compat_fixture_test.rs`). **Still to do:** the cache budget below — redb's
+cache is provisionally B ÷ N per open file, clamped to 1–256 MB, with no pool, no √ target and no
+resizing — with its tests and measurements.
 
 Feasibility measured 2026-10-16 on redb 4.4; the figures below are from that run.
 
@@ -1748,14 +1749,15 @@ level between them (question 5):
   `_migrating/` is removed once empty. Renaming `indices/` first is what lets an index named
   `indices` move up without meeting the directory it came from. Then the split, by what the file
   holds:
-  - **One live index:** the file is renamed to `<index>/store.redb`. Both paths are in the
-    shard's directory, so it is one atomic rename on the same file system, whatever the file's
-    size. The `Dropped` schema rows of earlier indexes move to the registry first, and are
-    deleted from the file in one small transaction. A rename that would cross file systems
-    (`<index>` mounted elsewhere) is detected by device id and falls back to a copy.
-  - **Several live indexes:** each index's tables are copied into a new file of its own. This
-    reuses `compact --rewrite`'s copy, row-count check and rename, and the original is kept
-    until every copy has been checked.
+  - **The index with the most rows keeps the file:** it is renamed to `<index>/store.redb`.
+    Both paths are in the shard's directory, so it is one atomic rename on the same file
+    system, whatever the file's size. The `Dropped` schema rows of earlier indexes move to the
+    registry first. A rename that would cross file systems (`<index>` mounted elsewhere) falls
+    back to a copy.
+  - **Every other index is copied** into a new file of its own, each table's row count checked,
+    the copy renamed into place once complete. Then one transaction deletes from the original
+    everything not the kept index's — the copied indexes' tables and rows, the drop markers,
+    tables of no index — before the rename. A shard of one index is the rename alone.
   - **No live index:** the drop markers move to the registry, and the file is removed.
 
   The migration can run again after a crash: `indices/` or `_migrating/` still in the shard's
@@ -1877,11 +1879,16 @@ Later improvements:
 2. **The split runs automatically** on the first start of the new build, one shard at a time,
    logged and on the console as E6's repair is, and as `cameodb migrate` for an operator who
    wants it done before the upgrade.
-3. **Several indexes, one of them large: every index is copied** in the first version. The
-   largest could be moved rather than copied — the others copied out, their tables deleted from
-   the original, and the original renamed into the largest index's directory — but the space the
-   deleted tables free is only given back by a `compact` of that file. The variant is measured
-   on a shard where one index holds most of the data.
+3. **Several indexes, one of them large: the largest is moved, the others copied.** Decided
+   first as every index copied, then changed on its measurement (2026-12-14, one large index
+   and four small in one shard, page cache warm): copying took 6.1 s at 1.4 GB, 106 s at 5.6 GB
+   and 126 s at 11 GB, with twice the disk at its peak; moving the largest took 0.26 s at
+   5.6 GB with no disk beyond the small copies. 84 of the 106 s were the compaction of the
+   copy, which gave back 14 MB: what it trimmed was the tail redb leaves when it doubles a file,
+   sparse on Linux and macOS. Copies are no longer compacted, and copy at about 280 MB/s. The
+   cost taken: the space the copied indexes held stays in the moved file as free pages, reused
+   by its index's writes, until `cameodb compact --index`. On Windows a copy's doubled tail is
+   real disk until then, as in any file the node grows.
 4. **Where the file sits:** beside the Tantivy segments, as above.
 5. **No `indices/` level:** an index's directory sits in the shard's directory, with
    shard-level names starting with `_` and the name rule checked in the storage crate, as above.
@@ -1900,13 +1907,16 @@ Later improvements:
 - A drop interrupted between the registry marker and the directory delete is finished at the
   next start.
 - A split of an old-layout shard keeps every index's rows, schema, checkpoint and dictionary, and
-  the node's digest is unchanged.
+  the node's schema records are unchanged; on a shard 0.3.9 wrote, every row of every table.
+- Of several indexes, the one with the most rows keeps the shard's file (its inode), the others
+  are copied, and no file holds another index's tables or rows.
 - A shard holding one live index is split by a rename (the file's inode is unchanged), and its
   drop markers are in the registry.
 - An old-layout shard holding indexes named `indices`, `store.redb` and `registry.redb` comes
   up with each in its own directory and the shard's registry intact.
 - The storage crate refuses an index name the HTTP rule refuses, `_registry.redb` among them.
-- A split interrupted at each step completes on the next start.
+- A split interrupted at each step completes on the next start, after the copies and after the
+  original's cleanup included.
 - An evicted index closes its file, and reopens it on the next search.
 - A crash with a WAL tail in one index replays that index alone, and boot leaves no other
   index's file open.
