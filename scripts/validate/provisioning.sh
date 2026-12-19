@@ -163,6 +163,8 @@ check_eq "/_keys lists both, revision 2" "2" "$(body "$PORTAL_KEY" "$BASE/_keys"
 check_eq "a stale If-Match is refused"   "412" "$(code "$PORTAL_KEY" -X POST "$BASE/_keys" -H "$json" -H 'If-Match: 1' -d '{"role":"reader"}')"
 check_eq "an admin key is not minted"    "403" "$(code "$PORTAL_KEY" -X POST "$BASE/_keys" -H "$json" -d '{"role":"admin"}')"
 check_eq "a bad pattern is refused"      "400" "$(code "$PORTAL_KEY" -X POST "$BASE/_keys" -H "$json" -d '{"role":"reader","allowed_indexes":["*"]}')"
+check_eq "an override pattern is refused" "400" "$(code "$PORTAL_KEY" -X POST "$BASE/_keys" -H "$json" -d '{"role":"writer","allowed_indexes":["docs-*"],"index_overrides":{"docs-*":"reader"}}')"
+check_eq "and nothing is written"        "2" "$(body "$PORTAL_KEY" "$BASE/_keys" | field revision)"
 check_eq "the provisioner reads no data" "403" "$(search "$PORTAL_KEY" docs-public)"
 check_eq "a data key manages no keys"    "403" "$(code "$JANE_KEY" "$BASE/_keys")"
 

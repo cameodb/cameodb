@@ -6116,6 +6116,47 @@ enforced; through `/_keys`, a minted key authenticates and is scoped by its list
 restart from the file, fails after revoke, a stale `If-Match` is `412`, a pattern the loader
 refuses is `400` and undone, an `admin` key is `403`, and a bounded provisioner is `403`.
 
+### R4 — An override that cannot match is refused
+
+✅ **Done 2026-12-19.** `index_overrides` took exact names, but nothing checked that its names were
+index names. `{ "acme-*" = "reader" }` on a key scoped `acme-*` passed the scope check at load,
+because the text `acme-*` starts with `acme-`, and was never consulted, because no index name
+holds `*`. The key kept its whole role everywhere: protection that read as present and was not,
+which [M5](#m5--per-index-capability-subtraction) set out to refuse. The API reached it too, since
+it wrote a minted key's `index_overrides` as given.
+
+**Built.** `auth::override_name_problem` checks a name by `storage::index_name_problem`, the HTTP
+index-name rule. The loader refuses the entry, before its scope check, naming it and saying that an
+override takes one exact index name, not a pattern. The store's mint checks a key's overrides by
+the same function before taking the lock, as it checks a scope pattern, and answers `400` with
+nothing written. R6 is where overrides get patterns and groups.
+
+**Tests.** `"acme-*"`, `"a b"`, `"@x"` and a path refused at load, naming the entry; an exact name
+still loads and subtracts. Through the store, `"acme-*"`, `"a b"` and `"@x"` refused with the file
+unchanged; the live suite's `POST /_keys` with `{"docs-*": "reader"}` is `400` at the same revision.
+
+### R5 — A `key_id` names one key
+
+✅ **Done 2026-12-19.** A `key_id` is the digest's first four bytes, eight hex characters, and
+nothing kept it unique: two keys were refused only when the whole digest matched. Revoking by
+`key_id` removed every key in the file that carried it, `PATCH` changed the first, and the audit
+trail, and any service that joins on `key_id`, could not tell the two apart. The chance of a shared
+id among N keys is about N²/2³³: 0.01% at a thousand keys, 1% at ten thousand, two in three at a
+hundred thousand.
+
+**Built.** The loader keeps each key's position by its `key_id` bytes and refuses a second key
+under one id, naming both entries; one digest twice is still refused as one key holding two roles.
+The map replaces a scan of every earlier key per entry, so a load is linear in the keys. The store
+draws its key through a generator (`ApiKey::generate`, or a test's) and draws again when the id is
+held by a key in the ring or in the file being written, up to eight draws, then answers an error
+rather than looping. The id stays eight characters: every audit line and every record kept outside
+the node carries it.
+
+**Tests.** Two hand-written digests sharing their first four bytes refused at load, naming both,
+and one byte apart both loaded; a generator returning the admin key and then an existing key's,
+answered with a key of another id; its revoke removing exactly that key; a generator returning
+only held keys answered with an error.
+
 ---
 
 ## S. Delete by query ✅ Done

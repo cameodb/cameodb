@@ -887,7 +887,9 @@ does not is refused at startup, naming the capabilities it would have added — 
 mechanism for reducing a key's reach, never for widening it, and a config that reads as if it
 widens one is a mistake worth stopping rather than honouring. An override naming an index that
 is not in `allowed_indexes` is refused too: the key cannot reach that index at all, so the
-override would read as protection and provide none.
+override would read as protection and provide none. For the same reason an override takes one
+exact index name: `{ "logs-*" = "reader" }` is refused, since no index is called `logs-*` and
+the key would keep its whole role on every `logs-` index.
 
 Enforced on REST and on `/mcp` alike. That is worth stating because the two check in different
 places — the HTTP gate classifies a path, while an MCP tool is checked after its arguments are
@@ -909,10 +911,13 @@ you only discover on the day you turn authentication on. These all refuse to sta
 - a `key_hash` with no `role`
 - a hash that is not `sha256:<64 hex>`
 - two entries with the same hash — one key cannot hold two roles
+- two keys with the same `key_id`, the hash's first eight hex characters — revocation and the
+  audit trail go by it; mint one of the two again
 - `allowed_indexes = []`, which reads as "no restriction" but means "no index at all"
 - `allowed_indexes` holding a bare `*`, or a `*` that is not at the end
 - an `index_overrides` entry that grants more than the key's own role
 - an `index_overrides` entry naming an index outside `allowed_indexes`
+- an `index_overrides` entry that is not an index name, such as a `logs-*` pattern
 - a blank `tenant`
 - a key's `allowed_indexes` or `index_overrides` reaching past its tenant's `allowed_indexes`
 - two tenants whose `allowed_indexes` overlap
@@ -1360,8 +1365,10 @@ Points worth knowing:
   record naming the number lost is written. `/_admin/audit` reports the running total, so an
   operator reading the trail can see the window is incomplete.
 - **No key is ever written.** The `key_id` is a digest prefix minted for exactly this: it
-  ties a line to a credential without the credential appearing. There is no code path that
-  can put a token in a record, and a test asserts it for accepted *and* rejected tokens.
+  ties a line to a credential without the credential appearing. It names one key: the node
+  refuses two keys under one `key_id`, and a key minted through the API is drawn again if its
+  `key_id` is taken. There is no code path that can put a token in a record, and a test
+  asserts it for accepted *and* rejected tokens.
 - **`peer` is the socket address**, not `X-Forwarded-For`. That header is written by the
   client, so trusting it would let a caller choose what the trail says about them. Behind a
   proxy this records the proxy, which is at least true.

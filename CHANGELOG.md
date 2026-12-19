@@ -46,6 +46,16 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
   - **The storage engine refuses an index name the HTTP API refuses**, so a name from a peer or
     a tool cannot reach the shard's own files (`_registry.redb`).
 
+- **An `index_overrides` entry must be an index name.** A pattern such as
+  `{ "logs-*" = "reader" }` loaded and matched no index, so the key kept its whole role on every
+  `logs-` index. It is now refused at startup and by `cameodb check-config`, naming the entry,
+  and by `POST /_keys` and `POST /_tenants/{tenant}/keys` with `400` before anything is written.
+
+- **Two keys with one `key_id` are refused at startup**, naming both entries. The `key_id`, the
+  hash's first eight hex characters, is what revocation, `PATCH /_keys/{key_id}` and the audit
+  trail go by: two keys under one could not be told apart, and revoking one removed both. A key
+  minted through the API is drawn again when its `key_id` is already held.
+
 - **`[search] default_search_limit = 0` is refused at startup**, as `max_search_limit = 0`
   already is. It was changed to 1 on load with a warning, so the node ran with a number the
   operator had not written. A config that sets it to 0 now fails `cameodb check-config` and

@@ -2122,7 +2122,9 @@ tenants' indexes included: a tenant's scope bounds its own keys and reserves not
 with no tenant, so naming a tenant's index here is how it is shared. The
 file's `revision` starts at `0` before the first key; send it as `If-Match` to have a change
 refused with `412` if the file changed in between. `admin` and `provisioner` keys are refused
-(`403`), an `allowed_indexes` pattern the loader does not take is `400`, a missing key is `404`
+(`403`), an `allowed_indexes` pattern the loader does not take is `400`, and so is an
+`index_overrides` name that is not an index name (an override takes one exact name, never a
+pattern). The `key_id` returned is held by no other key on the node. A missing key is `404`
 with `"code": "key_not_found"`, and without a `keys` file configured every change answers `409`.
 
 #### 🏢 Tenants and Their Keys

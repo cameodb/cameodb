@@ -189,6 +189,13 @@ impl ApiKey {
         &self.0
     }
 
+    /// A key a holder presents, rebuilt for a test that hands the store one already minted.
+    #[cfg(test)]
+    pub(crate) fn from_exposed(key: &str) -> Self {
+        assert!(key_body(key).is_some(), "not a minted key's shape");
+        Self(key.to_string())
+    }
+
     pub fn digest(&self) -> KeyDigest {
         let body = key_body(&self.0).expect("a minted key has the shape it was minted with");
         KeyDigest::of_body(body)
@@ -279,7 +286,12 @@ impl KeyDigest {
     /// Derived from the digest rather than assigned, so the same key has the same id on
     /// every node in a cluster without anything having to be distributed.
     pub fn key_id(&self) -> String {
-        hex::encode(&self.0[..4])
+        hex::encode(self.key_id_bytes())
+    }
+
+    /// The bytes a [`key_id`](Self::key_id) spells, to compare without formatting them.
+    fn key_id_bytes(&self) -> [u8; 4] {
+        [self.0[0], self.0[1], self.0[2], self.0[3]]
     }
 }
 
@@ -295,6 +307,17 @@ impl fmt::Debug for KeyDigest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "KeyDigest({})", self.key_id())
     }
+}
+
+/// Why `index` cannot be named in `index_overrides`, or `None` when it can. An override applies
+/// to one index, named exactly, so a name no index can have (a pattern, a blank, a path) would
+/// protect nothing while the file read as if it did. Shared by the loader and the API.
+pub(crate) fn override_name_problem(index: &str) -> Option<String> {
+    let problem = storage::index_name_problem(index)?;
+    Some(format!(
+        "index_overrides names '{index}', which no index can be called ({problem}). An override \
+         takes one exact index name, not a pattern, so this one would protect nothing"
+    ))
 }
 
 /// What one tenant's data may add up to on this node.
@@ -773,6 +796,9 @@ impl SecurityConfig {
 
         let mut resolved: Vec<Arc<KeyEntry>> = Vec::new();
         let mut origins: Vec<String> = Vec::new();
+        // Each key's position in `resolved`, by its key_id.
+        let mut by_key_id: std::collections::HashMap<[u8; 4], usize> =
+            std::collections::HashMap::new();
         for (origin, entry) in file_entries.chain(override_entry) {
             // Name the entry the way the operator wrote it: an error that says "label
             // 'team-a'" is actionable, an error that says "index 2" sends them counting.
@@ -825,6 +851,12 @@ impl SecurityConfig {
                 if index.is_empty() {
                     bail!("{origin}: index_overrides has an entry with an empty index name");
                 }
+                // Before the scope check below, which `acme-*` passes on a key scoped `acme-*`
+                // because the text starts with `acme-`. As an override it matches no index, so
+                // the key would keep its whole role everywhere.
+                if let Some(problem) = override_name_problem(index) {
+                    bail!("{origin}: {problem}");
+                }
 
                 // Subtraction only. An override that holds a capability the key's own role
                 // does not is an escalation, and the whole point of this mechanism is that it
@@ -870,14 +902,26 @@ impl SecurityConfig {
             }
 
             // Two entries with one digest is a config that cannot mean what it says: the
-            // same key would map to two roles, decided by ordering.
-            if let Some(at) = resolved.iter().position(|k| k.digest == digest) {
+            // same key would map to two roles, decided by ordering. Two keys with one key_id
+            // are two keys that revocation, `PATCH` and the audit trail, which all go by the
+            // key_id, cannot tell apart.
+            if let Some(&at) = by_key_id.get(&digest.key_id_bytes()) {
                 let existing = &resolved[at];
+                if existing.digest == digest {
+                    bail!(
+                        "{origin}: this key hash is already configured as '{}' (key_id {}) by \
+                         {}. One key cannot hold two roles",
+                        existing.label,
+                        existing.key_id(),
+                        origins[at]
+                    );
+                }
                 bail!(
-                    "{origin}: this key hash is already configured as '{}' (key_id {}) by {}. \
-                     One key cannot hold two roles",
-                    existing.label,
+                    "{origin}: its key_id {} is already that of '{}', a different key, \
+                     configured by {}. A key_id names one key, since revocation and the audit \
+                     trail go by it: mint one of the two again",
                     existing.key_id(),
+                    existing.label,
                     origins[at]
                 );
             }
@@ -926,6 +970,7 @@ impl SecurityConfig {
                 }
             }
 
+            by_key_id.insert(digest.key_id_bytes(), resolved.len());
             resolved.push(Arc::new(KeyEntry {
                 digest,
                 role,
@@ -2110,6 +2155,41 @@ mod tests {
         assert!(err.contains("already configured"), "{err}");
     }
 
+    /// Revocation, `PATCH` and the audit trail go by `key_id`, so two keys under one are
+    /// refused, naming both. The digests are written by hand: two keys whose digests share
+    /// four bytes would take about 2³² hashes to find.
+    #[test]
+    fn two_keys_cannot_share_a_key_id() {
+        let digest = |head: &str, fill: &str| format!("sha256:{head}{}", fill.repeat(56));
+        let labelled = |hash: &str, role: Role, label: &str| ApiKeyConfig {
+            label: Some(label.to_string()),
+            ..entry(hash, role)
+        };
+        let config = SecurityConfig {
+            enabled: true,
+            api_keys: vec![
+                labelled(&digest("0f007385", "a"), Role::Reader, "jane"),
+                labelled(&digest("0f007385", "b"), Role::Writer, "bob"),
+            ],
+            ..Default::default()
+        };
+        let err = config.load_keyring().unwrap_err().to_string();
+        assert!(err.contains("key_id 0f007385"), "{err}");
+        assert!(err.contains("entry 1 (label 'jane')"), "{err}");
+        assert!(err.contains("entry 2 (label 'bob')"), "{err}");
+
+        // One byte apart in the first four, two ids: both load.
+        let config = SecurityConfig {
+            enabled: true,
+            api_keys: vec![
+                labelled(&digest("0f007385", "a"), Role::Reader, "jane"),
+                labelled(&digest("0f007386", "a"), Role::Writer, "bob"),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(config.load_keyring().unwrap().entries().len(), 2);
+    }
+
     #[test]
     fn an_empty_index_scope_is_refused_rather_than_guessed_at() {
         let config = SecurityConfig {
@@ -2789,6 +2869,35 @@ mod tests {
             let err = format!("{:#}", scoped(&[], vec![key]).load_keyring().unwrap_err());
             assert!(err.contains("allowed_tenants"), "{bad:?}: {err}");
         }
+    }
+
+    /// An override takes one exact index name. `acme-*` passes the scope check on a key scoped
+    /// `acme-*`, since the text starts with `acme-`, and then matches no index: the key would
+    /// keep its whole role everywhere.
+    #[test]
+    fn an_override_no_index_can_match_is_refused() {
+        let writer = |overrides: &[(&str, Role)]| {
+            let mut key = tenant_key(Role::Writer, None, Some(&["acme-*"]));
+            key.index_overrides = Some(
+                overrides
+                    .iter()
+                    .map(|(index, role)| (index.to_string(), *role))
+                    .collect(),
+            );
+            scoped(&[], vec![key]).load_keyring()
+        };
+        for name in ["acme-*", "a b", "@x", "acme/../x"] {
+            let err = format!("{:#}", writer(&[(name, Role::Reader)]).unwrap_err());
+            assert!(
+                err.contains(&format!("index_overrides names '{name}', which no index")),
+                "{name}: {err}"
+            );
+        }
+
+        let ring = writer(&[("acme-audit", Role::Reader)]).unwrap();
+        let entry = &ring.entries()[0];
+        assert!(entry.has_on(Capability::Write, "acme-docs"));
+        assert!(!entry.has_on(Capability::Write, "acme-audit"));
     }
 
     /// An override cannot grant a writer `key-manage` on an index any more than `admin`.

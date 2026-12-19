@@ -173,10 +173,20 @@ impl Slot<'_> {
     }
 }
 
+/// Draws at mint before a key whose `key_id` is already held is answered as an error. A draw
+/// clashes with N keys at about N/2³², so a second draw is rare and a third rarer still: only a
+/// generator that keeps returning held keys reaches this.
+const MINT_DRAWS: usize = 8;
+
+type KeyGenerator = Box<dyn Fn() -> anyhow::Result<ApiKey> + Send + Sync>;
+
 pub struct TenantStore {
     keys: Arc<KeyReloader>,
     node_id: String,
     lock: tokio::sync::Mutex<()>,
+    /// Where a minted key comes from: [`ApiKey::generate`], except in a test that hands the
+    /// store a key whose `key_id` is already held.
+    generate: KeyGenerator,
 }
 
 impl TenantStore {
@@ -185,7 +195,14 @@ impl TenantStore {
             keys,
             node_id,
             lock: tokio::sync::Mutex::new(()),
+            generate: Box::new(ApiKey::generate),
         }
+    }
+
+    #[cfg(test)]
+    fn with_generator(mut self, generate: KeyGenerator) -> Self {
+        self.generate = generate;
+        self
     }
 
     // ---- Keys with no tenant: /_keys
@@ -399,6 +416,14 @@ impl TenantStore {
         if let Some(list) = &spec.allowed_indexes {
             crate::auth::IndexScope::parse(list).map_err(TenantError::Refused)?;
         }
+        if let Some(problem) = spec
+            .index_overrides
+            .iter()
+            .flat_map(HashMap::keys)
+            .find_map(|index| crate::auth::override_name_problem(index.trim()))
+        {
+            return Err(TenantError::Refused(problem));
+        }
         let _guard = self.lock.lock().await;
         let (path, existing) = self.open(slot)?;
         check_revision(slot, existing.as_ref(), if_match)?;
@@ -415,7 +440,7 @@ impl TenantStore {
             (None, Some(tenant)) => return Err(TenantError::NotFound(tenant.clone())),
         };
 
-        let key = ApiKey::generate().map_err(TenantError::Io)?;
+        let key = self.draw_key(&file)?;
         let digest = key.digest();
         file.security.api_keys.push(ApiKeyConfig {
             key_hash: Some(digest.to_config_value()),
@@ -433,6 +458,30 @@ impl TenantStore {
             tenant,
             revision,
         })
+    }
+
+    /// A new key whose `key_id` no key holds, on the node or in `file`: revocation, `PATCH` and
+    /// the audit trail name a key by its `key_id`, and the loader refuses two keys under one.
+    /// `file` is checked as well as the ring for a hand edit the watcher has not loaded yet.
+    fn draw_key(&self, file: &ManagedFile) -> Result<ApiKey, TenantError> {
+        let ring = self.keys.current();
+        for _ in 0..MINT_DRAWS {
+            let key = (self.generate)().map_err(TenantError::Io)?;
+            let key_id = key.digest().key_id();
+            let held = ring.entries().iter().any(|entry| entry.key_id() == key_id)
+                || file
+                    .security
+                    .api_keys
+                    .iter()
+                    .any(|entry| has_key_id(entry, &key_id));
+            if !held {
+                return Ok(key);
+            }
+            tracing::info!(%key_id, "a minted key's key_id is already held; drawing another");
+        }
+        Err(TenantError::Io(anyhow::anyhow!(
+            "no key with an unused key_id in {MINT_DRAWS} draws"
+        )))
     }
 
     /// The path of `slot`'s file, and the file if the node has written one. Refuses a slot
@@ -919,6 +968,99 @@ mod tests {
 
         let err = node.store.revoke_key(&jane.key_id, None).await.unwrap_err();
         assert!(matches!(err, TenantError::KeyNotFound { .. }), "{err}");
+    }
+
+    /// An override that names no index is refused before anything is written, with the
+    /// loader's reason: a pattern here would leave the key its whole role everywhere.
+    #[tokio::test]
+    async fn a_minted_override_that_cannot_match_is_refused_and_nothing_is_written() {
+        let node = keys_only_node();
+        node.store
+            .create_key(user("jane@company.com", Role::Writer, None), None)
+            .await
+            .unwrap();
+        let path = node.root.join("keys.d/keys.toml");
+        let before = std::fs::read_to_string(&path).unwrap();
+        for name in ["acme-*", "a b", "@x"] {
+            let spec = KeySpec {
+                index_overrides: Some([(name.to_string(), Role::Reader)].into()),
+                ..user("bob@company.com", Role::Writer, Some(&["acme-*"]))
+            };
+            let err = node.store.create_key(spec, None).await.unwrap_err();
+            assert!(
+                matches!(&err, TenantError::Refused(reason) if reason.contains("no index can be called")),
+                "{name}: {err}"
+            );
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+
+        let spec = KeySpec {
+            index_overrides: Some([("acme-audit".to_string(), Role::Reader)].into()),
+            ..user("bob@company.com", Role::Writer, Some(&["acme-*"]))
+        };
+        let bob = node.store.create_key(spec, Some(1)).await.unwrap();
+        let entry = node.keys.current().authenticate(&bob.key).unwrap();
+        assert!(!entry.has_on(crate::auth::Capability::Write, "acme-audit"));
+    }
+
+    /// A drawn key whose `key_id` is held, by a key in another file or in the one being written,
+    /// is drawn again: the minted key has an id of its own, and a revoke by it removes one key.
+    #[tokio::test]
+    async fn a_minted_key_whose_key_id_is_held_is_drawn_again() {
+        use std::collections::VecDeque;
+        use std::sync::Mutex;
+
+        let queued: Arc<Mutex<VecDeque<String>>> = Arc::default();
+        let next = Arc::clone(&queued);
+        let mut node = keys_only_node();
+        node.store = TenantStore::new(Arc::clone(&node.keys), "node-1".to_string()).with_generator(
+            Box::new(move || match next.lock().unwrap().pop_front() {
+                Some(key) => Ok(ApiKey::from_exposed(&key)),
+                None => ApiKey::generate(),
+            }),
+        );
+
+        let jane = node
+            .store
+            .create_key(user("jane@company.com", Role::Writer, None), None)
+            .await
+            .unwrap();
+        // The admin key is in the main config, jane's in the keys file: both ids are held.
+        queued
+            .lock()
+            .unwrap()
+            .extend([node.admin.expose().to_string(), jane.key.clone()]);
+        let bob = node
+            .store
+            .create_key(user("bob@company.com", Role::Reader, None), None)
+            .await
+            .unwrap();
+        assert!(queued.lock().unwrap().is_empty(), "both held keys drawn");
+        assert_ne!(bob.key_id, jane.key_id);
+        assert_ne!(bob.key_id, node.admin.digest().key_id());
+        assert_eq!(node.store.list_keys().unwrap().keys.len(), 2);
+
+        let view = node.store.revoke_key(&bob.key_id, None).await.unwrap();
+        let ids: Vec<&str> = view.keys.iter().map(|k| k.key_id.as_str()).collect();
+        assert_eq!(ids, [jane.key_id.as_str()]);
+        let ring = node.keys.current();
+        assert!(ring.authenticate(&bob.key).is_none());
+        assert!(ring.authenticate(&jane.key).is_some());
+        assert!(ring.authenticate(node.admin.expose()).is_some());
+
+        // A generator that only ever returns held keys is answered with an error, not a loop.
+        node.store = TenantStore::new(Arc::clone(&node.keys), "node-1".to_string()).with_generator(
+            Box::new({
+                let jane = jane.key.clone();
+                move || Ok(ApiKey::from_exposed(&jane))
+            }),
+        );
+        let err = node
+            .store
+            .create_key(user("eve@company.com", Role::Reader, None), None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, TenantError::Io(_)), "{err}");
     }
 
     /// A subscription change: the holder keeps the key it has, and the new scope holds from
