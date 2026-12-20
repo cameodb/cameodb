@@ -54,6 +54,7 @@ Both return `{"error": …, "message": …}`. An unknown path answers `401` with
 | `GET` `POST` `DELETE` | `/_keys`, `/_keys/{key_id}` | `key-manage` |
 | `GET` `PUT` `DELETE` | `/_tenants`, `/_tenants/{tenant}` | `key-manage` |
 | `POST` `DELETE` | `/_tenants/{tenant}/keys`, `/_tenants/{tenant}/keys/{key_id}` | `key-manage` |
+| `PUT` `DELETE` | `/_tenants/{tenant}/indexes/{index}` | `key-manage`, on the index |
 | `GET` `PUT` `DELETE` | `/_groups`, `/_groups/{group}` | `key-manage` |
 | `POST` `GET` `DELETE` | `/mcp` | `read` at the endpoint, then per tool |
 | `GET` `POST` | `/mcp/sse` | `read` at the endpoint, then per tool |
@@ -2141,7 +2142,8 @@ Every route needs `key-manage` — the `provisioner` role, or `admin`. A key wit
 may scope a tenant only to indexes named after it (`{tenant}-…`). These routes are not under
 `/_admin`, so they are mounted under every profile, `external` included.
 
-**Until clustering of tenants is built, a change applies on the node that received it.**
+**Until clustering of tenants is built, a change applies on the node that received it.** An
+adoption or a release is the exception: a schema change, stored on every node.
 
 | Method | Path | |
 |--------|------|---|
@@ -2151,6 +2153,8 @@ may scope a tenant only to indexes named after it (`{tenant}-…`). These routes
 | `DELETE` | `/_tenants/{tenant}` | The tenant and its keys; `409` while it owns an index |
 | `POST` | `/_tenants/{tenant}/keys` | Mint a key: `role` (`writer` or `reader`), `label`, `allowed_indexes`, `index_overrides` |
 | `DELETE` | `/_tenants/{tenant}/keys/{key_id}` | Revoke a key, from its next request on |
+| `PUT` | `/_tenants/{tenant}/indexes/{index}` | Adopt an index no tenant owns |
+| `DELETE` | `/_tenants/{tenant}/indexes/{index}` | Release an index the tenant owns; the index stays, owned by nobody |
 
 **Example:**
 ```bash
@@ -2185,6 +2189,34 @@ as `If-Match` to have a change refused with `412` if someone changed the tenant 
   saying so.
 - A missing tenant answers `404` with `"code": "tenant_not_found"`, a missing key
   `"code": "key_not_found"`.
+
+**Adopting an index.** An index belongs to the tenant of the key that created it, and no later
+write or schema change moves it. One loaded by the operator, or by a key with no tenant, belongs
+to nobody: its bytes count against no tenant and no tenant lists it. `PUT
+/_tenants/{tenant}/indexes/{index}` gives such an index to the tenant, and `DELETE` takes it
+back; the index and its documents stay as they are.
+
+```bash
+curl -s -X PUT http://localhost:9480/_tenants/publisher/indexes/bulletin_hr \
+  -H "Authorization: Bearer $PROVISIONER_KEY"
+```
+```json
+{"acknowledged": true, "index": "bulletin_hr", "tenant": "publisher", "version": 4, "nodes": 3, "unchanged": false}
+```
+
+- **Scopes.** The caller must reach the index (`403`), as on every route naming one, and the
+  tenant's `allowed_indexes` must reach it too (`400`), so its own keys can use what it owns. A
+  key with `allowed_tenants` adopts only into those tenants.
+- **Ceilings.** An adoption counts against `max_indexes` as a new index does, and one that would
+  take the tenant's indexes past `max_bytes` is refused; both are `403`. The bytes are measured
+  at the adoption, on the node that receives it. Raise the ceiling first.
+- **Another owner.** An index another tenant owns is `409` both ways. A transfer is a release
+  by its owner and then an adoption, two steps with a record each in the audit trail.
+- **Once.** The same request made again answers `200` with `"unchanged": true` and writes
+  nothing. A release of an index nobody owns does the same.
+- **Every node.** The change is a schema change that moves the owner alone, stored on every node
+  at one version (`503` while a node cannot be reached, as for `PUT /_config`). A missing index
+  is `404`.
 
 #### 🗂️ Groups of Indexes
 

@@ -1012,13 +1012,17 @@ comes from the key, never the request body: a write or `PUT /_config` naming som
 tenant, or none, is overwritten with the caller's own. Later writes do not move it — a tenant
 cannot shed usage by having another key write into their index — and re-declaring the schema
 with an admin key keeps the owner. A key with no tenant creates indexes nobody owns, which no
-quota counts.
+quota counts. Such an index, or one loaded before its tenant existed, is given an owner by
+an adoption, `PUT /_tenants/{tenant}/indexes/{index}`, and taken back by a release (`DELETE`
+on the same path); see the API reference, "Adopting an index". It is the one change that moves
+the stamp.
 
 **`max_indexes` is exact.** It is checked when an index is created, by either path — the
 implicit creation a write performs and `PUT /api/{index}/_config` — and both happen on the
 orchestrator's single mailbox, so two concurrent creations cannot both slip under the ceiling.
 The count is of live indexes: clearing an index's documents (`DELETE /api/{index}`) leaves it,
-and its slot, in place; dropping it with `?delete_schema=true` frees the slot.
+and its slot, in place; dropping it with `?delete_schema=true` frees the slot. An adoption
+counts as a creation, and is refused at the ceiling as one is; a release frees the slot.
 
 **`max_bytes` can be overshot by up to ten seconds of ingest.** Usage is the listing's
 `total_size_bytes` — tantivy plus the document store — summed over the tenant's indexes, and
@@ -1031,7 +1035,9 @@ one.
 
 Bytes are charged to the index's **owner**, not the key writing: once a tenant is at their
 ceiling, a write into one of their indexes is refused whoever sends it, including an admin key.
-Raising the ceiling, or deleting data, is the remedy — the refusal names both.
+Raising the ceiling, or deleting data, is the remedy — the refusal names both. An adoption is
+checked against a fresh measurement instead: the index and the tenant's indexes together may not
+pass the ceiling.
 
 Refusals answer **`403`** and name the tenant and the ceiling:
 

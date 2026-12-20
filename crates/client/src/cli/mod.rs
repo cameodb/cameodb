@@ -717,6 +717,10 @@ pub enum TenantsCommand {
         #[arg(long)]
         if_match: Option<u64>,
     },
+    /// Give the tenant an index no tenant owns: counted, listed and owned as its own from now on
+    Adopt { tenant: String, index: String },
+    /// Take an index from the tenant; the index and its documents stay, owned by nobody
+    Release { tenant: String, index: String },
 }
 
 #[derive(Subcommand)]
@@ -1283,6 +1287,12 @@ pub async fn run_cli() -> Result<()> {
                 key_id,
                 if_match,
             } => print_json(&client.revoke_tenant_key(&tenant, &key_id, if_match).await?)?,
+            TenantsCommand::Adopt { tenant, index } => {
+                print_json(&client.adopt_index(&tenant, &index).await?)?
+            }
+            TenantsCommand::Release { tenant, index } => {
+                print_json(&client.release_index(&tenant, &index).await?)?
+            }
         },
         ClientCommand::Groups { subcommand } => match subcommand {
             GroupsCommand::List => print_json(&client.list_groups().await?)?,

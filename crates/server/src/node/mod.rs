@@ -1251,9 +1251,10 @@ pub enum ClientOp {
     ApplySchema {
         index: String,
         schema: IndexSchema,
-        /// Count a new index against its tenant's quota here. Set for the coordinating node
-        /// only: the quota is checked in phase one everywhere, and this repeats it on the node
-        /// whose mailbox serialises it against other mints.
+        /// Count a new index against its tenant's quota here, and an index given to a tenant
+        /// that did not own it (R7): its count and its bytes. Set for the coordinating node
+        /// only: a mint's quota is checked in phase one everywhere, and this repeats it on the
+        /// node whose mailbox serialises it against other mints.
         #[serde(default)]
         check_quota: bool,
         /// The change being applied; its reservation here ends with it.

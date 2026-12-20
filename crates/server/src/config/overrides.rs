@@ -459,6 +459,13 @@ pub(crate) fn adopt_moved<T, S>(
 /// config dump can leak it, which also means the schema cannot see it.
 const NEVER_SERIALIZED_SETTINGS: &[&str] = &["network.cluster.psk"];
 
+/// Tables keyed by names the operator chooses — `[security.tenants.<name>]`,
+/// `[security.groups.<name>]` — rather than by settings. Empty in the default config, so the
+/// schema holds no key for any entry, and every tenant and group written in the main file was
+/// reported as an ignored setting while it was applied. Each entry's own fields deny unknown
+/// ones when parsed, so a typo inside one is refused there instead.
+const NAMED_TABLES: &[&str] = &["security.tenants", "security.groups"];
+
 /// Walk `parsed` against `schema`, recording paths absent from the schema.
 ///
 /// Only tables are recursed into. Arrays of tables — `[[security.api_keys]]` — are checked
@@ -482,6 +489,7 @@ fn collect_unrecognized(
         };
 
         match schema.get(key) {
+            Some(_) if NAMED_TABLES.contains(&path.as_str()) => {}
             // Recurse only into nested tables; a table where the schema wants a value (or the
             // reverse) is a type error the parse above would already have rejected.
             Some(known) => collect_unrecognized(value, known, &path, unknown),

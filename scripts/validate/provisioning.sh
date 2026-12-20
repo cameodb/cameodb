@@ -5,8 +5,9 @@
 # what a provisioning service does against a real node: keys minted through the bundled client
 # and `/_keys` for users and agents with no tenant, a hand-written users file reloaded by the
 # watcher, a company tenant beside individuals, a partner provisioner held to its tenants, a
-# group of indexes with no common prefix named by a key as @group, and all of it surviving a
-# restart — with no minted key in the log or on disk.
+# group of indexes with no common prefix named by a key as @group, an index loaded before its
+# tenant adopted by it and released, and all of it surviving a restart — with no minted key in
+# the log or on disk.
 
 set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -273,6 +274,40 @@ check_eq "product makes no group past docs-*"  "403" "$(code "$PRODUCT_KEY" -X P
 check_eq "product makes one within docs-*"     "200" "$(code "$PRODUCT_KEY" -X PUT "$BASE/_groups/mine" -H "$json" -d '{"indexes":["docs-a","docs-b-*"]}')"
 check_eq "and deletes it"                      "200" "$(code "$PRODUCT_KEY" -X DELETE "$BASE/_groups/mine")"
 
+section "an index adopted by a tenant"
+# The owner /_indexes reports for an index, or None.
+owner_of() {
+    body "$ADMIN_KEY" "$BASE/_indexes" \
+        | python3 -I -c 'import json,sys; print([i.get("tenant") for i in json.load(sys.stdin)["indexes"] if i["name"]==sys.argv[1]][0])' "$1"
+}
+check_eq "the operator's index belongs to nobody" "None" "$(owner_of bulletin_hr)"
+check_eq "a tenant scoped by a group is created" "200" \
+    "$(code "$PORTAL_KEY" -X PUT "$BASE/_tenants/publisher" -H "$json" -d '{"max_indexes":2,"allowed_indexes":["@bulletin"]}')"
+check_eq "the client adopts an index into it" "publisher" \
+    "$(client "$WORK/portal.key" tenants adopt publisher bulletin_hr 2>/dev/null | field tenant)"
+check_eq "/_indexes names the new owner"   "publisher" "$(owner_of bulletin_hr)"
+check_eq "the tenant lists it" "['bulletin_hr']" \
+    "$(body "$PORTAL_KEY" "$BASE/_tenants/publisher" | field indexes)"
+check_eq "adopted again, nothing changes"  "True" \
+    "$(body "$PORTAL_KEY" -X PUT "$BASE/_tenants/publisher/indexes/bulletin_hr" | field unchanged)"
+check_eq "an index outside its scope is refused" "400" \
+    "$(code "$PORTAL_KEY" -X PUT "$BASE/_tenants/publisher/indexes/docs-public")"
+check_eq "an index acme owns is refused"   "400" \
+    "$(code "$PORTAL_KEY" -X PUT "$BASE/_tenants/publisher/indexes/acme-docs")"
+check_eq "a partner adopts into no tenant of another" "403" \
+    "$(code "$PARTNER_KEY" -X PUT "$BASE/_tenants/publisher/indexes/bulletin_it")"
+check_eq "product adopts nothing past docs-*" "403" \
+    "$(code "$PRODUCT_KEY" -X PUT "$BASE/_tenants/publisher/indexes/bulletin_it")"
+check_eq "a data key adopts nothing"       "403" \
+    "$(code "$IVA_KEY" -X PUT "$BASE/_tenants/publisher/indexes/bulletin_it")"
+check_eq "a second index is adopted"       "200" \
+    "$(code "$PORTAL_KEY" -X PUT "$BASE/_tenants/publisher/indexes/bulletin_it")"
+check_eq "the client releases the first" "None" \
+    "$(client "$WORK/portal.key" tenants release publisher bulletin_hr 2>/dev/null | field tenant)"
+check_eq "it belongs to nobody again"      "None" "$(owner_of bulletin_hr)"
+check_eq "and its key still reads it"      "200" "$(search "$IVA_KEY" bulletin_hr)"
+check_eq "a tenant owning an index is not deleted" "409" "$(code "$PORTAL_KEY" -X DELETE "$BASE/_tenants/publisher")"
+
 section "revocation"
 client "$WORK/portal.key" keys revoke "$JANE_ID" >/dev/null 2>&1
 check_eq "a revoked key is refused at once" "401" "$(search "$JANE_KEY" docs-public)"
@@ -285,6 +320,10 @@ check_eq "ana's tenant key survives"    "200" "$(search "$ANA_KEY" acme-docs)"
 check_eq "eve's key survives"           "200" "$(search "$EVE_KEY" acme-shared)"
 check_eq "the hand-written key survives" "200" "$(search "$HAND_KEY" docs-public)"
 check_eq "the group survives"           "200" "$(search "$IVA_KEY" bulletin_it)"
+check_eq "the adopted owner survives"   "publisher" "$(owner_of bulletin_it)"
+check_eq "released, its last index"    "200" "$(code "$PORTAL_KEY" -X DELETE "$BASE/_tenants/publisher/indexes/bulletin_it")"
+check_eq "the tenant is deleted"        "204" "$(code "$PORTAL_KEY" -X DELETE "$BASE/_tenants/publisher")"
+check_eq "and the index stays"          "200" "$(search "$IVA_KEY" bulletin_it)"
 check_eq "jane stays revoked"           "401" "$(search "$JANE_KEY" docs-public)"
 # Minted for docs-public, changed to docs-*: an index it could not reach before is now absent
 # (404), not refused (403).

@@ -252,6 +252,43 @@ pub(super) async fn owned_index_count(
     Ok(owners.values().filter(|owner| **owner == tenant).count())
 }
 
+impl TenantQuotas {
+    /// Refuse giving `tenant` the existing index `index` when the tenant's indexes and it, on
+    /// this node, would pass the tenant's byte ceiling (R7).
+    ///
+    /// Measured fresh rather than read from the cache a write uses, which may be ten seconds old
+    /// or not taken yet: an adoption is rare, and one that lands a whole index past the ceiling
+    /// is not an overshoot of one interval's ingest. The reading taken is kept for the writes
+    /// that follow.
+    pub(super) async fn check_adoption(
+        &self,
+        tenant: &str,
+        index: &str,
+        shards: &HashMap<Uuid, MicroshardActor>,
+    ) -> Result<(), OrchestratorError> {
+        let Some(max) = self.max_bytes(tenant) else {
+            return Ok(());
+        };
+        let (bytes, adopted) =
+            measure(shards.values().cloned().collect(), Some(index.to_string())).await?;
+        let used = bytes.get(tenant).copied().unwrap_or(0);
+        self.usage.store(Some(Arc::new(UsageReading {
+            taken: Instant::now(),
+            bytes,
+        })));
+        if used.saturating_add(adopted) > max {
+            return Err(OrchestratorError::QuotaExceeded {
+                tenant: tenant.to_string(),
+                detail: format!(
+                    "index '{index}' holds {adopted} bytes and the tenant's indexes {used}, \
+                     past its {max} permitted bytes; raise max_bytes first"
+                ),
+            });
+        }
+        Ok(())
+    }
+}
+
 /// Bytes per tenant across this node's shards: the listing's `total_size_bytes` (tantivy plus
 /// redb) for each index, summed under the index's owner.
 ///
@@ -261,14 +298,22 @@ pub(super) async fn owned_index_count(
 async fn measure_usage(
     shards: Vec<MicroshardActor>,
 ) -> Result<HashMap<String, u64>, OrchestratorError> {
+    measure(shards, None).await.map(|(bytes, _)| bytes)
+}
+
+/// [`measure_usage`], and with `index`, the bytes that index holds whoever owns it.
+async fn measure(
+    shards: Vec<MicroshardActor>,
+    index: Option<String>,
+) -> Result<(HashMap<String, u64>, u64), OrchestratorError> {
     let Some(store) = shards.iter().find_map(|shard| shard.store.clone()) else {
-        return Ok(HashMap::new());
+        return Ok((HashMap::new(), 0));
     };
     let owners = tokio::task::spawn_blocking(move || tenant_owners(&store))
         .await
         .map_err(|e| OrchestratorError::Io(std::io::Error::other(e.to_string())))??;
-    if owners.is_empty() {
-        return Ok(HashMap::new());
+    if owners.is_empty() && index.is_none() {
+        return Ok((HashMap::new(), 0));
     }
 
     let msg = GetShardStats {
@@ -282,14 +327,19 @@ async fn measure_usage(
     .await;
 
     let mut bytes: HashMap<String, u64> = HashMap::new();
+    let mut measured = 0u64;
     for snapshot in snapshots {
-        for (index, stats) in snapshot?.per_index {
-            if let Some(owner) = owners.get(&index) {
-                *bytes.entry(owner.clone()).or_default() += stats.tantivy_bytes + stats.redb_bytes;
+        for (name, stats) in snapshot?.per_index {
+            let size = stats.tantivy_bytes + stats.redb_bytes;
+            if let Some(owner) = owners.get(&name) {
+                *bytes.entry(owner.clone()).or_default() += size;
+            }
+            if index.as_deref() == Some(name.as_str()) {
+                measured += size;
             }
         }
     }
-    Ok(bytes)
+    Ok((bytes, measured))
 }
 
 #[cfg(test)]

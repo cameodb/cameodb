@@ -413,6 +413,22 @@ max_response_bytes = 16777216
         );
     }
 
+    /// A tenant's or a group's name is the operator's, not a setting: the default config holds
+    /// none, and each was reported as ignored while it was applied. A typo beside them still is.
+    #[test]
+    fn tenant_and_group_names_are_not_unknown_settings() {
+        let unknown = unrecognized_keys(
+            "[security]\n\
+             enabled = true\n\
+             enabeld = true\n\n\
+             [security.tenants.acme]\n\
+             max_indexes = 2\n\n\
+             [security.groups.bulletin]\n\
+             indexes = [\"bulletin_hr\"]\n",
+        );
+        assert_eq!(unknown, vec!["security.enabeld"]);
+    }
+
     /// A named config file that cannot be read must fail the boot, not fall back to defaults.
     #[test]
     fn explicitly_named_config_file_must_exist() {

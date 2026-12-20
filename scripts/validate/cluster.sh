@@ -17,6 +17,8 @@
 #               whose shares cross between every pair of nodes; no request fails or stalls, and every node answers afterwards;
 #               an index none holds is a 404 through every node, one just written is found;
 #               a hit's arrays are capped through every node, wherever the document lives
+#               an index's owner, adopted through one node and released through another, is
+#               reported by every node at one schema version (R7)
 #   restart     two of three nodes restarted together rejoin, converge and serve, and no
 #               committed document is lost; min and max over documents on every node are
 #               merged through every node (K2)
@@ -138,6 +140,11 @@ for p in "${PORTS[@]}"; do require_free_port "$p"; done
 WORK="$(mktemp -d)"
 # A throwaway key per run; the "internal" profile refuses a clustered node without one.
 PSK="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
+# The image's own config, with a tenant the owner checks give indexes to (R7). Read-only and
+# written once, so no bind mount goes stale under it.
+cp "$ROOT/docker/cameodb-docker.toml" "$WORK/cameodb.toml"
+printf '\n[security.tenants.publisher]\nallowed_indexes = ["owned-*"]\n' >> "$WORK/cameodb.toml"
+chmod 644 "$WORK/cameodb.toml"
 
 section "image"
 IMAGE="${CLUSTER_IMAGE:-}"
@@ -201,6 +208,7 @@ $(for kv in ${CLUSTER_NODE_ENV:-}; do printf '      - %s\n' "$kv"; done)
       - "127.0.0.1:${PORTS[$((n - 1))]}:9480"
     volumes:
       - $data/node$n:/data/cameodb
+      - $WORK/cameodb.toml:/etc/cameodb/cameodb.toml:ro
     networks: [validate]
 EOF
         done
@@ -376,6 +384,8 @@ check_cmd "ghost fields declared through one node are held and fed alike through
 # node holding a share, a json path sorted kind by kind, a term regex run everywhere.
 check_cmd "values, grep, a json path sort and a term regex merged across the nodes, through every node" \
     probe merges crossmerges 40
+check_cmd "an index's owner, adopted through one node and released through another, is reported by every node" \
+    probe owner publisher owned-cross
 check_cmd "every node writes and deletes right after the cross-node load" probe probe 30
 check_cmd "the ring is still converged after the cross-node load" probe converge 10
 

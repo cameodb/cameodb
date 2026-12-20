@@ -49,10 +49,10 @@ use crate::http_server::oauth::{
 use crate::http_server::search::{search_handler, search_stream_handler};
 use crate::http_server::shed::{self, ShedLog};
 use crate::http_server::tenants::{
-    create_key_handler, create_tenant_key_handler, delete_group_handler, delete_tenant_handler,
-    get_group_handler, get_tenant_handler, list_groups_handler, list_keys_handler,
-    list_tenants_handler, put_group_handler, put_tenant_handler, revoke_key_handler,
-    revoke_tenant_key_handler, update_key_handler,
+    adopt_index_handler, create_key_handler, create_tenant_key_handler, delete_group_handler,
+    delete_tenant_handler, get_group_handler, get_tenant_handler, list_groups_handler,
+    list_keys_handler, list_tenants_handler, put_group_handler, put_tenant_handler,
+    release_index_handler, revoke_key_handler, revoke_tenant_key_handler, update_key_handler,
 };
 use crate::http_server::write::{
     bulk_delete_handler, bulk_write_handler, delete_by_query_handler, delete_document_handler,
@@ -258,6 +258,10 @@ pub fn create_router(state: AppState, config: &RouterConfig<'_>) -> (Router, Mcp
         .route(
             "/_tenants/{tenant}/keys/{key_id}",
             delete(revoke_tenant_key_handler),
+        )
+        .route(
+            "/_tenants/{tenant}/indexes/{index}",
+            put(adopt_index_handler).delete(release_index_handler),
         )
         .route("/_groups", get(list_groups_handler))
         .route(

@@ -25,8 +25,8 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::auth::{
-    ApiKey, ApiKeyConfig, GroupConfig, IndexGroups, KeyDigest, KeyReloader, ProvisioningStamp,
-    Role, SecurityConfig, TenantQuota, valid_group_name, valid_tenant_name,
+    ApiKey, ApiKeyConfig, GroupConfig, IndexGroups, IndexScope, KeyDigest, KeyReloader,
+    ProvisioningStamp, Role, SecurityConfig, TenantQuota, valid_group_name, valid_tenant_name,
 };
 
 /// Why a change was refused. Each maps to one HTTP status in the routes.
@@ -67,6 +67,9 @@ pub enum TenantError {
         current: u64,
         expected: u64,
     },
+    /// An index an adoption would give a tenant whose `allowed_indexes` do not reach it.
+    #[error("{0}")]
+    OutsideScope(String),
     #[error("{0}")]
     Forbidden(String),
     #[error("refused: {0}")]
@@ -351,6 +354,29 @@ impl TenantStore {
             return Err(TenantError::NotFound(tenant.to_string()));
         }
         Ok(self.view(&security, tenant))
+    }
+
+    /// Whether `index` may be given to `tenant` (R7): the tenant exists, and its
+    /// `allowed_indexes`, groups expanded, reach the index. An index its own keys could not
+    /// reach would count against the tenant and serve none of them. A tenant with no list
+    /// scopes nothing, and takes any index.
+    pub fn check_adoptable(&self, tenant: &str, index: &str) -> Result<(), TenantError> {
+        let security = self.keys.security();
+        let Some(quota) = security.tenants.get(tenant) else {
+            return Err(TenantError::NotFound(tenant.to_string()));
+        };
+        let Some(list) = &quota.allowed_indexes else {
+            return Ok(());
+        };
+        let scope = IndexScope::parse(list, &self.groups()).map_err(TenantError::Refused)?;
+        if scope.allows(index) {
+            Ok(())
+        } else {
+            Err(TenantError::OutsideScope(format!(
+                "index '{index}' is outside tenant '{tenant}''s allowed_indexes ({scope}); \
+                 widen the tenant's scope first, so its keys reach what it owns"
+            )))
+        }
     }
 
     /// Create a tenant, or change its settings.

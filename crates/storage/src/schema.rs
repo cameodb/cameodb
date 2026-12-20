@@ -1395,10 +1395,13 @@ pub struct IndexSchema {
     pub description: Option<String>,
     /// Which tenant owns this index, for quota accounting.
     ///
-    /// Stamped from the creating key's `tenant` when the index is created, and never rewritten
-    /// afterwards: ownership is a fact about who made the index, not about who last wrote to
-    /// it, and a field that moved with the last writer would let a tenant shed their own usage
-    /// by having someone else write once.
+    /// Stamped from the creating key's `tenant` when the index is created, and kept by every
+    /// write and schema change afterwards: ownership is a fact about who made the index, not
+    /// about who last wrote to it, and a field that moved with the last writer would let a
+    /// tenant shed their own usage by having someone else write once. The one change that moves
+    /// it is an adoption or a release (R7), made by the provisioning service through the schema
+    /// round. Outside the fingerprint, as `version` is: two schemas that differ only in their
+    /// owner describe the same index.
     ///
     /// `None` on every index created before this field existed, and on every index created by a
     /// key with no tenant. Those count against nobody's budget, which is what makes this

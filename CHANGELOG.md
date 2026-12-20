@@ -35,6 +35,17 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
     `put_group` and `delete_group`.
   - A group is a name in a scope only: requests still name an index by its own name.
 
+- **An index adopted by a tenant.** `PUT /_tenants/{tenant}/indexes/{index}` gives an index no
+  tenant owns, one loaded by the operator or before its tenant existed, to the tenant, which then
+  lists it and counts it against its `max_indexes` and `max_bytes`; `DELETE` releases it, and the
+  index stays, owned by nobody. Before, such an index could get an owner only by being dropped
+  and loaded again. The change moves the owner alone, through the schema round, so every node
+  records it at one version. An index another tenant owns is refused (`409`): a transfer is a
+  release and then an adoption. The tenant's `allowed_indexes` must reach the index (`400`), the
+  caller must reach it (`403`), and an adoption past either ceiling is refused (`403`). The
+  client's `tenants adopt` and `tenants release`, and the SDK's `adopt_index` and
+  `release_index`.
+
 - **`cameodb migrate`** upgrades a stopped node's data to this build's layout, ahead of the
   node's first start, and reports each shard it upgraded. It claims the data directories as the
   node does, so it refuses while a node holds them.
@@ -88,6 +99,11 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
   none.
 
 ### Fixed
+
+- **A tenant or a group in the main config file is no longer reported as an ignored setting.**
+  Every `[security.tenants.<name>]` written in `cameodb.toml`, and every
+  `[security.groups.<name>]`, logged "Ignoring unknown setting" at startup while it was applied.
+  A typo inside one is still refused when the file is read.
 
 - **A node no longer keeps memory for every index name it has seen.** Each shard kept three
   locks and a reload probe for any name that was ever opened, written, closed or refused, and

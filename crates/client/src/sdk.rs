@@ -824,6 +824,26 @@ impl CameoClient {
         self.send_json(builder, "Revoking a tenant key").await
     }
 
+    /// Give `tenant` an index no tenant owns: counted, listed and owned as its own from now on.
+    /// Refused `409` while another tenant owns it, `400` outside the tenant's scope, and `403`
+    /// past its `max_indexes` or `max_bytes`.
+    pub async fn adopt_index(&self, tenant: &str, index: &str) -> Result<IndexOwnerResponse> {
+        let url = self
+            .base_url
+            .join(&format!("_tenants/{tenant}/indexes/{index}"))?;
+        self.send_json(self.http.put(url), "Adopting an index")
+            .await
+    }
+
+    /// Take an index from `tenant`. The index and its documents stay, owned by nobody.
+    pub async fn release_index(&self, tenant: &str, index: &str) -> Result<IndexOwnerResponse> {
+        let url = self
+            .base_url
+            .join(&format!("_tenants/{tenant}/indexes/{index}"))?;
+        self.send_json(self.http.delete(url), "Releasing an index")
+            .await
+    }
+
     /// Every group the caller's scope covers, and the groups file's revision.
     pub async fn list_groups(&self) -> Result<GroupsResponse> {
         let url = self.base_url.join("_groups")?;
@@ -959,6 +979,21 @@ pub struct TenantResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TenantsResponse {
     pub tenants: Vec<TenantResponse>,
+}
+
+/// An index's owner, as an adoption or a release left it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IndexOwnerResponse {
+    pub index: String,
+    /// The owning tenant; `None` once released.
+    pub tenant: Option<String>,
+    /// The schema version that recorded it, the same on every node.
+    pub version: u64,
+    /// How many nodes hold it.
+    pub nodes: usize,
+    /// The index already had this owner; nothing was written.
+    #[serde(default)]
+    pub unchanged: bool,
 }
 
 /// A group of indexes, which a scope names `@group`.

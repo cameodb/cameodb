@@ -6488,15 +6488,23 @@ impl NodeOrchestrator {
         let held = current
             .as_deref()
             .filter(|current| current.state != storage::SchemaState::Dropped);
-        // The explicit mint counts against `max_indexes` exactly as the implicit one does. Both
-        // run on this mailbox, so the count cannot race.
+        // The explicit mint counts against `max_indexes` exactly as the implicit one does, and
+        // so does an adoption (R7), which gives an existing index to a tenant that did not own
+        // it — and brings its bytes, checked here too. All run on this mailbox, so the count
+        // cannot race.
         if check_quota
-            && held.is_none()
             && let Some(tenant) = schema.tenant.as_deref()
-            && self.quotas.max_indexes(tenant).is_some()
+            && held.is_none_or(|held| held.tenant.as_deref() != Some(tenant))
         {
-            let owned = owned_index_count(&self.shards, tenant).await?;
-            self.quotas.check_mint(tenant, owned)?;
+            if self.quotas.max_indexes(tenant).is_some() {
+                let owned = owned_index_count(&self.shards, tenant).await?;
+                self.quotas.check_mint(tenant, owned)?;
+            }
+            if held.is_some() {
+                self.quotas
+                    .check_adoption(tenant, index, &self.shards)
+                    .await?;
+            }
         }
 
         let stores: Vec<Arc<HybridStore>> = self

@@ -373,6 +373,9 @@ cameodb client --api-key-file portal.key keys revoke 6eb82d35
 cameodb client --api-key-file portal.key groups put bulletin --indexes 'bulletin_hr,bulletin_it'
 cameodb client --api-key-file portal.key keys create --role reader \
   --label ana@company.com --indexes '@bulletin' --key-out ana.key
+# The publisher whose data that is becomes a tenant, and owns the indexes loaded before it.
+cameodb client --api-key-file portal.key tenants put publisher --indexes '@bulletin'
+cameodb client --api-key-file portal.key tenants adopt publisher bulletin_hr
 ```
 
 | File | Mode | Owner | Why |

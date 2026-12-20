@@ -17,11 +17,12 @@ use serde_json::Value as JsonValue;
 
 use crate::auth::IndexGroups;
 use crate::authz::{AuditedQuery, Authz};
-use crate::cluster_coordinator::OperationType;
+use crate::cluster_coordinator::{OperationType, OwnerChange};
 use crate::http_server::error::AppError;
 use crate::node::ClientOp;
 use crate::state::AppState;
 use crate::tenants::{GroupSpec, KeyPatch, KeySpec, TenantError, TenantSpec, TenantView};
+use storage::IndexSchema;
 
 /// `GET /_tenants` — every tenant the caller may manage, managed by the node or not.
 pub(super) async fn list_tenants_handler(
@@ -118,6 +119,81 @@ pub(super) async fn delete_tenant_handler(
         .await
         .map_err(to_app_error)?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// `PUT /_tenants/{tenant}/indexes/{index}` — give an index no tenant owns to `tenant` (R7):
+/// made before the tenant existed, or by a key with no tenant, it is counted and listed as the
+/// tenant's from now on. The gate has already held the caller to the index, as on every
+/// `{index}` route; the index must lie in the tenant's own scope too.
+pub(super) async fn adopt_index_handler(
+    Path((tenant, index)): Path<(String, String)>,
+    State(state): State<AppState>,
+    authz: Option<Extension<Authz>>,
+) -> Result<Response, AppError> {
+    check_tenant(authz.as_deref(), &tenant)?;
+    state
+        .tenants
+        .check_adoptable(&tenant, &index)
+        .map_err(to_app_error)?;
+    set_owner(&state, index, OwnerChange::Adopt(tenant)).await
+}
+
+/// `DELETE /_tenants/{tenant}/indexes/{index}` — take an index from `tenant` (R7). The index
+/// and its documents stay, owned by nobody, ready to be adopted by another tenant.
+pub(super) async fn release_index_handler(
+    Path((tenant, index)): Path<(String, String)>,
+    State(state): State<AppState>,
+    authz: Option<Extension<Authz>>,
+) -> Result<Response, AppError> {
+    check_tenant(authz.as_deref(), &tenant)?;
+    set_owner(&state, index, OwnerChange::Release(tenant)).await
+}
+
+/// Move `index`'s owner on every node, made to the schema the cluster holds: the one schema
+/// change that moves it.
+async fn set_owner(
+    state: &AppState,
+    index: String,
+    change: OwnerChange,
+) -> Result<Response, AppError> {
+    let found = state
+        .router
+        .route_and_handle(
+            ClientOp::FindSchemaInCluster {
+                index: index.clone(),
+            },
+            None,
+            OperationType::Read,
+        )
+        .await
+        .map_err(AppError::from_route)?;
+    if found.is_null() {
+        return Err(AppError::index_not_found(format!(
+            "index '{index}' does not exist"
+        )));
+    }
+    let base: IndexSchema = serde_json::from_value(found)
+        .map_err(|e| AppError::from(anyhow::anyhow!("Failed to read the schema found: {e}")))?;
+    let targets = state
+        .coordinator
+        .ask(crate::cluster_coordinator::GetDeleteTargets)
+        .await
+        .map_err(|e| AppError::from(anyhow::anyhow!("Failed to reach the cluster: {e}")))?;
+    let status = state
+        .coordinator
+        .ask(crate::cluster_coordinator::GetStatus)
+        .await
+        .ok();
+    let owner = change.owner_after().unwrap_or("").to_string();
+    let result =
+        crate::cluster_coordinator::change_owner_cluster(targets, status, index, base, change)
+            .await
+            .map_err(AppError::from_route)?;
+    if result["acknowledged"].as_bool() == Some(false) {
+        let reason = result["reason"].as_str().unwrap_or("refused");
+        return Err(AppError::with_status(StatusCode::CONFLICT, reason));
+    }
+    Ok(audited_json(Json(result), format!("owner={owner}")))
 }
 
 /// `POST /_tenants/{tenant}/keys` — mint a key. With `POST /_keys`, the one response that
@@ -474,7 +550,8 @@ fn to_app_error(err: TenantError) -> AppError {
         | TenantError::InUse(_) => AppError::with_status(StatusCode::CONFLICT, message),
         TenantError::InvalidName(_)
         | TenantError::InvalidGroupName(_)
-        | TenantError::Refused(_) => AppError::bad_request(message),
+        | TenantError::Refused(_)
+        | TenantError::OutsideScope(_) => AppError::bad_request(message),
         TenantError::NotFound(_) => AppError::not_found("tenant_not_found", message),
         TenantError::GroupNotFound(_) => AppError::not_found("group_not_found", message),
         TenantError::KeyNotFound { .. } => AppError::not_found("key_not_found", message),

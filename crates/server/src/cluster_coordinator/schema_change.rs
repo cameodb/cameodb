@@ -16,6 +16,9 @@
 //! one then confirms the cluster still holds what the edit was made to; if another change landed
 //! first, the edit is made again on that one.
 //!
+//! The owner an index was created with is kept by every change but one: an adoption or a release
+//! (R7, [`change_owner_cluster`]), made to the schema the cluster holds as a flag edit is.
+//!
 //! Run from the HTTP task, not the coordinator's mailbox, for the reason given on
 //! [`super::delete_index_cluster`]: the coordinator hands over who to reach and this reaches them.
 
@@ -318,7 +321,7 @@ async fn run_change(
     reach: &Reach,
     index: &str,
     mut schema: IndexSchema,
-    edit: Option<&FieldEdit>,
+    edit: Option<Edit<'_>>,
 ) -> Result<Step, OrchestratorError> {
     let index = index.to_string();
 
@@ -510,10 +513,16 @@ async fn run_change(
                     &index, &outcome,
                 )));
             }
+            Edited::Refused(reason) => {
+                reach.release(&index, change).await;
+                return Ok(Step::Refused(refused(&index, 0, &[], reason)));
+            }
             Edited::Proposal(proposal, _) => proposal,
         };
         let fingerprint = proposal.calculate_fingerprint();
-        if fingerprint != schema.calculate_fingerprint() {
+        // The owner is outside the fingerprint, so an edit that moves it compares it too.
+        let owner_moved = edit.sets_owner() && proposal.tenant != schema.tenant;
+        if fingerprint != schema.calculate_fingerprint() || owner_moved {
             reach.release(&index, change).await;
             return Ok(Step::Moved {
                 held: Box::new(view),
@@ -527,6 +536,7 @@ async fn run_change(
             !current.records_drop()
                 && current.version == view.version
                 && current.calculate_fingerprint() == fingerprint
+                && (!edit.sets_owner() || current.tenant == schema.tenant)
         };
         if readiness
             .iter()
@@ -568,10 +578,13 @@ async fn run_change(
     }
     // The owner is recorded once, by whoever created the index. A re-declaration keeps it, so
     // updating with an admin key (which carries no tenant) cannot unstamp an index and hand its
-    // owner their quota back.
+    // owner their quota back. An owner edit (R7) is the one change that moves it.
     let minting = held.is_none();
+    let sets_owner = edit.is_some_and(Edit::sets_owner);
     if let Some(held) = held.as_ref() {
-        schema.tenant = held.tenant.clone();
+        if !sets_owner {
+            schema.tenant = held.tenant.clone();
+        }
     } else if let Some(detail) = readiness
         .iter()
         .find_map(|(_, ready)| ready.quota_exceeded.clone())
@@ -629,7 +642,7 @@ async fn run_change(
     };
     let local_node = reach.nodes[0].clone();
     let local_answer = match reach
-        .ask(&local_node, apply(minting))
+        .ask(&local_node, apply(minting || sets_owner))
         .await
         .and_then(|value| decode::<SchemaApplied>(&local_node, value))
     {
@@ -838,12 +851,82 @@ pub(crate) struct FieldEdit {
     pub(crate) default_fields: Option<Vec<String>>,
 }
 
+/// The one change that moves an index's owner (R7). Every other change keeps the owner the
+/// cluster recorded when the index was created; this one is made to the schema the cluster
+/// holds, like a flag edit, and changes `tenant` alone.
+#[derive(Debug, Clone)]
+pub(crate) enum OwnerChange {
+    /// Give an index no tenant owns to this tenant.
+    Adopt(String),
+    /// Take an index from this tenant, leaving it owned by nobody.
+    Release(String),
+}
+
+impl OwnerChange {
+    /// The owner the index has once the change is made.
+    pub(crate) fn owner_after(&self) -> Option<&str> {
+        match self {
+            OwnerChange::Adopt(tenant) => Some(tenant),
+            OwnerChange::Release(_) => None,
+        }
+    }
+
+    /// This change made to `held`. One already made leaves `held` as it is; an index another
+    /// tenant owns is refused, since a transfer is a release and then an adoption, two steps
+    /// each with its own record.
+    fn apply(&self, held: &IndexSchema) -> Edited {
+        let mut next = held.clone();
+        match (self, held.tenant.as_deref()) {
+            (OwnerChange::Adopt(tenant), None) => next.tenant = Some(tenant.clone()),
+            (OwnerChange::Release(tenant), Some(owner)) if owner == tenant => next.tenant = None,
+            (OwnerChange::Adopt(tenant), Some(owner)) if owner == tenant => {}
+            (OwnerChange::Release(_), None) => {}
+            (OwnerChange::Adopt(tenant), Some(owner)) => {
+                return Edited::Refused(format!(
+                    "the index is owned by tenant '{owner}'; release it from '{owner}' first \
+                     (DELETE /_tenants/{owner}/indexes/{{index}}), then adopt it into '{tenant}'"
+                ));
+            }
+            (OwnerChange::Release(tenant), Some(owner)) => {
+                return Edited::Refused(format!(
+                    "the index is owned by tenant '{owner}', not '{tenant}'"
+                ));
+            }
+        }
+        Edited::Proposal(Box::new(next), SchemaFieldUpdate::default())
+    }
+}
+
+/// What a round edits in the schema the cluster holds.
+#[derive(Clone, Copy)]
+enum Edit<'a> {
+    /// `PATCH /_schema`'s flags and default fields, and the reconciler's empty edit.
+    Fields(&'a FieldEdit),
+    /// The owner (R7).
+    Owner(&'a OwnerChange),
+}
+
+impl Edit<'_> {
+    fn apply(self, held: &IndexSchema) -> Result<Edited, OrchestratorError> {
+        match self {
+            Edit::Fields(edit) => edit.apply(held),
+            Edit::Owner(change) => Ok(change.apply(held)),
+        }
+    }
+
+    fn sets_owner(self) -> bool {
+        matches!(self, Edit::Owner(_))
+    }
+}
+
 /// An edit made to a schema.
 enum Edited {
     /// The schema the edit leaves, and which flags it changed.
     Proposal(Box<IndexSchema>, SchemaFieldUpdate),
     /// It names fields the schema does not have; nothing is changed.
     Unknown(SchemaFieldUpdate),
+    /// It cannot be made to this schema, for the reason given; nothing is changed.
+    Refused(String),
 }
 
 impl FieldEdit {
@@ -903,6 +986,8 @@ enum EditOutcome {
         outcome: SchemaFieldUpdate,
         version: u64,
         nodes: usize,
+        /// Every node held it already, and nothing was written.
+        unchanged: bool,
     },
     /// Refused with nothing changed; the body says why.
     Refused(JsonValue),
@@ -914,7 +999,7 @@ async fn run_edit(
     reach: &Reach,
     index: &str,
     base: IndexSchema,
-    edit: &FieldEdit,
+    edit: Edit<'_>,
 ) -> Result<EditOutcome, OrchestratorError> {
     let mut proposal = match edit.apply(&base)? {
         Edited::Proposal(proposal, _) => proposal,
@@ -922,6 +1007,9 @@ async fn run_edit(
             return Ok(EditOutcome::Refused(
                 NodeOrchestrator::schema_update_response(index, &outcome),
             ));
+        }
+        Edited::Refused(reason) => {
+            return Ok(EditOutcome::Refused(refused(index, 0, &[], reason)));
         }
     };
     let mut held = base;
@@ -941,6 +1029,7 @@ async fn run_edit(
                     outcome,
                     version: done.version,
                     nodes: done.nodes,
+                    unchanged: false,
                 });
             }
             Step::Unchanged { version, .. } => {
@@ -951,6 +1040,7 @@ async fn run_edit(
                     outcome,
                     version,
                     nodes: reach.nodes.len(),
+                    unchanged: true,
                 });
             }
             Step::Refused(body) => return Ok(EditOutcome::Refused(body)),
@@ -989,12 +1079,13 @@ pub(crate) async fn patch_schema_cluster(
     edit: FieldEdit,
 ) -> Result<JsonValue, OrchestratorError> {
     let reach = reach_whole_cluster(&targets, status.as_ref(), &index)?;
-    match run_edit(&reach, &index, base, &edit).await? {
+    match run_edit(&reach, &index, base, Edit::Fields(&edit)).await? {
         EditOutcome::Refused(body) => Ok(body),
         EditOutcome::Done {
             outcome,
             version,
             nodes,
+            ..
         } => {
             let mut response = NodeOrchestrator::schema_update_response(&index, &outcome);
             if let Some(list) = &edit.default_fields {
@@ -1007,6 +1098,42 @@ pub(crate) async fn patch_schema_cluster(
             response["version"] = serde_json::json!(version);
             response["nodes"] = serde_json::json!(nodes);
             Ok(response)
+        }
+    }
+}
+
+/// Move `index`'s owner on every node of the cluster (R7): see [`OwnerChange`].
+///
+/// `base` is the schema the cluster held when the request arrived, which the first round edits.
+/// The coordinating node checks an adoption against the tenant's `max_indexes` and `max_bytes`
+/// where its mints are serialised. Answers `{"acknowledged": true, "index", "tenant",
+/// "version", "nodes", "unchanged"}`, `{"acknowledged": false, "reason", …}` for a change
+/// refused with nothing changed, and `PeerUnreachable` (`503`) as a schema change does.
+pub(crate) async fn change_owner_cluster(
+    targets: DeleteTargets,
+    status: Option<ClusterStatus>,
+    index: String,
+    base: IndexSchema,
+    change: OwnerChange,
+) -> Result<JsonValue, OrchestratorError> {
+    let reach = reach_whole_cluster(&targets, status.as_ref(), &index)?;
+    match run_edit(&reach, &index, base, Edit::Owner(&change)).await? {
+        EditOutcome::Refused(body) => Ok(body),
+        EditOutcome::Done {
+            version,
+            nodes,
+            unchanged,
+            ..
+        } => {
+            info!(index = %index, tenant = ?change.owner_after(), version, unchanged, "Index owner set");
+            Ok(serde_json::json!({
+                "acknowledged": true,
+                "index": index,
+                "tenant": change.owner_after(),
+                "version": version,
+                "nodes": nodes,
+                "unchanged": unchanged,
+            }))
         }
     }
 }
@@ -1155,7 +1282,7 @@ async fn reconcile_once(
         field_updates: BTreeMap::new(),
         default_fields: None,
     };
-    match run_edit(&reach, index, base, &unchanged)
+    match run_edit(&reach, index, base, Edit::Fields(&unchanged))
         .await
         .map_err(|e| e.to_string())?
     {
@@ -1286,6 +1413,50 @@ mod tests {
         );
         assert_eq!(into.fields["level"].field_type, TantivyFieldType::Text);
         assert!(!merge_learned(&mut into, &from), "nothing more to bring");
+    }
+
+    /// An owner change moves `tenant` alone: made once, it leaves the schema as it is when made
+    /// again, and an index another tenant owns is refused both ways.
+    #[test]
+    fn an_owner_change_moves_the_owner_alone() {
+        let owned_by = |tenant: Option<&str>| {
+            let mut held = schema(vec![FieldDef::new(
+                "title".to_string(),
+                TantivyFieldType::Text,
+            )]);
+            held.tenant = tenant.map(str::to_string);
+            held.version = 7;
+            held
+        };
+        let after = |change: OwnerChange, held: &IndexSchema| match change.apply(held) {
+            Edited::Proposal(next, _) => {
+                assert_eq!(next.calculate_fingerprint(), held.calculate_fingerprint());
+                assert_eq!(next.version, held.version, "the round sets the version");
+                Ok(next.tenant)
+            }
+            Edited::Refused(reason) => Err(reason),
+            Edited::Unknown(_) => panic!("an owner change names no field"),
+        };
+        let adopt = || OwnerChange::Adopt("acme".to_string());
+        let release = || OwnerChange::Release("acme".to_string());
+
+        assert_eq!(after(adopt(), &owned_by(None)), Ok(Some("acme".into())));
+        assert_eq!(
+            after(adopt(), &owned_by(Some("acme"))),
+            Ok(Some("acme".into()))
+        );
+        assert_eq!(after(release(), &owned_by(Some("acme"))), Ok(None));
+        assert_eq!(after(release(), &owned_by(None)), Ok(None));
+        let refused = after(adopt(), &owned_by(Some("globex"))).unwrap_err();
+        assert!(
+            refused.contains("release it from 'globex' first"),
+            "{refused}"
+        );
+        let refused = after(release(), &owned_by(Some("globex"))).unwrap_err();
+        assert!(
+            refused.contains("owned by tenant 'globex', not 'acme'"),
+            "{refused}"
+        );
     }
 
     /// Marking a learned field indexed pins it: it is declared from then on, so switching it off

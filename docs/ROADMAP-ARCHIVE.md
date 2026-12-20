@@ -6225,6 +6225,57 @@ groups inside it. The live suite (`provisioning.sh`, 81 checks) gathers `bulleti
 inside `docs-*`, and the group survives the restart. R4's live check now sends an override no
 index can match, since `docs-*` is one R6 takes.
 
+### R7 — An index adopted by a tenant
+
+✅ **Done 2026-12-20.** An index's owner was stamped from the key that created it and kept
+through every re-declaration ([M4](#m4--per-key-resource-quotas)). An index made by an operator,
+or by a key with no tenant, therefore belonged to no tenant for good: its bytes counted against
+nobody, `GET /_tenants/{t}` did not list it, and the only way to give it an owner was to drop and
+recreate it.
+
+**Built.**
+
+- *Routes.* `PUT /_tenants/{tenant}/indexes/{index}` adopts an index no tenant owns; `DELETE`
+  releases one, and the index and its documents stay, owned by nobody. `key-manage`, and the
+  path carries `{index}`, so the gate holds the caller to the index as on every route naming one
+  (`403`). The tenant must exist (`404`) and its `allowed_indexes`, groups expanded, must reach
+  the index (`400`, `TenantStore::check_adoptable`), so its own keys can use what it owns. A key
+  with `allowed_tenants` adopts only into those tenants. A tenant administrator (R9) gets neither
+  route. Every call has its own audit record from the gate, the new owner attached.
+- *The round.* `change_owner_cluster` runs an owner edit (`OwnerChange::Adopt` or `Release`)
+  through the PATCH edit path: made to the schema the cluster holds, made again if another change
+  landed first, and stored on every node at one new version. `tenant` stays outside the
+  fingerprint, so no saved thumbprint changes; the round compares it beside the fingerprint for
+  an owner edit, and skips the step that carries the held owner forward. A change already made
+  answers `"unchanged": true` and writes nothing. An index another tenant owns is refused both
+  ways (`409`): a transfer is a release and then an adoption, two records.
+- *Ceilings.* The coordinating node's apply, where mints are serialised, now counts an index
+  given to a tenant that did not own it as a mint against `max_indexes`, and checks `max_bytes`
+  against a fresh measurement of the tenant's indexes and the adopted one
+  (`TenantQuotas::check_adoption`), keeping that reading for the writes that follow. Both refuse
+  `403`, as a mint does. Bytes are this node's: quotas are per node.
+- *Client.* `cameodb client tenants adopt|release <tenant> <index>`, and the SDK's
+  `adopt_index` and `release_index` (`IndexOwnerResponse`).
+- *Found on the way.* Every `[security.tenants.<name>]` and `[security.groups.<name>]` written in
+  the main config logged "Ignoring unknown setting" while it was applied: the unknown-setting
+  sweep compares against the default config, where both maps are empty. Their names are skipped
+  now; their entries deny unknown fields when parsed.
+
+**Tests.** `OwnerChange` moving `tenant` alone, unchanged when made again, refused against
+another owner both ways. Through the real binary (`tests/index_adoption.rs`): an index the
+operator loaded adopted, listed by `/_indexes` and `GET /_tenants/{t}`, and unchanged when sent
+again at the same version; the index ceiling refusing a third, the byte ceiling refusing an index
+past it, an index outside the tenant's scope `400`, outside the caller's `403`, a data key
+`403`, a missing tenant and a missing index `404`, an index another tenant owns `409` both ways;
+a release leaving the document in place, then an adoption by another tenant, and a freed slot
+taken again. The live suite (`provisioning.sh`, 101 checks) adopts through the client into a
+tenant scoped `@bulletin`, refuses an index outside it, a partner, a provisioner scoped
+`docs-*` and a data key, releases through the client with the group's key still reading, refuses
+the tenant's deletion while it owns an index, keeps the owner over the restart, then releases
+the last one and deletes the tenant. The cluster suite adopts through one node and releases
+through another, every node reporting each owner at one schema version. The unknown-setting
+sweep passes a tenant and a group and still reports a typo beside them.
+
 ---
 
 ## S. Delete by query ✅ Done

@@ -39,6 +39,9 @@ show the evidence. Nodes come from CLUSTER_NODES, a comma-separated list of base
   merges <index> <count>                   values counted, grep verified, a json path sorted and a
                                            term regex run over documents spread across the nodes,
                                            asked through every node: each merges every node's share
+  owner <tenant> <index>                   an index written through one node, adopted by <tenant>
+                                           through another and released through the third: every
+                                           node reports each owner, at one schema version
 """
 import collections
 import json
@@ -892,6 +895,44 @@ def cmd_fault(seconds, fault_from, fault_to, index):
     return 0
 
 
+def cmd_owner(tenant, index):
+    """An index's owner across the cluster (R7): set through one node, reported by every node at
+    the one schema version the change was stored at."""
+    ok = True
+    status, _, _ = call("PUT", f"{NODES[0]}/api/{index}/document", {"id": "1", "doc": {"t": "x"}})
+    if status not in (200, 201):
+        print(f"writing '{index}' through {NODES[0]}: {status}   <-- expected 200")
+        return 1
+
+    def reported(step, want):
+        nonlocal ok
+        versions = set()
+        for node in NODES:
+            _, _, listing = call("GET", f"{node}/_indexes")
+            entry = next((i for i in (listing or {}).get("indexes", []) if i.get("name") == index), {})
+            _, _, config = call("GET", f"{node}/api/{index}/_config")
+            versions.add((config or {}).get("version"))
+            good = entry.get("tenant") == want
+            ok &= good
+            print(f"  {step}: {node} reports owner {entry.get('tenant')}" +
+                  ("" if good else f"   <-- expected {want}"))
+        if len(versions) != 1:
+            print(f"  {step}: the nodes hold different versions: {sorted(map(str, versions))}")
+            ok = False
+
+    reported("written", None)
+    for step, node, method, want in (("adopted", NODES[1 % len(NODES)], "PUT", tenant),
+                                     ("released", NODES[-1], "DELETE", None)):
+        status, _, body = call(method, f"{node}/_tenants/{tenant}/indexes/{index}")
+        stored = body.get("nodes") if isinstance(body, dict) else None
+        if status != 200 or stored != len(NODES):
+            print(f"  {step} through {node}: {status}, stored on {stored} nodes   <-- expected 200 on all")
+            ok = False
+        reported(step, want)
+    print("every node reports the owner it was given" if ok else "a node disagrees about the owner")
+    return 0 if ok else 1
+
+
 def main():
     if not NODES:
         sys.exit("CLUSTER_NODES is not set")
@@ -940,6 +981,8 @@ def main():
         return cmd_ghosts(args[0])
     if cmd == "merges":
         return cmd_merges(args[0], int(args[1]))
+    if cmd == "owner":
+        return cmd_owner(args[0], args[1])
     sys.exit(f"unknown subcommand: {cmd}")
 
 

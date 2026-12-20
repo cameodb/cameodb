@@ -1782,6 +1782,22 @@ fn key_and_tenant_commands_parse_as_one_shot_commands() {
             subcommand: TenantsCommand::RevokeKey { .. }
         }
     ));
+    let ClientCommand::Tenants {
+        subcommand: TenantsCommand::Adopt { tenant, index },
+    } = parse(&["tenants", "adopt", "publisher", "bulletin_hr"])
+    else {
+        panic!("tenants adopt parsed as something else");
+    };
+    assert_eq!(
+        (tenant.as_str(), index.as_str()),
+        ("publisher", "bulletin_hr")
+    );
+    assert!(matches!(
+        parse(&["tenants", "release", "publisher", "bulletin_hr"]),
+        ClientCommand::Tenants {
+            subcommand: TenantsCommand::Release { .. }
+        }
+    ));
 
     let ClientCommand::Groups {
         subcommand:
