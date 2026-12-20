@@ -2166,7 +2166,7 @@ adoption or a release is the exception: a schema change, stored on every node.
 | Method | Path | |
 |--------|------|---|
 | `GET` | `/_tenants` | Every tenant the caller may manage |
-| `PUT` | `/_tenants/{tenant}` | Create, or change `max_indexes`, `max_bytes`, `max_keys`, `allowed_indexes` |
+| `PUT` | `/_tenants/{tenant}` | Create, or change `max_indexes`, `max_bytes`, `max_keys`, `allowed_indexes`, `read_shares` |
 | `GET` | `/_tenants/{tenant}` | Settings, keys, the indexes it owns, and its `usage` on this node |
 | `DELETE` | `/_tenants/{tenant}` | The tenant and its keys; `409` while it owns an index |
 | `POST` | `/_tenants/{tenant}/keys` | Mint a key: `role` (`provisioner`, `maintainer`, `writer` or `reader`), `label`, `allowed_indexes`, `index_overrides` |
@@ -2214,6 +2214,12 @@ as `If-Match` to have a change refused with `412` if someone changed the tenant 
   `{"allowed_indexes": [...]}`, required and never empty, and rewrites the key in place: the
   holder keeps the key, and the new list holds from its next request. It must lie within the
   tenant's scope (`400`) and the caller's own (`403`).
+- **Read shares.** `read_shares` lists indexes past the tenant's scope — names, prefixes,
+  `@group`s — that every key of the tenant may read and never change: a write, a schema change
+  or a drop there is `403`, naming the share. They must lie within the caller's own
+  `allowed_indexes` (`403`), and a key bounded by `allowed_tenants` sets them only with
+  `allowed_indexes` of its own. A tenant's administrator sets none. `[]` removes them; a share
+  naming an unknown group is `400`. Two tenants may share one index.
 - **Usage.** `GET /_tenants/{tenant}` adds `usage`: `indexes`, how many it owns, and `bytes`,
   what they occupy on the node that answered — Tantivy and redb, measured as the response is
   made, what `max_bytes` is checked against there.

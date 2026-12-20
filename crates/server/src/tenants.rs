@@ -87,6 +87,8 @@ pub struct TenantSpec {
     pub max_bytes: Option<u64>,
     pub max_keys: Option<usize>,
     pub allowed_indexes: Option<Vec<String>>,
+    /// Indexes past the tenant's scope its keys may read (R10). An empty list removes them.
+    pub read_shares: Option<Vec<String>>,
 }
 
 /// A change to a key the node holds: its index scope, rewritten in place, so the holder keeps
@@ -150,6 +152,8 @@ pub struct TenantView {
     pub max_bytes: u64,
     pub max_keys: usize,
     pub allowed_indexes: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub read_shares: Option<Vec<String>>,
     pub keys: Vec<KeyView>,
 }
 
@@ -403,6 +407,10 @@ impl TenantStore {
         }
         if let Some(indexes) = spec.allowed_indexes {
             quota.allowed_indexes = Some(indexes);
+        }
+        if let Some(shares) = spec.read_shares {
+            quota.read_shares =
+                (!shares.iter().all(|share| share.trim().is_empty())).then_some(shares);
         }
         self.commit(&path, slot, file)?;
         self.get(tenant)
@@ -947,6 +955,7 @@ impl TenantStore {
             max_bytes: quota.max_bytes,
             max_keys: quota.max_keys,
             allowed_indexes: Some(quota.scope_list(tenant)),
+            read_shares: quota.read_shares,
             keys,
         }
     }
@@ -991,7 +1000,10 @@ fn group_users(security: &SecurityConfig, group: &str) -> Vec<String> {
     let mut tenants: Vec<&String> = security
         .tenants
         .iter()
-        .filter(|(_, quota)| quota.allowed_indexes.as_deref().is_some_and(names))
+        .filter(|(_, quota)| {
+            quota.allowed_indexes.as_deref().is_some_and(names)
+                || quota.read_shares.as_deref().is_some_and(names)
+        })
         .map(|(tenant, _)| tenant)
         .collect();
     tenants.sort();
@@ -2279,6 +2291,73 @@ mod tests {
             node.store.get("acme").unwrap().allowed_indexes,
             Some(vec!["acme-*".to_string()])
         );
+    }
+
+    /// Read shares are set, shown and removed with the tenant's settings; a group they name is
+    /// in use; a share the loader refuses is undone (R10).
+    #[tokio::test]
+    async fn read_shares_are_set_shown_and_removed() {
+        let node = groups_node("");
+        node.store
+            .put_group(
+                "catalog",
+                GroupSpec {
+                    indexes: vec!["catalog-hr".to_string(), "catalog-it".to_string()],
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let spec = |shares: &[&str]| TenantSpec {
+            read_shares: Some(shares.iter().map(|s| s.to_string()).collect()),
+            ..Default::default()
+        };
+        let view = node
+            .store
+            .put_tenant("acme", spec(&["@catalog"]), None)
+            .await
+            .unwrap();
+        assert_eq!(view.read_shares, Some(vec!["@catalog".to_string()]));
+        let minted = node
+            .store
+            .create_tenant_key("acme", writer(), None)
+            .await
+            .unwrap();
+        let ring = node.keys.current();
+        let entry = ring.authenticate(&minted.key).unwrap();
+        assert!(entry.shared_only("catalog-it"));
+
+        let err = node.store.delete_group("catalog", None).await.unwrap_err();
+        let TenantError::InUse(reason) = &err else {
+            panic!("{err}");
+        };
+        assert!(reason.contains("acme"), "{reason}");
+
+        let err = node
+            .store
+            .put_tenant("acme", spec(&["@missing"]), None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, TenantError::Refused(_)), "{err}");
+        assert_eq!(
+            node.store.get("acme").unwrap().read_shares,
+            Some(vec!["@catalog".to_string()])
+        );
+
+        let view = node
+            .store
+            .put_tenant("acme", spec(&[]), None)
+            .await
+            .unwrap();
+        assert_eq!(view.read_shares, None);
+        let ring = node.keys.current();
+        assert!(
+            !ring
+                .authenticate(&minted.key)
+                .unwrap()
+                .allows_index("catalog-it")
+        );
+        node.store.delete_group("catalog", None).await.unwrap();
     }
 
     /// The loader decides, and a change it refuses is undone on disk and in the ring.

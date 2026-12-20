@@ -58,7 +58,8 @@ pub(super) async fn get_tenant_handler(
     Ok(Json(value))
 }
 
-/// `PUT /_tenants/{tenant}` — create the tenant, or change its quota and index scope.
+/// `PUT /_tenants/{tenant}` — create the tenant, or change its quota, its index scope and its
+/// read shares.
 pub(super) async fn put_tenant_handler(
     Path(tenant): Path<String>,
     State(state): State<AppState>,
@@ -93,6 +94,25 @@ pub(super) async fn put_tenant_handler(
     };
     if let Some(scope) = scope {
         check_grant(authz.as_deref(), Some(&scope), &state.tenants.groups())?;
+    }
+    // Read shares reach past the tenant's scope, so they are held to the caller's own: a
+    // service shares only what it may grant, and a partner bounded by allowed_tenants shares
+    // nothing unless its own allowed_indexes say what (R10).
+    if let Some(shares) = spec
+        .read_shares
+        .as_ref()
+        .filter(|list| list.iter().any(|share| !share.trim().is_empty()))
+    {
+        if let Some(Authz::Key(entry)) = authz.as_deref()
+            && entry.is_tenant_scoped()
+            && !entry.is_index_scoped()
+        {
+            return Err(AppError::forbidden(
+                "a key bounded by allowed_tenants sets read_shares only within its own \
+                 allowed_indexes, and this key has none",
+            ));
+        }
+        check_grant(authz.as_deref(), Some(shares), &state.tenants.groups())?;
     }
     let view = state
         .tenants

@@ -368,6 +368,14 @@ pub struct TenantQuota {
     /// other half of what a tenant is, and moves with a reload the same way.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowed_indexes: Option<Vec<String>>,
+
+    /// Indexes outside the tenant's scope that its keys may read (R10): names, prefixes ending
+    /// in `*` and `@group`s. A key reaches them with `read` at most, whatever its role, and its
+    /// own `allowed_indexes` narrows them as it narrows the scope. Shares are left out of the
+    /// overlap check — two tenants may read one index — and count against no quota: ownership
+    /// stays where it was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_shares: Option<Vec<String>>,
 }
 
 fn is_zero(value: &usize) -> bool {
@@ -386,6 +394,24 @@ impl TenantQuota {
 /// The scope of a tenant that declares none: the indexes named after it.
 pub fn default_tenant_scope(tenant: &str) -> Vec<String> {
     vec![format!("{tenant}-*")]
+}
+
+/// A tenant's scope, which its keys reach with their own role, and its read shares, which they
+/// reach with `read` at most (R10).
+#[derive(Debug, Clone)]
+struct TenantReach {
+    scope: IndexScope,
+    shares: Option<IndexScope>,
+}
+
+impl TenantReach {
+    /// Everything the tenant's keys may name.
+    fn reach(&self) -> IndexScope {
+        match &self.shares {
+            Some(shares) => self.scope.union(shares),
+            None => self.scope.clone(),
+        }
+    }
 }
 
 /// An index scope: exact index names, prefixes written with a trailing `*`, and groups written
@@ -571,6 +597,20 @@ impl IndexScope {
         self.patterns
             .iter()
             .any(|scoped| scoped.pattern.matches(index))
+    }
+
+    /// Every index either scope allows: a tenant's scope and its read shares, as a key's own
+    /// list is checked against them.
+    fn union(&self, other: &Self) -> Self {
+        Self {
+            patterns: self
+                .patterns
+                .iter()
+                .chain(&other.patterns)
+                .cloned()
+                .collect(),
+            written: self.written.iter().chain(&other.written).cloned().collect(),
+        }
     }
 
     /// The first of `inner`'s patterns this scope does not wholly contain, quoted, with the
@@ -1270,19 +1310,22 @@ impl SecurityConfig {
             // A key narrows within its tenant's scope and never reaches past it. Refused
             // rather than intersected silently: a key list naming an index the tenant cannot
             // reach is a mistake about what the key is for.
-            let tenant_scope = tenant
+            // A tenant's read shares count as its reach here: a key may name a shared index
+            // in its own list, and reads it.
+            let reach = tenant
                 .as_deref()
                 .and_then(|tenant| tenant_scopes.get(tenant))
                 .cloned();
-            if let (Some(scope), Some(tenant)) = (&tenant_scope, tenant.as_deref()) {
+            if let (Some(reach), Some(tenant)) = (&reach, tenant.as_deref()) {
+                let scope = reach.reach();
                 if let Some(outside) = allowed_indexes
                     .as_ref()
                     .and_then(|own| scope.first_outside(own))
                 {
                     bail!(
                         "{origin}: allowed_indexes names {outside}, outside tenant '{tenant}''s \
-                         scope ({scope}). A key narrows within its tenant's indexes, never past \
-                         them"
+                         scope and read shares ({scope}). A key narrows within its tenant's \
+                         indexes, never past them"
                     );
                 }
                 if let Some((index, ..)) = overrides
@@ -1291,11 +1334,15 @@ impl SecurityConfig {
                 {
                     bail!(
                         "{origin}: index_overrides names '{index}', outside tenant '{tenant}''s \
-                         scope ({scope}). The key cannot reach that index at all, so the \
-                         override protects nothing"
+                         scope and read shares ({scope}). The key cannot reach that index at \
+                         all, so the override protects nothing"
                     );
                 }
             }
+            let (tenant_scope, tenant_shares) = match reach {
+                Some(TenantReach { scope, shares }) => (Some(scope), shares),
+                None => (None, None),
+            };
             let index_overrides: Vec<(IndexPattern, Role)> = overrides
                 .into_iter()
                 .flat_map(|(_, patterns, role)| patterns.into_iter().map(move |p| (p, role)))
@@ -1310,6 +1357,7 @@ impl SecurityConfig {
                 index_overrides,
                 tenant,
                 tenant_scope,
+                tenant_shares,
                 allowed_tenants,
             }));
             origins.push(origin);
@@ -1344,7 +1392,7 @@ impl SecurityConfig {
     fn tenant_scopes(
         &self,
         groups: &IndexGroups,
-    ) -> Result<std::collections::HashMap<String, IndexScope>> {
+    ) -> Result<std::collections::HashMap<String, TenantReach>> {
         let origin =
             |tenant: &str| match (self.tenant_sources.get(tenant), self.tenants.get(tenant)) {
                 (Some(source), _) => {
@@ -1397,10 +1445,19 @@ impl SecurityConfig {
             }
             scopes.push((tenant, scope));
         }
-        Ok(scopes
+        scopes
             .into_iter()
-            .map(|(tenant, scope)| (tenant.to_string(), scope))
-            .collect())
+            .map(|(tenant, scope)| {
+                let shares = self
+                    .tenants
+                    .get(tenant)
+                    .and_then(|quota| quota.read_shares.as_ref())
+                    .map(|list| IndexScope::parse_field(list, "read_shares", Some(groups)))
+                    .transpose()
+                    .map_err(|e| anyhow::anyhow!("{}: {e}", origin(tenant)))?;
+                Ok((tenant.to_string(), TenantReach { scope, shares }))
+            })
+            .collect()
     }
 }
 
@@ -1550,6 +1607,9 @@ pub struct KeyEntry {
     /// The scope of that tenant, which bounds this key whatever its own list says; see
     /// [`TenantQuota::allowed_indexes`].
     tenant_scope: Option<IndexScope>,
+    /// That tenant's read shares: indexes past its scope this key reads and never changes;
+    /// see [`TenantQuota::read_shares`].
+    tenant_shares: Option<IndexScope>,
     /// Tenants this key may manage; see [`ApiKeyConfig::allowed_tenants`].
     allowed_tenants: Option<IndexScope>,
 }
@@ -1591,6 +1651,10 @@ impl KeyEntry {
     /// Where several overrides match `index` — a name and a prefix, two groups — every one of
     /// them must hold `capability`. Overrides only subtract, so the most restrictive wins.
     pub fn has_on(&self, capability: Capability, index: &str) -> bool {
+        // A tenant's read share gives `read` and nothing more, whatever the key's role.
+        if capability != Capability::Read && self.shared_only(index) {
+            return false;
+        }
         let mut matched = self
             .index_overrides
             .iter()
@@ -1611,12 +1675,27 @@ impl KeyEntry {
     /// several matching overrides, the one holding the fewest capabilities. For a refusal to
     /// name; [`Self::has_on`] decides.
     pub fn role_on(&self, index: &str) -> Role {
-        self.index_overrides
+        let role = self
+            .index_overrides
             .iter()
             .filter(|(pattern, _)| pattern.matches(index))
             .map(|(_, role)| *role)
             .min_by_key(|role| role.capabilities().len())
-            .unwrap_or(self.role)
+            .unwrap_or(self.role);
+        if self.shared_only(index) && role.has(Capability::Read) {
+            Role::Reader
+        } else {
+            role
+        }
+    }
+
+    /// True when this key reaches `index` through its tenant's read shares alone, not its
+    /// tenant's scope: it may read the index and change nothing (R10).
+    pub fn shared_only(&self, index: &str) -> bool {
+        match (&self.tenant_scope, &self.tenant_shares) {
+            (Some(scope), Some(shares)) => !scope.allows(index) && shares.allows(index),
+            _ => false,
+        }
     }
 
     /// True when this key is restricted to a set of indexes, by its own list or its tenant's.
@@ -1631,10 +1710,33 @@ impl KeyEntry {
     /// refused rather than allowed, which is the direction to fail in. Decoding here instead
     /// would mean comparing against a different string than the router hands the handler.
     pub fn allows_index(&self, index: &str) -> bool {
-        [&self.allowed_indexes, &self.tenant_scope]
-            .into_iter()
-            .flatten()
-            .all(|scope| scope.allows(index))
+        self.allowed_indexes
+            .as_ref()
+            .is_none_or(|own| own.allows(index))
+            && self.tenant_allows(index)
+    }
+
+    /// Whether this key's tenant reaches `index`, by its scope or its read shares. A key with
+    /// no tenant is bounded by its own list alone.
+    fn tenant_allows(&self, index: &str) -> bool {
+        match &self.tenant_scope {
+            None => true,
+            Some(scope) => {
+                scope.allows(index)
+                    || self
+                        .tenant_shares
+                        .as_ref()
+                        .is_some_and(|shares| shares.allows(index))
+            }
+        }
+    }
+
+    /// The tenant's scope and its read shares together, for checking what this key grants.
+    fn tenant_reach(&self) -> Option<IndexScope> {
+        match (&self.tenant_scope, &self.tenant_shares) {
+            (Some(scope), Some(shares)) => Some(scope.union(shares)),
+            (scope, _) => scope.clone(),
+        }
     }
 
     /// Whether this key may manage `tenant`. Only meaningful with `key-manage`; the tenant
@@ -1672,7 +1774,7 @@ impl KeyEntry {
             return Some("every index".to_string());
         };
         let grant = IndexScope::parse(list, groups).ok()?;
-        [&self.allowed_indexes, &self.tenant_scope]
+        [self.allowed_indexes.clone(), self.tenant_reach()]
             .into_iter()
             .flatten()
             .find_map(|own| own.first_outside(&grant))
@@ -1689,7 +1791,10 @@ impl KeyEntry {
         match (&self.allowed_indexes, &self.tenant_scope) {
             (None, None) => "all indexes".to_string(),
             (Some(own), None) => own.to_string(),
-            (None, Some(tenant)) => format!("{tenant} (tenant)"),
+            (None, Some(tenant)) => match &self.tenant_shares {
+                Some(shares) => format!("{tenant} (tenant), read shares {shares}"),
+                None => format!("{tenant} (tenant)"),
+            },
             (Some(own), Some(tenant)) => format!("{own} (within tenant {tenant})"),
         }
     }
@@ -2129,6 +2234,7 @@ is how a working node stops working.";
             index_overrides: Vec::new(),
             tenant: None,
             tenant_scope: None,
+            tenant_shares: None,
             allowed_tenants: None,
         })],
         groups: IndexGroups::default(),
@@ -3597,6 +3703,75 @@ mod tests {
         key.index_overrides = Some([("docs".to_string(), Role::Provisioner)].into());
         let err = format!("{:#}", scoped(&[], vec![key]).load_keyring().unwrap_err());
         assert!(err.contains("key-manage"), "{err}");
+    }
+
+    /// Read shares reach past a tenant's scope for `read` alone: two tenants may share one
+    /// index, a key's own list narrows its shares and may name them, a list past both is still
+    /// refused, and a share must parse (R10).
+    #[test]
+    fn read_shares_reach_past_the_scope_for_read_alone() {
+        let shared = |tenant: &str, shares: &[&str]| {
+            (
+                tenant.to_string(),
+                TenantQuota {
+                    read_shares: Some(list(shares)),
+                    ..Default::default()
+                },
+            )
+        };
+        let mut narrowed = tenant_key(Role::Writer, Some("acme"), Some(&["acme-docs", "catalog"]));
+        narrowed.label = Some("narrowed".to_string());
+        let config = SecurityConfig {
+            enabled: true,
+            api_keys: vec![
+                tenant_key(Role::Writer, Some("acme"), None),
+                tenant_key(Role::Reader, Some("beta"), None),
+                narrowed,
+            ],
+            tenants: [
+                shared("acme", &["catalog", "laws-*"]),
+                shared("beta", &["catalog"]),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        let ring = config.load_keyring().unwrap();
+        let acme = &ring.entries()[0];
+        assert!(acme.allows_index("catalog"));
+        assert!(acme.allows_index("laws-hr"));
+        assert!(acme.shared_only("catalog"));
+        assert!(!acme.shared_only("acme-docs"));
+        assert!(acme.has_on(Capability::Read, "catalog"));
+        assert!(!acme.has_on(Capability::Write, "catalog"));
+        assert!(acme.has_on(Capability::Write, "acme-docs"));
+        assert_eq!(acme.role_on("catalog"), Role::Reader);
+        assert_eq!(acme.role_on("acme-docs"), Role::Writer);
+        assert!(!acme.allows_index("beta-docs"));
+        assert!(
+            acme.scope_summary().contains("read shares catalog"),
+            "{}",
+            acme.scope_summary()
+        );
+        assert!(ring.entries()[1].allows_index("catalog"));
+        let narrowed = &ring.entries()[2];
+        assert!(narrowed.allows_index("catalog"));
+        assert!(!narrowed.allows_index("laws-hr"));
+        assert!(!narrowed.allows_index("acme-wiki"));
+
+        let past = SecurityConfig {
+            api_keys: vec![tenant_key(Role::Reader, Some("acme"), Some(&["beta-docs"]))],
+            ..config.clone()
+        };
+        let err = format!("{:#}", past.load_keyring().unwrap_err());
+        assert!(err.contains("scope and read shares"), "{err}");
+
+        let bad = SecurityConfig {
+            api_keys: vec![],
+            tenants: [shared("acme", &["@nothing"])].into(),
+            ..config
+        };
+        let err = format!("{:#}", bad.load_keyring().unwrap_err());
+        assert!(err.contains("read_shares"), "{err}");
     }
 
     /// `maintainer` sits between `admin` and `writer`: it holds `index-admin` besides read and

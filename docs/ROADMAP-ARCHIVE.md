@@ -6396,6 +6396,69 @@ The live suite (`provisioning.sh`, 127 checks):
 - `max_keys` set by the service refuses its next mint.
 - The administrator survives a restart.
 
+### R10 — Read shares: a tenant's keys read what it does not own
+
+✅ **Done 2026-12-20.** Decision 21. Uses R6's groups. A tenant key's reach lay inside its
+tenant's scope, and two tenants' scopes may not overlap. A company's users therefore could not be
+given read on a catalogue the service publishes, or on another tenant's index, while a key with no
+tenant could.
+
+**Built.**
+
+- *Setting.* `read_shares` on `[security.tenants.<t>]` and `PUT /_tenants/{t}`. It takes names,
+  prefixes and `@group`s, checked like `allowed_indexes`, unknown groups included. `[]` removes
+  it. It is left out of a written file while unset, and `GET /_tenants/{t}` shows it.
+- *Who sets it.* The service, within its own `allowed_indexes` (`check_grant`, `403`). A key bounded
+  by `allowed_tenants` sets shares only with `allowed_indexes` of its own. A tenant administrator
+  is refused with every other tenant setting.
+- *Reach.* The loader keeps a tenant's scope and its shares apart (`TenantReach`), and a key
+  carries both (`tenant_shares`).
+  - `allows_index` admits an index the key's own list allows and the tenant's scope or shares
+    reach.
+  - `shared_only` marks one reached through a share alone. There, `has_on` holds `read` and
+    nothing else whatever the role and overrides, and `role_on` reports `reader`.
+  - A key's own list and overrides may name shared indexes. They are checked against the scope
+    and the shares together, and a list past both is still refused.
+  - A provisioner carrying a tenant grants within the same union.
+- *Refusals.* A write, a schema change or a drop on a shared index is `403`: "index '…' is a read
+  share of tenant '…': its keys read it and change nothing", logged as such.
+- *What it does not touch.* Shares stay out of the overlap check, so two tenants may read one
+  index. They count against no quota, and no index changes owner. Listings and MCP follow through
+  `allows_index` and `has_on` with no change of their own. A group named only in a tenant's shares
+  is in use, and its deletion is `409`.
+- *Client.* `tenants put --read-shares` (an empty value removes them). The SDK gains
+  `TenantRequest::read_shares` and `TenantResponse::read_shares`.
+
+**Tests.** The loader:
+- Two tenants share one index and both load.
+- A writer of one reads the share, holds no write there, and is reported `reader` on it, while it
+  keeps its role in its own scope.
+- A key's own list narrows the shares and may name them; a list past scope and shares is refused.
+- A share naming an unknown group is refused.
+
+The gate:
+- A maintainer searches and reads the config of a shared index.
+- It is refused a write, a bulk write, a schema change and a drop there, each naming the share.
+- The listing shows the share, and the MCP checks answer `read` only.
+
+The store:
+- Shares are set and shown, and their group cannot be deleted while they name it.
+- A share the loader refuses is undone, and `[]` removes the shares.
+
+Through the real binary (`tests/read_shares.rs`):
+- Two tenants read one index the operator loaded.
+- One tenant's maintainer is refused a write, a schema change and a drop there, and writes its
+  own index.
+- The listing shows the share.
+- A provisioner scoped to other indexes and the tenant's administrator are refused setting one.
+- `[]` removes the share for one tenant and leaves the other's.
+
+The live suite (`provisioning.sh`, 137 checks):
+- A share is set through the client, read by a tenant maintainer, and refused a write and a drop.
+- A second tenant shares the same index.
+- A share past a provisioner's scope is refused, and so is the tenant's administrator.
+- An empty list removes the share.
+
 ---
 
 ## S. Delete by query ✅ Done

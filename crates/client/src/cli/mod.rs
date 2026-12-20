@@ -704,6 +704,10 @@ pub enum TenantsCommand {
         /// new tenant without it is scoped to `<tenant>-*`
         #[arg(long = "indexes", value_name = "INDEX[,INDEX...]")]
         indexes: Option<String>,
+        /// Indexes past the tenant's scope its keys may read and never change: names, prefixes
+        /// and @groups, comma-separated; an empty value removes them
+        #[arg(long = "read-shares", value_name = "INDEX[,INDEX...]")]
+        read_shares: Option<String>,
         #[arg(long)]
         if_match: Option<u64>,
     },
@@ -1286,6 +1290,7 @@ pub async fn run_cli() -> Result<()> {
                 max_bytes,
                 max_keys,
                 indexes,
+                read_shares,
                 if_match,
             } => {
                 let request = TenantRequest {
@@ -1293,6 +1298,7 @@ pub async fn run_cli() -> Result<()> {
                     max_bytes,
                     max_keys,
                     allowed_indexes: indexes.as_deref().map(split_ids),
+                    read_shares: read_shares.as_deref().map(split_ids),
                 };
                 print_json(&client.put_tenant(&tenant, &request, if_match).await?)?
             }

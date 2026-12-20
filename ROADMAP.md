@@ -84,7 +84,7 @@ on one.
 | O — Post-0.3.6 review: the next-iteration base | ◐ Partial | O1 (the `wal_sync=false` durability barrier) and O2 (deadlines on every remote ask) done 2026-10-15; O4 (the request budget on the wire) 2026-11-09. Left: O3, shard-map merges on a per-owner epoch (the prerequisite N15 does not name, and since 2026-10-18 the one [OB27](#ob27--a-replaced-node-never-leaves-the-cluster)'s `forget` needs). O5 folds Rust-surface items into N16/N17; O6 reconciles the architecture doc |
 | P — Post-0.3.7 features | ✅ Done | P1, a cap on how many elements of each array a search hit carries — a node default, a node maximum, and `array N` per request — done 2026-10-19. P2, one declaration of an index's default fields — `searched_by_default` dropped, the `--id` reload keeps the list — done 2026-10-20. P3, a schema read is a schema write — `PUT` takes a `GET`, which now reports every property the thumbprint covers — done 2026-10-21. P4, ip fields queried the way addresses are — CIDR, bare addresses, IPv4-bounded ranges, a fast ip sort — done 2026-10-21. P6, a cut array leads with the elements the query matched — `_matched_elements`, on by default — done 2026-11-02. P5, native json fields — paths, typed values, dates and ranges at a path, `paths_seen` — done 2026-11-28, in 0.3.11. P7, a sort on a json path — numbers, then dates, then text, then booleans, `_sort_kinds` — done 2026-11-28, in 0.3.11 |
 | Q — Post-0.3.8 features | ✅ Done, released in 0.3.9 on 2026-11-05 | Q1, ghost fields — a column filled from another field of the stored body, for every document or under an `in` / `not_in` condition, never stored — done 2026-10-27. Q2, the Croatian analyzers read Serbian Cyrillic — done 2026-10-27. The `pt_stem`, `it_stem` and `es`/`fr`/`pt`/`de` `_stem_fold` analyzers of the same days are in the changelog, not filed here |
-| R — Key and tenant provisioning | ◐ Partial, R1 and R2 released in 0.3.9 on 2026-11-05 | R1 and R2 done 2026-11-01, single node: included key and tenant files reloaded on change, live tenant quotas and scopes, `allowed_indexes` prefixes; a provisioner minting and revoking keys through `/_keys` (no tenant) and `/_tenants`, changing a key's indexes in place with `PATCH /_keys/{key_id}`, and granting only within its own `allowed_indexes`; client, SDK and a live suite, validated on Linux under systemd and across a restart. Left: R3, every change broadcast to every node, deferred until cluster support is decided — until then a change applies on the node that received it. Agreed 2026-12-19: R4–R12. R4 and R5, two fixes (an override that matched nothing, a 32-bit `key_id` nothing kept unique), done 2026-12-19; R6, groups of indexes in the key files, named `@name` in every scope and in overrides, managed through `/_groups`, done 2026-12-19; R7, an index adopted by a tenant or released, through the schema round, done 2026-12-20; R8, the `maintainer` role, with every tenant scoped (`<tenant>-*` when it declares none), done 2026-12-20; R9, tenant administrators managing their company's keys, with `max_keys`, done 2026-12-20; planned: read shares, suspended and expiring keys, and rate limits per key and per tenant |
+| R — Key and tenant provisioning | ◐ Partial, R1 and R2 released in 0.3.9 on 2026-11-05 | R1 and R2 done 2026-11-01, single node: included key and tenant files reloaded on change, live tenant quotas and scopes, `allowed_indexes` prefixes; a provisioner minting and revoking keys through `/_keys` (no tenant) and `/_tenants`, changing a key's indexes in place with `PATCH /_keys/{key_id}`, and granting only within its own `allowed_indexes`; client, SDK and a live suite, validated on Linux under systemd and across a restart. Left: R3, every change broadcast to every node, deferred until cluster support is decided — until then a change applies on the node that received it. Agreed 2026-12-19: R4–R12. R4 and R5, two fixes (an override that matched nothing, a 32-bit `key_id` nothing kept unique), done 2026-12-19; R6, groups of indexes in the key files, named `@name` in every scope and in overrides, managed through `/_groups`, done 2026-12-19; R7, an index adopted by a tenant or released, through the schema round, done 2026-12-20; R8, the `maintainer` role, with every tenant scoped (`<tenant>-*` when it declares none), done 2026-12-20; R9, tenant administrators managing their company's keys, with `max_keys`, done 2026-12-20; R10, read shares, done 2026-12-20; planned: read shares, suspended and expiring keys, and rate limits per key and per tenant |
 | S — Delete by query | ✅ Done, released in 0.3.9 on 2026-11-05 | S1, `POST /api/{index}/delete` — exact clauses, refused past `max_docs` unless confirmed — done 2026-11-02 |
 | T — OAuth for MCP clients | ✅ Done, released in 0.3.9 on 2026-11-05 | T1, the node as the OAuth 2.1 authorization server for `/mcp` — discovery, dynamic client registration, an approval page taking the key the user holds, PKCE, refresh; stateless, tokens read-only and ended by revoking the key — done 2026-11-03 |
 | V — Cluster HA | ◐ Partial | V1–V13, opened 2026-11-08; V1 (a node bringing new shards refused) and V13 (a node moved to another machine) done 2026-11-09, with OB26, O4 and N17's cluster items, in 0.3.10. A cluster is partitioned (`replication_factor = 1`, today's behaviour, for systems that are not critical or whose HA is in the hardware) or replicated; two nodes are partitioned or a mirror. Phase 1, HA: the mirror — document versions, the change stream, the copy operation (V2–V5), with the schema round working with a peer down (OB26's bootstrap is done); no shard placement needed. Phase 2, a robust partitioned cluster: N11, then cluster metadata on a quorum of voters with a single-key compare-and-set, no Raft log, and shards owned by the cluster (V6–V8). Phase 3: move, drain, rebalance (V10) and replication with fewer copies than nodes (V9). Phase 4: online reindex and splitting (V11, V12) |
@@ -472,8 +472,8 @@ access model's next step. Tenants become companies that administer their own key
 indexes live in the key files, and `maintainer` is a new role; around them come adoption of
 existing indexes, read shares, suspended and expiring keys, and rate limits per key and per tenant.
 R4 and R5, small fixes that stand alone, are done (2026-12-19), R6, the groups, the same day, and
-R7, adoption, R8, the `maintainer` role, and R9, tenant administrators, on 2026-12-20; the rest
-follow in the order of their numbers.
+R7, adoption, R8, the `maintainer` role, R9, tenant administrators, and R10, read shares, on
+2026-12-20; the rest follow in the order of their numbers.
 
 ## The order of work
 
@@ -569,7 +569,7 @@ first written down here, so the chronology stays visible under the cost ordering
 | [R7](docs/ROADMAP-ARCHIVE.md#r7--an-index-adopted-by-a-tenant) | An index adopted by a tenant — an existing index given an owner, and released, through the schema round; both ceilings and both scopes checked; done 2026-12-20 | — | 2026-12-19 | ✅ |
 | [R8](docs/ROADMAP-ARCHIVE.md#r8--the-maintainer-role) | The `maintainer` role — read, write and index-admin, without node-admin or key-manage; minted with a scope only; a tenant with no scope scoped to `<tenant>-*`; done 2026-12-20 | — | 2026-12-19 | ✅ |
 | [R9](docs/ROADMAP-ARCHIVE.md#r9--tenant-administrators-a-company-manages-its-own-keys) | Tenant administrators — a company mints, re-scopes and revokes its own keys; `max_keys`; usage in the tenant view; done 2026-12-20 | — | 2026-12-19 | ✅ |
-| [R10](#r10--read-shares-a-tenants-keys-read-what-it-does-not-own) | Read shares — a tenant's keys read indexes it does not own, read only | — | 2026-12-19 | 📋 |
+| [R10](docs/ROADMAP-ARCHIVE.md#r10--read-shares-a-tenants-keys-read-what-it-does-not-own) | Read shares — a tenant's keys read indexes it does not own, read only; left out of the overlap check; done 2026-12-20 | — | 2026-12-19 | ✅ |
 | [R11](#r11--a-key-suspended-and-a-key-that-expires) | A key suspended, and a key that expires — `disabled`, `expires_at`, checked at authentication | — | 2026-12-19 | 📋 |
 | [R12](#r12--rate-limits-per-key-and-per-tenant) | Rate limits per key and per tenant — the client's 429 retry first, then the limits, then measured defaults | — | 2026-12-19 | 📋 |
 | [S1](docs/ROADMAP-ARCHIVE.md#s1--delete-the-documents-a-query-matches) | Delete by query — `POST /api/{index}/delete`: every shard deletes the matches it holds; exact clauses only (`text` checked against the stored value); over `max_docs` refused with the count, `confirm` to proceed. Paced since: rounds of 10k spread over the node's shards rather than 10k per shard, no commit decided per round, and a budget stop that answers `remaining` for the request that continues it — regular writes keep their writer lanes | — | 2026-11-02 | ✅ |
@@ -3080,9 +3080,9 @@ system index.
     ([R7](docs/ROADMAP-ARCHIVE.md#r7--an-index-adopted-by-a-tenant)). Ownership still never
     follows the last writer (M4).
 21. **A tenant's keys read past its scope only through read shares**
-    ([R10](#r10--read-shares-a-tenants-keys-read-what-it-does-not-own)), which hold `read` alone and
-    reserve nothing. Ownership and write reach never overlap between tenants; reading may. Decision
-    13 stands for keys with no tenant.
+    ([R10](docs/ROADMAP-ARCHIVE.md#r10--read-shares-a-tenants-keys-read-what-it-does-not-own)),
+    which hold `read` alone and reserve nothing. Ownership and write reach never overlap between
+    tenants; reading may. Decision 13 stands for keys with no tenant.
 
 How the pieces fit, for a publisher with flat indexes and a company reading the service's catalogue:
 
@@ -3152,25 +3152,7 @@ what a cluster does; a `CHANGELOG.md` entry.
 - ✅ [**R7 — An index adopted by a tenant**](docs/ROADMAP-ARCHIVE.md#r7--an-index-adopted-by-a-tenant)
 - ✅ [**R8 — The `maintainer` role**](docs/ROADMAP-ARCHIVE.md#r8--the-maintainer-role)
 - ✅ [**R9 — Tenant administrators: a company manages its own keys**](docs/ROADMAP-ARCHIVE.md#r9--tenant-administrators-a-company-manages-its-own-keys)
-
-### R10 — Read shares: a tenant's keys read what it does not own
-
-📋 **Planned.** Decision 21. Uses R6's groups. A tenant key's reach lies inside its tenant's scope,
-and two tenants' scopes may not overlap. A company's users therefore cannot be given read on a
-catalogue the service publishes, or on another tenant's index, while a key with no tenant can.
-
-**Design.** `read_shares` on `[security.tenants.<t>]` takes names, patterns and groups, and is set
-by the service through `PUT /_tenants/{t}`, within the service's own scope. A tenant key reaches an
-index in its tenant's scope with its own role, and an index in a share with `read` at most; its own
-`allowed_indexes` narrows both. A write or a schema change on a shared index is `403`, naming the
-share. Shares are left out of the overlap check and count against no quota. Listings and MCP follow
-through `allows_index` and `has_on`, as they do now.
-
-**Tests.** A writer of `acme` reads a shared index and is `403` writing it; listings show the
-shared index; two tenants sharing one index both load; a key's own list narrowing a share; a share
-set outside the caller's scope `403`; a tenant administrator refused when it sets one.
-
-**Docs.** `docs/CONFIGURATION.md`, `docs/API_REFERENCE.md`, `CHANGELOG.md`.
+- ✅ [**R10 — Read shares: a tenant's keys read what it does not own**](docs/ROADMAP-ARCHIVE.md#r10--read-shares-a-tenants-keys-read-what-it-does-not-own)
 
 ### R11 — A key suspended, and a key that expires
 

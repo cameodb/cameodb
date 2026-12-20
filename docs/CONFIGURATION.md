@@ -947,7 +947,8 @@ you only discover on the day you turn authentication on. These all refuse to sta
 - a blank `tenant`
 - a key's `allowed_indexes` or `index_overrides` reaching past its tenant's `allowed_indexes`
 - two tenants whose scopes overlap, directly or through a group — a tenant without
-  `allowed_indexes` counting as `<tenant>-*`
+  `allowed_indexes` counting as `<tenant>-*`; `read_shares` are not checked for overlap
+- a key's list or override reaching past both its tenant's scope and its read shares
 - an `@name` that no `[security.groups]` defines, a group that names itself through others, and
   a group with no indexes
 
@@ -1031,7 +1032,21 @@ A key's list or `index_overrides` reaching past its tenant's scope is refused ra
 silently cut down, and two tenants whose scopes overlap — `acme-*` and `acme-eu-*`, or two lists
 naming one index — are refused, since an index both match is one both tenants' keys can reach.
 A key with no `tenant` is scoped by its own list alone; without one it reaches every index,
-tenants' included, which is how one key reads several tenants' indexes.
+tenants' included.
+
+**A tenant can read what it does not own.** `read_shares` gives every key of the tenant `read`
+on indexes past its scope — a catalogue the service publishes, another tenant's index — and
+nothing more: a write, a schema change or a drop there is refused `403`, naming the share,
+whatever the key's role. A key's own `allowed_indexes` may name shared indexes and narrows them
+as it narrows the scope. Shares take names, prefixes and `@group`s, are left out of the overlap
+check (two tenants may read one index), count against no quota, and change no index's owner.
+Listings and MCP show a shared index like any other the key reaches:
+
+```toml
+[security.tenants.acme]
+allowed_indexes = ["acme-*"]     # acme's own, with each key's role
+read_shares = ["@catalog"]       # read only, for every acme key
+```
 
 **Ownership is decided once, when the index is created,** and stamped on its schema. The stamp
 comes from the key, never the request body: a write or `PUT /_config` naming someone else's

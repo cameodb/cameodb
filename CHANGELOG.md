@@ -76,6 +76,18 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
     `tenants create-key --role provisioner`; the SDK's `update_tenant_key_indexes`,
     `TenantRequest::max_keys` and `TenantResponse::{max_keys, usage}`.
 
+- **Read shares: a tenant's keys read what it does not own.** `read_shares` on
+  `[security.tenants.<name>]`, and on `PUT /_tenants/{tenant}`, gives every key of the tenant
+  `read` on indexes past its scope — names, prefixes and `@group`s — and nothing more: a write,
+  a schema change or a drop there is `403`, naming the share, whatever the key's role. Before,
+  a tenant's keys could not be given a catalogue the service publishes, or another tenant's
+  index; only a key with no tenant could read across tenants. Shares are left out of the overlap
+  check, so two tenants may read one index, count against no quota and change no owner. A key's
+  own `allowed_indexes` may name them and narrows them. They are set within the caller's own
+  scope, never by a tenant administrator, and `[]` removes them. Listings and MCP show them. The
+  client's `tenants put --read-shares`; the SDK's `TenantRequest::read_shares` and
+  `TenantResponse::read_shares`.
+
 - **`cameodb migrate`** upgrades a stopped node's data to this build's layout, ahead of the
   node's first start, and reports each shard it upgraded. It claims the data directories as the
   node does, so it refuses while a node holds them.

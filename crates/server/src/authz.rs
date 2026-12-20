@@ -789,6 +789,20 @@ fn decide_with(
     if let Some(index) = classified.index
         && !entry.has_on(required, index)
     {
+        if entry.shared_only(index) {
+            warn!(
+                key_id = %entry.key_id(), label = %entry.label(),
+                %method, %path, %index, required = required.as_str(),
+                "auth: refused, the index is a read share of this key's tenant"
+            );
+            return Err(Refusal::forbidden(format!(
+                "index '{index}' is a read share of tenant '{}': its keys read it and change \
+                 nothing ('{}' refused)",
+                entry.tenant().unwrap_or_default(),
+                required.as_str()
+            ))
+            .by(&entry));
+        }
         let effective = entry.role_on(index);
         warn!(
             key_id = %entry.key_id(), label = %entry.label(), role = %entry.role(),
@@ -2091,6 +2105,78 @@ mod tests {
             serde_json::json!([{"name": "acme-docs"}])
         );
         assert_eq!(listing["total_indexes"], 1);
+    }
+
+    /// A tenant's read share is read, listed and searched, and refused every change — a write,
+    /// a schema change, a drop — with a refusal naming the share; the tenant's own scope keeps
+    /// the key's role (R10).
+    #[test]
+    fn a_read_share_is_read_and_never_changed() {
+        let (key, mut config) = key_for(Role::Maintainer, None);
+        config.tenant = Some("acme".to_string());
+        let ring = SecurityConfig {
+            enabled: true,
+            api_keys: vec![config],
+            tenants: [(
+                "acme".to_string(),
+                crate::auth::TenantQuota {
+                    read_shares: Some(vec!["catalog".to_string()]),
+                    ..Default::default()
+                },
+            )]
+            .into(),
+            ..Default::default()
+        }
+        .load_keyring()
+        .unwrap();
+        let headers = headers_with(Some(&key));
+        for (method, path) in [
+            ("POST", "/api/catalog/search"),
+            ("GET", "/api/catalog/_config"),
+            ("PUT", "/api/acme-docs/_config"),
+            ("PUT", "/api/acme-docs/document"),
+        ] {
+            assert!(
+                decide(&ring, method, path, &headers).is_ok(),
+                "{method} {path}"
+            );
+        }
+        for (method, path) in [
+            ("PUT", "/api/catalog/document"),
+            ("POST", "/api/catalog/_bulk"),
+            ("PUT", "/api/catalog/_config"),
+            ("DELETE", "/api/catalog"),
+        ] {
+            let refusal = decide(&ring, method, path, &headers).expect_err(path);
+            assert_eq!(refusal.status, StatusCode::FORBIDDEN, "{method} {path}");
+            assert!(
+                refusal.message.contains("read share of tenant 'acme'"),
+                "{}",
+                refusal.message
+            );
+        }
+        assert_eq!(
+            status_of(&decide(&ring, "POST", "/api/beta-docs/search", &headers)),
+            Some(StatusCode::FORBIDDEN)
+        );
+
+        let mut listing = serde_json::json!({
+            "indexes": [{"name": "acme-docs"}, {"name": "catalog"}, {"name": "beta-docs"}],
+            "total_indexes": 3,
+        });
+        let authz = Authz::Key(ring.authenticate(key.expose()).unwrap());
+        filter_index_listing(&mut listing, &authz);
+        assert_eq!(
+            listing["indexes"],
+            serde_json::json!([{"name": "acme-docs"}, {"name": "catalog"}])
+        );
+        assert!(McpAuthz::has_on(&authz, McpCapability::Read, "catalog"));
+        assert!(!McpAuthz::has_on(&authz, McpCapability::Write, "catalog"));
+        assert!(!McpAuthz::has_on(
+            &authz,
+            McpCapability::IndexAdmin,
+            "catalog"
+        ));
     }
 
     /// An [`Authz`] holding a key scoped to `indexes`.

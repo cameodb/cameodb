@@ -931,6 +931,9 @@ pub struct TenantRequest {
     pub max_keys: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub allowed_indexes: Option<Vec<String>>,
+    /// Indexes past the tenant's scope its keys may read; an empty list removes them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub read_shares: Option<Vec<String>>,
 }
 
 /// A key as a listing describes it: never the key, never its digest.
@@ -994,6 +997,9 @@ pub struct TenantResponse {
     #[serde(default)]
     pub max_keys: usize,
     pub allowed_indexes: Option<Vec<String>>,
+    /// Indexes past the tenant's scope its keys read and never change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_shares: Option<Vec<String>>,
     pub keys: Vec<ManagedKey>,
     /// The indexes the tenant owns; present when one tenant is read.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

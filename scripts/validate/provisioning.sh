@@ -7,8 +7,8 @@
 # watcher, a company tenant beside individuals, a partner provisioner held to its tenants, a
 # group of indexes with no common prefix named by a key as @group, an index loaded before its
 # tenant adopted by it and released, a tenant's maintainer declaring, changing and dropping its
-# indexes, a company administering its own keys, and all of it surviving a restart — with no
-# minted key in the log or on disk.
+# indexes, a company administering its own keys, a tenant reading a shared index, and all of it
+# surviving a restart — with no minted key in the log or on disk.
 
 set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -358,6 +358,23 @@ check_eq "a provisioner with no tenant is not minted" "403" \
 check_eq "max_keys is set by the service"    "200" "$(code "$PORTAL_KEY" -X PUT "$BASE/_tenants/acme" -H "$json" -d '{"max_keys":3}')"
 check_eq "and refuses the next mint"         "403" \
     "$(code "$ACME_ADMIN_KEY" -X POST "$BASE/_tenants/acme/keys" -H "$json" -d '{"role":"reader"}')"
+
+section "a tenant reads a shared index"
+check_eq "the service shares docs-public with acme" "['docs-public']" \
+    "$(client "$WORK/portal.key" tenants put acme --read-shares docs-public 2>/dev/null | field read_shares)"
+check_eq "acme's maintainer reads it"         "200" "$(search "$KEEPER_KEY" docs-public)"
+check_eq "and writes nothing there"           "403" "$(write_doc "$KEEPER_KEY" docs-public 9 x)"
+check_eq "nor drops it"                       "403" "$(code "$KEEPER_KEY" -X DELETE "$BASE/api/docs-public")"
+check_eq "acme's own indexes keep its role"   "200" "$(write_doc "$KEEPER_KEY" acme-shared 2 y)"
+check_eq "acme's listing shows the share" "True" \
+    "$(body "$KEEPER_KEY" "$BASE/_indexes" | python3 -I -c 'import json,sys; print(any(i["name"]=="docs-public" for i in json.load(sys.stdin)["indexes"]))')"
+check_eq "a second tenant shares it too"      "200" "$(code "$PRODUCT_KEY" -X PUT "$BASE/_tenants/beta" -H "$json" -d '{"read_shares":["docs-public"]}')"
+check_eq "a share past the caller's scope is refused" "403" \
+    "$(code "$PRODUCT_KEY" -X PUT "$BASE/_tenants/beta" -H "$json" -d '{"read_shares":["wiki"]}')"
+check_eq "the administrator sets no share"    "403" \
+    "$(code "$ACME_ADMIN_KEY" -X PUT "$BASE/_tenants/acme" -H "$json" -d '{"read_shares":["docs-public"]}')"
+client "$WORK/portal.key" tenants put acme --read-shares '' >/dev/null 2>&1
+check_eq "an empty list removes the share"    "403" "$(search "$KEEPER_KEY" docs-public)"
 
 section "revocation"
 client "$WORK/portal.key" keys revoke "$JANE_ID" >/dev/null 2>&1
