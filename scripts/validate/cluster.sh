@@ -142,7 +142,13 @@ WORK="$(mktemp -d)"
 PSK="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
 # The image's own config, with a tenant the owner checks give indexes to (R7). Read-only and
 # written once, so no bind mount goes stale under it.
-cp "$ROOT/docker/cameodb-docker.toml" "$WORK/cameodb.toml"
+# Its per-caller rates are lifted: the storms below come from this one address, and measure the
+# cluster under load, not the meter a caller is held to (R12; tests/rate_limits.rs covers that).
+sed -E 's/^(tool_calls_per_minute|write_documents_per_minute) = [0-9]+/\1 = 0/' \
+    "$ROOT/docker/cameodb-docker.toml" > "$WORK/cameodb.toml"
+grep -qE '^tool_calls_per_minute = 0' "$WORK/cameodb.toml" \
+    && grep -qE '^write_documents_per_minute = 0' "$WORK/cameodb.toml" \
+    || { echo "cluster.sh: could not lift the image config's rates" >&2; exit 1; }
 printf '\n[security.tenants.publisher]\nallowed_indexes = ["owned-*"]\n' >> "$WORK/cameodb.toml"
 chmod 644 "$WORK/cameodb.toml"
 

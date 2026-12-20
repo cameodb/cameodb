@@ -6539,6 +6539,97 @@ The live suite (`provisioning.sh`, 151 checks):
 - A key minted expired is refused.
 - A suspended tenant refuses its keys and its administrator while a key with no tenant works.
 
+### R12 — Rate limits per key and per tenant
+
+✅ **Done 2026-12-20.** `[security.limits]` set one rate for every caller, bound at startup. A shared
+public key, an ingestion key and a person's key all get the same budget. Once R9 lets a company
+mint keys, buckets per key alone would let it multiply its allowance by minting more, which is
+why M4 metered quotas per tenant. Packaged configurations ship no limits until rates can be set
+this way (agreed 2026-10-23).
+
+**Design**, in the order agreed 2026-10-23:
+
+1. *The client waits.* `data load`, the SDK and the CLI retry a `429` after its `retry_after`, so a
+   limited bulk load slows down instead of failing part-way. None of them handles a `429` today.
+2. *Per tenant and per key.* `limits = { … }`, taking the rates of `[security.limits]`, on a
+   tenant, as one bucket its keys share, and on a key, within its tenant's. Both live in the key
+   ring and change on reload, with each bucket kept by key and by tenant across a swap. A tenant
+   administrator sets its keys' limits within the tenant's: that is how a company divides its
+   allowance among its users. The node's `[security.limits]` stays the default for a key with
+   none. Until this lands, R9's `max_keys` is what bounds the multiplication.
+3. *Measured defaults* in the packaged `internal` configurations, measured with `cameodb-bench` on
+   the target machine.
+
+**Built.**
+
+- *The client waits.* The SDK sends a request refused `429` again after its `Retry-After`, up to
+  20 refusals in a row and a wait of five minutes. The NDJSON stream is the one route that can be
+  refused after writing part of its body, so its `429` now names `resume_from_line`, the first
+  line not written. The SDK resends only the body from there and adds up the parts, a reason's
+  line counted from the start of the body, so `data load` slows down and writes no row twice.
+- *Rates per key and per tenant.* `limits` on a key and on a tenant (`RateLimits`, the four rates
+  of `[security.limits]`). The key ring keeps, by `key_id`, each key's own rates and its tenant's
+  (`rates_of`). The limiter looks them up per request, so call sites are unchanged, and keeps its
+  buckets across a reload: per key as before, and per tenant in a map of its own.
+  - A key's own meter replaces the default for it, `0` lifting it. A tenant's meter is one bucket
+    its keys share, charged with the key's own, both or neither, with the longer wait.
+  - The loader refuses a key's rate past its tenant's (`Rate::within`), which also refuses a
+    tenant lowered below one of its keys, and a burst without its rate.
+  - Set through `POST`/`PATCH` on the key routes (`null` returns a key to the defaults) and
+    `PUT /_tenants/{t}` (`{}` removes the tenant's). A tenant's administrator sets its keys'
+    rates within the tenant's, or the node's default where the tenant sets none (`403`), and is
+    refused the tenant's own with every other tenant setting. Listings show `limits`.
+  - The client's rate flags on mint, `update`, `update-key` and `tenants put`, with
+    `--no-limits`.
+
+**Tests.** The limiter: a key's own rate above, below and lifting the default; a tenant's bucket
+shared by two keys, a refusal taking from neither, the longer wait, a refund to both; a changed rate
+keeping the bucket; limits read, a burst alone refused, `within`. The loader: rates by `key_id`, a
+key past its tenant's refused. The store: limits set, shown and removed on a tenant and a key, a key
+past its tenant's undone. The client, against a canned node: a `429` waited out and resent, one
+asking too long a wait returned, a stream resumed from its line with its reasons counted once.
+Through the real binary (`tests/rate_limits.rs`): an ingestion key loading what a person's key may
+not; two tenant keys sharing a bucket; the administrator refused a rate past the tenant's and the
+tenant's own; the service refused a key past it; a raised rate keeping the spent bucket; a tenant
+lowered below a key's refused; a stream refused after its first batch naming line 11. The live
+suite (`provisioning.sh`, 162 checks): a `data load` of 1,000 rows past its key's burst of 400 waits
+and leaves exactly 1,000; a tenant's allowance divided by its administrator, who raises nothing.
+
+**Step 3, measured defaults.** One caller on the default takes at most half of the node.
+`cameodb-bench` ran against the Docker image's own `internal` config, in a Linux container given
+8 cores, with the client outside it: three runs per arm, 15 s each after a 5 s warmup, every run
+from an empty data volume, medians. Heavy search over 500,000 documents, every one matching
+(concurrency 12), reached 1,290/s; 4,000-document bulk at concurrency 8 reached 246,400 docs/s;
+one `data load` alone (concurrency 1), 149,500. Search over 5,000 documents ran at 17,270/s, but
+the node reported 0 ms per search, so that figure is request handling and Docker's port
+forwarding, not search. Half of the heavy-search and bulk figures, rounded down, is shipped
+in the DEB/RPM, Windows and Docker configurations:
+
+```toml
+[security.limits]
+tool_calls_per_minute = 36000        # ½ of 77,400 heavy searches a minute
+tool_call_burst = 6000               # ten seconds of it
+write_documents_per_minute = 7200000 # ½ of 14.8 million bulk documents a minute
+write_burst = 480000                 # 120 of the 4,000-document batches data load sends
+```
+
+A quarter was proposed first. The user chose half (2026-12-20). It is less limiting where one caller
+is a whole application, as with authentication off, where the caller is an address. It still
+never gives one caller the whole node: a limit at the whole node guarantees others nothing, and
+leaves writes unmetered in effect. Measured again on 4 cores: heavy search 762/s, so one default
+caller can take 79% of it, and bulk unchanged at 245,100 docs/s, since writes wait on the four
+shard writers rather than on cores. The user kept the 8-core basis: most machines now have 8
+cores. CONFIGURATION gives the 4-core values.
+
+The built-in default stays off, so a config that does not name them is unchanged. A packaged
+config that was never edited, and the Docker image's, takes the new one at upgrade, which the
+changelog says before upgrading: a single `data load` there is slowed to about four-fifths once
+its burst is spent. With authentication off behind a reverse proxy every caller is one address,
+which the shipped comment names.
+
+**Docs.** `docs/CONFIGURATION.md` (the measurements beside the meters), `docs/API_REFERENCE.md`,
+the client README, `CHANGELOG.md`.
+
 ---
 
 ## S. Delete by query ✅ Done

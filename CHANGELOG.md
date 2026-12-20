@@ -126,6 +126,20 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
 
 ### Changed
 
+- **The packaged configurations meter each caller** — the DEB and RPM's, the Windows
+  installer's and the Docker image's. `[security.limits]` there gives one caller (a key, or with
+  authentication off an address) half of what an 8-core node sustains, so a runaway caller always
+  leaves the other half: 36,000 tool calls and searches a minute with a burst of 6,000, and
+  7,200,000 written documents a minute with a burst of 480,000. The rates were measured with `cameodb-bench` on the image's own config:
+  77,000 searches a minute over a 500,000-document index and 14.8 million bulk-loaded documents.
+  Before, they shipped no limits, so one caller could take the whole node and `check-config`
+  warned on `internal`. The built-in default is unchanged, off. **Check before upgrading:** a
+  packaged config you never edited, and the Docker image's, is replaced by the new one; a single
+  `data load` there writes at most 120,000 documents a second once its burst is spent, about
+  four-fifths of what it reached alone. Give an ingestion or service key its own `limits`, or
+  raise the defaults. With authentication off behind a reverse proxy, every caller is the
+  proxy's one address and shares one allowance.
+
 - **A `provisioner` key that carries `tenant` manages that tenant alone**, as its administrator.
   Before, a provisioner's `tenant` changed nothing about which tenants it managed. **Check before
   upgrading:** a provisioning service's key written with a `tenant` now reaches only that

@@ -1179,6 +1179,33 @@ Points worth knowing:
 
 Off by default: an upgrade must not start refusing calls a deployment used to serve.
 
+**The packaged configurations set them**, measured on 2026-12-20 so that one caller on the
+default takes at most half of the node, so a runaway caller always leaves the other half to
+everyone else. `cameodb-bench` ran against the Docker image's own
+config on 8 cores: three runs per arm, 15 s each after a 5 s warmup, the client outside the
+container.
+
+| Workload | Node, 8 cores | Half, per minute | Shipped |
+|---|---|---|---|
+| Search over 500,000 documents, every one matching, concurrency 12 | 1,290/s | 38,700 | `tool_calls_per_minute = 36000`, `tool_call_burst = 6000` |
+| Search over 5,000 documents, concurrency 12 | 17,270/s | — | (request handling alone) |
+| Bulk, 4,000 documents a request, concurrency 8 | 246,400 docs/s | 7,392,000 | `write_documents_per_minute = 7200000`, `write_burst = 480000` |
+| Bulk, 4,000 documents a request, one in flight (a plain `data load`) | 149,500 docs/s | — | slowed to 120,000/s once the burst is spent |
+| Single writes, concurrency 16 | 2,215/s | — | |
+
+On 4 cores, measured the same way, heavy search reached 762/s (45,700 a minute), so one caller on
+the default can take up to 79% of it; writes were unchanged (245,100 docs/s for bulk at
+concurrency 8), since they wait on the shard writers rather than on cores. The defaults are set
+for 8 cores, which most machines now have; a 4-core node holds a caller to half with
+`tool_calls_per_minute = 22800` and `tool_call_burst = 3800`.
+
+The heavy search sets the tool-call rate, since a call's cost is the search behind it. The burst
+is ten seconds of the rate for calls, and 120 of the batches `data load` sends for writes. A
+smaller machine gives a caller a larger share of itself; re-measure on yours, and give a key that
+needs more — an ingestion or service key — its own `limits`, as below. With authentication off,
+the caller is the address, so behind a reverse proxy every caller shares the proxy's one
+allowance: turn authentication on there, or raise the defaults.
+
 #### `write_documents_per_minute` — metering the write surface
 
 ```toml
