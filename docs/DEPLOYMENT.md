@@ -368,6 +368,9 @@ cameodb client --api-key-file portal.key keys create --role writer \
 cameodb client --api-key-file portal.key keys list
 # A subscription change: the same key, new indexes (PATCH /_keys/{key_id}).
 cameodb client --api-key-file portal.key keys set-indexes 6eb82d35 --indexes 'docs-*,reports-*'
+# A pause and a fixed term, the same key throughout: suspended, resumed, given an expiry.
+cameodb client --api-key-file portal.key keys update 6eb82d35 --suspend
+cameodb client --api-key-file portal.key keys update 6eb82d35 --resume --expires-at 2027-03-31T23:59:59Z
 cameodb client --api-key-file portal.key keys revoke 6eb82d35
 # Indexes with no common prefix, gathered once and named by every key that needs them.
 cameodb client --api-key-file portal.key groups put bulletin --indexes 'bulletin_hr,bulletin_it'
@@ -382,6 +385,9 @@ cameodb client --api-key-file portal.key tenants create-key publisher --role pro
   --label it@publisher.com --key-out publisher-admin.key
 cameodb client --api-key-file publisher-admin.key tenants create-key publisher \
   --role maintainer --label ops@publisher.com --key-out ops.key
+# The whole company paused, its keys, scope and indexes kept, and resumed.
+cameodb client --api-key-file portal.key tenants put publisher --suspend
+cameodb client --api-key-file portal.key tenants put publisher --resume
 ```
 
 | File | Mode | Owner | Why |

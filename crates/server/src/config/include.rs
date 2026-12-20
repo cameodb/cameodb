@@ -298,10 +298,17 @@ impl CameoDbConfig {
 /// The field names an `[[security.api_keys]]` entry has, from the struct itself: the serialized
 /// default carries every field, `None` as `null`, so the list cannot drift from the type.
 fn api_key_fields() -> std::collections::HashSet<String> {
-    match serde_json::to_value(ApiKeyConfig::default()) {
-        Ok(serde_json::Value::Object(fields)) => fields.into_iter().map(|(name, _)| name).collect(),
-        _ => Default::default(),
-    }
+    let mut fields: std::collections::HashSet<String> =
+        match serde_json::to_value(ApiKeyConfig::default()) {
+            Ok(serde_json::Value::Object(fields)) => {
+                fields.into_iter().map(|(name, _)| name).collect()
+            }
+            _ => Default::default(),
+        };
+    // Left out when unset, so a written file carries no `disabled = false` on every key, and so
+    // missing from a default's serialisation.
+    fields.extend(["disabled", "expires_at"].map(str::to_string));
+    fields
 }
 
 /// The files one `include` entry names, in name order.

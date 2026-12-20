@@ -821,6 +821,11 @@ index_overrides = { docs = "reader" }
 # Optional: the tenant this key acts for. Indexes it creates are owned by that
 # tenant and count against [security.tenants.<name>].
 tenant = "team-a"
+# Optional: refuse the key from this instant on (RFC 3339). Omitted, it works
+# until it is revoked.
+expires_at = "2027-03-31T23:59:59Z"
+# Optional: suspend the key; it is refused until this is removed.
+# disabled = true
 
 [[security.api_keys]]
 # Or keep the digest out of the config file entirely
@@ -917,6 +922,15 @@ the most restrictive wins, whatever order they are written in: an override only 
 entry no index can match, such as `"a b"`, `"*"` or a group no `[security.groups]` defines, is
 refused, since the key would keep its whole role while the stanza read as if it did not.
 
+**A key can be suspended, and can expire.** `disabled = true` refuses the key `403`, saying it
+is suspended, until the line is removed; its holder keeps the key, and nothing needs minting
+again. `expires_at`, an RFC 3339 instant with its offset, refuses it `401` from that instant on —
+a contractor's key, a trial's, a partner's for a fixed term. Both are checked as the key
+authenticates, against the clock of the node a request reaches; nothing sweeps the files, so an
+expired key stays listed until it is revoked. An OAuth token minted from the key is refused with
+it. Through the API they are set by `PATCH` on the key's route, and `expires_at` at mint too
+(see the API reference, "Suspending a key, and a key that expires").
+
 Enforced on REST and on `/mcp` alike. That is worth stating because the two check in different
 places — the HTTP gate classifies a path, while an MCP tool is checked after its arguments are
 decoded, since a single JSON-RPC path cannot be classified from the outside.
@@ -945,6 +959,7 @@ you only discover on the day you turn authentication on. These all refuse to sta
 - an `index_overrides` entry naming an index outside `allowed_indexes`
 - an `index_overrides` entry no index can match, such as `"a b"` or `"*"`
 - a blank `tenant`
+- an `expires_at` that is not an RFC 3339 instant with its offset
 - a key's `allowed_indexes` or `index_overrides` reaching past its tenant's `allowed_indexes`
 - two tenants whose scopes overlap, directly or through a group — a tenant without
   `allowed_indexes` counting as `<tenant>-*`; `read_shares` are not checked for overlap
@@ -1047,6 +1062,13 @@ Listings and MCP show a shared index like any other the key reaches:
 allowed_indexes = ["acme-*"]     # acme's own, with each key's role
 read_shares = ["@catalog"]       # read only, for every acme key
 ```
+
+**A tenant can be suspended.** `disabled = true` in `[security.tenants.<name>]` refuses every key
+of the tenant, its administrator's included, with `403` naming the tenant, until it is removed.
+The tenant's keys, scope, quota and indexes stay as they are, so resuming it restores what it
+had. Through the API, `PUT /_tenants/{tenant}` with `{"disabled": true}` sets it and
+`{"disabled": false}` clears it — the provisioning service's to change, not the tenant's
+administrator's.
 
 **Ownership is decided once, when the index is created,** and stamped on its schema. The stamp
 comes from the key, never the request body: a write or `PUT /_config` naming someone else's

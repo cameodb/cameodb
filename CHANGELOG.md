@@ -88,6 +88,22 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
   client's `tenants put --read-shares`; the SDK's `TenantRequest::read_shares` and
   `TenantResponse::read_shares`.
 
+- **A key suspended, a key that expires, and a tenant suspended.** `disabled` and `expires_at`
+  (RFC 3339) on a key, written by hand or set in place by `PATCH /_keys/{key_id}` and
+  `PATCH /_tenants/{tenant}/keys/{key_id}`, which now take any of `allowed_indexes`, `disabled`
+  and `expires_at`; a mint takes `expires_at` too, refused when already past. Before, a key was
+  either present or revoked: pausing a person meant revoking and re-minting the key they had
+  configured, and a fixed-term key ended only when someone remembered to revoke it. A suspended
+  key is `403`, an expired one `401`, checked as the key authenticates against the node's clock,
+  with no sweep; an OAuth token of either is refused, and none is issued. `disabled` on
+  `[security.tenants.<name>]` and `PUT /_tenants/{tenant}` suspends every key of the tenant,
+  its administrator's included, and leaves its keys, scope and quota as they were. A key never
+  suspends or expires itself. Listings show both. The client's `keys update` and
+  `tenants update-key` (`--suspend`, `--resume`, `--expires-at`, `--no-expiry`, `--indexes`),
+  `tenants put --suspend`/`--resume` and `--expires-at` at mint; the SDK's `update_key`,
+  `update_tenant_key`, `KeyPatchRequest`, `KeyRequest::expires_at`, `TenantRequest::disabled`,
+  and `disabled`/`expires_at` on `ManagedKey` and `TenantResponse`.
+
 - **`cameodb migrate`** upgrades a stopped node's data to this build's layout, ahead of the
   node's first start, and reports each shard it upgraded. It claims the data directories as the
   node does, so it refuses while a node holds them.

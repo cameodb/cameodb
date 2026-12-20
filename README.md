@@ -384,7 +384,8 @@ tenant existed is adopted by it (`PUT /_tenants/{tenant}/indexes/{index}`). A co
 its own people through a tenant administrator — a `provisioner` key minted into its tenant,
 which mints, rescopes and revokes that tenant's keys and nothing else, up to `max_keys`. A
 tenant's `read_shares` let its keys read indexes it does not own, such as a published
-catalogue, and change nothing in them. A
+catalogue, and change nothing in them. A key, or a whole tenant, is suspended and resumed in
+place, and a key can carry an expiry. A
 provisioner key with `allowed_indexes` of its own grants only within them, so two services can
 share a node.
 The node writes the keys, as digests, into a folder the config `include`s, and the key ring

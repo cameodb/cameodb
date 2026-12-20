@@ -376,6 +376,11 @@ pub struct TenantQuota {
     /// stays where it was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_shares: Option<Vec<String>>,
+
+    /// Suspended (R11): every key of the tenant is refused with `403` until this is cleared.
+    /// Its keys, indexes and quota stay as they are, so resuming it restores what it had.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub disabled: bool,
 }
 
 fn is_zero(value: &usize) -> bool {
@@ -402,6 +407,54 @@ pub fn default_tenant_scope(tenant: &str) -> Vec<String> {
 struct TenantReach {
     scope: IndexScope,
     shares: Option<IndexScope>,
+    /// The tenant is suspended (R11): its keys are refused at authentication.
+    disabled: bool,
+}
+
+/// Parse a key's `expires_at`: an RFC 3339 instant, with its offset.
+pub fn parse_expiry(text: &str) -> Result<chrono::DateTime<chrono::Utc>, String> {
+    chrono::DateTime::parse_from_rfc3339(text.trim())
+        .map(|at| at.with_timezone(&chrono::Utc))
+        .map_err(|err| {
+            format!(
+                "expires_at '{text}' is not an RFC 3339 time such as 2027-03-31T23:59:59Z ({err})"
+            )
+        })
+}
+
+/// An expiry as listings and refusals write it: UTC, to the second.
+pub fn format_expiry(at: chrono::DateTime<chrono::Utc>) -> String {
+    at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
+/// Whether a key may be used now (R11). Asked once a key is recognised, by the request gate and
+/// by every OAuth step that starts from a key, against the clock: nothing sweeps keys, so a key
+/// expires at its instant on whichever node it reaches.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyStanding {
+    Live,
+    /// Past its `expires_at`: answered `401`, as a credential that is no longer valid.
+    Expired(chrono::DateTime<chrono::Utc>),
+    /// The key's own `disabled`: answered `403`.
+    Suspended,
+    /// Its tenant's `disabled`: answered `403`.
+    TenantSuspended(String),
+}
+
+impl KeyStanding {
+    /// What a refused caller is told; `None` for a live key.
+    pub fn refusal(&self) -> Option<String> {
+        match self {
+            Self::Live => None,
+            Self::Expired(at) => Some(format!("this API key expired at {}", format_expiry(*at))),
+            Self::Suspended => {
+                Some("this API key is suspended; it is refused until it is resumed".to_string())
+            }
+            Self::TenantSuspended(tenant) => Some(format!(
+                "tenant '{tenant}' is suspended; its keys are refused until it is resumed"
+            )),
+        }
+    }
 }
 
 impl TenantReach {
@@ -1104,6 +1157,17 @@ pub struct ApiKeyConfig {
     /// that carries it.
     pub allowed_tenants: Option<Vec<String>>,
 
+    /// Suspended (R11): the key is refused with `403` until this is cleared, and is otherwise
+    /// unchanged — its holder keeps it, and resuming it needs no new key.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub disabled: bool,
+
+    /// When the key stops working (R11): an RFC 3339 instant such as `2027-03-31T23:59:59Z`,
+    /// checked against the clock of the node a request reaches. From that instant on the key
+    /// is refused with `401`. Omitted, it works until it is revoked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
+
     /// The included file this entry came from, set by the loader; `None` for the main file
     /// and the command-line key. Not part of the file format.
     #[serde(skip)]
@@ -1339,10 +1403,20 @@ impl SecurityConfig {
                     );
                 }
             }
-            let (tenant_scope, tenant_shares) = match reach {
-                Some(TenantReach { scope, shares }) => (Some(scope), shares),
-                None => (None, None),
+            let (tenant_scope, tenant_shares, tenant_disabled) = match reach {
+                Some(TenantReach {
+                    scope,
+                    shares,
+                    disabled,
+                }) => (Some(scope), shares, disabled),
+                None => (None, None, false),
             };
+            let expires_at = entry
+                .expires_at
+                .as_deref()
+                .map(parse_expiry)
+                .transpose()
+                .map_err(|e| anyhow::anyhow!("{origin}: {e}"))?;
             let index_overrides: Vec<(IndexPattern, Role)> = overrides
                 .into_iter()
                 .flat_map(|(_, patterns, role)| patterns.into_iter().map(move |p| (p, role)))
@@ -1359,6 +1433,9 @@ impl SecurityConfig {
                 tenant_scope,
                 tenant_shares,
                 allowed_tenants,
+                disabled: entry.disabled,
+                expires_at,
+                tenant_disabled,
             }));
             origins.push(origin);
         }
@@ -1448,14 +1525,18 @@ impl SecurityConfig {
         scopes
             .into_iter()
             .map(|(tenant, scope)| {
-                let shares = self
-                    .tenants
-                    .get(tenant)
+                let quota = self.tenants.get(tenant);
+                let shares = quota
                     .and_then(|quota| quota.read_shares.as_ref())
                     .map(|list| IndexScope::parse_field(list, "read_shares", Some(groups)))
                     .transpose()
                     .map_err(|e| anyhow::anyhow!("{}: {e}", origin(tenant)))?;
-                Ok((tenant.to_string(), TenantReach { scope, shares }))
+                let reach = TenantReach {
+                    scope,
+                    shares,
+                    disabled: quota.is_some_and(|quota| quota.disabled),
+                };
+                Ok((tenant.to_string(), reach))
             })
             .collect()
     }
@@ -1612,6 +1693,12 @@ pub struct KeyEntry {
     tenant_shares: Option<IndexScope>,
     /// Tenants this key may manage; see [`ApiKeyConfig::allowed_tenants`].
     allowed_tenants: Option<IndexScope>,
+    /// The key is suspended; see [`ApiKeyConfig::disabled`].
+    disabled: bool,
+    /// When the key stops working; see [`ApiKeyConfig::expires_at`].
+    expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// Its tenant is suspended; see [`TenantQuota::disabled`].
+    tenant_disabled: bool,
 }
 
 impl KeyEntry {
@@ -1635,6 +1722,35 @@ impl KeyEntry {
 
     pub fn has(&self, capability: Capability) -> bool {
         self.role.has(capability)
+    }
+
+    /// Whether the key is suspended by its own `disabled`; its tenant's is
+    /// [`KeyEntry::standing`]'s to say.
+    pub fn disabled(&self) -> bool {
+        self.disabled
+    }
+
+    pub fn expires_at(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+        self.expires_at
+    }
+
+    /// Whether the key may be used at `now` (R11). Expiry first: a key past it stays refused
+    /// whatever is resumed, so that is the state worth naming.
+    pub fn standing(&self, now: chrono::DateTime<chrono::Utc>) -> KeyStanding {
+        if let Some(at) = self.expires_at
+            && now >= at
+        {
+            return KeyStanding::Expired(at);
+        }
+        if self.disabled {
+            return KeyStanding::Suspended;
+        }
+        if self.tenant_disabled
+            && let Some(tenant) = &self.tenant
+        {
+            return KeyStanding::TenantSuspended(tenant.clone());
+        }
+        KeyStanding::Live
     }
 
     /// Whether this key holds `capability` **on `index`**.
@@ -2236,6 +2352,9 @@ is how a working node stops working.";
             tenant_scope: None,
             tenant_shares: None,
             allowed_tenants: None,
+            disabled: false,
+            expires_at: None,
+            tenant_disabled: false,
         })],
         groups: IndexGroups::default(),
     };
@@ -3774,6 +3893,76 @@ mod tests {
         assert!(err.contains("read_shares"), "{err}");
     }
 
+    /// R11: a key's own `disabled`, its tenant's, and its `expires_at` decide whether it may be
+    /// used, against the clock; a key past its expiry is expired whatever else is said of it.
+    #[test]
+    fn a_key_is_suspended_by_itself_or_its_tenant_and_expires_at_its_instant() {
+        let at = parse_expiry("2027-03-31T23:59:59+02:00").unwrap();
+        assert_eq!(format_expiry(at), "2027-03-31T21:59:59Z");
+        let mut suspended = tenant_key(Role::Writer, Some("acme"), None);
+        suspended.disabled = true;
+        let mut expiring = tenant_key(Role::Reader, None, Some(&["docs"]));
+        expiring.expires_at = Some("2027-03-31T23:59:59+02:00".to_string());
+        let mut both = tenant_key(Role::Reader, None, Some(&["docs"]));
+        both.disabled = true;
+        both.expires_at = expiring.expires_at.clone();
+        let config = SecurityConfig {
+            enabled: true,
+            api_keys: vec![
+                suspended,
+                tenant_key(Role::Writer, Some("acme"), None),
+                tenant_key(Role::Writer, Some("beta"), None),
+                expiring,
+                both,
+            ],
+            tenants: [(
+                "beta".to_string(),
+                TenantQuota {
+                    disabled: true,
+                    ..Default::default()
+                },
+            )]
+            .into(),
+            ..Default::default()
+        };
+        let ring = config.load_keyring().unwrap();
+        let now = at - chrono::Duration::seconds(1);
+        let standing: Vec<KeyStanding> = ring.entries().iter().map(|e| e.standing(now)).collect();
+        assert_eq!(
+            standing,
+            [
+                KeyStanding::Suspended,
+                KeyStanding::Live,
+                KeyStanding::TenantSuspended("beta".to_string()),
+                KeyStanding::Live,
+                KeyStanding::Suspended,
+            ]
+        );
+        for when in [at, at + chrono::Duration::days(1)] {
+            assert_eq!(ring.entries()[3].standing(when), KeyStanding::Expired(at));
+            assert_eq!(ring.entries()[4].standing(when), KeyStanding::Expired(at));
+        }
+        assert!(ring.entries()[0].disabled());
+        assert_eq!(ring.entries()[3].expires_at(), Some(at));
+        let reason = KeyStanding::TenantSuspended("beta".into())
+            .refusal()
+            .unwrap();
+        assert!(reason.contains("tenant 'beta' is suspended"), "{reason}");
+        assert!(KeyStanding::Live.refusal().is_none());
+
+        let mut malformed = tenant_key(Role::Reader, None, Some(&["docs"]));
+        malformed.expires_at = Some("31.3.2027".to_string());
+        let bad = SecurityConfig {
+            api_keys: vec![malformed],
+            ..config
+        };
+        let err = format!("{:#}", bad.load_keyring().unwrap_err());
+        assert!(
+            err.contains("expires_at '31.3.2027' is not an RFC 3339"),
+            "{err}"
+        );
+    }
+
     /// `maintainer` sits between `admin` and `writer`: it holds `index-admin` besides read and
     /// write, and neither node administration nor key management (R8).
     #[test]
@@ -3847,6 +4036,8 @@ mod tests {
             index_overrides: None,
             tenant: None,
             allowed_tenants: None,
+            disabled: false,
+            expires_at: None,
             source: None,
         }
     }

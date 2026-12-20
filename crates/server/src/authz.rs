@@ -31,7 +31,7 @@ use tracing::{debug, warn};
 use cameodb_mcp::{McpAuthz, McpAuthzRef, McpCapability};
 
 use crate::audit::{AuditRecord, AuditSink};
-use crate::auth::{Capability, KeyEntry, KeyReloader, KeyRing};
+use crate::auth::{Capability, KeyEntry, KeyReloader, KeyRing, KeyStanding};
 use crate::http_server::validate_index_name;
 use crate::ratelimit::Caller;
 
@@ -733,6 +733,21 @@ fn decide_with(
         };
         (entry, None)
     };
+    // Recognised, and now asked whether it may be used at all (R11): a suspended key, or one
+    // of a suspended tenant, is known and refused; an expired one is a credential no longer
+    // valid. An OAuth token answers for the key it was minted from.
+    let standing = entry.standing(chrono::Utc::now());
+    if let Some(reason) = standing.refusal() {
+        warn!(
+            %method, %path, key_id = %entry.key_id(), label = %entry.label(),
+            oauth = oauth_client.is_some(), "auth: {reason}"
+        );
+        // The 403s are attributed to the key; a 401 names no one, as everywhere.
+        return Err(match standing {
+            KeyStanding::Expired(_) => Refusal::invalid_token(reason),
+            _ => Refusal::forbidden(reason).by(&entry),
+        });
+    }
     let admit = |entry: Arc<KeyEntry>| Admitted {
         authz: Authz::Key(entry),
         oauth_client: oauth_client.clone(),
@@ -1376,6 +1391,8 @@ mod tests {
             index_overrides: None,
             tenant: None,
             allowed_tenants: None,
+            disabled: false,
+            expires_at: None,
             source: None,
         };
         (key, config)
@@ -2533,6 +2550,99 @@ mod tests {
         .err()
         .unwrap();
         assert!(refused.message.contains("revoked"));
+    }
+
+    /// R11: a suspended key, and every key of a suspended tenant, is refused `403` and the
+    /// refusal attributed; an expired one `401`, a credential no longer valid. An OAuth token
+    /// answers for the key it was minted from.
+    #[test]
+    fn a_suspended_or_expired_key_is_refused_and_its_oauth_token_with_it() {
+        let (live, live_config) = key_for(Role::Reader, None);
+        let (later, mut later_config) = key_for(Role::Reader, None);
+        later_config.expires_at = Some("2999-01-01T00:00:00Z".to_string());
+        let (suspended, mut suspended_config) = key_for(Role::Reader, None);
+        suspended_config.disabled = true;
+        let (expired, mut expired_config) = key_for(Role::Reader, None);
+        expired_config.expires_at = Some("2020-01-01T00:00:00+01:00".to_string());
+        let (member, mut member_config) = key_for(Role::Reader, None);
+        member_config.tenant = Some("acme".to_string());
+        let ring = SecurityConfig {
+            enabled: true,
+            api_keys: vec![
+                live_config,
+                later_config,
+                suspended_config,
+                expired_config,
+                member_config,
+            ],
+            tenants: [(
+                "acme".to_string(),
+                crate::auth::TenantQuota {
+                    disabled: true,
+                    ..Default::default()
+                },
+            )]
+            .into(),
+            ..Default::default()
+        }
+        .load_keyring()
+        .unwrap();
+        let search = |key: &ApiKey| {
+            decide(
+                &ring,
+                "POST",
+                "/api/acme-docs/search",
+                &headers_with(Some(key)),
+            )
+        };
+        assert!(search(&live).is_ok());
+        assert!(search(&later).is_ok());
+
+        let refused = search(&suspended).err().unwrap();
+        assert_eq!(refused.status, StatusCode::FORBIDDEN);
+        assert!(
+            refused.message.contains("key is suspended"),
+            "{}",
+            refused.message
+        );
+        assert!(refused.identity.is_some());
+
+        let refused = search(&expired).err().unwrap();
+        assert_eq!(refused.status, StatusCode::UNAUTHORIZED);
+        assert!(refused.invalid_token);
+        assert!(
+            refused.message.contains("expired at 2019-12-31T23:00:00Z"),
+            "{}",
+            refused.message
+        );
+        assert!(refused.identity.is_none());
+
+        let refused = search(&member).err().unwrap();
+        assert_eq!(refused.status, StatusCode::FORBIDDEN);
+        assert!(
+            refused.message.contains("tenant 'acme' is suspended"),
+            "{}",
+            refused.message
+        );
+
+        let oauth = crate::oauth::OAuth::for_test("https://db.example.com");
+        let via_token = |key: &ApiKey| {
+            let token = oauth.access_token_for_test(&ring.authenticate(key.expose()).unwrap());
+            decide_with(&ring, Some(&oauth), "POST", "/mcp", &bearer(&token))
+        };
+        assert!(via_token(&live).is_ok());
+        assert_eq!(
+            via_token(&suspended).err().unwrap().status,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            via_token(&member).err().unwrap().status,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            via_token(&expired).err().unwrap().status,
+            StatusCode::UNAUTHORIZED
+        );
     }
 
     #[test]

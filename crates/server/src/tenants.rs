@@ -89,14 +89,56 @@ pub struct TenantSpec {
     pub allowed_indexes: Option<Vec<String>>,
     /// Indexes past the tenant's scope its keys may read (R10). An empty list removes them.
     pub read_shares: Option<Vec<String>>,
+    /// Suspend every key of the tenant (`true`) or resume them (`false`) (R11).
+    pub disabled: Option<bool>,
 }
 
-/// A change to a key the node holds: its index scope, rewritten in place, so the holder keeps
-/// the key it has. Required, and never `null`: widening a key to every index is a new key.
-#[derive(Debug, Clone, Deserialize)]
+/// A change to a key the node holds, rewritten in place so the holder keeps the key it has:
+/// any of its index scope, whether it is suspended and when it expires (R11), at least one. A
+/// field left out keeps its value.
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct KeyPatch {
-    pub allowed_indexes: Vec<String>,
+    /// The key's new list. Never `null`: widening a key to every index is a new key.
+    #[serde(default, deserialize_with = "never_null")]
+    pub allowed_indexes: Option<Vec<String>>,
+    /// Suspend the key (`true`) or resume it (`false`).
+    pub disabled: Option<bool>,
+    /// An RFC 3339 instant from which the key is refused, or `null` to remove its expiry. One
+    /// already past ends the key now, and leaves it in the file until it is revoked.
+    #[serde(default, deserialize_with = "present")]
+    pub expires_at: Option<Option<String>>,
+}
+
+impl KeyPatch {
+    pub fn is_empty(&self) -> bool {
+        self.allowed_indexes.is_none() && self.disabled.is_none() && self.expires_at.is_none()
+    }
+
+    /// Whether the patch stops a key working: suspends it, or gives it an expiry.
+    pub fn ends_use(&self) -> bool {
+        self.disabled == Some(true) || matches!(self.expires_at, Some(Some(_)))
+    }
+}
+
+/// `allowed_indexes` as a patch takes it: absent is no change, and `null` is refused rather
+/// than read as "every index".
+fn never_null<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Vec<String>>, D::Error> {
+    match Option::<Vec<String>>::deserialize(deserializer)? {
+        Some(list) => Ok(Some(list)),
+        None => Err(serde::de::Error::custom(
+            "allowed_indexes is never null: widening a key to every index is a new key",
+        )),
+    }
+}
+
+/// A field whose `null` means something: absent is `None`, `null` is `Some(None)`.
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<Option<T>>, D::Error> {
+    Option::<T>::deserialize(deserializer).map(Some)
 }
 
 /// A group as a caller writes it: the whole list, replacing what it held.
@@ -138,6 +180,8 @@ pub struct KeySpec {
     pub label: Option<String>,
     pub allowed_indexes: Option<Vec<String>>,
     pub index_overrides: Option<HashMap<String, Role>>,
+    /// An RFC 3339 instant from which the key is refused (R11); one already past is refused.
+    pub expires_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -154,6 +198,9 @@ pub struct TenantView {
     pub allowed_indexes: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub read_shares: Option<Vec<String>>,
+    /// The tenant is suspended: every key of it is refused (R11).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub disabled: bool,
     pub keys: Vec<KeyView>,
 }
 
@@ -172,6 +219,12 @@ pub struct KeyView {
     pub label: String,
     pub role: Role,
     pub indexes: String,
+    /// The key is suspended (R11). Its tenant's suspension is the tenant's to show.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub disabled: bool,
+    /// When the key stops working, in UTC (R11).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
 }
 
 /// The one response that carries a key.
@@ -412,6 +465,9 @@ impl TenantStore {
             quota.read_shares =
                 (!shares.iter().all(|share| share.trim().is_empty())).then_some(shares);
         }
+        if let Some(disabled) = spec.disabled {
+            quota.disabled = disabled;
+        }
         self.commit(&path, slot, file)?;
         self.get(tenant)
     }
@@ -620,8 +676,9 @@ impl TenantStore {
 
     // ---- Shared
 
-    /// Rewrite one key's `allowed_indexes` in `slot`'s file, returning the file's new revision.
-    /// The key, its id, role and label stay; the new scope holds from its next request on.
+    /// Rewrite one key in `slot`'s file — its `allowed_indexes`, `disabled` and `expires_at`,
+    /// whichever the patch names — returning the file's new revision. The key, its id, role and
+    /// label stay; the change holds from its next request on.
     async fn patch_key(
         &self,
         slot: Slot<'_>,
@@ -629,9 +686,24 @@ impl TenantStore {
         patch: KeyPatch,
         if_match: Option<u64>,
     ) -> Result<u64, TenantError> {
+        if patch.is_empty() {
+            return Err(TenantError::Refused(
+                "a key patch names at least one of allowed_indexes, disabled and expires_at"
+                    .to_string(),
+            ));
+        }
         // As on mint: the pattern's own fault, before anything is written.
-        crate::auth::IndexScope::parse(&patch.allowed_indexes, &self.groups())
-            .map_err(TenantError::Refused)?;
+        if let Some(list) = &patch.allowed_indexes {
+            crate::auth::IndexScope::parse(list, &self.groups()).map_err(TenantError::Refused)?;
+        }
+        // Written as UTC to the second, whatever offset it came in, so a listing reads alike.
+        let expires_at = match &patch.expires_at {
+            Some(Some(text)) => Some(Some(crate::auth::format_expiry(
+                crate::auth::parse_expiry(text).map_err(TenantError::Refused)?,
+            ))),
+            Some(None) => Some(None),
+            None => None,
+        };
         let _guard = self.lock.lock().await;
         let (path, file) = self.open(slot)?;
         let place = match slot {
@@ -654,7 +726,15 @@ impl TenantStore {
             .iter_mut()
             .find(|entry| has_key_id(entry, key_id))
             .ok_or_else(not_found)?;
-        entry.allowed_indexes = Some(patch.allowed_indexes);
+        if let Some(list) = patch.allowed_indexes {
+            entry.allowed_indexes = Some(list);
+        }
+        if let Some(disabled) = patch.disabled {
+            entry.disabled = disabled;
+        }
+        if let Some(expires_at) = expires_at {
+            entry.expires_at = expires_at;
+        }
         self.commit(&path, slot, file)
     }
 
@@ -696,6 +776,19 @@ impl TenantStore {
         for index in spec.index_overrides.iter().flat_map(HashMap::keys) {
             crate::auth::check_override(index.trim(), &groups).map_err(TenantError::Refused)?;
         }
+        // A key minted expired could never be used: a mistake, most likely in the year.
+        let expires_at = match &spec.expires_at {
+            Some(text) => {
+                let at = crate::auth::parse_expiry(text).map_err(TenantError::Refused)?;
+                if at <= chrono::Utc::now() {
+                    return Err(TenantError::Refused(format!(
+                        "expires_at '{text}' is already past: the key could never be used"
+                    )));
+                }
+                Some(crate::auth::format_expiry(at))
+            }
+            None => None,
+        };
         let _guard = self.lock.lock().await;
         let (path, existing) = self.open(slot)?;
         check_revision(slot, existing.as_ref(), if_match)?;
@@ -749,6 +842,7 @@ impl TenantStore {
             allowed_indexes: spec.allowed_indexes,
             index_overrides: spec.index_overrides,
             tenant: tenant.clone(),
+            expires_at,
             ..Default::default()
         });
         let revision = self.commit(&path, slot, file)?;
@@ -956,6 +1050,7 @@ impl TenantStore {
             max_keys: quota.max_keys,
             allowed_indexes: Some(quota.scope_list(tenant)),
             read_shares: quota.read_shares,
+            disabled: quota.disabled,
             keys,
         }
     }
@@ -967,6 +1062,8 @@ fn key_view(entry: &crate::auth::KeyEntry) -> KeyView {
         label: entry.label().to_string(),
         role: entry.role(),
         indexes: entry.scope_summary(),
+        disabled: entry.disabled(),
+        expires_at: entry.expires_at().map(crate::auth::format_expiry),
     }
 }
 
@@ -1105,6 +1202,7 @@ fn write_atomically(path: &Path, content: &str) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::auth::KeyStanding;
 
     #[cfg(unix)]
     #[test]
@@ -1215,6 +1313,7 @@ mod tests {
             label: Some(label.to_string()),
             allowed_indexes: indexes.map(|list| list.iter().map(|i| i.to_string()).collect()),
             index_overrides: None,
+            expires_at: None,
         }
     }
 
@@ -1351,6 +1450,7 @@ mod tests {
         ] {
             let spec = KeySpec {
                 index_overrides: Some([(name.to_string(), Role::Reader)].into()),
+                expires_at: None,
                 ..user("bob@company.com", Role::Writer, Some(&["acme-*"]))
             };
             let err = node.store.create_key(spec, None).await.unwrap_err();
@@ -1363,6 +1463,7 @@ mod tests {
 
         let spec = KeySpec {
             index_overrides: Some([("acme-audit".to_string(), Role::Reader)].into()),
+            expires_at: None,
             ..user("bob@company.com", Role::Writer, Some(&["acme-*"]))
         };
         let bob = node.store.create_key(spec, Some(1)).await.unwrap();
@@ -1464,6 +1565,7 @@ mod tests {
             .create_key(
                 KeySpec {
                     index_overrides: Some([("@bulletin".to_string(), Role::Reader)].into()),
+                    expires_at: None,
                     ..user("editor@publisher.com", Role::Writer, Some(&["@catalog"]))
                 },
                 None,
@@ -1660,7 +1762,8 @@ mod tests {
             .await
             .unwrap();
         let patch = |list: &[&str]| KeyPatch {
-            allowed_indexes: list.iter().map(|i| i.to_string()).collect(),
+            allowed_indexes: Some(list.iter().map(|i| i.to_string()).collect()),
+            ..Default::default()
         };
 
         let view = node
@@ -1991,6 +2094,7 @@ mod tests {
             label: Some("jane@acme.com".to_string()),
             allowed_indexes: None,
             index_overrides: None,
+            expires_at: None,
         }
     }
 
@@ -2191,7 +2295,8 @@ mod tests {
             .await
             .unwrap();
         let patch = |list: &[&str]| KeyPatch {
-            allowed_indexes: list.iter().map(|i| i.to_string()).collect(),
+            allowed_indexes: Some(list.iter().map(|i| i.to_string()).collect()),
+            ..Default::default()
         };
         let view = node
             .store
@@ -2358,6 +2463,239 @@ mod tests {
                 .allows_index("catalog-it")
         );
         node.store.delete_group("catalog", None).await.unwrap();
+    }
+
+    /// R11: a key is suspended, resumed and given an expiry in place — the holder's key
+    /// unchanged, the list it had kept — and the change survives a restart. An expiry is written
+    /// as UTC, `null` removes it, and a patch naming nothing is refused.
+    #[tokio::test]
+    async fn a_key_is_suspended_resumed_and_given_an_expiry_in_place() {
+        let node = node("tenant-{tenant}.toml", "");
+        node.store
+            .put_tenant("acme", TenantSpec::default(), None)
+            .await
+            .unwrap();
+        let spec = KeySpec {
+            allowed_indexes: Some(vec!["acme-docs".to_string()]),
+            ..writer()
+        };
+        let minted = node
+            .store
+            .create_tenant_key("acme", spec, None)
+            .await
+            .unwrap();
+        let standing = || {
+            node.keys
+                .current()
+                .authenticate(&minted.key)
+                .expect("the key is still in the ring")
+                .standing(chrono::Utc::now())
+        };
+        let suspend = |disabled: bool| KeyPatch {
+            disabled: Some(disabled),
+            ..Default::default()
+        };
+
+        let view = node
+            .store
+            .update_tenant_key("acme", &minted.key_id, suspend(true), None)
+            .await
+            .unwrap();
+        assert!(view.keys[0].disabled);
+        assert_eq!(standing(), KeyStanding::Suspended);
+        let restarted = reloader(&node.root);
+        assert_eq!(
+            restarted
+                .current()
+                .authenticate(&minted.key)
+                .unwrap()
+                .standing(chrono::Utc::now()),
+            KeyStanding::Suspended
+        );
+
+        let view = node
+            .store
+            .update_tenant_key("acme", &minted.key_id, suspend(false), None)
+            .await
+            .unwrap();
+        assert!(!view.keys[0].disabled);
+        assert_eq!(standing(), KeyStanding::Live);
+        let entry = node.keys.current().authenticate(&minted.key).unwrap();
+        assert!(entry.allows_index("acme-docs") && !entry.allows_index("acme-wiki"));
+
+        let expiry = |at: Option<&str>| KeyPatch {
+            expires_at: Some(at.map(str::to_string)),
+            ..Default::default()
+        };
+        let view = node
+            .store
+            .update_tenant_key(
+                "acme",
+                &minted.key_id,
+                expiry(Some("2999-01-01T02:00:00+02:00")),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            view.keys[0].expires_at.as_deref(),
+            Some("2999-01-01T00:00:00Z")
+        );
+        assert_eq!(standing(), KeyStanding::Live);
+        // One already past ends the key now; it stays in the file until revoked.
+        node.store
+            .update_tenant_key(
+                "acme",
+                &minted.key_id,
+                expiry(Some("2020-01-01T00:00:00Z")),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(standing(), KeyStanding::Expired(_)));
+        let view = node
+            .store
+            .update_tenant_key("acme", &minted.key_id, expiry(None), None)
+            .await
+            .unwrap();
+        assert_eq!(view.keys[0].expires_at, None);
+        assert_eq!(standing(), KeyStanding::Live);
+
+        for (patch, why) in [
+            (KeyPatch::default(), "at least one"),
+            (expiry(Some("tomorrow")), "RFC 3339"),
+        ] {
+            let err = node
+                .store
+                .update_tenant_key("acme", &minted.key_id, patch, None)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&err, TenantError::Refused(reason) if reason.contains(why)),
+                "{err}"
+            );
+        }
+        let null: Result<KeyPatch, _> = serde_json::from_str(r#"{"allowed_indexes": null}"#);
+        assert!(null.unwrap_err().to_string().contains("never null"));
+        let cleared: KeyPatch = serde_json::from_str(r#"{"expires_at": null}"#).unwrap();
+        assert_eq!(cleared.expires_at, Some(None));
+    }
+
+    /// R11: a key minted with an expiry carries it, written as UTC; one already past is refused,
+    /// as a key that could never be used.
+    #[tokio::test]
+    async fn a_key_is_minted_with_an_expiry_and_never_already_expired() {
+        let node = node("tenant-{tenant}.toml", "");
+        node.store
+            .put_tenant("acme", TenantSpec::default(), None)
+            .await
+            .unwrap();
+        let expiring = |at: &str| KeySpec {
+            expires_at: Some(at.to_string()),
+            ..writer()
+        };
+        let minted = node
+            .store
+            .create_tenant_key("acme", expiring("2999-06-30T12:00:00-04:00"), None)
+            .await
+            .unwrap();
+        let view = node.store.get("acme").unwrap();
+        assert_eq!(
+            view.keys[0].expires_at.as_deref(),
+            Some("2999-06-30T16:00:00Z")
+        );
+        assert!(
+            node.keys
+                .current()
+                .authenticate(&minted.key)
+                .unwrap()
+                .standing(chrono::Utc::now())
+                == KeyStanding::Live
+        );
+        let err = node
+            .store
+            .create_tenant_key("acme", expiring("2020-01-01T00:00:00Z"), None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, TenantError::Refused(reason) if reason.contains("already past")),
+            "{err}"
+        );
+        assert_eq!(node.store.get("acme").unwrap().keys.len(), 1);
+    }
+
+    /// R11: a tenant is suspended and resumed with its settings: every key of it is refused
+    /// meanwhile, and its keys, scope and quota stay as they were.
+    #[tokio::test]
+    async fn a_tenant_is_suspended_and_resumed_with_its_keys() {
+        let node = node("tenant-{tenant}.toml", "");
+        node.store
+            .put_tenant(
+                "acme",
+                TenantSpec {
+                    max_indexes: Some(3),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        node.store
+            .put_tenant("beta", TenantSpec::default(), None)
+            .await
+            .unwrap();
+        let acme = node
+            .store
+            .create_tenant_key("acme", writer(), None)
+            .await
+            .unwrap();
+        let beta = node
+            .store
+            .create_tenant_key("beta", writer(), None)
+            .await
+            .unwrap();
+        let standing = |key: &str| {
+            node.keys
+                .current()
+                .authenticate(key)
+                .unwrap()
+                .standing(chrono::Utc::now())
+        };
+        let disabled = |disabled: bool| TenantSpec {
+            disabled: Some(disabled),
+            ..Default::default()
+        };
+
+        let view = node
+            .store
+            .put_tenant("acme", disabled(true), None)
+            .await
+            .unwrap();
+        assert!(view.disabled);
+        assert_eq!(view.max_indexes, 3);
+        assert_eq!(view.keys.len(), 1);
+        assert!(!view.keys[0].disabled, "the key itself is not suspended");
+        assert_eq!(
+            standing(&acme.key),
+            KeyStanding::TenantSuspended("acme".to_string())
+        );
+        assert_eq!(standing(&beta.key), KeyStanding::Live);
+        let shown = serde_json::to_value(&view).unwrap();
+        assert_eq!(shown["disabled"], true);
+
+        let view = node
+            .store
+            .put_tenant("acme", disabled(false), None)
+            .await
+            .unwrap();
+        assert!(!view.disabled);
+        assert!(
+            serde_json::to_value(&view)
+                .unwrap()
+                .get("disabled")
+                .is_none()
+        );
+        assert_eq!(standing(&acme.key), KeyStanding::Live);
     }
 
     /// The loader decides, and a change it refuses is undone on disk and in the ring.

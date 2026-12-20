@@ -285,6 +285,16 @@ pub(super) async fn authorize_submit_handler(
             Some("That key cannot read data, so it cannot be used here."),
         );
     }
+    // A suspended or expired key approves nothing (R11): the token would be refused anyway.
+    if let Some(reason) = entry.standing(chrono::Utc::now()).refusal() {
+        let message = format!("That key cannot be used now: {reason}.");
+        return approval_page(
+            &client,
+            &request.redirect_uri,
+            &form.request,
+            Some(&message),
+        );
+    }
 
     let code = oauth.issue_code(&request, &entry);
     info!(

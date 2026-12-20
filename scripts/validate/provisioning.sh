@@ -7,8 +7,9 @@
 # watcher, a company tenant beside individuals, a partner provisioner held to its tenants, a
 # group of indexes with no common prefix named by a key as @group, an index loaded before its
 # tenant adopted by it and released, a tenant's maintainer declaring, changing and dropping its
-# indexes, a company administering its own keys, a tenant reading a shared index, and all of it
-# surviving a restart — with no minted key in the log or on disk.
+# indexes, a company administering its own keys, a tenant reading a shared index, keys suspended
+# and expiring and a tenant suspended, and all of it surviving a restart — with no minted key in
+# the log or on disk.
 
 set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -376,6 +377,49 @@ check_eq "the administrator sets no share"    "403" \
 client "$WORK/portal.key" tenants put acme --read-shares '' >/dev/null 2>&1
 check_eq "an empty list removes the share"    "403" "$(search "$KEEPER_KEY" docs-public)"
 
+section "a key suspended, a key that expires, a tenant suspended"
+# key_of <key> <tenant> <label> <field> — a field of one key in the tenant's listing.
+key_of() {
+    body "$1" "$BASE/_tenants/$2" | python3 -I -c 'import json,sys
+keys = [k for k in json.load(sys.stdin)["keys"] if k["label"] == sys.argv[1]]
+print(keys[0].get(sys.argv[2]) if keys else None)' "$3" "$4"
+}
+# in_seconds <n> — an RFC 3339 instant n seconds from now.
+in_seconds() { python3 -I -c 'import datetime as d,sys; print((d.datetime.now(d.timezone.utc)+d.timedelta(seconds=int(sys.argv[1]))).strftime("%Y-%m-%dT%H:%M:%SZ"))' "$1"; }
+ANA_ID="$(key_of "$ACME_ADMIN_KEY" acme ana@acme.com key_id)"
+ACME_ADMIN_ID="$(key_of "$ACME_ADMIN_KEY" acme it@acme.com key_id)"
+client "$WORK/acme-admin.key" tenants update-key acme "$ANA_ID" --suspend >/dev/null 2>&1
+check_eq "the administrator suspends ana's key" "403" "$(search "$ANA_KEY" acme-docs)"
+check_eq "the listing says so"               "True" "$(key_of "$ACME_ADMIN_KEY" acme ana@acme.com disabled)"
+client "$WORK/acme-admin.key" tenants update-key acme "$ANA_ID" --resume >/dev/null 2>&1
+check_eq "and resumes it, the same key"      "200" "$(search "$ANA_KEY" acme-docs)"
+check_eq "it never suspends itself"          "403" \
+    "$(code "$ACME_ADMIN_KEY" -X PATCH "$BASE/_tenants/acme/keys/$ACME_ADMIN_ID" -H "$json" -d '{"disabled":true}')"
+client "$WORK/portal.key" keys create --role reader --label temp@contractor.com --indexes docs-public \
+    --expires-at "$(in_seconds 3)" --key-out "$WORK/temp.key" 2>"$WORK/temp.about"
+TEMP_KEY="$(cat "$WORK/temp.key" 2>/dev/null)"
+TEMP_ID="$(grep -o '"key_id": "[0-9a-f]*"' "$WORK/temp.about" | grep -o '[0-9a-f]\{8\}')"
+check_eq "a contractor's key works until its expiry" "200" "$(search "$TEMP_KEY" docs-public)"
+status=""
+for _ in $(seq 1 60); do
+    status="$(search "$TEMP_KEY" docs-public)"
+    [ "$status" = "401" ] && break
+    sleep 0.25
+done
+check_eq "and is refused from then on"       "401" "$status"
+client "$WORK/portal.key" keys update "$TEMP_ID" --no-expiry >/dev/null 2>&1
+check_eq "its expiry removed, it works again" "200" "$(search "$TEMP_KEY" docs-public)"
+client "$WORK/portal.key" keys update "$TEMP_ID" --suspend >/dev/null 2>&1
+check_eq "a key with no tenant is suspended too" "403" "$(search "$TEMP_KEY" docs-public)"
+check_eq "a key minted expired is refused"   "400" \
+    "$(code "$PORTAL_KEY" -X POST "$BASE/_keys" -H "$json" -d '{"role":"reader","expires_at":"2020-01-01T00:00:00Z"}')"
+client "$WORK/portal.key" tenants put acme --suspend >/dev/null 2>&1
+check_eq "a suspended tenant's keys are refused" "403" "$(search "$ANA_KEY" acme-docs)"
+check_eq "its administrator's too"           "403" "$(code "$ACME_ADMIN_KEY" "$BASE/_tenants/acme")"
+check_eq "a key with no tenant keeps working" "200" "$(search "$EVE_KEY" acme-shared)"
+client "$WORK/portal.key" tenants put acme --resume >/dev/null 2>&1
+check_eq "resumed, its keys work again"      "200" "$(search "$ANA_KEY" acme-docs)"
+
 section "revocation"
 client "$WORK/portal.key" keys revoke "$JANE_ID" >/dev/null 2>&1
 check_eq "a revoked key is refused at once" "401" "$(search "$JANE_KEY" docs-public)"
@@ -397,10 +441,11 @@ check_eq "jane stays revoked"           "401" "$(search "$JANE_KEY" docs-public)
 # Minted for docs-public, changed to docs-*: an index it could not reach before is now absent
 # (404), not refused (403).
 check_eq "ann's changed scope survives"  "404" "$(search "$ANN_KEY" docs-later)"
+check_eq "a suspended key stays suspended" "403" "$(search "$TEMP_KEY" docs-public)"
 
 section "no minted key is written down"
 leaked=""
-for key in "$JANE_KEY" "$AGENT_KEY" "$ANA_KEY" "$EVE_KEY" "$IVA_KEY" "$KEEPER_KEY" "$ACME_ADMIN_KEY" "$BO_KEY"; do
+for key in "$JANE_KEY" "$AGENT_KEY" "$ANA_KEY" "$EVE_KEY" "$IVA_KEY" "$KEEPER_KEY" "$ACME_ADMIN_KEY" "$BO_KEY" "$TEMP_KEY"; do
     if grep -rqF "$key" "$WORK/server.log" "$WORK/keys.d" "$WORK/node.toml"; then leaked="yes"; fi
 done
 if [ -z "$leaked" ]; then

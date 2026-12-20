@@ -18,8 +18,8 @@ refused. Refusals are:
 
 | Status | Meaning |
 |--------|---------|
-| `401 Unauthorized` | No key, or a key this node does not know. Carries `WWW-Authenticate: Bearer realm="cameodb"`, with `error="invalid_token"` when a key or token was presented and refused, and on the MCP routes of a node with [OAuth](#-oauth-for-mcp-clients) on, `resource_metadata="<issuer>/.well-known/oauth-protected-resource/mcp"` |
-| `403 Forbidden` | Authenticated, but the role, `allowed_indexes` or `index_overrides` do not cover this request — or the request would take the index owner's tenant past a quota ([Tenant quotas](CONFIGURATION.md#tenant-quotas-securitytenants)) |
+| `401 Unauthorized` | No key, a key this node does not know, or a key past its `expires_at`. Carries `WWW-Authenticate: Bearer realm="cameodb"`, with `error="invalid_token"` when a key or token was presented and refused, and on the MCP routes of a node with [OAuth](#-oauth-for-mcp-clients) on, `resource_metadata="<issuer>/.well-known/oauth-protected-resource/mcp"` |
+| `403 Forbidden` | Authenticated, but the role, `allowed_indexes` or `index_overrides` do not cover this request — or the request would take the index owner's tenant past a quota ([Tenant quotas](CONFIGURATION.md#tenant-quotas-securitytenants)) — or the key, or its tenant, is suspended (`disabled`) |
 
 Both return `{"error": …, "message": …}`. An unknown path answers `401` without a key and
 `404` with one, so path probing tells an unauthenticated caller nothing.
@@ -51,7 +51,7 @@ Both return `{"error": …, "message": …}`. An unknown path answers `401` with
 | `POST` | `/_admin/index/{index}/commit` | `node-admin` |
 | `POST` | `/_admin/index/{index}/merge` | `node-admin` |
 | `POST` | `/_admin/index/{index}/evict-writer` | `node-admin` |
-| `GET` `POST` `DELETE` | `/_keys`, `/_keys/{key_id}` | `key-manage` |
+| `GET` `POST` `PATCH` `DELETE` | `/_keys`, `/_keys/{key_id}` | `key-manage` |
 | `GET` `PUT` `DELETE` | `/_tenants`, `/_tenants/{tenant}` | `key-manage` |
 | `POST` `PATCH` `DELETE` | `/_tenants/{tenant}/keys`, `/_tenants/{tenant}/keys/{key_id}` | `key-manage` |
 | `PUT` `DELETE` | `/_tenants/{tenant}/indexes/{index}` | `key-manage`, on the index |
@@ -2107,7 +2107,8 @@ with no tenant would manage every tenant (`403`).
 | Method | Path | |
 |--------|------|---|
 | `GET` | `/_keys` | The file's keys and `revision` |
-| `POST` | `/_keys` | Mint a key: `role` (`maintainer`, `writer` or `reader`), `label`, `allowed_indexes`, `index_overrides` |
+| `POST` | `/_keys` | Mint a key: `role` (`maintainer`, `writer` or `reader`), `label`, `allowed_indexes`, `index_overrides`, `expires_at` |
+| `PATCH` | `/_keys/{key_id}` | Change a key in place — `allowed_indexes`, `disabled`, `expires_at`; the holder keeps the key |
 | `DELETE` | `/_keys/{key_id}` | Revoke a key, from its next request on |
 
 **Example:**
@@ -2131,7 +2132,8 @@ in between. `admin` and `provisioner` keys are refused (`403`), and so is a `mai
 `allowed_indexes`, which could drop every index; an `allowed_indexes` pattern the loader does not
 take is `400`, and so is an `index_overrides` entry no index can match (an override takes a name, a
 prefix or an `@group`). Both may name groups as `@group`. The `key_id` returned is held by no other
-key on the node. A missing key is `404` with `"code": "key_not_found"`, and without a `keys` file
+key on the node. `PATCH` takes what the tenant route below takes — see "Suspending a key, and a
+key that expires". A missing key is `404` with `"code": "key_not_found"`, and without a `keys` file
 configured every change answers `409`.
 
 #### 🏢 Tenants and Their Keys
@@ -2166,11 +2168,11 @@ adoption or a release is the exception: a schema change, stored on every node.
 | Method | Path | |
 |--------|------|---|
 | `GET` | `/_tenants` | Every tenant the caller may manage |
-| `PUT` | `/_tenants/{tenant}` | Create, or change `max_indexes`, `max_bytes`, `max_keys`, `allowed_indexes`, `read_shares` |
+| `PUT` | `/_tenants/{tenant}` | Create, or change `max_indexes`, `max_bytes`, `max_keys`, `allowed_indexes`, `read_shares`, `disabled` |
 | `GET` | `/_tenants/{tenant}` | Settings, keys, the indexes it owns, and its `usage` on this node |
 | `DELETE` | `/_tenants/{tenant}` | The tenant and its keys; `409` while it owns an index |
-| `POST` | `/_tenants/{tenant}/keys` | Mint a key: `role` (`provisioner`, `maintainer`, `writer` or `reader`), `label`, `allowed_indexes`, `index_overrides` |
-| `PATCH` | `/_tenants/{tenant}/keys/{key_id}` | Replace a key's `allowed_indexes`; the holder keeps the key |
+| `POST` | `/_tenants/{tenant}/keys` | Mint a key: `role` (`provisioner`, `maintainer`, `writer` or `reader`), `label`, `allowed_indexes`, `index_overrides`, `expires_at` |
+| `PATCH` | `/_tenants/{tenant}/keys/{key_id}` | Change a key in place — `allowed_indexes`, `disabled`, `expires_at`; the holder keeps the key |
 | `DELETE` | `/_tenants/{tenant}/keys/{key_id}` | Revoke a key, from its next request on |
 | `PUT` | `/_tenants/{tenant}/indexes/{index}` | Adopt an index no tenant owns |
 | `DELETE` | `/_tenants/{tenant}/indexes/{index}` | Release an index the tenant owns; the index stays, owned by nobody |
@@ -2211,9 +2213,25 @@ as `If-Match` to have a change refused with `412` if someone changed the tenant 
   past it is `403`; revoking a key frees its place. Every change rewrites the tenant's file and
   reloads the key ring, so a tenant minting without end would slow both for every tenant.
 - **Changing a key's indexes.** `PATCH /_tenants/{tenant}/keys/{key_id}` takes
-  `{"allowed_indexes": [...]}`, required and never empty, and rewrites the key in place: the
+  `{"allowed_indexes": [...]}`, never empty and never `null`, and rewrites the key in place: the
   holder keeps the key, and the new list holds from its next request. It must lie within the
   tenant's scope (`400`) and the caller's own (`403`).
+- **Suspending a key, and a key that expires.** The same `PATCH` takes `disabled` and
+  `expires_at` too — any of the three, at least one (`400` with none); one left out keeps its
+  value. `{"disabled": true}` suspends the key: it is refused `403`, saying so, until
+  `{"disabled": false}` resumes it, the same key. `expires_at` is an RFC 3339 instant
+  (`2027-03-31T23:59:59Z`, any offset; a malformed one is `400`), from which the key is refused
+  `401`; `null` removes it, and one already past ends the key at once, leaving it listed until
+  revoked. A mint takes `expires_at` too, refused `400` when already past. Both are checked as the
+  key authenticates, against the clock of the node it reaches, with no sweep; an OAuth token
+  minted from the key is refused with it, and none is issued for it. A key never suspends or
+  expires itself (`403`): that would leave its holder no key to undo it. Listings show
+  `"disabled": true` and `expires_at` (UTC) on the keys that have them.
+- **Suspending a tenant.** `PUT /_tenants/{tenant}` with `{"disabled": true}` refuses every key
+  of the tenant, its administrator's included, with `403` naming the tenant, until
+  `{"disabled": false}` resumes it. Its keys, scope, quota and indexes stay as they are. The
+  tenant's view shows `"disabled": true` while it is suspended. A tenant's administrator,
+  suspended with it, cannot resume it: that is the provisioning service's.
 - **Read shares.** `read_shares` lists indexes past the tenant's scope — names, prefixes,
   `@group`s — that every key of the tenant may read and never change: a write, a schema change
   or a drop there is `403`, naming the share. They must lie within the caller's own

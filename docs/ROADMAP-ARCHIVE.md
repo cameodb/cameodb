@@ -6459,6 +6459,86 @@ The live suite (`provisioning.sh`, 137 checks):
 - A share past a provisioner's scope is refused, and so is the tenant's administrator.
 - An empty list removes the share.
 
+### R11 — A key suspended, a key that expires, and a tenant suspended
+
+✅ **Done 2026-12-20.** Decision 19. Uses R9's tenant administrators. A key was either present or
+revoked. Pausing a person meant revoking and re-minting the key they had configured, and pausing a
+company meant doing that for each of its keys. A key for a fixed term, such as a contractor's, a
+trial's or a partner's, ended only when someone remembered to revoke it. Suspending a whole tenant
+was added to the plan on 2026-12-20.
+
+**Built.**
+
+- *Settings.* `disabled` and `expires_at` (RFC 3339, any offset) on a key, and `disabled` on
+  `[security.tenants.<t>]`. Each is left out of a written file while unset; an included file
+  accepts them though a default key's serialisation does not list them. A malformed `expires_at`
+  is refused at load, naming the entry.
+- *The check.* `KeyEntry::standing(now)` answers `Live`, `Expired(at)`, `Suspended` or
+  `TenantSuspended(tenant)`, expiry first: a key past it stays refused whatever is resumed. Asked
+  once a key is recognised, against the clock, with no timer and no sweep; key lookup is unchanged
+  and still compares every entry.
+  - The gate answers `401` (`invalid_token`) for an expired key and `403` for a suspended one or
+    one of a suspended tenant, attributed to the key and logged. An OAuth access token answers
+    for its key there.
+  - OAuth issues nothing for such a key: the approval page refuses it, and the code exchange and
+    refresh (`live_key`) are `invalid_grant`, naming the state.
+- *Setting them through the API.* `PATCH /_keys/{key_id}` and `PATCH /_tenants/{t}/keys/{key_id}`
+  take any of `allowed_indexes`, `disabled` and `expires_at`, at least one (`400`). An omitted
+  field keeps its value. `expires_at: null` removes the expiry, and `allowed_indexes: null` is
+  refused rather than read as every index. An expiry is written as UTC to the second. One already
+  past ends the key at once, and a mint already past is `400`. `PUT /_tenants/{t}` takes
+  `disabled`.
+- *Who sets them.* Whoever manages the key: the service, or the tenant's administrator for its
+  tenant's keys (decision 19). A key never suspends or expires itself (`403`), which would leave
+  its holder no key to undo it. A tenant's suspension is the service's: its administrator is
+  refused tenant settings already, and is suspended with it.
+- *Listings.* A key shows `"disabled": true` and `expires_at`, a tenant `"disabled": true`, when
+  set.
+- *Client.* `keys update` and `tenants update-key` (`--indexes`, `--suspend`, `--resume`,
+  `--expires-at`, `--no-expiry`), `tenants put --suspend`/`--resume`, and `--expires-at` at mint.
+  The SDK gains `update_key`, `update_tenant_key`, `KeyPatchRequest`, `KeyRequest::expires_at`,
+  `TenantRequest::disabled`, and `disabled` and `expires_at` on `ManagedKey` and
+  `TenantResponse`.
+
+**Tests.** The loader:
+- A key suspended by itself and by its tenant; an expiry, given with an offset, holds one second
+  before its instant, and the key is expired at it and after, suspended or not.
+- A malformed `expires_at` is refused, naming it.
+
+The gate:
+- A live key and one expiring later pass; a suspended key and one of a suspended tenant are `403`
+  and attributed; an expired one is `401` with `invalid_token`, naming its instant in UTC.
+- An OAuth token of each is refused the same way.
+
+OAuth: a suspended and an expired key get no token from a code and no refresh.
+
+The store:
+- A key is suspended, survives a restart suspended, is resumed with its list intact, given an
+  expiry, ended by one already past, and has it removed.
+- A patch naming nothing and a malformed time are refused; `null` on `allowed_indexes` is refused
+  and on `expires_at` removes it.
+- A key is minted with an expiry and never already expired.
+- A tenant is suspended and resumed, its quota and keys kept, its view saying so.
+
+The routes: a key never suspends or expires itself, and may resume itself or change its indexes.
+
+Through the real binary (`tests/key_standing.rs`):
+- A tenant administrator suspends and resumes a key, is refused suspending itself, and gives the
+  key an expiry it reaches a few seconds later (`401`, naming the instant), then removes it.
+- A tenant suspended by the service refuses its keys and its administrator, which cannot resume
+  it; resumed, both work and its keys are listed.
+- A key with no tenant is suspended and resumed through `/_keys`, and `allowed_indexes: null` is
+  refused.
+
+The live suite (`provisioning.sh`, 151 checks):
+- Through the client, the administrator suspends and resumes a key, and is refused suspending
+  itself.
+- A contractor's key minted with an expiry works until it and is refused from then on; its expiry
+  removed, it works again.
+- A key with no tenant is suspended, and stays suspended across the restart.
+- A key minted expired is refused.
+- A suspended tenant refuses its keys and its administrator while a key with no tenant works.
+
 ---
 
 ## S. Delete by query ✅ Done

@@ -928,15 +928,23 @@ impl OAuth {
         Ok(())
     }
 
-    /// The key a grant was minted from, if it is still in the ring and can still read.
+    /// The key a grant was minted from, if it is still in the ring, can still read, and is
+    /// neither suspended nor expired (R11): no token is issued for a key the gate would refuse.
     fn live_key(&self, ring: &KeyRing, digest: &str) -> Result<Arc<KeyEntry>, OAuthError> {
         let digest = KeyDigest::parse(digest)
             .map_err(|_| OAuthError::invalid_grant("the grant names no key"))?;
-        ring.by_digest(&digest)
+        let entry = ring
+            .by_digest(&digest)
             .filter(|entry| entry.has(Capability::Read))
             .ok_or_else(|| {
                 OAuthError::invalid_grant("the key this grant was issued for has been revoked")
-            })
+            })?;
+        match entry.standing(chrono::Utc::now()).refusal() {
+            Some(reason) => Err(OAuthError::invalid_grant(format!(
+                "the key this grant was issued for is refused: {reason}"
+            ))),
+            None => Ok(entry),
+        }
     }
 
     /// Both tokens for an approval given at `auth_time`, neither outliving its maximum age.
@@ -1314,6 +1322,55 @@ mod tests {
                 nonce: nonce(),
             },
         )
+    }
+
+    /// R11: a key suspended, or past its expiry, after its approval gets no token from the code
+    /// and no refresh: the token would be refused at the gate anyway.
+    #[test]
+    fn a_suspended_or_expired_key_gets_no_token() {
+        let o = oauth();
+        let (ring, key) = ring(Role::Reader);
+        let entry = ring.authenticate(key.expose()).unwrap();
+        let client = public_client(&o);
+        let changed = |change: fn(&mut ApiKeyConfig)| {
+            let mut config = ApiKeyConfig {
+                key_hash: Some(key.digest().to_config_value()),
+                role: Some(Role::Reader),
+                ..Default::default()
+            };
+            change(&mut config);
+            SecurityConfig {
+                enabled: true,
+                api_keys: vec![config],
+                ..Default::default()
+            }
+            .load_keyring()
+            .unwrap()
+        };
+        let suspended = changed(|config| config.disabled = true);
+        let expired = changed(|config| config.expires_at = Some("2020-01-01T00:00:00Z".into()));
+        for (refused, state) in [(&suspended, "suspended"), (&expired, "expired")] {
+            let code = code_for(&o, &ring, &key, &client);
+            let err = o
+                .exchange_code(
+                    refused,
+                    &creds(&client),
+                    &code,
+                    Some("https://client.example/callback"),
+                    Some(&verifier()),
+                    None,
+                )
+                .err()
+                .unwrap();
+            assert_eq!(err.error, "invalid_grant");
+            let refresh = refresh_token_from(&o, &entry, &client, Some(now()));
+            let err = o
+                .refresh(refused, &creds(&client), &refresh, None)
+                .err()
+                .unwrap();
+            assert_eq!(err.error, "invalid_grant");
+            assert!(err.description.contains(state), "{}", err.description);
+        }
     }
 
     #[test]

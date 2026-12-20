@@ -19,8 +19,8 @@ pub(crate) use scan::*;
 pub(crate) use shell::*;
 
 use crate::sdk::{
-    CameoClient, ClientAuth, Credential, DeleteByQueryOptions, IndexInfo, KeyRequest,
-    ListIndexesResponse, MintedKey, SearchRequest, TenantRequest, TlsTrust,
+    CameoClient, ClientAuth, Credential, DeleteByQueryOptions, IndexInfo, KeyPatchRequest,
+    KeyRequest, ListIndexesResponse, MintedKey, SearchRequest, TenantRequest, TlsTrust,
 };
 use anyhow::{Context, Result, anyhow};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -641,12 +641,67 @@ pub struct MintArgs {
     /// tenant, every index of the tenant's
     #[arg(long = "indexes", value_name = "INDEX[,INDEX...]")]
     indexes: Option<String>,
+    /// When the key stops working: an RFC 3339 time such as 2027-03-31T23:59:59Z. Omitted, it
+    /// works until it is revoked
+    #[arg(long, value_name = "TIME")]
+    expires_at: Option<String>,
     /// Write the key to this new file (mode 0600) instead of standard output
     #[arg(long, value_name = "PATH")]
     key_out: Option<PathBuf>,
     /// The revision last seen: refused if the file has changed since
     #[arg(long)]
     if_match: Option<u64>,
+}
+
+/// A change to a key, made in place: shared by `keys update` and `tenants update-key`. At least
+/// one option is given; one left out keeps its value.
+#[derive(clap::Args)]
+pub struct KeyPatchArgs {
+    /// Indexes the key may reach from now on: names, prefixes ending in `*` and @groups,
+    /// comma-separated. They replace the key's list
+    #[arg(long = "indexes", value_name = "INDEX[,INDEX...]")]
+    indexes: Option<String>,
+    /// Suspend the key: it is refused until resumed, and its holder keeps it
+    #[arg(long, conflicts_with = "resume")]
+    suspend: bool,
+    /// Resume a suspended key
+    #[arg(long)]
+    resume: bool,
+    /// When the key stops working: an RFC 3339 time such as 2027-03-31T23:59:59Z; one already
+    /// past ends it now
+    #[arg(long, value_name = "TIME", conflicts_with = "no_expiry")]
+    expires_at: Option<String>,
+    /// Remove the key's expiry: it works until it is revoked
+    #[arg(long)]
+    no_expiry: bool,
+    /// The revision last seen: refused if the file has changed since
+    #[arg(long)]
+    if_match: Option<u64>,
+}
+
+impl KeyPatchArgs {
+    fn request(&self) -> Result<KeyPatchRequest> {
+        let patch = KeyPatchRequest {
+            allowed_indexes: self.indexes.as_deref().map(split_ids),
+            disabled: match (self.suspend, self.resume) {
+                (true, _) => Some(true),
+                (_, true) => Some(false),
+                _ => None,
+            },
+            expires_at: match (&self.expires_at, self.no_expiry) {
+                (Some(at), _) => Some(Some(at.clone())),
+                (None, true) => Some(None),
+                (None, false) => None,
+            },
+        };
+        if patch.allowed_indexes.is_none() && patch.disabled.is_none() && patch.expires_at.is_none()
+        {
+            return Err(anyhow!(
+                "name a change: --indexes, --suspend, --resume, --expires-at or --no-expiry"
+            ));
+        }
+        Ok(patch)
+    }
 }
 
 #[derive(Copy, Clone, Debug, ValueEnum)]
@@ -673,6 +728,13 @@ pub enum KeysCommand {
         indexes: String,
         #[arg(long)]
         if_match: Option<u64>,
+    },
+    /// Change a key in place — its indexes, whether it is suspended, when it expires; its
+    /// holder keeps the key it has
+    Update {
+        key_id: String,
+        #[command(flatten)]
+        patch: KeyPatchArgs,
     },
     /// Revoke a key by its key_id; it fails from its next request on
     Revoke {
@@ -708,6 +770,13 @@ pub enum TenantsCommand {
         /// and @groups, comma-separated; an empty value removes them
         #[arg(long = "read-shares", value_name = "INDEX[,INDEX...]")]
         read_shares: Option<String>,
+        /// Suspend the tenant: every key of it is refused until it is resumed; its keys,
+        /// indexes and quota stay
+        #[arg(long, conflicts_with = "resume")]
+        suspend: bool,
+        /// Resume a suspended tenant
+        #[arg(long)]
+        resume: bool,
         #[arg(long)]
         if_match: Option<u64>,
     },
@@ -733,6 +802,14 @@ pub enum TenantsCommand {
         indexes: String,
         #[arg(long)]
         if_match: Option<u64>,
+    },
+    /// Change one of a tenant's keys in place — its indexes, whether it is suspended, when it
+    /// expires; the holder keeps the key
+    UpdateKey {
+        tenant: String,
+        key_id: String,
+        #[command(flatten)]
+        patch: KeyPatchArgs,
     },
     /// Revoke one of a tenant's keys
     RevokeKey {
@@ -784,6 +861,7 @@ impl MintArgs {
             label: self.label.clone(),
             allowed_indexes: self.indexes.as_deref().map(split_ids),
             index_overrides: None,
+            expires_at: self.expires_at.clone(),
         }
     }
 }
@@ -1277,6 +1355,11 @@ pub async fn run_cli() -> Result<()> {
                     .update_key_indexes(&key_id, &split_ids(&indexes), if_match)
                     .await?,
             )?,
+            KeysCommand::Update { key_id, patch } => print_json(
+                &client
+                    .update_key(&key_id, &patch.request()?, patch.if_match)
+                    .await?,
+            )?,
             KeysCommand::Revoke { key_id, if_match } => {
                 print_json(&client.revoke_key(&key_id, if_match).await?)?
             }
@@ -1291,6 +1374,8 @@ pub async fn run_cli() -> Result<()> {
                 max_keys,
                 indexes,
                 read_shares,
+                suspend,
+                resume,
                 if_match,
             } => {
                 let request = TenantRequest {
@@ -1299,6 +1384,11 @@ pub async fn run_cli() -> Result<()> {
                     max_keys,
                     allowed_indexes: indexes.as_deref().map(split_ids),
                     read_shares: read_shares.as_deref().map(split_ids),
+                    disabled: match (suspend, resume) {
+                        (true, _) => Some(true),
+                        (_, true) => Some(false),
+                        _ => None,
+                    },
                 };
                 print_json(&client.put_tenant(&tenant, &request, if_match).await?)?
             }
@@ -1320,6 +1410,15 @@ pub async fn run_cli() -> Result<()> {
             } => print_json(
                 &client
                     .update_tenant_key_indexes(&tenant, &key_id, &split_ids(&indexes), if_match)
+                    .await?,
+            )?,
+            TenantsCommand::UpdateKey {
+                tenant,
+                key_id,
+                patch,
+            } => print_json(
+                &client
+                    .update_tenant_key(&tenant, &key_id, &patch.request()?, patch.if_match)
                     .await?,
             )?,
             TenantsCommand::RevokeKey {

@@ -293,8 +293,9 @@ pub(super) async fn revoke_tenant_key_handler(
     ))
 }
 
-/// `PATCH /_tenants/{tenant}/keys/{key_id}` — rewrite one of a tenant's keys'
-/// `allowed_indexes` in place (R9), within the tenant's scope and the caller's own.
+/// `PATCH /_tenants/{tenant}/keys/{key_id}` — change one of a tenant's keys in place: its
+/// `allowed_indexes` (R9), within the tenant's scope and the caller's own, and whether it is
+/// suspended and when it expires (R11).
 pub(super) async fn update_tenant_key_handler(
     Path((tenant, key_id)): Path<(String, String)>,
     State(state): State<AppState>,
@@ -303,11 +304,7 @@ pub(super) async fn update_tenant_key_handler(
     Json(patch): Json<KeyPatch>,
 ) -> Result<Response, AppError> {
     check_tenant(authz.as_deref(), &tenant)?;
-    check_grant(
-        authz.as_deref(),
-        Some(&patch.allowed_indexes),
-        &state.tenants.groups(),
-    )?;
+    check_patch(authz.as_deref(), &key_id, &patch, &state.tenants.groups())?;
     let view = state
         .tenants
         .update_tenant_key(&tenant, &key_id, patch, if_match(&headers)?)
@@ -360,8 +357,9 @@ pub(super) async fn create_key_handler(
     Ok(response)
 }
 
-/// `PATCH /_keys/{key_id}` — rewrite a key's `allowed_indexes` in place: a subscription change
-/// reaches the key its holder already has, from its next request on.
+/// `PATCH /_keys/{key_id}` — change a key in place: its `allowed_indexes`, so a subscription
+/// change reaches the key its holder already has, and whether it is suspended and when it
+/// expires (R11). Each holds from the key's next request on.
 pub(super) async fn update_key_handler(
     Path(key_id): Path<String>,
     State(state): State<AppState>,
@@ -370,11 +368,7 @@ pub(super) async fn update_key_handler(
     Json(patch): Json<KeyPatch>,
 ) -> Result<Response, AppError> {
     check_unbounded(authz.as_deref())?;
-    check_grant(
-        authz.as_deref(),
-        Some(&patch.allowed_indexes),
-        &state.tenants.groups(),
-    )?;
+    check_patch(authz.as_deref(), &key_id, &patch, &state.tenants.groups())?;
     let view = state
         .tenants
         .update_key(&key_id, patch, if_match(&headers)?)
@@ -536,6 +530,30 @@ fn check_not_administrator(authz: Option<&Authz>, what: &str) -> Result<(), AppE
         }
         _ => Ok(()),
     }
+}
+
+/// What a key patch is held to: a new list within the caller's own scope, and no suspension or
+/// expiry of the calling key itself (R11), which would lock its holder out with no key left to
+/// undo it.
+fn check_patch(
+    authz: Option<&Authz>,
+    key_id: &str,
+    patch: &KeyPatch,
+    groups: &IndexGroups,
+) -> Result<(), AppError> {
+    if let Some(list) = &patch.allowed_indexes {
+        check_grant(authz, Some(list), groups)?;
+    }
+    if let Some(Authz::Key(entry)) = authz
+        && entry.key_id() == key_id
+        && patch.ends_use()
+    {
+        return Err(AppError::forbidden(
+            "a key does not suspend or expire itself: it would be refused from its next request, \
+             with no key left to undo it. Use another key that manages this one",
+        ));
+    }
+    Ok(())
 }
 
 /// A caller with its own `allowed_indexes` grants only indexes within them: a portal scoped
@@ -763,6 +781,56 @@ mod tests {
             Some(StatusCode::FORBIDDEN)
         );
         assert!(check_unbounded(None).is_ok());
+    }
+
+    /// R11: a key suspends and expires other keys, never itself — that would lock its holder
+    /// out with no key left to undo it — and may still change its own indexes or resume itself.
+    #[test]
+    fn a_key_never_suspends_or_expires_itself() {
+        let ring = crate::auth::SecurityConfig {
+            enabled: true,
+            api_keys: vec![crate::auth::ApiKeyConfig {
+                key_hash: Some(
+                    crate::auth::ApiKey::generate()
+                        .unwrap()
+                        .digest()
+                        .to_config_value(),
+                ),
+                role: Some(crate::auth::Role::Provisioner),
+                tenant: Some("acme".to_string()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+        .load_keyring()
+        .unwrap();
+        let entry = std::sync::Arc::clone(&ring.entries()[0]);
+        let own = entry.key_id();
+        let authz = Authz::Key(entry);
+        let groups = IndexGroups::default();
+        let patch = |json: &str| serde_json::from_str::<KeyPatch>(json).unwrap();
+        for ending in [
+            r#"{"disabled": true}"#,
+            r#"{"expires_at": "2999-01-01T00:00:00Z"}"#,
+        ] {
+            let err = check_patch(Some(&authz), &own, &patch(ending), &groups).unwrap_err();
+            assert_eq!(err.status, Some(StatusCode::FORBIDDEN), "{ending}");
+            assert!(
+                check_patch(Some(&authz), "0badf00d", &patch(ending), &groups).is_ok(),
+                "{ending}"
+            );
+        }
+        for harmless in [
+            r#"{"disabled": false}"#,
+            r#"{"expires_at": null}"#,
+            r#"{"allowed_indexes": ["acme-docs"]}"#,
+        ] {
+            assert!(
+                check_patch(Some(&authz), &own, &patch(harmless), &groups).is_ok(),
+                "{harmless}"
+            );
+        }
+        assert!(check_patch(None, &own, &patch(r#"{"disabled": true}"#), &groups).is_ok());
     }
 
     /// A provisioner scoped `docs-*` sees and changes a group only when all it reaches is

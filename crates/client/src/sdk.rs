@@ -750,10 +750,21 @@ impl CameoClient {
         allowed_indexes: &[String],
         if_match: Option<u64>,
     ) -> Result<ManagedKeysResponse> {
+        self.update_key(key_id, &KeyPatchRequest::indexes(allowed_indexes), if_match)
+            .await
+    }
+
+    /// Change a key with no tenant in place: its indexes, whether it is suspended, when it
+    /// expires. The holder keeps the key it has; the change holds from its next request on.
+    pub async fn update_key(
+        &self,
+        key_id: &str,
+        patch: &KeyPatchRequest,
+        if_match: Option<u64>,
+    ) -> Result<ManagedKeysResponse> {
         let url = self.base_url.join(&format!("_keys/{key_id}"))?;
-        let body = serde_json::json!({ "allowed_indexes": allowed_indexes });
-        let builder = with_if_match(self.http.patch(url).json(&body), if_match);
-        self.send_json(builder, "Changing a key's indexes").await
+        let builder = with_if_match(self.http.patch(url).json(patch), if_match);
+        self.send_json(builder, "Changing a key").await
     }
 
     /// Revoke a key with no tenant; it fails from its next request on.
@@ -833,13 +844,25 @@ impl CameoClient {
         allowed_indexes: &[String],
         if_match: Option<u64>,
     ) -> Result<TenantResponse> {
+        let patch = KeyPatchRequest::indexes(allowed_indexes);
+        self.update_tenant_key(tenant, key_id, &patch, if_match)
+            .await
+    }
+
+    /// Change one of a tenant's keys in place: its indexes, within the tenant's scope, whether
+    /// it is suspended, when it expires. The holder keeps the key it has.
+    pub async fn update_tenant_key(
+        &self,
+        tenant: &str,
+        key_id: &str,
+        patch: &KeyPatchRequest,
+        if_match: Option<u64>,
+    ) -> Result<TenantResponse> {
         let url = self
             .base_url
             .join(&format!("_tenants/{tenant}/keys/{key_id}"))?;
-        let body = serde_json::json!({ "allowed_indexes": allowed_indexes });
-        let builder = with_if_match(self.http.patch(url).json(&body), if_match);
-        self.send_json(builder, "Changing a tenant key's indexes")
-            .await
+        let builder = with_if_match(self.http.patch(url).json(patch), if_match);
+        self.send_json(builder, "Changing a tenant key").await
     }
 
     /// Give `tenant` an index no tenant owns: counted, listed and owned as its own from now on.
@@ -918,6 +941,34 @@ pub struct KeyRequest {
     pub allowed_indexes: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub index_overrides: Option<std::collections::BTreeMap<String, String>>,
+    /// An RFC 3339 instant from which the key is refused. Omitted, it lasts until revoked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
+}
+
+/// A change to a key, made in place; an omitted field keeps its value, and at least one is
+/// named.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct KeyPatchRequest {
+    /// The key's new list: names, prefixes ending in `*`, `@group`s.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allowed_indexes: Option<Vec<String>>,
+    /// Suspend the key (`true`) or resume it (`false`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disabled: Option<bool>,
+    /// `Some(Some(instant))` sets an expiry, `Some(None)` removes it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<Option<String>>,
+}
+
+impl KeyPatchRequest {
+    /// A patch of the key's indexes alone.
+    pub fn indexes(allowed_indexes: &[String]) -> Self {
+        Self {
+            allowed_indexes: Some(allowed_indexes.to_vec()),
+            ..Default::default()
+        }
+    }
 }
 
 /// A tenant's settings as a caller writes them; an omitted field keeps its value.
@@ -934,6 +985,9 @@ pub struct TenantRequest {
     /// Indexes past the tenant's scope its keys may read; an empty list removes them.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub read_shares: Option<Vec<String>>,
+    /// Suspend every key of the tenant (`true`) or resume them (`false`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disabled: Option<bool>,
 }
 
 /// A key as a listing describes it: never the key, never its digest.
@@ -944,6 +998,12 @@ pub struct ManagedKey {
     pub role: String,
     /// The key's scope as the node resolved it: `docs-*`, `all indexes`, `acme-* (tenant)`.
     pub indexes: String,
+    /// The key is suspended.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub disabled: bool,
+    /// When the key stops working, in UTC.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1000,6 +1060,9 @@ pub struct TenantResponse {
     /// Indexes past the tenant's scope its keys read and never change.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_shares: Option<Vec<String>>,
+    /// The tenant is suspended: every key of it is refused.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub disabled: bool,
     pub keys: Vec<ManagedKey>,
     /// The indexes the tenant owns; present when one tenant is read.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
