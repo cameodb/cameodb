@@ -284,25 +284,43 @@ for _ in 1 2 3 4; do
     trickle_post > /dev/null &
     TRICKLE_PIDS+=($!)
 done
-# The permits are only held until the server times these out at 5 s, so the three checks
-# below have to land inside that window — hence a short wait here, not a generous one.
-sleep 3
-
-check_eq "health stays available while saturated" "200" "$(status "$BASE/_cluster/health")"
+# The permits are only held until the server times these out at 5 s, so every check below has
+# to land inside that window. Rather than sleep a fixed time and hope the window is still open,
+# probe until the writes are seen saturated — the trickles are admitted within moments — and run
+# the checks straight after, early in the window rather than at its edge.
+#
 # Four trickles against four permits: writes may hold only three (the door reserves one for
 # everything else), so three are admitted and the fourth is already refused. The writes are
-# what is saturated, so that is the class to probe; a search must still be admitted, which
-# is the point of the reservation. The index is created above, since a search
-# of one that does not is a 404.
+# what is saturated, so that is the class to probe; a search must still be admitted, which is
+# the point of the reservation. The index is created above, since a search of one that does not
+# is a 404.
+#
+# The trickles get a moment's start first: a probe that reached the server before them would take
+# a permit itself, a trickle would be shed instead, and the writes would never saturate.
+#
+# The 503 and its Retry-After are read from one response. Two requests could disagree: one shed,
+# then a second admitted because a permit came free in between, whose missing header would read
+# as a shed response without one.
 WRITE_ARGS=(-X POST "$BASE/api/probe/document/stream" -H "content-type: application/x-ndjson" -d "{\"id\":\"x\",\"doc\":{\"t\":\"y\"}}")
-check_eq "excess writes shed with 503" "503" "$(status "${WRITE_ARGS[@]}")"
-check_eq "a search is still admitted while writes are saturated" "200" \
-    "$(status -X POST "$BASE/api/probe/search" -H "content-type: application/json" -d "{\"query\":\"x\"}")"
-if curl -s -D - -o /dev/null -m 10 "${WRITE_ARGS[@]}" | grep -qi '^retry-after:'; then
+SHED_HEADERS=""
+SHED_CODE=""
+sleep 1
+for _ in $(seq 1 15); do
+    SHED_HEADERS="$(curl -s -D - -o /dev/null -m 10 "${WRITE_ARGS[@]}" | tr -d '\r')"
+    SHED_CODE="$(printf '%s\n' "$SHED_HEADERS" | awk 'NR==1 {print $2}')"
+    [ "$SHED_CODE" = 503 ] && break
+    sleep 0.2
+done
+
+check_eq "excess writes shed with 503" "503" "$SHED_CODE"
+if printf '%s\n' "$SHED_HEADERS" | grep -qi '^retry-after:'; then
     pass "503 carries Retry-After"
 else
-    fail "503 carries Retry-After"
+    fail "503 carries Retry-After" "$(printf '%s\n' "$SHED_HEADERS" | head -1)"
 fi
+check_eq "health stays available while saturated" "200" "$(status "$BASE/_cluster/health")"
+check_eq "a search is still admitted while writes are saturated" "200" \
+    "$(status -X POST "$BASE/api/probe/search" -H "content-type: application/json" -d "{\"query\":\"x\"}")"
 
 wait "${TRICKLE_PIDS[@]}" 2>/dev/null
 sleep 1
