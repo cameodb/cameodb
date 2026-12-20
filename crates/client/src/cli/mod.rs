@@ -629,7 +629,8 @@ pub enum ClientCommand {
 #[derive(clap::Args)]
 pub struct MintArgs {
     /// maintainer (read, write, and declare, change and drop indexes), writer (read and write)
-    /// or reader (read only); the node mints nothing more, and a maintainer only with a scope
+    /// or reader (read only); in a tenant, also provisioner, the tenant's administrator. The
+    /// node mints nothing more, and a maintainer only with a scope
     #[arg(long, value_enum)]
     role: MintRole,
     /// Who the key is for — an email address, an agent's name. Shown in listings and logs
@@ -650,6 +651,8 @@ pub struct MintArgs {
 
 #[derive(Copy, Clone, Debug, ValueEnum)]
 pub enum MintRole {
+    /// A tenant's administrator: minted into a tenant only
+    Provisioner,
     Maintainer,
     Writer,
     Reader,
@@ -694,6 +697,9 @@ pub enum TenantsCommand {
         /// Most bytes its indexes may occupy (0 = unlimited)
         #[arg(long)]
         max_bytes: Option<u64>,
+        /// Most keys its file may hold (0 = unlimited)
+        #[arg(long)]
+        max_keys: Option<usize>,
         /// The tenant's indexes, names, prefixes ending in `*` and @groups, comma-separated; a
         /// new tenant without it is scoped to `<tenant>-*`
         #[arg(long = "indexes", value_name = "INDEX[,INDEX...]")]
@@ -712,6 +718,17 @@ pub enum TenantsCommand {
         tenant: String,
         #[command(flatten)]
         mint: MintArgs,
+    },
+    /// Replace the indexes one of a tenant's keys may reach; the holder keeps the key
+    SetKeyIndexes {
+        tenant: String,
+        key_id: String,
+        /// Indexes the key may reach from now on, within the tenant's: names, prefixes ending
+        /// in `*` and @groups, comma-separated
+        #[arg(long = "indexes", value_name = "INDEX[,INDEX...]")]
+        indexes: String,
+        #[arg(long)]
+        if_match: Option<u64>,
     },
     /// Revoke one of a tenant's keys
     RevokeKey {
@@ -754,6 +771,7 @@ impl MintArgs {
     fn request(&self) -> KeyRequest {
         KeyRequest {
             role: match self.role {
+                MintRole::Provisioner => "provisioner",
                 MintRole::Maintainer => "maintainer",
                 MintRole::Writer => "writer",
                 MintRole::Reader => "reader",
@@ -1266,12 +1284,14 @@ pub async fn run_cli() -> Result<()> {
                 tenant,
                 max_indexes,
                 max_bytes,
+                max_keys,
                 indexes,
                 if_match,
             } => {
                 let request = TenantRequest {
                     max_indexes,
                     max_bytes,
+                    max_keys,
                     allowed_indexes: indexes.as_deref().map(split_ids),
                 };
                 print_json(&client.put_tenant(&tenant, &request, if_match).await?)?
@@ -1286,6 +1306,16 @@ pub async fn run_cli() -> Result<()> {
                     .await?;
                 deliver_minted(&minted, mint.key_out.as_deref())?;
             }
+            TenantsCommand::SetKeyIndexes {
+                tenant,
+                key_id,
+                indexes,
+                if_match,
+            } => print_json(
+                &client
+                    .update_tenant_key_indexes(&tenant, &key_id, &split_ids(&indexes), if_match)
+                    .await?,
+            )?,
             TenantsCommand::RevokeKey {
                 tenant,
                 key_id,

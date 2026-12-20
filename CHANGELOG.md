@@ -58,11 +58,34 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
   `/_keys` and `/_tenants/{tenant}/keys` mint it, but not for a key that would reach every
   index (`403`); the client's `--role maintainer`.
 
+- **Tenant administrators: a company manages its own keys.** A `provisioner` key that carries
+  `tenant` administers that tenant alone. It reads it — `GET /_tenants/{tenant}`, now with
+  `usage`, the indexes owned and their bytes on the node that answered — and mints, re-scopes and
+  revokes the tenant's keys, up to `maintainer`, and other administrators of the tenant, so it
+  rotates its own. Before, every key change went through the provisioning service. What widens
+  a reach stays the service's and is refused the administrator (`403`): the tenant's settings,
+  its deletion, adoption and release, `/_groups`, `/_keys`, and every other tenant; it reads and
+  writes no data. The service mints the first administrator with `POST /_tenants/{tenant}/keys`
+  and `"role": "provisioner"`; the API mints a provisioner only into a tenant (`403` in the keys
+  file), and `allowed_tenants` on one carrying a tenant is refused at startup.
+  - **`PATCH /_tenants/{tenant}/keys/{key_id}`** rewrites a tenant key's `allowed_indexes` in
+    place, within the tenant's scope and the caller's, as `PATCH /_keys/{key_id}` does.
+  - **`max_keys`** on `[security.tenants.<name>]` and `PUT /_tenants/{tenant}` bounds the keys
+    in the tenant's file, `0` (the default) unlimited; a mint past it is `403`.
+  - The client's `tenants set-key-indexes`, `tenants put --max-keys` and
+    `tenants create-key --role provisioner`; the SDK's `update_tenant_key_indexes`,
+    `TenantRequest::max_keys` and `TenantResponse::{max_keys, usage}`.
+
 - **`cameodb migrate`** upgrades a stopped node's data to this build's layout, ahead of the
   node's first start, and reports each shard it upgraded. It claims the data directories as the
   node does, so it refuses while a node holds them.
 
 ### Changed
+
+- **A `provisioner` key that carries `tenant` manages that tenant alone**, as its administrator.
+  Before, a provisioner's `tenant` changed nothing about which tenants it managed. **Check before
+  upgrading:** a provisioning service's key written with a `tenant` now reaches only that
+  tenant; remove `tenant` from it.
 
 - **A tenant that declares no `allowed_indexes` is scoped to `<tenant>-*`**, as a tenant made
   through `/_tenants` is, and so is a tenant a key names that has no `[security.tenants]` entry.

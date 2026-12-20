@@ -824,6 +824,24 @@ impl CameoClient {
         self.send_json(builder, "Revoking a tenant key").await
     }
 
+    /// Rewrite the `allowed_indexes` of one of a tenant's keys, within the tenant's scope. The
+    /// holder keeps the key it has; the new scope holds from its next request on.
+    pub async fn update_tenant_key_indexes(
+        &self,
+        tenant: &str,
+        key_id: &str,
+        allowed_indexes: &[String],
+        if_match: Option<u64>,
+    ) -> Result<TenantResponse> {
+        let url = self
+            .base_url
+            .join(&format!("_tenants/{tenant}/keys/{key_id}"))?;
+        let body = serde_json::json!({ "allowed_indexes": allowed_indexes });
+        let builder = with_if_match(self.http.patch(url).json(&body), if_match);
+        self.send_json(builder, "Changing a tenant key's indexes")
+            .await
+    }
+
     /// Give `tenant` an index no tenant owns: counted, listed and owned as its own from now on.
     /// Refused `409` while another tenant owns it, `400` outside the tenant's scope, and `403`
     /// past its `max_indexes` or `max_bytes`.
@@ -888,7 +906,8 @@ fn with_if_match(
     }
 }
 
-/// A key as a caller asks for one: `role` is `maintainer`, `writer` or `reader`.
+/// A key as a caller asks for one: `role` is `maintainer`, `writer` or `reader`, or
+/// `provisioner` for a tenant's administrator.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct KeyRequest {
     pub role: String,
@@ -908,6 +927,8 @@ pub struct TenantRequest {
     pub max_indexes: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_keys: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub allowed_indexes: Option<Vec<String>>,
 }
@@ -969,11 +990,24 @@ pub struct TenantResponse {
     pub revision: Option<u64>,
     pub max_indexes: usize,
     pub max_bytes: u64,
+    /// Most keys the tenant's file may hold; `0` is unlimited.
+    #[serde(default)]
+    pub max_keys: usize,
     pub allowed_indexes: Option<Vec<String>>,
     pub keys: Vec<ManagedKey>,
     /// The indexes the tenant owns; present when one tenant is read.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub indexes: Vec<String>,
+    /// What the tenant uses on the node that answered; present when one tenant is read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<TenantUsage>,
+}
+
+/// A tenant's usage on one node: what `max_indexes` and `max_bytes` are checked against there.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TenantUsage {
+    pub indexes: usize,
+    pub bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

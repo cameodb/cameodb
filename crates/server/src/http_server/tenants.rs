@@ -5,7 +5,10 @@
 //! become. The route table already required `key-manage`; here a caller is held to its
 //! `allowed_tenants`, and a caller bounded by it to its tenants — never the keys file — and to
 //! index scopes under its tenants' own names. A caller with its own `allowed_indexes` grants
-//! no index outside them, to a key or to a tenant.
+//! no index outside them, to a key or to a tenant. A tenant administrator — a `provisioner`
+//! carrying `tenant` (R9) — reads its tenant and mints, re-scopes and revokes its keys; what
+//! widens a reach (the tenant's settings, which indexes it owns, groups, keys with no tenant)
+//! stays the provisioning service's.
 
 use axum::{
     Extension, Json,
@@ -35,7 +38,8 @@ pub(super) async fn list_tenants_handler(
     Json(serde_json::json!({ "tenants": tenants }))
 }
 
-/// `GET /_tenants/{tenant}` — its settings, its keys, and the indexes it owns.
+/// `GET /_tenants/{tenant}` — its settings, its keys, the indexes it owns, and its usage on
+/// this node: the index count and their bytes, as the quotas count them.
 pub(super) async fn get_tenant_handler(
     Path(tenant): Path<String>,
     State(state): State<AppState>,
@@ -43,8 +47,15 @@ pub(super) async fn get_tenant_handler(
 ) -> Result<Json<JsonValue>, AppError> {
     check_tenant(authz.as_deref(), &tenant)?;
     let view = state.tenants.get(&tenant).map_err(to_app_error)?;
-    let indexes = owned_indexes(&state, &tenant).await?;
-    Ok(Json(with_indexes(view, indexes)))
+    let owned = owned_index_sizes(&state, &tenant).await?;
+    let bytes: u64 = owned.iter().map(|(_, bytes)| bytes).sum();
+    let indexes: Vec<String> = owned.into_iter().map(|(name, _)| name).collect();
+    let mut value = with_indexes(view, indexes);
+    value["usage"] = serde_json::json!({
+        "indexes": value["indexes"].as_array().map_or(0, Vec::len),
+        "bytes": bytes,
+    });
+    Ok(Json(value))
 }
 
 /// `PUT /_tenants/{tenant}` — create the tenant, or change its quota and index scope.
@@ -56,6 +67,7 @@ pub(super) async fn put_tenant_handler(
     Json(spec): Json<TenantSpec>,
 ) -> Result<Response, AppError> {
     check_tenant(authz.as_deref(), &tenant)?;
+    check_not_administrator(authz.as_deref(), "a tenant's settings")?;
     // A caller bounded to some tenants is bounded to their namespaces too: otherwise a partner
     // could give one of its tenants a scope reaching another company's indexes.
     if let Some(Authz::Key(entry)) = authz.as_deref()
@@ -103,6 +115,7 @@ pub(super) async fn delete_tenant_handler(
     headers: HeaderMap,
 ) -> Result<StatusCode, AppError> {
     check_tenant(authz.as_deref(), &tenant)?;
+    check_not_administrator(authz.as_deref(), "removing a tenant")?;
     let indexes = owned_indexes(&state, &tenant).await?;
     if !indexes.is_empty() {
         return Err(AppError::with_status(
@@ -133,6 +146,7 @@ pub(super) async fn adopt_index_handler(
     authz: Option<Extension<Authz>>,
 ) -> Result<Response, AppError> {
     check_tenant(authz.as_deref(), &tenant)?;
+    check_not_administrator(authz.as_deref(), "which indexes a tenant owns")?;
     state
         .tenants
         .check_adoptable(&tenant, &index)
@@ -148,6 +162,7 @@ pub(super) async fn release_index_handler(
     authz: Option<Extension<Authz>>,
 ) -> Result<Response, AppError> {
     check_tenant(authz.as_deref(), &tenant)?;
+    check_not_administrator(authz.as_deref(), "which indexes a tenant owns")?;
     set_owner(&state, index, OwnerChange::Release(tenant)).await
 }
 
@@ -252,6 +267,36 @@ pub(super) async fn revoke_tenant_key_handler(
         .await
         .map_err(to_app_error)?;
     let audited = format!("revision={}", view.revision.unwrap_or_default());
+    Ok(audited_json(
+        Json(serde_json::to_value(view).unwrap_or_default()),
+        audited,
+    ))
+}
+
+/// `PATCH /_tenants/{tenant}/keys/{key_id}` — rewrite one of a tenant's keys'
+/// `allowed_indexes` in place (R9), within the tenant's scope and the caller's own.
+pub(super) async fn update_tenant_key_handler(
+    Path((tenant, key_id)): Path<(String, String)>,
+    State(state): State<AppState>,
+    authz: Option<Extension<Authz>>,
+    headers: HeaderMap,
+    Json(patch): Json<KeyPatch>,
+) -> Result<Response, AppError> {
+    check_tenant(authz.as_deref(), &tenant)?;
+    check_grant(
+        authz.as_deref(),
+        Some(&patch.allowed_indexes),
+        &state.tenants.groups(),
+    )?;
+    let view = state
+        .tenants
+        .update_tenant_key(&tenant, &key_id, patch, if_match(&headers)?)
+        .await
+        .map_err(to_app_error)?;
+    let audited = format!(
+        "key_id={key_id} revision={}",
+        view.revision.unwrap_or_default()
+    );
     Ok(audited_json(
         Json(serde_json::to_value(view).unwrap_or_default()),
         audited,
@@ -446,9 +491,29 @@ fn check_unbounded_groups(authz: Option<&Authz>) -> Result<(), AppError> {
 
 fn check_unbounded_for(authz: Option<&Authz>, outside: &str) -> Result<(), AppError> {
     match authz {
+        Some(Authz::Key(entry)) if entry.administers().is_some() => {
+            Err(AppError::forbidden(format!(
+                "this key administers tenant '{}' alone; {outside} outside it",
+                entry.administers().unwrap_or_default()
+            )))
+        }
         Some(Authz::Key(entry)) if entry.is_tenant_scoped() => Err(AppError::forbidden(format!(
             "this key manages only its allowed_tenants; {outside} outside them"
         ))),
+        _ => Ok(()),
+    }
+}
+
+/// A tenant administrator manages its tenant's keys, and nothing that widens a reach:
+/// `what` is the provisioning service's (R9, decision 19).
+fn check_not_administrator(authz: Option<&Authz>, what: &str) -> Result<(), AppError> {
+    match authz {
+        Some(Authz::Key(entry)) if let Some(tenant) = entry.administers() => {
+            Err(AppError::forbidden(format!(
+                "this key administers tenant '{tenant}''s keys; {what} is the provisioning \
+                 service's to change"
+            )))
+        }
         _ => Ok(()),
     }
 }
@@ -509,24 +574,42 @@ fn if_match(headers: &HeaderMap) -> Result<Option<u64>, AppError> {
 
 /// The indexes on this node whose schema names `tenant` as owner.
 async fn owned_indexes(state: &AppState, tenant: &str) -> Result<Vec<String>, AppError> {
-    let listing = state
+    let listing = list_indexes(state, false).await?;
+    Ok(owned_in(&listing, tenant)
+        .filter_map(|index| index["name"].as_str().map(str::to_string))
+        .collect())
+}
+
+/// [`owned_indexes`] with each one's bytes on this node — Tantivy and redb, what the byte
+/// quota counts.
+async fn owned_index_sizes(state: &AppState, tenant: &str) -> Result<Vec<(String, u64)>, AppError> {
+    let listing = list_indexes(state, true).await?;
+    Ok(owned_in(&listing, tenant)
+        .filter_map(|index| {
+            let name = index["name"].as_str()?.to_string();
+            Some((name, index["total_size_bytes"].as_u64().unwrap_or(0)))
+        })
+        .collect())
+}
+
+async fn list_indexes(state: &AppState, include_data_size: bool) -> Result<JsonValue, AppError> {
+    state
         .router
         .route_and_handle(
-            ClientOp::ListIndexes {
-                include_data_size: false,
-            },
+            ClientOp::ListIndexes { include_data_size },
             None,
             OperationType::Read,
         )
         .await
-        .map_err(AppError::from_route)?;
-    Ok(listing["indexes"]
+        .map_err(AppError::from_route)
+}
+
+fn owned_in<'a>(listing: &'a JsonValue, tenant: &'a str) -> impl Iterator<Item = &'a JsonValue> {
+    listing["indexes"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|index| index["tenant"].as_str() == Some(tenant))
-        .filter_map(|index| index["name"].as_str().map(str::to_string))
-        .collect())
+        .filter(move |index| index["tenant"].as_str() == Some(tenant))
 }
 
 fn with_indexes(view: TenantView, indexes: Vec<String>) -> JsonValue {

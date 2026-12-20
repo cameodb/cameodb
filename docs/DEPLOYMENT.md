@@ -376,6 +376,12 @@ cameodb client --api-key-file portal.key keys create --role reader \
 # The publisher whose data that is becomes a tenant, and owns the indexes loaded before it.
 cameodb client --api-key-file portal.key tenants put publisher --indexes '@bulletin'
 cameodb client --api-key-file portal.key tenants adopt publisher bulletin_hr
+# The publisher manages its own people: the portal mints its first administrator, which mints,
+# re-scopes and revokes the publisher's keys from then on.
+cameodb client --api-key-file portal.key tenants create-key publisher --role provisioner \
+  --label it@publisher.com --key-out publisher-admin.key
+cameodb client --api-key-file publisher-admin.key tenants create-key publisher \
+  --role maintainer --label ops@publisher.com --key-out ops.key
 ```
 
 | File | Mode | Owner | Why |
@@ -385,11 +391,13 @@ cameodb client --api-key-file portal.key tenants adopt publisher bulletin_hr
 
 The portal's key is the operator's: it lives in `keys/` or `cameodb.toml`, which the node
 cannot write, and the API mints only `maintainer`, `writer` and `reader` keys — a maintainer
-only with a scope, its own or its tenant's — so a portal can never mint itself an admin or
-another provisioner. Rotate it like any key. `allowed_tenants` on it bounds
-it to some tenants; `allowed_indexes` on it bounds what it grants — every key it mints or
-changes, and every tenant scope it sets, must lie within that list, so a portal for one product
-cannot hand out keys to another's indexes.
+only with a scope, its own or its tenant's — and a provisioner only into a tenant, where it
+administers that tenant alone. A portal can never mint itself an admin or another portal.
+Rotate it like any key. `allowed_tenants` on it bounds it to some tenants; `allowed_indexes` on
+it bounds what it grants — every key it mints or changes, and every tenant scope it sets, must
+lie within that list, so a portal for one product cannot hand out keys to another's indexes. A
+tenant's administrator changes nothing the portal decides — the tenant's settings and scope,
+which indexes it owns, groups — and `max_keys` on the tenant bounds how many keys it mints.
 
 **Give every key the portal mints an `allowed_indexes` list.** A key without one reaches every
 index — beside tenants, every tenant's too, since a tenant's scope bounds its own keys and

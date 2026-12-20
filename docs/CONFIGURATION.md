@@ -873,6 +873,13 @@ label = "partner-x-portal"
 allowed_tenants = ["partner-x-*"]
 ```
 
+A `provisioner` that carries `tenant` is that **tenant's administrator**: a company manages its
+own people through it. It reads its tenant and mints, re-scopes and revokes the tenant's keys —
+up to `maintainer`, and other administrators — and nothing else: no other tenant, no tenant
+setting, no adoption, no group, no key with no tenant. `allowed_tenants` on it is refused at
+startup. The provisioning service mints the first one through `POST /_tenants/{tenant}/keys`;
+the API mints a provisioner into a tenant only.
+
 `allowed_indexes` applies on top of the role and holds everywhere a key can reach: naming
 another index is refused, and `/_indexes`, the MCP catalog and the MCP resource list return
 only the indexes that key may see. An entry is an exact index name, a prefix ending in `*`, or a
@@ -993,9 +1000,14 @@ tenant = "acme"
 [security.tenants.acme]
 max_indexes = 20                 # most indexes acme may own (0 = unlimited)
 max_bytes = 53687091200          # 50 GiB across all of them (0 = unlimited)
+max_keys = 50                    # most keys acme's file may hold (0 = unlimited)
 ```
 
-Both ceilings default to `0`, unlimited, and a tenant with no `[security.tenants]` entry has no
+`max_keys` bounds the keys in the tenant's own file, which its administrator mints into: every
+key minted through the node rewrites that file and reloads the key ring, so a tenant minting
+without end would slow both for every tenant. A mint past it is refused `403`.
+
+The ceilings default to `0`, unlimited, and a tenant with no `[security.tenants]` entry has no
 ceiling at all — so an upgrade, or a key given a tenant before anyone has decided its limits,
 changes nothing. Several keys may name one tenant; they share its quota.
 

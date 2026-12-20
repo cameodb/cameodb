@@ -345,6 +345,12 @@ pub struct TenantQuota {
     #[serde(default)]
     pub max_indexes: usize,
 
+    /// Most keys the tenant's own file may hold. `0` (the default) is unlimited. Every key
+    /// minted through the node rewrites the tenant's file and reloads the ring, so a tenant
+    /// administrator minting without end would slow both for every tenant (R9).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub max_keys: usize,
+
     /// Most bytes this tenant's indexes may occupy in total. `0` (the default) is unlimited.
     ///
     /// Measured from a cached reading rather than a fresh walk of every index directory, so a
@@ -362,6 +368,10 @@ pub struct TenantQuota {
     /// other half of what a tenant is, and moves with a reload the same way.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowed_indexes: Option<Vec<String>>,
+}
+
+fn is_zero(value: &usize) -> bool {
+    *value == 0
 }
 
 impl TenantQuota {
@@ -1247,6 +1257,15 @@ impl SecurityConfig {
                 ),
                 Some(tenant) => Some(tenant.to_string()),
             };
+            // A tenant administrator manages its own tenant and no other (R9): a list of
+            // tenants on it would read as a reach it does not have.
+            if let (Role::Provisioner, Some(tenant), Some(_)) = (role, &tenant, &allowed_tenants) {
+                bail!(
+                    "{origin}: a provisioner with tenant '{tenant}' administers that tenant \
+                     alone, so allowed_tenants on it is refused. Remove allowed_tenants, or \
+                     remove tenant to make it a provisioning service's key"
+                );
+            }
 
             // A key narrows within its tenant's scope and never reaches past it. Refused
             // rather than intersected silently: a key list naming an index the tenant cannot
@@ -1619,11 +1638,25 @@ impl KeyEntry {
     }
 
     /// Whether this key may manage `tenant`. Only meaningful with `key-manage`; the tenant
-    /// routes check the capability first.
+    /// routes check the capability first. A tenant administrator manages its own alone.
     pub fn allows_tenant(&self, tenant: &str) -> bool {
+        if let Some(own) = self.administers() {
+            return own == tenant;
+        }
         self.allowed_tenants
             .as_ref()
             .is_none_or(|scope| scope.allows(tenant))
+    }
+
+    /// The tenant this key administers, when it is a tenant administrator: a `provisioner`
+    /// that carries `tenant` (R9). It mints, re-scopes and revokes that tenant's keys, and
+    /// changes nothing the provisioning service decides: the tenant's settings, which indexes
+    /// it owns, groups, keys with no tenant.
+    pub fn administers(&self) -> Option<&str> {
+        match self.role {
+            Role::Provisioner => self.tenant.as_deref(),
+            _ => None,
+        }
     }
 
     /// What of `grant` lies outside this key's own scope, when this key — a provisioner —
@@ -1645,9 +1678,10 @@ impl KeyEntry {
             .find_map(|own| own.first_outside(&grant))
     }
 
-    /// True when this key may manage only some tenants.
+    /// True when this key may manage only some tenants: by `allowed_tenants`, or as a tenant
+    /// administrator.
     pub fn is_tenant_scoped(&self) -> bool {
-        self.allowed_tenants.is_some()
+        self.allowed_tenants.is_some() || self.administers().is_some()
     }
 
     /// This key's index scope, rendered for a log line.
@@ -3262,6 +3296,39 @@ mod tests {
 
     /// On a key that cannot manage tenants the field would read as a restriction and be none;
     /// empty, it would read as none and mean everything refused.
+    /// A provisioner carrying `tenant` administers that tenant alone; `allowed_tenants` on it
+    /// is refused, and an admin carrying a tenant is no administrator (R9).
+    #[test]
+    fn a_provisioner_with_a_tenant_administers_it_alone() {
+        let ring = scoped(
+            &[("acme", None)],
+            vec![
+                tenant_key(Role::Provisioner, Some("acme"), None),
+                tenant_key(Role::Admin, Some("acme"), None),
+            ],
+        )
+        .load_keyring()
+        .unwrap();
+        let administrator = &ring.entries()[0];
+        assert_eq!(administrator.administers(), Some("acme"));
+        assert!(administrator.allows_tenant("acme"));
+        assert!(!administrator.allows_tenant("beta"));
+        assert!(administrator.is_tenant_scoped());
+        let admin = &ring.entries()[1];
+        assert_eq!(admin.administers(), None);
+        assert!(admin.allows_tenant("beta"));
+
+        let mut key = tenant_key(Role::Provisioner, Some("acme"), None);
+        key.allowed_tenants = Some(list(&["acme"]));
+        let err = format!(
+            "{:#}",
+            scoped(&[("acme", None)], vec![key])
+                .load_keyring()
+                .unwrap_err()
+        );
+        assert!(err.contains("administers that tenant alone"), "{err}");
+    }
+
     #[test]
     fn allowed_tenants_is_refused_empty_or_on_a_key_that_manages_none() {
         let mut writer = tenant_key(Role::Writer, None, None);

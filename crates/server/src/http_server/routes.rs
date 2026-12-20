@@ -53,6 +53,7 @@ use crate::http_server::tenants::{
     delete_tenant_handler, get_group_handler, get_tenant_handler, list_groups_handler,
     list_keys_handler, list_tenants_handler, put_group_handler, put_tenant_handler,
     release_index_handler, revoke_key_handler, revoke_tenant_key_handler, update_key_handler,
+    update_tenant_key_handler,
 };
 use crate::http_server::write::{
     bulk_delete_handler, bulk_write_handler, delete_by_query_handler, delete_document_handler,
@@ -257,7 +258,7 @@ pub fn create_router(state: AppState, config: &RouterConfig<'_>) -> (Router, Mcp
         .route("/_tenants/{tenant}/keys", post(create_tenant_key_handler))
         .route(
             "/_tenants/{tenant}/keys/{key_id}",
-            delete(revoke_tenant_key_handler),
+            patch(update_tenant_key_handler).delete(revoke_tenant_key_handler),
         )
         .route(
             "/_tenants/{tenant}/indexes/{index}",

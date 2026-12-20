@@ -85,6 +85,7 @@ pub enum TenantError {
 pub struct TenantSpec {
     pub max_indexes: Option<usize>,
     pub max_bytes: Option<u64>,
+    pub max_keys: Option<usize>,
     pub allowed_indexes: Option<Vec<String>>,
 }
 
@@ -147,6 +148,7 @@ pub struct TenantView {
     pub revision: Option<u64>,
     pub max_indexes: usize,
     pub max_bytes: u64,
+    pub max_keys: usize,
     pub allowed_indexes: Option<Vec<String>>,
     pub keys: Vec<KeyView>,
 }
@@ -289,25 +291,7 @@ impl TenantStore {
         patch: KeyPatch,
         if_match: Option<u64>,
     ) -> Result<KeysView, TenantError> {
-        // As on mint: the pattern's own fault, before anything is written.
-        crate::auth::IndexScope::parse(&patch.allowed_indexes, &self.groups())
-            .map_err(TenantError::Refused)?;
-        let _guard = self.lock.lock().await;
-        let (path, file) = self.open(Slot::Keys)?;
-        let not_found = || TenantError::KeyNotFound {
-            place: "in the keys file".to_string(),
-            key_id: key_id.to_string(),
-        };
-        let mut file = file.ok_or_else(not_found)?;
-        check_revision(Slot::Keys, Some(&file), if_match)?;
-        let entry = file
-            .security
-            .api_keys
-            .iter_mut()
-            .find(|entry| has_key_id(entry, key_id))
-            .ok_or_else(not_found)?;
-        entry.allowed_indexes = Some(patch.allowed_indexes);
-        let revision = self.commit(&path, Slot::Keys, file)?;
+        let revision = self.patch_key(Slot::Keys, key_id, patch, if_match).await?;
         let (_, file) = self.open(Slot::Keys)?;
         let mut view = self.keys_view(file.as_ref());
         view.revision = revision;
@@ -414,6 +398,9 @@ impl TenantStore {
         if let Some(max) = spec.max_bytes {
             quota.max_bytes = max;
         }
+        if let Some(max) = spec.max_keys {
+            quota.max_keys = max;
+        }
         if let Some(indexes) = spec.allowed_indexes {
             quota.allowed_indexes = Some(indexes);
         }
@@ -472,6 +459,20 @@ impl TenantStore {
         check_revision(slot, Some(&file), if_match)?;
         remove_key(&mut file, key_id, &format!("in tenant '{tenant}'"))?;
         self.commit(&path, slot, file)?;
+        self.get(tenant)
+    }
+
+    /// Rewrite the `allowed_indexes` of one of a tenant's keys in place (R9). The loader holds
+    /// the new list within the tenant's scope, as it holds every tenant key's.
+    pub async fn update_tenant_key(
+        &self,
+        tenant: &str,
+        key_id: &str,
+        patch: KeyPatch,
+        if_match: Option<u64>,
+    ) -> Result<TenantView, TenantError> {
+        self.patch_key(Slot::Tenant(tenant), key_id, patch, if_match)
+            .await?;
         self.get(tenant)
     }
 
@@ -611,21 +612,72 @@ impl TenantStore {
 
     // ---- Shared
 
+    /// Rewrite one key's `allowed_indexes` in `slot`'s file, returning the file's new revision.
+    /// The key, its id, role and label stay; the new scope holds from its next request on.
+    async fn patch_key(
+        &self,
+        slot: Slot<'_>,
+        key_id: &str,
+        patch: KeyPatch,
+        if_match: Option<u64>,
+    ) -> Result<u64, TenantError> {
+        // As on mint: the pattern's own fault, before anything is written.
+        crate::auth::IndexScope::parse(&patch.allowed_indexes, &self.groups())
+            .map_err(TenantError::Refused)?;
+        let _guard = self.lock.lock().await;
+        let (path, file) = self.open(slot)?;
+        let place = match slot {
+            Slot::Tenant(tenant) => format!("in tenant '{tenant}'"),
+            _ => "in the keys file".to_string(),
+        };
+        let not_found = || TenantError::KeyNotFound {
+            place: place.clone(),
+            key_id: key_id.to_string(),
+        };
+        let mut file = match (file, slot) {
+            (Some(file), _) => file,
+            (None, Slot::Tenant(tenant)) => return Err(TenantError::NotFound(tenant.to_string())),
+            (None, _) => return Err(not_found()),
+        };
+        check_revision(slot, Some(&file), if_match)?;
+        let entry = file
+            .security
+            .api_keys
+            .iter_mut()
+            .find(|entry| has_key_id(entry, key_id))
+            .ok_or_else(not_found)?;
+        entry.allowed_indexes = Some(patch.allowed_indexes);
+        self.commit(&path, slot, file)
+    }
+
     /// Mint a key into `slot`: the keys file, created on the first key, or a tenant's file,
-    /// which must exist. At most `maintainer`: a key the API mints can never manage keys or the
-    /// node. A maintainer only with a scope — its own list, or its tenant's — since one reaching
-    /// every index could drop every index.
+    /// which must exist. At most `maintainer`: a key the API mints never runs the node. A
+    /// maintainer only with a scope — its own list, or its tenant's — since one reaching every
+    /// index could drop every index. A `provisioner` only into a tenant, where it administers
+    /// that tenant alone (R9); one with no tenant would manage every tenant. A tenant's
+    /// `max_keys` bounds what its file holds.
     async fn mint(
         &self,
         slot: Slot<'_>,
         spec: KeySpec,
         if_match: Option<u64>,
     ) -> Result<MintedKey, TenantError> {
-        if !matches!(spec.role, Role::Maintainer | Role::Writer | Role::Reader) {
-            return Err(TenantError::Forbidden(format!(
-                "the API mints maintainer, writer and reader keys only, not '{}'",
-                spec.role
-            )));
+        match (spec.role, slot) {
+            (Role::Maintainer | Role::Writer | Role::Reader, _) => {}
+            (Role::Provisioner, Slot::Tenant(_)) => {}
+            (Role::Provisioner, _) => {
+                return Err(TenantError::Forbidden(
+                    "the API mints a provisioner only into a tenant, where it administers that \
+                     tenant alone; a provisioner with no tenant is the operator's to write"
+                        .to_string(),
+                ));
+            }
+            (role, _) => {
+                return Err(TenantError::Forbidden(format!(
+                    "the API mints maintainer, writer and reader keys, and a tenant's \
+                     provisioner, not '{role}'"
+                )));
+            }
         }
         // Checked before anything is written, so the caller hears the pattern's own fault
         // rather than the loader's account of a file it then had to undo.
@@ -656,6 +708,20 @@ impl TenantStore {
             },
             (None, Some(tenant)) => return Err(TenantError::NotFound(tenant.clone())),
         };
+        if let Some(tenant) = &tenant {
+            let max = file
+                .security
+                .tenants
+                .get(tenant)
+                .map_or(0, |quota| quota.max_keys);
+            let held = file.security.api_keys.len();
+            if max > 0 && held >= max {
+                return Err(TenantError::Forbidden(format!(
+                    "tenant '{tenant}' holds {held} of {max} permitted keys (max_keys); revoke \
+                     one, or have the provisioning service raise max_keys"
+                )));
+            }
+        }
         // Every tenant has a scope (`<tenant>-*` when it declares none), so only a key in the
         // keys file can reach every index.
         if spec.role == Role::Maintainer && tenant.is_none() && spec.allowed_indexes.is_none() {
@@ -879,6 +945,7 @@ impl TenantStore {
             revision,
             max_indexes: quota.max_indexes,
             max_bytes: quota.max_bytes,
+            max_keys: quota.max_keys,
             allowed_indexes: Some(quota.scope_list(tenant)),
             keys,
         }
@@ -2017,15 +2084,139 @@ mod tests {
             .put_tenant("acme", TenantSpec::default(), None)
             .await
             .unwrap();
-        for role in [Role::Admin, Role::Provisioner] {
-            let spec = KeySpec { role, ..writer() };
-            let err = node
-                .store
-                .create_tenant_key("acme", spec, None)
-                .await
-                .unwrap_err();
-            assert!(matches!(err, TenantError::Forbidden(_)), "{err}");
-        }
+        let spec = KeySpec {
+            role: Role::Admin,
+            ..writer()
+        };
+        let err = node
+            .store
+            .create_tenant_key("acme", spec, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, TenantError::Forbidden(_)), "{err}");
+    }
+
+    /// A provisioner is minted into a tenant, where it administers that tenant alone, and never
+    /// into the keys file, where it would manage every tenant (R9).
+    #[tokio::test]
+    async fn a_provisioner_is_minted_only_into_a_tenant_and_administers_it_alone() {
+        let node = node("tenant-{tenant}.toml", "");
+        let err = node
+            .store
+            .create_key(user("svc", Role::Provisioner, None), None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, TenantError::Forbidden(_)), "{err}");
+
+        node.store
+            .put_tenant("acme", TenantSpec::default(), None)
+            .await
+            .unwrap();
+        let minted = node
+            .store
+            .create_tenant_key("acme", user("it@acme.com", Role::Provisioner, None), None)
+            .await
+            .unwrap();
+        let ring = node.keys.current();
+        let entry = ring.authenticate(&minted.key).unwrap();
+        assert_eq!(entry.administers(), Some("acme"));
+        assert!(entry.allows_tenant("acme"));
+        assert!(!entry.allows_tenant("beta"));
+        assert!(entry.is_tenant_scoped());
+        assert!(!entry.has(crate::auth::Capability::Read));
+    }
+
+    /// `max_keys` bounds what the tenant's file holds; a revoked key frees its place (R9).
+    #[tokio::test]
+    async fn max_keys_refuses_the_next_mint() {
+        let node = node("tenant-{tenant}.toml", "");
+        let spec = TenantSpec {
+            max_keys: Some(2),
+            ..Default::default()
+        };
+        node.store.put_tenant("acme", spec, None).await.unwrap();
+        assert_eq!(node.store.get("acme").unwrap().max_keys, 2);
+        let first = node
+            .store
+            .create_tenant_key("acme", writer(), None)
+            .await
+            .unwrap();
+        node.store
+            .create_tenant_key("acme", writer(), None)
+            .await
+            .unwrap();
+        let err = node
+            .store
+            .create_tenant_key("acme", writer(), None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, TenantError::Forbidden(reason) if reason.contains("2 of 2")),
+            "{err}"
+        );
+        node.store
+            .revoke_tenant_key("acme", &first.key_id, None)
+            .await
+            .unwrap();
+        node.store
+            .create_tenant_key("acme", writer(), None)
+            .await
+            .unwrap();
+    }
+
+    /// A tenant key's list is rewritten in place, within the tenant's scope; one past it is
+    /// refused by the loader and the file is as it was (R9).
+    #[tokio::test]
+    async fn a_tenant_keys_indexes_are_changed_in_place() {
+        let node = node("tenant-{tenant}.toml", "");
+        node.store
+            .put_tenant("acme", TenantSpec::default(), None)
+            .await
+            .unwrap();
+        let minted = node
+            .store
+            .create_tenant_key("acme", writer(), None)
+            .await
+            .unwrap();
+        let patch = |list: &[&str]| KeyPatch {
+            allowed_indexes: list.iter().map(|i| i.to_string()).collect(),
+        };
+        let view = node
+            .store
+            .update_tenant_key("acme", &minted.key_id, patch(&["acme-wiki"]), Some(2))
+            .await
+            .unwrap();
+        assert_eq!(view.revision, Some(3));
+        let ring = node.keys.current();
+        let entry = ring.authenticate(&minted.key).unwrap();
+        assert!(entry.allows_index("acme-wiki"));
+        assert!(!entry.allows_index("acme-docs"));
+
+        let err = node
+            .store
+            .update_tenant_key("acme", &minted.key_id, patch(&["beta-docs"]), None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, TenantError::Refused(_)), "{err}");
+        assert!(
+            node.keys
+                .current()
+                .authenticate(&minted.key)
+                .unwrap()
+                .allows_index("acme-wiki")
+        );
+        let err = node
+            .store
+            .update_tenant_key("acme", "00000000", patch(&["acme-wiki"]), None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, TenantError::KeyNotFound { .. }), "{err}");
+        let err = node
+            .store
+            .update_tenant_key("beta", &minted.key_id, patch(&["acme-wiki"]), None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, TenantError::NotFound(_)), "{err}");
     }
 
     /// A maintainer is minted with a scope — its own list, or its tenant's — and never without:

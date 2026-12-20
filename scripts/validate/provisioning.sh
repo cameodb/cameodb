@@ -7,7 +7,8 @@
 # watcher, a company tenant beside individuals, a partner provisioner held to its tenants, a
 # group of indexes with no common prefix named by a key as @group, an index loaded before its
 # tenant adopted by it and released, a tenant's maintainer declaring, changing and dropping its
-# indexes, and all of it surviving a restart — with no minted key in the log or on disk.
+# indexes, a company administering its own keys, and all of it surviving a restart — with no
+# minted key in the log or on disk.
 
 set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -329,6 +330,35 @@ check_eq "a maintainer reaching every index is not minted" "403" \
 check_eq "one with a list is"               "201" \
     "$(code "$PORTAL_KEY" -X POST "$BASE/_keys" -H "$json" -d '{"role":"maintainer","allowed_indexes":["docs-*"],"label":"docs-ops"}')"
 
+section "a company administers its own keys"
+client "$WORK/portal.key" tenants create-key acme --role provisioner --label it@acme.com \
+    --key-out "$WORK/acme-admin.key" 2>/dev/null
+ACME_ADMIN_KEY="$(cat "$WORK/acme-admin.key" 2>/dev/null)"
+check_eq "the administrator reads its tenant's usage" "2" \
+    "$(client "$WORK/acme-admin.key" tenants show acme 2>/dev/null | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["usage"]["indexes"])')"
+client "$WORK/acme-admin.key" tenants create-key acme --role reader --label bo@acme.com \
+    --indexes acme-docs --key-out "$WORK/bo.key" 2>"$WORK/bo.about"
+BO_KEY="$(cat "$WORK/bo.key" 2>/dev/null)"
+BO_ID="$(grep -o '"key_id": "[0-9a-f]*"' "$WORK/bo.about" | grep -o '[0-9a-f]\{8\}')"
+check_eq "it mints a reader for its people"  "200" "$(search "$BO_KEY" acme-docs)"
+client "$WORK/acme-admin.key" tenants set-key-indexes acme "$BO_ID" --indexes acme-shared >/dev/null 2>&1
+check_eq "and re-scopes it in place"         "403" "$(search "$BO_KEY" acme-docs)"
+check_eq "within the tenant only"            "403" \
+    "$(code "$ACME_ADMIN_KEY" -X PATCH "$BASE/_tenants/acme/keys/$BO_ID" -H "$json" -d '{"allowed_indexes":["docs-public"]}')"
+client "$WORK/acme-admin.key" tenants revoke-key acme "$BO_ID" >/dev/null 2>&1
+check_eq "and revokes it"                    "401" "$(search "$BO_KEY" acme-shared)"
+check_eq "it changes no tenant setting"      "403" "$(code "$ACME_ADMIN_KEY" -X PUT "$BASE/_tenants/acme" -H "$json" -d '{"max_indexes":9}')"
+check_eq "it adopts nothing"                 "403" "$(code "$ACME_ADMIN_KEY" -X PUT "$BASE/_tenants/acme/indexes/acme-docs")"
+check_eq "it reaches no other tenant"        "403" "$(code "$ACME_ADMIN_KEY" "$BASE/_tenants/beta")"
+check_eq "nor the keys with no tenant"       "403" "$(code "$ACME_ADMIN_KEY" "$BASE/_keys")"
+check_eq "nor the groups"                    "403" "$(code "$ACME_ADMIN_KEY" "$BASE/_groups")"
+check_eq "nor any data"                      "403" "$(search "$ACME_ADMIN_KEY" acme-docs)"
+check_eq "a provisioner with no tenant is not minted" "403" \
+    "$(code "$PORTAL_KEY" -X POST "$BASE/_keys" -H "$json" -d '{"role":"provisioner"}')"
+check_eq "max_keys is set by the service"    "200" "$(code "$PORTAL_KEY" -X PUT "$BASE/_tenants/acme" -H "$json" -d '{"max_keys":3}')"
+check_eq "and refuses the next mint"         "403" \
+    "$(code "$ACME_ADMIN_KEY" -X POST "$BASE/_tenants/acme/keys" -H "$json" -d '{"role":"reader"}')"
+
 section "revocation"
 client "$WORK/portal.key" keys revoke "$JANE_ID" >/dev/null 2>&1
 check_eq "a revoked key is refused at once" "401" "$(search "$JANE_KEY" docs-public)"
@@ -342,6 +372,7 @@ check_eq "eve's key survives"           "200" "$(search "$EVE_KEY" acme-shared)"
 check_eq "the hand-written key survives" "200" "$(search "$HAND_KEY" docs-public)"
 check_eq "the group survives"           "200" "$(search "$IVA_KEY" bulletin_it)"
 check_eq "the adopted owner survives"   "publisher" "$(owner_of bulletin_it)"
+check_eq "the tenant's administrator survives" "200" "$(code "$ACME_ADMIN_KEY" "$BASE/_tenants/acme")"
 check_eq "released, its last index"    "200" "$(code "$PORTAL_KEY" -X DELETE "$BASE/_tenants/publisher/indexes/bulletin_it")"
 check_eq "the tenant is deleted"        "204" "$(code "$PORTAL_KEY" -X DELETE "$BASE/_tenants/publisher")"
 check_eq "and the index stays"          "200" "$(search "$IVA_KEY" bulletin_it)"
@@ -352,7 +383,7 @@ check_eq "ann's changed scope survives"  "404" "$(search "$ANN_KEY" docs-later)"
 
 section "no minted key is written down"
 leaked=""
-for key in "$JANE_KEY" "$AGENT_KEY" "$ANA_KEY" "$EVE_KEY" "$IVA_KEY" "$KEEPER_KEY"; do
+for key in "$JANE_KEY" "$AGENT_KEY" "$ANA_KEY" "$EVE_KEY" "$IVA_KEY" "$KEEPER_KEY" "$ACME_ADMIN_KEY" "$BO_KEY"; do
     if grep -rqF "$key" "$WORK/server.log" "$WORK/keys.d" "$WORK/node.toml"; then leaked="yes"; fi
 done
 if [ -z "$leaked" ]; then

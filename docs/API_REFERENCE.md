@@ -53,7 +53,7 @@ Both return `{"error": …, "message": …}`. An unknown path answers `401` with
 | `POST` | `/_admin/index/{index}/evict-writer` | `node-admin` |
 | `GET` `POST` `DELETE` | `/_keys`, `/_keys/{key_id}` | `key-manage` |
 | `GET` `PUT` `DELETE` | `/_tenants`, `/_tenants/{tenant}` | `key-manage` |
-| `POST` `DELETE` | `/_tenants/{tenant}/keys`, `/_tenants/{tenant}/keys/{key_id}` | `key-manage` |
+| `POST` `PATCH` `DELETE` | `/_tenants/{tenant}/keys`, `/_tenants/{tenant}/keys/{key_id}` | `key-manage` |
 | `PUT` `DELETE` | `/_tenants/{tenant}/indexes/{index}` | `key-manage`, on the index |
 | `GET` `PUT` `DELETE` | `/_groups`, `/_groups/{group}` | `key-manage` |
 | `POST` `GET` `DELETE` | `/mcp` | `read` at the endpoint, then per tool |
@@ -2100,7 +2100,9 @@ keys` names (see the configuration guide), which the node writes, reloads throug
 loader startup uses, and restores if that loader refuses a change.
 
 Every route needs `key-manage` — the `provisioner` role, or `admin` — held without
-`allowed_tenants`: a key bounded to some tenants manages those tenants only (`403` here).
+`allowed_tenants` and outside a tenant: a key bounded to some tenants, or a tenant's
+administrator, manages those tenants only (`403` here). The API mints no `provisioner` here: one
+with no tenant would manage every tenant (`403`).
 
 | Method | Path | |
 |--------|------|---|
@@ -2144,16 +2146,31 @@ Every route needs `key-manage` — the `provisioner` role, or `admin`. A key wit
 may scope a tenant only to indexes named after it (`{tenant}-…`). These routes are not under
 `/_admin`, so they are mounted under every profile, `external` included.
 
+**A tenant's administrator** is a `provisioner` key that carries `tenant`: the company manages
+its own people through it. It reaches its own tenant and no other: `GET /_tenants/{tenant}`, and
+minting, re-scoping and revoking the tenant's keys — up to `maintainer`, and other
+administrators of the tenant, so it rotates its own. What widens a reach stays the provisioning
+service's, and the administrator is refused it (`403`): `PUT` and `DELETE /_tenants/{tenant}`,
+adoption and release, `/_keys` and `/_groups`. It reads and writes no data; a person who also
+maintains data holds a `maintainer` key as well. The service mints the first one:
+
+```bash
+curl -s -X POST http://localhost:9480/_tenants/acme/keys \
+  -H "Authorization: Bearer $PROVISIONER_KEY" -H "Content-Type: application/json" \
+  -d '{"role": "provisioner", "label": "it@acme.com"}'
+```
+
 **Until clustering of tenants is built, a change applies on the node that received it.** An
 adoption or a release is the exception: a schema change, stored on every node.
 
 | Method | Path | |
 |--------|------|---|
 | `GET` | `/_tenants` | Every tenant the caller may manage |
-| `PUT` | `/_tenants/{tenant}` | Create, or change `max_indexes`, `max_bytes`, `allowed_indexes` |
-| `GET` | `/_tenants/{tenant}` | Settings, keys and the indexes it owns |
+| `PUT` | `/_tenants/{tenant}` | Create, or change `max_indexes`, `max_bytes`, `max_keys`, `allowed_indexes` |
+| `GET` | `/_tenants/{tenant}` | Settings, keys, the indexes it owns, and its `usage` on this node |
 | `DELETE` | `/_tenants/{tenant}` | The tenant and its keys; `409` while it owns an index |
-| `POST` | `/_tenants/{tenant}/keys` | Mint a key: `role` (`maintainer`, `writer` or `reader`), `label`, `allowed_indexes`, `index_overrides` |
+| `POST` | `/_tenants/{tenant}/keys` | Mint a key: `role` (`provisioner`, `maintainer`, `writer` or `reader`), `label`, `allowed_indexes`, `index_overrides` |
+| `PATCH` | `/_tenants/{tenant}/keys/{key_id}` | Replace a key's `allowed_indexes`; the holder keeps the key |
 | `DELETE` | `/_tenants/{tenant}/keys/{key_id}` | Revoke a key, from its next request on |
 | `PUT` | `/_tenants/{tenant}/indexes/{index}` | Adopt an index no tenant owns |
 | `DELETE` | `/_tenants/{tenant}/indexes/{index}` | Release an index the tenant owns; the index stays, owned by nobody |
@@ -2185,11 +2202,21 @@ as `If-Match` to have a change refused with `412` if someone changed the tenant 
   change, an omitted field keeps its value. A key without `allowed_indexes` has its tenant's
   whole scope; one reaching past it is refused `400`, as is anything else the loader refuses —
   a scope overlapping another tenant's, for one.
-- **No escalation.** The API mints `maintainer`, `writer` and `reader` keys only (`403` for
-  `admin` or `provisioner`), always in the route's tenant. A tenant's maintainer declares,
+- **No escalation.** The API mints `maintainer`, `writer` and `reader` keys, and a tenant's
+  administrator (`provisioner`), always in the route's tenant; `admin` is `403`. A tenant's maintainer declares,
   changes and drops indexes within the tenant's scope; each index it declares is the tenant's
   and counts against `max_indexes`. A listing shows each key's `key_id`, `label`,
   `role` and scope, never a digest.
+- **`max_keys`.** The most keys the tenant's file may hold, `0` (the default) unlimited. A mint
+  past it is `403`; revoking a key frees its place. Every change rewrites the tenant's file and
+  reloads the key ring, so a tenant minting without end would slow both for every tenant.
+- **Changing a key's indexes.** `PATCH /_tenants/{tenant}/keys/{key_id}` takes
+  `{"allowed_indexes": [...]}`, required and never empty, and rewrites the key in place: the
+  holder keeps the key, and the new list holds from its next request. It must lie within the
+  tenant's scope (`400`) and the caller's own (`403`).
+- **Usage.** `GET /_tenants/{tenant}` adds `usage`: `indexes`, how many it owns, and `bytes`,
+  what they occupy on the node that answered — Tantivy and redb, measured as the response is
+  made, what `max_bytes` is checked against there.
 - **Not configured.** Without `[security.managed_files] tenant` every change answers `409`
   saying so.
 - A missing tenant answers `404` with `"code": "tenant_not_found"`, a missing key

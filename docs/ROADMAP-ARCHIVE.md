@@ -6329,6 +6329,73 @@ drops one of the tenant's indexes, declares it again (owned by the tenant), chan
 and writes to it. It is refused outside the tenant, on a node route and on `/_keys`. A maintainer with no list
 is refused at `/_keys`, and one with a list is minted.
 
+### R9 — Tenant administrators: a company manages its own keys
+
+✅ **Done 2026-12-20.** Decisions 16 and 19. Every key change went through the provisioning
+service: a company could not add, re-scope or remove its own people.
+
+**Built.**
+
+- *Who.* A tenant administrator is a `provisioner` key that carries `tenant`
+  (`KeyEntry::administers`). `allows_tenant` answers for its own tenant alone and
+  `is_tenant_scoped` holds for it, so the existing refusals on `/_keys` and `/_groups` apply.
+  `allowed_tenants` on it is refused at load. It still reads and writes no data. An `admin`
+  carrying a tenant is no administrator: it keeps its whole authority.
+- *What.* `GET /_tenants` (its own tenant only) and `GET /_tenants/{t}`, and `POST`, `PATCH`
+  and `DELETE` on `/_tenants/{t}/keys/…`. It mints keys up to `maintainer`, and other
+  administrators of the tenant, so it rotates its own. `PUT` and `DELETE /_tenants/{t}`,
+  adoption and release are refused (`403`, `check_not_administrator`), as are `/_groups`,
+  `/_keys` and every other tenant. Read shares, R10, will be refused the same way.
+- *Minting one.* The API mints a `provisioner` into a tenant only, never into the keys file
+  (`403`): one there would manage every tenant. The service mints the first administrator with
+  `POST /_tenants/{t}/keys`. A provisioner an operator writes with no tenant stays the service's.
+- *`PATCH /_tenants/{t}/keys/{key_id}`.* A tenant key's `allowed_indexes` rewritten in place,
+  through the same store path as `PATCH /_keys/{key_id}` (`TenantStore::patch_key`). It must lie
+  within the caller's scope (`403`) and the tenant's: the loader refuses a list past it (`400`)
+  and the file is restored.
+- *`max_keys`.* On `[security.tenants.<t>]` and `PUT /_tenants/{t}`, `0` (unlimited) by default
+  and left out of a written file while it is `0`. It bounds the keys in the tenant's file. A
+  mint past it is `403`; a revocation frees a place.
+- *Usage.* `GET /_tenants/{t}` adds `usage`: the indexes the tenant owns and their bytes on the
+  node that answered. The design read the bytes from the quota's cached reading, which lives in
+  the orchestrator. The view instead adds up the listing's `total_size_bytes` for the owned
+  indexes: Tantivy and redb, the measure the quota takes, fresh at each read.
+- *Client.* `tenants set-key-indexes`, `tenants put --max-keys`, and
+  `tenants create-key --role provisioner`. The SDK gains `update_tenant_key_indexes`,
+  `TenantRequest::max_keys` and `TenantResponse::{max_keys, usage}`.
+- *R3.* Administrators sit in their tenant's file and travel with it.
+
+**Tests.**
+
+Unit:
+- A provisioner with a tenant administers it alone, and an admin with one does not.
+- `allowed_tenants` on an administrator is refused at load.
+- A provisioner is minted into a tenant and refused in the keys file.
+- `max_keys` refuses the next mint, and a revocation frees a place.
+- A tenant key is re-scoped in place. A list past the tenant is refused and leaves the key as it
+  was; a missing key and a missing tenant are `404`.
+
+Through the real binary (`tests/tenant_administrators.rs`), with keys from `keygen`:
+- The service creates a tenant with `max_keys = 3` and mints its administrator.
+- The administrator sees only its tenant in a listing, with zero usage.
+- It mints a maintainer that declares an index, after which the usage counts it, and a writer
+  whose written document reaches the usage's bytes.
+- It re-scopes the writer in place and is refused a list past the tenant.
+- It meets `max_keys`, and revokes.
+- It is `403` on the tenant's settings and deletion, adoption, release, another tenant, `/_keys`,
+  `/_groups`, a search, `/_admin` and an admin mint.
+- It mints a second administrator, which revokes it.
+
+The live suite (`provisioning.sh`, 127 checks):
+- A portal mints acme's administrator through the client.
+- The administrator reads its tenant's usage.
+- Through the client it mints, re-scopes and revokes a reader, and it is refused a list past
+  the tenant.
+- It is refused settings, adoption, another tenant, `/_keys`, `/_groups` and data.
+- A provisioner with no tenant is refused at `/_keys`.
+- `max_keys` set by the service refuses its next mint.
+- The administrator survives a restart.
+
 ---
 
 ## S. Delete by query ✅ Done

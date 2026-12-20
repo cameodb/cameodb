@@ -153,6 +153,7 @@ const ROUTES: &[RouteRule] = &[
     rule("PUT",    "/_tenants/{tenant}",                Access::Needs(Capability::KeyManage)),
     rule("DELETE", "/_tenants/{tenant}",                Access::Needs(Capability::KeyManage)),
     rule("POST",   "/_tenants/{tenant}/keys",           Access::Needs(Capability::KeyManage)),
+    rule("PATCH",  "/_tenants/{tenant}/keys/{key_id}",  Access::Needs(Capability::KeyManage)),
     rule("DELETE", "/_tenants/{tenant}/keys/{key_id}",  Access::Needs(Capability::KeyManage)),
     rule("PUT",    "/_tenants/{tenant}/indexes/{index}", Access::Needs(Capability::KeyManage)),
     rule("DELETE", "/_tenants/{tenant}/indexes/{index}", Access::Needs(Capability::KeyManage)),

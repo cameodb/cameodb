@@ -1837,11 +1837,48 @@ fn key_and_tenant_commands_parse_as_one_shot_commands() {
     let mut argv = vec!["cameodb-client", "groups", "put", "catalog"];
     assert!(ClientCli::try_parse_from(argv.drain(..)).is_err());
 
-    // The node mints maintainer, writer and reader keys only; the client does not offer more.
-    for role in ["admin", "provisioner"] {
-        let argv = ["cameodb-client", "keys", "create", "--role", role];
-        assert!(ClientCli::try_parse_from(argv).is_err(), "{role}");
-    }
+    // The node mints maintainer, writer and reader keys, and a tenant's provisioner; the
+    // client offers no admin.
+    let argv = ["cameodb-client", "keys", "create", "--role", "admin"];
+    assert!(ClientCli::try_parse_from(argv).is_err());
+    let cli = ClientCli::try_parse_from([
+        "cameodb-client",
+        "tenants",
+        "create-key",
+        "acme",
+        "--role",
+        "provisioner",
+    ])
+    .unwrap();
+    let Some(ClientCommand::Tenants {
+        subcommand: TenantsCommand::CreateKey { mint, .. },
+    }) = cli.command
+    else {
+        panic!("tenants create-key parsed as something else");
+    };
+    assert_eq!(mint.request().role, "provisioner");
+    assert!(matches!(
+        parse(&[
+            "tenants",
+            "set-key-indexes",
+            "acme",
+            "0f007385",
+            "--indexes",
+            "acme-docs"
+        ]),
+        ClientCommand::Tenants {
+            subcommand: TenantsCommand::SetKeyIndexes { .. }
+        }
+    ));
+    assert!(matches!(
+        parse(&["tenants", "put", "acme", "--max-keys", "5"]),
+        ClientCommand::Tenants {
+            subcommand: TenantsCommand::Put {
+                max_keys: Some(5),
+                ..
+            }
+        }
+    ));
     let cli = ClientCli::try_parse_from([
         "cameodb-client",
         "tenants",
