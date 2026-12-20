@@ -1,4 +1,5 @@
-//! `/_keys` and `/_tenants` — mint and revoke keys, with no tenant or in one.
+//! `/_keys`, `/_tenants` and `/_groups` — mint and revoke keys, with no tenant or in one, and
+//! keep the groups of indexes their scopes name.
 //!
 //! The handlers decide who may ask; [`crate::tenants::TenantStore`] decides what the files
 //! become. The route table already required `key-manage`; here a caller is held to its
@@ -14,12 +15,13 @@ use axum::{
 };
 use serde_json::Value as JsonValue;
 
+use crate::auth::IndexGroups;
 use crate::authz::{AuditedQuery, Authz};
 use crate::cluster_coordinator::OperationType;
 use crate::http_server::error::AppError;
 use crate::node::ClientOp;
 use crate::state::AppState;
-use crate::tenants::{KeyPatch, KeySpec, TenantError, TenantSpec, TenantView};
+use crate::tenants::{GroupSpec, KeyPatch, KeySpec, TenantError, TenantSpec, TenantView};
 
 /// `GET /_tenants` — every tenant the caller may manage, managed by the node or not.
 pub(super) async fn list_tenants_handler(
@@ -75,7 +77,7 @@ pub(super) async fn put_tenant_handler(
         None => None,
     };
     if let Some(scope) = scope {
-        check_grant(authz.as_deref(), Some(&scope))?;
+        check_grant(authz.as_deref(), Some(&scope), &state.tenants.groups())?;
     }
     let view = state
         .tenants
@@ -130,14 +132,18 @@ pub(super) async fn create_tenant_key_handler(
     check_tenant(authz.as_deref(), &tenant)?;
     // A key with no list of its own reaches what its tenant does.
     match &spec.allowed_indexes {
-        Some(list) => check_grant(authz.as_deref(), Some(list))?,
+        Some(list) => check_grant(authz.as_deref(), Some(list), &state.tenants.groups())?,
         None => {
             let tenant_scope = state
                 .tenants
                 .get(&tenant)
                 .map_err(to_app_error)?
                 .allowed_indexes;
-            check_grant(authz.as_deref(), tenant_scope.as_deref())?;
+            check_grant(
+                authz.as_deref(),
+                tenant_scope.as_deref(),
+                &state.tenants.groups(),
+            )?;
         }
     }
     let minted = state
@@ -192,7 +198,11 @@ pub(super) async fn create_key_handler(
     Json(spec): Json<KeySpec>,
 ) -> Result<Response, AppError> {
     check_unbounded(authz.as_deref())?;
-    check_grant(authz.as_deref(), spec.allowed_indexes.as_deref())?;
+    check_grant(
+        authz.as_deref(),
+        spec.allowed_indexes.as_deref(),
+        &state.tenants.groups(),
+    )?;
     let minted = state
         .tenants
         .create_key(spec, if_match(&headers)?)
@@ -217,7 +227,11 @@ pub(super) async fn update_key_handler(
     Json(patch): Json<KeyPatch>,
 ) -> Result<Response, AppError> {
     check_unbounded(authz.as_deref())?;
-    check_grant(authz.as_deref(), Some(&patch.allowed_indexes))?;
+    check_grant(
+        authz.as_deref(),
+        Some(&patch.allowed_indexes),
+        &state.tenants.groups(),
+    )?;
     let view = state
         .tenants
         .update_key(&key_id, patch, if_match(&headers)?)
@@ -250,24 +264,128 @@ pub(super) async fn revoke_key_handler(
     ))
 }
 
+/// `GET /_groups` — every group the caller's own scope covers, and the groups file's revision.
+/// A scoped caller sees no group reaching past its scope, as `/_indexes` lists no index
+/// outside it.
+pub(super) async fn list_groups_handler(
+    State(state): State<AppState>,
+    authz: Option<Extension<Authz>>,
+) -> Result<Json<JsonValue>, AppError> {
+    check_unbounded_groups(authz.as_deref())?;
+    let groups = state.tenants.groups();
+    let mut view = state.tenants.list_groups();
+    view.groups
+        .retain(|group| check_group_reach(authz.as_deref(), &group.group, &groups).is_ok());
+    Ok(Json(serde_json::to_value(view).unwrap_or_default()))
+}
+
+/// `GET /_groups/{group}` — the group as written, and what it reaches.
+pub(super) async fn get_group_handler(
+    Path(group): Path<String>,
+    State(state): State<AppState>,
+    authz: Option<Extension<Authz>>,
+) -> Result<Json<JsonValue>, AppError> {
+    check_unbounded_groups(authz.as_deref())?;
+    let view = state.tenants.get_group(&group).map_err(to_app_error)?;
+    check_group_reach(authz.as_deref(), &group, &state.tenants.groups())?;
+    Ok(Json(serde_json::to_value(view).unwrap_or_default()))
+}
+
+/// `PUT /_groups/{group}` — create the group, or replace its list. Every key, tenant and group
+/// naming it reaches the new list from the reload the write makes.
+pub(super) async fn put_group_handler(
+    Path(group): Path<String>,
+    State(state): State<AppState>,
+    authz: Option<Extension<Authz>>,
+    headers: HeaderMap,
+    Json(spec): Json<GroupSpec>,
+) -> Result<Response, AppError> {
+    check_unbounded_groups(authz.as_deref())?;
+    let groups = state.tenants.groups();
+    // The group as it stands and as it would become, both inside the caller's own scope: a
+    // portal scoped to `@catalog` cannot grow `catalog`, or any group it does not wholly reach.
+    if state.tenants.get_group(&group).is_ok() {
+        check_group_reach(authz.as_deref(), &group, &groups)?;
+    }
+    check_grant(authz.as_deref(), Some(&spec.indexes), &groups)?;
+    let view = state
+        .tenants
+        .put_group(&group, spec, if_match(&headers)?)
+        .await
+        .map_err(to_app_error)?;
+    let audited = format!("revision={}", view.revision.unwrap_or_default());
+    Ok(audited_json(
+        Json(serde_json::to_value(view).unwrap_or_default()),
+        audited,
+    ))
+}
+
+/// `DELETE /_groups/{group}` — remove a group nothing names any more. One still named is `409`,
+/// naming the keys, tenants and groups that name it.
+pub(super) async fn delete_group_handler(
+    Path(group): Path<String>,
+    State(state): State<AppState>,
+    authz: Option<Extension<Authz>>,
+    headers: HeaderMap,
+) -> Result<Response, AppError> {
+    check_unbounded_groups(authz.as_deref())?;
+    if state.tenants.get_group(&group).is_ok() {
+        check_group_reach(authz.as_deref(), &group, &state.tenants.groups())?;
+    }
+    let view = state
+        .tenants
+        .delete_group(&group, if_match(&headers)?)
+        .await
+        .map_err(to_app_error)?;
+    let audited = format!("revision={}", view.revision);
+    Ok(audited_json(
+        Json(serde_json::to_value(view).unwrap_or_default()),
+        audited,
+    ))
+}
+
+/// Whether everything `group` reaches lies inside the caller's own scope: the condition for a
+/// scoped caller to see or change it.
+fn check_group_reach(
+    authz: Option<&Authz>,
+    group: &str,
+    groups: &IndexGroups,
+) -> Result<(), AppError> {
+    check_grant(authz, Some(&[format!("@{group}")]), groups)
+}
+
 /// A key bounded by `allowed_tenants` manages those tenants and nothing else: a key with no
-/// tenant would reach whatever indexes it names, past every tenant the caller is held to.
+/// tenant would reach whatever indexes it names, past every tenant the caller is held to. A
+/// group reaches keys of every tenant, so it is outside them too.
 fn check_unbounded(authz: Option<&Authz>) -> Result<(), AppError> {
+    check_unbounded_for(authz, "keys with no tenant are")
+}
+
+/// The same refusal on the group routes.
+fn check_unbounded_groups(authz: Option<&Authz>) -> Result<(), AppError> {
+    check_unbounded_for(authz, "groups, which reach keys of every tenant, are")
+}
+
+fn check_unbounded_for(authz: Option<&Authz>, outside: &str) -> Result<(), AppError> {
     match authz {
-        Some(Authz::Key(entry)) if entry.is_tenant_scoped() => Err(AppError::forbidden(
-            "this key manages only its allowed_tenants; keys with no tenant are outside them",
-        )),
+        Some(Authz::Key(entry)) if entry.is_tenant_scoped() => Err(AppError::forbidden(format!(
+            "this key manages only its allowed_tenants; {outside} outside them"
+        ))),
         _ => Ok(()),
     }
 }
 
 /// A caller with its own `allowed_indexes` grants only indexes within them: a portal scoped
 /// to its product's indexes cannot hand out keys to every other index on the node.
-fn check_grant(authz: Option<&Authz>, grant: Option<&[String]>) -> Result<(), AppError> {
+fn check_grant(
+    authz: Option<&Authz>,
+    grant: Option<&[String]>,
+    groups: &IndexGroups,
+) -> Result<(), AppError> {
     let Some(Authz::Key(entry)) = authz else {
         return Ok(());
     };
-    match entry.grant_outside(grant) {
+    match entry.grant_outside(grant, groups) {
         Some(outside) => Err(AppError::forbidden(format!(
             "this key grants only indexes within its own allowed_indexes ({}); {outside} is \
              outside them",
@@ -352,9 +470,13 @@ fn to_app_error(err: TenantError) -> AppError {
     match err {
         TenantError::NotConfigured(_)
         | TenantError::NotManaged { .. }
-        | TenantError::ForeignFile(_) => AppError::with_status(StatusCode::CONFLICT, message),
-        TenantError::InvalidName(_) | TenantError::Refused(_) => AppError::bad_request(message),
+        | TenantError::ForeignFile(_)
+        | TenantError::InUse(_) => AppError::with_status(StatusCode::CONFLICT, message),
+        TenantError::InvalidName(_)
+        | TenantError::InvalidGroupName(_)
+        | TenantError::Refused(_) => AppError::bad_request(message),
         TenantError::NotFound(_) => AppError::not_found("tenant_not_found", message),
+        TenantError::GroupNotFound(_) => AppError::not_found("group_not_found", message),
         TenantError::KeyNotFound { .. } => AppError::not_found("key_not_found", message),
         TenantError::RevisionMismatch { .. } => {
             AppError::with_status(StatusCode::PRECONDITION_FAILED, message)
@@ -461,8 +583,78 @@ mod tests {
         assert!(check_unbounded(None).is_ok());
     }
 
+    /// A provisioner scoped `docs-*` sees and changes a group only when all it reaches is
+    /// inside `docs-*`, and grants a group only on the same terms. Bounded by tenants, it
+    /// touches no group.
+    #[test]
+    fn a_scoped_caller_reaches_only_groups_inside_its_scope() {
+        let provisioner = |indexes: Option<&[&str]>, tenants: Option<&[&str]>| {
+            let list = |items: &[&str]| items.iter().map(|i| i.to_string()).collect();
+            let ring = crate::auth::SecurityConfig {
+                enabled: true,
+                api_keys: vec![crate::auth::ApiKeyConfig {
+                    key_hash: Some(
+                        crate::auth::ApiKey::generate()
+                            .unwrap()
+                            .digest()
+                            .to_config_value(),
+                    ),
+                    role: Some(crate::auth::Role::Provisioner),
+                    allowed_indexes: indexes.map(list),
+                    allowed_tenants: tenants.map(list),
+                    ..Default::default()
+                }],
+                groups: [
+                    ("inside", &["docs-a", "docs-b-*"][..]),
+                    ("outside", &["docs-a", "wiki"]),
+                ]
+                .into_iter()
+                .map(|(name, indexes)| {
+                    let indexes = list(indexes);
+                    (name.to_string(), crate::auth::GroupConfig { indexes })
+                })
+                .collect(),
+                ..Default::default()
+            }
+            .load_keyring()
+            .unwrap();
+            let groups = ring.groups().clone();
+            (
+                Authz::Key(std::sync::Arc::clone(&ring.entries()[0])),
+                groups,
+            )
+        };
+
+        let (portal, groups) = provisioner(Some(&["docs-*"]), None);
+        assert!(check_group_reach(Some(&portal), "inside", &groups).is_ok());
+        let err = check_group_reach(Some(&portal), "outside", &groups).unwrap_err();
+        assert_eq!(err.status, Some(StatusCode::FORBIDDEN));
+        assert!(
+            format!("{:#}", err.error).contains("'wiki' (in @outside)"),
+            "{:#}",
+            err.error
+        );
+        let named = |group: &str| vec![format!("@{group}")];
+        assert!(check_grant(Some(&portal), Some(&named("inside")), &groups).is_ok());
+        assert!(check_grant(Some(&portal), Some(&named("outside")), &groups).is_err());
+
+        let (unscoped, groups) = provisioner(None, None);
+        assert!(check_group_reach(Some(&unscoped), "outside", &groups).is_ok());
+        assert!(check_unbounded_groups(Some(&unscoped)).is_ok());
+
+        let (partner, _) = provisioner(None, Some(&["partner-*"]));
+        let err = check_unbounded_groups(Some(&partner)).unwrap_err();
+        assert_eq!(err.status, Some(StatusCode::FORBIDDEN));
+        assert!(
+            format!("{:#}", err.error).contains("groups"),
+            "{:#}",
+            err.error
+        );
+    }
+
     #[test]
     fn a_caller_grants_only_within_its_own_indexes() {
+        let none = IndexGroups::default();
         let key = |indexes: Option<Vec<String>>| {
             let ring = crate::auth::SecurityConfig {
                 enabled: true,
@@ -487,13 +679,13 @@ mod tests {
         let portal = key(Some(list(&["docs-*", "wiki"])));
         for inside in [&["docs-*"][..], &["docs-2026", "wiki"], &["docs-a-*"]] {
             assert!(
-                check_grant(Some(&portal), Some(&list(inside))).is_ok(),
+                check_grant(Some(&portal), Some(&list(inside)), &none).is_ok(),
                 "{inside:?}"
             );
         }
         for outside in [&["wiki", "audit"][..], &["d*"], &["wiki-*"]] {
             assert_eq!(
-                check_grant(Some(&portal), Some(&list(outside)))
+                check_grant(Some(&portal), Some(&list(outside)), &none)
                     .unwrap_err()
                     .status,
                 Some(StatusCode::FORBIDDEN),
@@ -501,12 +693,12 @@ mod tests {
             );
         }
         // No list is every index, which a scoped caller does not have to give.
-        assert!(check_grant(Some(&portal), None).is_err());
+        assert!(check_grant(Some(&portal), None, &none).is_err());
 
         // Unscoped, or with authentication off, anything goes.
         let unscoped = key(None);
-        assert!(check_grant(Some(&unscoped), None).is_ok());
-        assert!(check_grant(Some(&unscoped), Some(&list(&["audit"]))).is_ok());
-        assert!(check_grant(None, None).is_ok());
+        assert!(check_grant(Some(&unscoped), None, &none).is_ok());
+        assert!(check_grant(Some(&unscoped), Some(&list(&["audit"])), &none).is_ok());
+        assert!(check_grant(None, None, &none).is_ok());
     }
 }

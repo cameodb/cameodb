@@ -616,6 +616,13 @@ pub enum ClientCommand {
         #[command(subcommand)]
         subcommand: TenantsCommand,
     },
+
+    /// Groups of indexes, which a key's or a tenant's --indexes names @group. Managed through
+    /// the node; needs a key holding key-manage.
+    Groups {
+        #[command(subcommand)]
+        subcommand: GroupsCommand,
+    },
 }
 
 /// What a minted key is: shared by `keys create` and `tenants create-key`.
@@ -627,8 +634,8 @@ pub struct MintArgs {
     /// Who the key is for — an email address, an agent's name. Shown in listings and logs
     #[arg(long)]
     label: Option<String>,
-    /// Indexes the key may reach: names or prefixes ending in `*`, comma-separated. Omitted,
-    /// it reaches every index — and, beside tenants, every tenant's too
+    /// Indexes the key may reach: names, prefixes ending in `*` and @groups, comma-separated.
+    /// Omitted, it reaches every index — and, beside tenants, every tenant's too
     #[arg(long = "indexes", value_name = "INDEX[,INDEX...]")]
     indexes: Option<String>,
     /// Write the key to this new file (mode 0600) instead of standard output
@@ -654,7 +661,7 @@ pub enum KeysCommand {
     /// Change a key's indexes in place; its holder keeps the key it has
     SetIndexes {
         key_id: String,
-        /// Indexes the key may reach from now on: names or prefixes ending in `*`,
+        /// Indexes the key may reach from now on: names, prefixes ending in `*` and @groups,
         /// comma-separated. They replace the key's list
         #[arg(long = "indexes", value_name = "INDEX[,INDEX...]")]
         indexes: String,
@@ -684,8 +691,8 @@ pub enum TenantsCommand {
         /// Most bytes its indexes may occupy (0 = unlimited)
         #[arg(long)]
         max_bytes: Option<u64>,
-        /// The tenant's indexes, names or prefixes ending in `*`, comma-separated; a new
-        /// tenant without it is scoped to `<tenant>-*`
+        /// The tenant's indexes, names, prefixes ending in `*` and @groups, comma-separated; a
+        /// new tenant without it is scoped to `<tenant>-*`
         #[arg(long = "indexes", value_name = "INDEX[,INDEX...]")]
         indexes: Option<String>,
         #[arg(long)]
@@ -707,6 +714,30 @@ pub enum TenantsCommand {
     RevokeKey {
         tenant: String,
         key_id: String,
+        #[arg(long)]
+        if_match: Option<u64>,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum GroupsCommand {
+    /// Every group this key's scope covers, and the groups file's revision
+    List,
+    /// One group: its list as written, and what it reaches
+    Show { group: String },
+    /// Create a group, or replace its list; every key and tenant naming it follows
+    Put {
+        group: String,
+        /// Index names, prefixes ending in `*` and other @groups, comma-separated. They
+        /// replace the group's list
+        #[arg(long = "indexes", value_name = "INDEX[,INDEX...]")]
+        indexes: String,
+        #[arg(long)]
+        if_match: Option<u64>,
+    },
+    /// Remove a group; refused while a key, a tenant or another group names it
+    Delete {
+        group: String,
         #[arg(long)]
         if_match: Option<u64>,
     },
@@ -1252,6 +1283,22 @@ pub async fn run_cli() -> Result<()> {
                 key_id,
                 if_match,
             } => print_json(&client.revoke_tenant_key(&tenant, &key_id, if_match).await?)?,
+        },
+        ClientCommand::Groups { subcommand } => match subcommand {
+            GroupsCommand::List => print_json(&client.list_groups().await?)?,
+            GroupsCommand::Show { group } => print_json(&client.get_group(&group).await?)?,
+            GroupsCommand::Put {
+                group,
+                indexes,
+                if_match,
+            } => print_json(
+                &client
+                    .put_group(&group, &split_ids(&indexes), if_match)
+                    .await?,
+            )?,
+            GroupsCommand::Delete { group, if_match } => {
+                print_json(&client.delete_group(&group, if_match).await?)?
+            }
         },
     }
 

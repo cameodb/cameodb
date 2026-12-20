@@ -309,17 +309,6 @@ impl fmt::Debug for KeyDigest {
     }
 }
 
-/// Why `index` cannot be named in `index_overrides`, or `None` when it can. An override applies
-/// to one index, named exactly, so a name no index can have (a pattern, a blank, a path) would
-/// protect nothing while the file read as if it did. Shared by the loader and the API.
-pub(crate) fn override_name_problem(index: &str) -> Option<String> {
-    let problem = storage::index_name_problem(index)?;
-    Some(format!(
-        "index_overrides names '{index}', which no index can be called ({problem}). An override \
-         takes one exact index name, not a pattern, so this one would protect nothing"
-    ))
-}
-
 /// What one tenant's data may add up to on this node.
 ///
 /// Both ceilings are `0` — unlimited — by default, for the reason every limit in this file is:
@@ -358,15 +347,39 @@ pub struct TenantQuota {
     pub allowed_indexes: Option<Vec<String>>,
 }
 
-/// An index scope: exact index names, and prefixes written with a trailing `*`.
+/// An index scope: exact index names, prefixes written with a trailing `*`, and groups written
+/// `@name`.
 ///
 /// One type for a key's `allowed_indexes` and a tenant's, so both follow one matching rule. A
 /// bare `*` is refused — omitting the field already means every index, and a second spelling of
 /// "no restriction" would read as a restriction. A `*` anywhere but the end is refused too:
 /// index names are routing keys, not file names, and a prefix is the one shape a tenant's
 /// namespace needs.
+///
+/// A group is expanded when the scope is parsed, into the patterns it gathers, so the gate's
+/// work per request is the same whether a scope names indexes or groups. The list as written is
+/// kept for listings, which show `@bulletin` rather than its members.
 #[derive(Debug, Clone, PartialEq)]
-pub struct IndexScope(Vec<IndexPattern>);
+pub struct IndexScope {
+    patterns: Vec<ScopePattern>,
+    written: Vec<String>,
+}
+
+/// One pattern of a scope, and the group it was expanded from: what a refusal names.
+#[derive(Debug, Clone, PartialEq)]
+struct ScopePattern {
+    pattern: IndexPattern,
+    via: Option<String>,
+}
+
+impl fmt::Display for ScopePattern {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.via {
+            Some(group) => write!(f, "'{}' (in @{group})", self.pattern),
+            None => write!(f, "'{}'", self.pattern),
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 enum IndexPattern {
@@ -431,60 +444,301 @@ impl fmt::Display for IndexPattern {
 }
 
 impl IndexScope {
-    /// Parse a configured list. Entries are trimmed and blank ones dropped; a list left empty
-    /// is refused, since it reads as "no restriction" and would mean "nothing permitted".
-    pub fn parse(list: &[String]) -> Result<Self, String> {
-        Self::parse_field(list, "allowed_indexes")
+    /// Parse a configured `allowed_indexes`, expanding the groups it names. Entries are
+    /// trimmed and blank ones dropped; a list left empty is refused, since it reads as "no
+    /// restriction" and would mean "nothing permitted".
+    pub fn parse(list: &[String], groups: &IndexGroups) -> Result<Self, String> {
+        Self::parse_field(list, "allowed_indexes", Some(groups))
     }
 
     /// The same rules for another list of names: `allowed_tenants` takes exact tenant names
-    /// and `prefix-*` exactly as `allowed_indexes` takes index names.
-    fn parse_field(list: &[String], field: &str) -> Result<Self, String> {
-        let patterns = list
-            .iter()
-            .map(|entry| entry.trim())
-            .filter(|entry| !entry.is_empty())
-            .map(|entry| IndexPattern::parse(entry, field))
-            .collect::<Result<Vec<_>, _>>()?;
+    /// and `prefix-*` exactly as `allowed_indexes` takes index names. `groups` is `None` for
+    /// a list of anything but indexes, where `@name` is refused.
+    fn parse_field(
+        list: &[String],
+        field: &str,
+        groups: Option<&IndexGroups>,
+    ) -> Result<Self, String> {
+        let mut patterns = Vec::new();
+        let mut written = Vec::new();
+        for entry in list.iter().map(|entry| entry.trim()) {
+            if entry.is_empty() {
+                continue;
+            }
+            match (entry.strip_prefix('@'), groups) {
+                (Some(_), None) => {
+                    return Err(format!(
+                        "{field} takes names and prefixes; '{entry}' is a group of indexes"
+                    ));
+                }
+                (Some(group), Some(groups)) => {
+                    let members = groups.get(group).ok_or_else(|| {
+                        format!("{field} names group '{entry}', which no [security.groups] defines")
+                    })?;
+                    patterns.extend(members.iter().map(|pattern| ScopePattern {
+                        pattern: pattern.clone(),
+                        via: Some(group.to_string()),
+                    }));
+                }
+                (None, _) => patterns.push(ScopePattern {
+                    pattern: IndexPattern::parse(entry, field)?,
+                    via: None,
+                }),
+            }
+            written.push(entry.to_string());
+        }
         if patterns.is_empty() {
             return Err(format!(
                 "{field} is empty, which would permit nothing at all. Remove the field to allow \
                  every one, or name them"
             ));
         }
-        Ok(Self(patterns))
+        Ok(Self { patterns, written })
+    }
+
+    /// Check a list's shape where the groups it may name are not known, as `keygen` prints a
+    /// stanza for a config it does not read: a pattern the loader would refuse is refused, and
+    /// a group name is checked as a name. The loader resolves the groups.
+    pub(crate) fn check_written(list: &[String]) -> Result<(), String> {
+        let mut any = false;
+        for entry in list.iter().map(|entry| entry.trim()) {
+            if entry.is_empty() {
+                continue;
+            }
+            match entry.strip_prefix('@') {
+                Some(group) if !valid_group_name(group) => {
+                    return Err(format!("'{entry}' is not a group name: {GROUP_NAME_RULE}"));
+                }
+                Some(_) => {}
+                None => {
+                    IndexPattern::parse(entry, "allowed_indexes")?;
+                }
+            }
+            any = true;
+        }
+        if !any {
+            return Err(
+                "allowed_indexes is empty, which would permit nothing at all. Remove \
+                        the field to allow every one, or name them"
+                    .to_string(),
+            );
+        }
+        Ok(())
     }
 
     pub fn allows(&self, index: &str) -> bool {
-        self.0.iter().any(|pattern| pattern.matches(index))
+        self.patterns
+            .iter()
+            .any(|scoped| scoped.pattern.matches(index))
     }
 
-    /// The first of `inner`'s patterns this scope does not wholly contain.
+    /// The first of `inner`'s patterns this scope does not wholly contain, quoted, with the
+    /// group it came through.
     fn first_outside(&self, inner: &Self) -> Option<String> {
         inner
-            .0
+            .patterns
             .iter()
-            .find(|pattern| !self.0.iter().any(|own| own.covers(pattern)))
+            .find(|theirs| {
+                !self
+                    .patterns
+                    .iter()
+                    .any(|own| own.pattern.covers(&theirs.pattern))
+            })
             .map(ToString::to_string)
     }
 
-    /// A pair of patterns, one from each scope, that some index name would match both of.
+    /// A pair of patterns, one from each scope, that some index name would match both of,
+    /// each quoted with the group it came through.
     fn overlap_with(&self, other: &Self) -> Option<(String, String)> {
-        self.0.iter().find_map(|a| {
+        self.patterns.iter().find_map(|a| {
             other
-                .0
+                .patterns
                 .iter()
-                .find(|b| a.overlaps(b))
+                .find(|b| a.pattern.overlaps(&b.pattern))
                 .map(|b| (a.to_string(), b.to_string()))
         })
+    }
+
+    /// Whether some index name matches both this scope and one of `patterns`.
+    fn reaches_any(&self, patterns: &[IndexPattern]) -> bool {
+        self.patterns
+            .iter()
+            .any(|own| patterns.iter().any(|other| own.pattern.overlaps(other)))
     }
 }
 
 impl fmt::Display for IndexScope {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let rendered: Vec<String> = self.0.iter().map(ToString::to_string).collect();
-        f.write_str(&rendered.join(", "))
+        f.write_str(&self.written.join(", "))
     }
+}
+
+/// What a group name may be: the rule for a tenant the node creates
+/// ([`valid_tenant_name`]), since a group is created through the API the same way.
+const GROUP_NAME_RULE: &str = "letters, digits, '.', '_' and '-', starting with a letter or \
+                               digit, at most 64 characters";
+
+pub fn valid_group_name(name: &str) -> bool {
+    valid_tenant_name(name)
+}
+
+/// `[security.groups.<name>]`: indexes gathered under one name, which a scope names `@name`.
+///
+/// Defined beside keys and tenants, in the main file or an included one, so the gate decides
+/// from the key ring alone: a group is not a label on an index's schema. Not an alias either: a
+/// group is a name in a scope only, and a request names an index by its own name.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct GroupConfig {
+    /// Exact index names, prefixes ending in `*`, and other groups written `@name`.
+    pub indexes: Vec<String>,
+}
+
+/// Every group, each expanded to the index patterns it gathers, nested groups included.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct IndexGroups(std::collections::HashMap<String, Vec<IndexPattern>>);
+
+impl IndexGroups {
+    fn get(&self, group: &str) -> Option<&[IndexPattern]> {
+        self.0.get(group).map(Vec::as_slice)
+    }
+
+    /// The patterns `group` expands to, rendered: what a listing shows as its members.
+    pub fn members(&self, group: &str) -> Option<Vec<String>> {
+        self.get(group)
+            .map(|patterns| patterns.iter().map(ToString::to_string).collect())
+    }
+
+    /// Resolve `[security.groups]`: each group's name checked, its entries parsed, and the
+    /// groups it names expanded in place. Refused: a name the API could not create, an entry no
+    /// index can match, a group naming one that is not defined, a group that names itself
+    /// through others, and a group with no entries.
+    fn resolve(
+        groups: &std::collections::HashMap<String, GroupConfig>,
+        origin: &dyn Fn(&str) -> String,
+    ) -> Result<Self> {
+        let mut names: Vec<&String> = groups.keys().collect();
+        names.sort();
+        let mut done = std::collections::HashMap::new();
+        for name in names {
+            if !valid_group_name(name) {
+                bail!(
+                    "{}: '{name}' is not a group name: {GROUP_NAME_RULE}",
+                    origin(name)
+                );
+            }
+            expand_group(groups, name, &mut Vec::new(), &mut done, origin)?;
+        }
+        Ok(Self(done))
+    }
+}
+
+/// `name`'s patterns, expanding the groups it names depth first. `stack` is the chain of groups
+/// being expanded, which is how a cycle is found and named.
+fn expand_group<'a>(
+    groups: &'a std::collections::HashMap<String, GroupConfig>,
+    name: &'a str,
+    stack: &mut Vec<&'a str>,
+    done: &mut std::collections::HashMap<String, Vec<IndexPattern>>,
+    origin: &dyn Fn(&str) -> String,
+) -> Result<Vec<IndexPattern>> {
+    if let Some(patterns) = done.get(name) {
+        return Ok(patterns.clone());
+    }
+    if let Some(at) = stack.iter().position(|open| *open == name) {
+        let cycle: Vec<String> = stack[at..]
+            .iter()
+            .chain(std::iter::once(&name))
+            .map(|group| format!("@{group}"))
+            .collect();
+        bail!(
+            "{}: the group names itself through {}. A group gathers indexes; it cannot \
+             contain itself",
+            origin(stack[at]),
+            cycle.join(" → ")
+        );
+    }
+    let config = &groups[name];
+    stack.push(name);
+    let mut patterns: Vec<IndexPattern> = Vec::new();
+    for entry in config.indexes.iter().map(|entry| entry.trim()) {
+        if entry.is_empty() {
+            continue;
+        }
+        let expanded = match entry.strip_prefix('@') {
+            Some(inner) => {
+                let Some((inner, _)) = groups.get_key_value(inner) else {
+                    bail!(
+                        "{}: names group '{entry}', which no [security.groups] defines",
+                        origin(name)
+                    );
+                };
+                expand_group(groups, inner, stack, done, origin)?
+            }
+            None => {
+                vec![member_pattern(entry).map_err(|e| anyhow::anyhow!("{}: {e}", origin(name)))?]
+            }
+        };
+        for pattern in expanded {
+            if !patterns.contains(&pattern) {
+                patterns.push(pattern);
+            }
+        }
+    }
+    stack.pop();
+    if patterns.is_empty() {
+        bail!(
+            "{}: indexes is empty. A group gathers at least one index: name them, or remove the \
+             group",
+            origin(name)
+        );
+    }
+    done.insert(name.to_string(), patterns.clone());
+    Ok(patterns)
+}
+
+/// One entry of a group, or of `index_overrides`, that is not a group: an exact index name or
+/// a prefix, refused when no index could match it.
+fn member_pattern(entry: &str) -> Result<IndexPattern, String> {
+    if entry == "*" {
+        return Err(
+            "'*' is every index, which a key with no allowed_indexes already reaches".to_string(),
+        );
+    }
+    let pattern = IndexPattern::parse(entry, "indexes")?;
+    let text = match &pattern {
+        IndexPattern::Exact(name) => name,
+        IndexPattern::Prefix(prefix) => prefix,
+    };
+    if let Some(problem) = storage::index_name_problem(text) {
+        return Err(format!("'{entry}' can match no index ({problem})"));
+    }
+    Ok(pattern)
+}
+
+/// Why `name` cannot be an `index_overrides` entry with these groups, for the API to answer
+/// before it writes anything; see [`override_patterns`].
+pub(crate) fn check_override(name: &str, groups: &IndexGroups) -> Result<(), String> {
+    override_patterns(name, groups).map(drop)
+}
+
+/// The index patterns one `index_overrides` name stands for: an exact index name, a prefix such
+/// as `logs-*`, or a group such as `@audit`. A name no index can match is refused: the key
+/// would keep its whole role while the file read as if it did not.
+fn override_patterns(name: &str, groups: &IndexGroups) -> Result<Vec<IndexPattern>, String> {
+    if let Some(group) = name.strip_prefix('@') {
+        return groups.get(group).map(<[_]>::to_vec).ok_or_else(|| {
+            format!("index_overrides names group '{name}', which no [security.groups] defines")
+        });
+    }
+    member_pattern(name)
+        .map(|pattern| vec![pattern])
+        .map_err(|e| {
+            format!(
+                "index_overrides: {e}. An override takes an index name, a prefix such as 'logs-*', \
+             or a group such as '@audit'"
+            )
+        })
 }
 
 /// The tenant quotas in force, shared between the key reloader, which swaps them, and the
@@ -527,7 +781,7 @@ pub struct ProvisioningStamp {
     pub written_at: String,
 }
 
-/// Where a `[security.tenants.<name>]` table was defined.
+/// Where a `[security.tenants.<name>]` or `[security.groups.<name>]` table was defined.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TenantSource {
     pub file: PathBuf,
@@ -572,6 +826,15 @@ pub struct SecurityConfig {
     /// included file that added it. Empty for a config with no file behind it.
     #[serde(skip)]
     pub tenant_sources: std::collections::HashMap<String, TenantSource>,
+
+    /// `[security.groups.<name>]` — indexes gathered under one name, which a key's or a
+    /// tenant's scope, and an override, names `@name`. See [`GroupConfig`].
+    #[serde(default)]
+    pub groups: std::collections::HashMap<String, GroupConfig>,
+
+    /// Which file defined each group, filled by the loader as for tenants.
+    #[serde(skip)]
+    pub group_sources: std::collections::HashMap<String, TenantSource>,
 
     /// The folders `include` reads from, filled by the loader: what the key watcher watches,
     /// so a file added, changed or removed there reloads the ring.
@@ -629,12 +892,21 @@ pub struct ManagedFilesConfig {
     /// `"tenant-{tenant}.toml"`. Absent, the tenant routes manage nothing.
     #[serde(default)]
     pub tenant: Option<String>,
+    /// The file of `[security.groups]` managed through `/_groups`: `"groups.toml"`. Absent,
+    /// those routes change nothing.
+    #[serde(default)]
+    pub groups: Option<String>,
 }
 
 impl ManagedFilesConfig {
     /// The file of keys with no tenant, if one is configured.
     pub fn keys_path(&self) -> Option<PathBuf> {
         self.keys.as_ref().map(|name| self.dir.join(name))
+    }
+
+    /// The file of groups, if one is configured.
+    pub fn groups_path(&self) -> Option<PathBuf> {
+        self.groups.as_ref().map(|name| self.dir.join(name))
     }
 
     /// The file a tenant's keys are written to, if tenant files are configured. `tenant` must
@@ -671,6 +943,8 @@ impl Default for SecurityConfig {
             api_keys: Vec::new(),
             tenants: std::collections::HashMap::new(),
             tenant_sources: std::collections::HashMap::new(),
+            groups: std::collections::HashMap::new(),
+            group_sources: std::collections::HashMap::new(),
             include_folders: Vec::new(),
             override_key: None,
             limits: crate::ratelimit::McpLimitsConfig::default(),
@@ -792,7 +1066,8 @@ impl SecurityConfig {
             .iter()
             .map(|entry| ("--api-key-hash / CAMEODB_API_KEY_HASH".to_string(), entry));
 
-        let tenant_scopes = self.tenant_scopes()?;
+        let groups = self.index_groups()?;
+        let tenant_scopes = self.tenant_scopes(&groups)?;
 
         let mut resolved: Vec<Arc<KeyEntry>> = Vec::new();
         let mut origins: Vec<String> = Vec::new();
@@ -827,14 +1102,14 @@ impl SecurityConfig {
             let allowed_indexes = entry
                 .allowed_indexes
                 .as_deref()
-                .map(IndexScope::parse)
+                .map(|list| IndexScope::parse(list, &groups))
                 .transpose()
                 .map_err(|e| anyhow::anyhow!("{origin}: {e}"))?;
 
             let allowed_tenants = entry
                 .allowed_tenants
                 .as_deref()
-                .map(|list| IndexScope::parse_field(list, "allowed_tenants"))
+                .map(|list| IndexScope::parse_field(list, "allowed_tenants", None))
                 .transpose()
                 .map_err(|e| anyhow::anyhow!("{origin}: {e}"))?;
             if allowed_tenants.is_some() && !role.has(Capability::KeyManage) {
@@ -845,18 +1120,21 @@ impl SecurityConfig {
             }
 
             // Per-index overrides, validated hard because a mistake here is a silent grant.
-            let mut index_overrides = std::collections::HashMap::new();
+            // Each written name with the patterns it stands for: one for a name or a prefix,
+            // a group's members for `@name`.
+            let mut overrides: Vec<(&str, Vec<IndexPattern>, Role)> = Vec::new();
             for (index, override_role) in entry.index_overrides.iter().flatten() {
                 let index = index.trim();
                 if index.is_empty() {
                     bail!("{origin}: index_overrides has an entry with an empty index name");
                 }
-                // Before the scope check below, which `acme-*` passes on a key scoped `acme-*`
-                // because the text starts with `acme-`. As an override it matches no index, so
-                // the key would keep its whole role everywhere.
-                if let Some(problem) = override_name_problem(index) {
-                    bail!("{origin}: {problem}");
+                if overrides.iter().any(|(written, ..)| *written == index) {
+                    bail!("{origin}: index_overrides names '{index}' twice");
                 }
+                // Before the scope check below: a name no index can have would pass it as
+                // text and then match nothing, leaving the key its whole role everywhere.
+                let patterns = override_patterns(index, &groups)
+                    .map_err(|e| anyhow::anyhow!("{origin}: {e}"))?;
 
                 // Subtraction only. An override that holds a capability the key's own role
                 // does not is an escalation, and the whole point of this mechanism is that it
@@ -881,10 +1159,11 @@ impl SecurityConfig {
                 }
 
                 // An override for an index the key cannot reach at all is dead config. It
-                // reads as protection and provides none, which is worse than absent. The
-                // tenant's scope is checked below, once the tenant is known.
+                // reads as protection and provides none, which is worse than absent. One that
+                // reaches some of the key's indexes protects those. The tenant's scope is
+                // checked below, once the tenant is known.
                 if let Some(allowed) = &allowed_indexes
-                    && !allowed.allows(index)
+                    && !allowed.reaches_any(&patterns)
                 {
                     bail!(
                         "{origin}: index_overrides names '{index}', which is not in \
@@ -893,12 +1172,7 @@ impl SecurityConfig {
                     );
                 }
 
-                if index_overrides
-                    .insert(index.to_string(), *override_role)
-                    .is_some()
-                {
-                    bail!("{origin}: index_overrides names '{index}' twice");
-                }
+                overrides.push((index, patterns, *override_role));
             }
 
             // Two entries with one digest is a config that cannot mean what it says: the
@@ -956,12 +1230,15 @@ impl SecurityConfig {
                     .and_then(|own| scope.first_outside(own))
                 {
                     bail!(
-                        "{origin}: allowed_indexes names '{outside}', outside tenant '{tenant}''s \
+                        "{origin}: allowed_indexes names {outside}, outside tenant '{tenant}''s \
                          scope ({scope}). A key narrows within its tenant's indexes, never past \
                          them"
                     );
                 }
-                if let Some(index) = index_overrides.keys().find(|index| !scope.allows(index)) {
+                if let Some((index, ..)) = overrides
+                    .iter()
+                    .find(|(_, patterns, _)| !scope.reaches_any(patterns))
+                {
                     bail!(
                         "{origin}: index_overrides names '{index}', outside tenant '{tenant}''s \
                          scope ({scope}). The key cannot reach that index at all, so the \
@@ -969,6 +1246,10 @@ impl SecurityConfig {
                     );
                 }
             }
+            let index_overrides: Vec<(IndexPattern, Role)> = overrides
+                .into_iter()
+                .flat_map(|(_, patterns, role)| patterns.into_iter().map(move |p| (p, role)))
+                .collect();
 
             by_key_id.insert(digest.key_id_bytes(), resolved.len());
             resolved.push(Arc::new(KeyEntry {
@@ -987,14 +1268,29 @@ impl SecurityConfig {
         Ok(KeyRing {
             enabled: self.enabled,
             entries: resolved,
+            groups,
         })
+    }
+
+    /// `[security.groups]` resolved, each named by the file that defined it in a refusal.
+    fn index_groups(&self) -> Result<IndexGroups> {
+        let origin = |group: &str| match self.group_sources.get(group) {
+            Some(source) => format!("{}: [security.groups.{group}]", source.file.display()),
+            None => format!("[security.groups.{group}]"),
+        };
+        IndexGroups::resolve(&self.groups, &origin)
     }
 
     /// Each tenant's index scope, refusing a malformed one and two that overlap.
     ///
     /// Overlap is refused because the scope is what keeps one tenant's keys off another's
-    /// indexes: an index name both scopes match is an index both tenants' keys can reach.
-    fn tenant_scopes(&self) -> Result<std::collections::HashMap<String, IndexScope>> {
+    /// indexes: an index name both scopes match is an index both tenants' keys can reach. It is
+    /// checked on what the groups expand to, so a group cannot carry one tenant's index into
+    /// another's scope.
+    fn tenant_scopes(
+        &self,
+        groups: &IndexGroups,
+    ) -> Result<std::collections::HashMap<String, IndexScope>> {
         let origin = |tenant: &str| match self.tenant_sources.get(tenant) {
             Some(source) => format!("{}: [security.tenants.{tenant}]", source.file.display()),
             None => format!("[security.tenants.{tenant}]"),
@@ -1007,12 +1303,12 @@ impl SecurityConfig {
             let Some(list) = &self.tenants[tenant].allowed_indexes else {
                 continue;
             };
-            let scope =
-                IndexScope::parse(list).map_err(|e| anyhow::anyhow!("{}: {e}", origin(tenant)))?;
+            let scope = IndexScope::parse(list, groups)
+                .map_err(|e| anyhow::anyhow!("{}: {e}", origin(tenant)))?;
             for (other, other_scope) in &scopes {
                 if let Some((mine, theirs)) = scope.overlap_with(other_scope) {
                     bail!(
-                        "{}: allowed_indexes '{mine}' overlaps tenant '{other}''s '{theirs}' \
+                        "{}: allowed_indexes {mine} overlaps tenant '{other}''s {theirs} \
                          ({}). Two tenants' keys would reach the same indexes; give each \
                          tenant a scope of its own",
                         origin(tenant),
@@ -1166,9 +1462,10 @@ pub struct KeyEntry {
     label: String,
     /// The key's own scope; see [`ApiKeyConfig::allowed_indexes`].
     allowed_indexes: Option<IndexScope>,
-    /// Per-index role subtraction; see [`ApiKeyConfig::index_overrides`]. Empty for the
-    /// overwhelming majority of keys, so the lookup below is skipped entirely for them.
-    index_overrides: std::collections::HashMap<String, Role>,
+    /// Per-index role subtraction; see [`ApiKeyConfig::index_overrides`]: each name, prefix
+    /// and group member with the role it subtracts to. Empty for the overwhelming majority of
+    /// keys, so the scan below is skipped entirely for them, and a few entries for the rest.
+    index_overrides: Vec<(IndexPattern, Role)>,
     /// The tenant whose quota this key spends; see [`ApiKeyConfig::tenant`].
     tenant: Option<String>,
     /// The scope of that tenant, which bounds this key whatever its own list says; see
@@ -1211,11 +1508,19 @@ impl KeyEntry {
     /// Scope is a separate question — [`KeyEntry::allows_index`] — and is checked alongside
     /// this one rather than folded into it, so the two refusals stay distinguishable to the
     /// caller and in the log.
+    ///
+    /// Where several overrides match `index` — a name and a prefix, two groups — every one of
+    /// them must hold `capability`. Overrides only subtract, so the most restrictive wins.
     pub fn has_on(&self, capability: Capability, index: &str) -> bool {
-        match self.index_overrides.get(index) {
-            Some(role) => role.has(capability),
-            None => self.role.has(capability),
+        let mut matched = self
+            .index_overrides
+            .iter()
+            .filter(|(pattern, _)| pattern.matches(index))
+            .peekable();
+        if matched.peek().is_none() {
+            return self.role.has(capability);
         }
+        matched.all(|(_, role)| role.has(capability))
     }
 
     /// The tenant this key spends against, if it was given one.
@@ -1223,11 +1528,15 @@ impl KeyEntry {
         self.tenant.as_deref()
     }
 
-    /// The role this key holds on `index`, which is its own unless an override subtracts.
+    /// The role this key holds on `index`, which is its own unless an override subtracts: of
+    /// several matching overrides, the one holding the fewest capabilities. For a refusal to
+    /// name; [`Self::has_on`] decides.
     pub fn role_on(&self, index: &str) -> Role {
         self.index_overrides
-            .get(index)
-            .copied()
+            .iter()
+            .filter(|(pattern, _)| pattern.matches(index))
+            .map(|(_, role)| *role)
+            .min_by_key(|role| role.capabilities().len())
             .unwrap_or(self.role)
     }
 
@@ -1258,22 +1567,22 @@ impl KeyEntry {
     }
 
     /// What of `grant` lies outside this key's own scope, when this key — a provisioner —
-    /// would hand `grant` to another key or a tenant. `None` is no list: every index. A
-    /// key with no scope may grant anything; a list that does not parse is the store's to
-    /// refuse, with its own reason.
-    pub fn grant_outside(&self, grant: Option<&[String]>) -> Option<String> {
+    /// would hand `grant` to another key, a tenant or a group. `None` is no list: every index.
+    /// A key with no scope may grant anything; a list that does not parse is the store's to
+    /// refuse, with its own reason. The groups `grant` names are expanded with `groups`, so a
+    /// group reaching past this key's scope is outside it.
+    pub fn grant_outside(&self, grant: Option<&[String]>, groups: &IndexGroups) -> Option<String> {
         if !self.is_index_scoped() {
             return None;
         }
         let Some(list) = grant else {
             return Some("every index".to_string());
         };
-        let grant = IndexScope::parse(list).ok()?;
+        let grant = IndexScope::parse(list, groups).ok()?;
         [&self.allowed_indexes, &self.tenant_scope]
             .into_iter()
             .flatten()
             .find_map(|own| own.first_outside(&grant))
-            .map(|pattern| format!("'{pattern}'"))
     }
 
     /// True when this key may manage only some tenants.
@@ -1303,11 +1612,18 @@ pub struct KeyRing {
     /// through the middleware, the handlers, and eventually an audit record, without the
     /// key ring having to be borrowed for the life of the request.
     entries: Vec<Arc<KeyEntry>>,
+    /// The groups the entries' scopes were expanded with: what the API checks a list it is
+    /// about to write against, as the next load will.
+    groups: IndexGroups,
 }
 
 impl KeyRing {
     pub fn enabled(&self) -> bool {
         self.enabled
+    }
+
+    pub fn groups(&self) -> &IndexGroups {
+        &self.groups
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1703,21 +2019,25 @@ is how a working node stops working.";
             digest: digest.clone(),
             role,
             label: label.clone().unwrap_or_else(|| "keygen".to_string()),
-            // Parsed as the loader will parse it, so a pattern the config would refuse is
-            // refused here, before a key is printed for a stanza that cannot load.
-            allowed_indexes: allowed_indexes
-                .as_deref()
-                .map(IndexScope::parse)
-                .transpose()
-                .map_err(|e| anyhow::anyhow!("--allowed-indexes: {e}"))?,
+            // Checked as the loader will check it, so a pattern the config would refuse is
+            // refused here, before a key is printed for a stanza that cannot load. The groups it
+            // names are the config's, which keygen does not read: the loader resolves them.
+            allowed_indexes: {
+                if let Some(list) = &allowed_indexes {
+                    IndexScope::check_written(list)
+                        .map_err(|e| anyhow::anyhow!("--allowed-indexes: {e}"))?;
+                }
+                None
+            },
             // `keygen` mints a key, it does not configure one. Overrides and tenancy are
             // written by hand into the stanza afterwards, so the round-trip check below proves
             // the key, not a policy it does not yet carry.
-            index_overrides: std::collections::HashMap::new(),
+            index_overrides: Vec::new(),
             tenant: None,
             tenant_scope: None,
             allowed_tenants: None,
         })],
+        groups: IndexGroups::default(),
     };
     if ring.authenticate(key.expose()).is_none() {
         bail!("internal error: a freshly minted key does not verify against its own digest");
@@ -2709,7 +3029,8 @@ mod tests {
 
     #[test]
     fn an_index_scope_takes_exact_names_and_trailing_prefixes_only() {
-        let scope = IndexScope::parse(&list(&["logs-*", "audit"])).unwrap();
+        let scope =
+            IndexScope::parse(&list(&["logs-*", "audit"]), &IndexGroups::default()).unwrap();
         assert!(scope.allows("logs-2026"));
         assert!(scope.allows("logs-"));
         assert!(scope.allows("audit"));
@@ -2718,7 +3039,10 @@ mod tests {
         assert_eq!(scope.to_string(), "logs-*, audit");
 
         for bad in [&["*"][..], &["lo*gs"], &["logs-**"], &["  ", ""]] {
-            assert!(IndexScope::parse(&list(bad)).is_err(), "{bad:?}");
+            assert!(
+                IndexScope::parse(&list(bad), &IndexGroups::default()).is_err(),
+                "{bad:?}"
+            );
         }
     }
 
@@ -2871,33 +3195,246 @@ mod tests {
         }
     }
 
-    /// An override takes one exact index name. `acme-*` passes the scope check on a key scoped
-    /// `acme-*`, since the text starts with `acme-`, and then matches no index: the key would
-    /// keep its whole role everywhere.
+    /// A writer scoped `acme-*`, with `overrides`, loaded beside `groups`.
+    fn overridden(
+        overrides: &[(&str, Role)],
+        groups: &[(&str, &[&str])],
+    ) -> anyhow::Result<KeyRing> {
+        let mut key = tenant_key(Role::Writer, None, Some(&["acme-*"]));
+        key.index_overrides = Some(
+            overrides
+                .iter()
+                .map(|(index, role)| (index.to_string(), *role))
+                .collect(),
+        );
+        grouped(groups, scoped(&[], vec![key])).load_keyring()
+    }
+
+    /// `[security.groups]` added to `config`.
+    fn grouped(groups: &[(&str, &[&str])], mut config: SecurityConfig) -> SecurityConfig {
+        config.groups = groups
+            .iter()
+            .map(|(name, indexes)| {
+                (
+                    name.to_string(),
+                    GroupConfig {
+                        indexes: list(indexes),
+                    },
+                )
+            })
+            .collect();
+        config
+    }
+
+    /// An override takes an index name, a prefix or a group. A name no index can have passes
+    /// the scope check as text and then matches nothing: the key would keep its whole role
+    /// everywhere.
     #[test]
     fn an_override_no_index_can_match_is_refused() {
-        let writer = |overrides: &[(&str, Role)]| {
-            let mut key = tenant_key(Role::Writer, None, Some(&["acme-*"]));
-            key.index_overrides = Some(
-                overrides
-                    .iter()
-                    .map(|(index, role)| (index.to_string(), *role))
-                    .collect(),
+        for name in ["a b", "acme/../x", "*", "a b*", "-acme*"] {
+            let err = format!(
+                "{:#}",
+                overridden(&[(name, Role::Reader)], &[]).unwrap_err()
             );
-            scoped(&[], vec![key]).load_keyring()
-        };
-        for name in ["acme-*", "a b", "@x", "acme/../x"] {
-            let err = format!("{:#}", writer(&[(name, Role::Reader)]).unwrap_err());
             assert!(
-                err.contains(&format!("index_overrides names '{name}', which no index")),
+                err.contains("index_overrides:") && err.contains("can match no index")
+                    || err.contains("every index"),
                 "{name}: {err}"
             );
         }
+        let err = format!(
+            "{:#}",
+            overridden(&[("@x", Role::Reader)], &[]).unwrap_err()
+        );
+        assert!(err.contains("names group '@x', which no"), "{err}");
 
-        let ring = writer(&[("acme-audit", Role::Reader)]).unwrap();
+        let ring = overridden(&[("acme-audit", Role::Reader)], &[]).unwrap();
         let entry = &ring.entries()[0];
         assert!(entry.has_on(Capability::Write, "acme-docs"));
         assert!(!entry.has_on(Capability::Write, "acme-audit"));
+    }
+
+    /// Overrides on a prefix and on a group's members. Where several match one index, every
+    /// one must hold the capability: the most restrictive wins, whatever the order.
+    #[test]
+    fn overrides_on_prefixes_and_groups_take_the_least_role() {
+        let groups: &[(&str, &[&str])] = &[("archive", &["acme-2024", "acme-old-*"])];
+        let ring = overridden(
+            &[
+                ("acme-audit-*", Role::Reader),
+                ("acme-*", Role::Writer),
+                ("@archive", Role::Reader),
+            ],
+            groups,
+        )
+        .unwrap();
+        let entry = &ring.entries()[0];
+        for index in ["acme-docs", "acme-2025"] {
+            assert!(entry.has_on(Capability::Write, index), "{index}");
+            assert_eq!(entry.role_on(index), Role::Writer, "{index}");
+        }
+        for index in ["acme-audit-1", "acme-2024", "acme-old-scans"] {
+            assert!(!entry.has_on(Capability::Write, index), "{index}");
+            assert!(entry.has_on(Capability::Read, index), "{index}");
+            assert_eq!(entry.role_on(index), Role::Reader, "{index}");
+        }
+
+        // An admin key, a writer group and a reader name inside it: the name is read-only.
+        let mut admin = tenant_key(Role::Admin, None, None);
+        admin.index_overrides = Some(
+            [
+                ("@bulletin".to_string(), Role::Writer),
+                ("bulletin_hr".to_string(), Role::Reader),
+            ]
+            .into(),
+        );
+        let ring = grouped(
+            &[("bulletin", &["bulletin_hr", "bulletin_it"])],
+            scoped(&[], vec![admin]),
+        )
+        .load_keyring()
+        .unwrap();
+        let entry = &ring.entries()[0];
+        assert!(!entry.has_on(Capability::Write, "bulletin_hr"));
+        assert!(entry.has_on(Capability::Write, "bulletin_it"));
+        assert!(!entry.has_on(Capability::IndexAdmin, "bulletin_it"));
+        assert!(entry.has_on(Capability::IndexAdmin, "laws"));
+
+        // A group none of whose members the key reaches protects nothing, and is refused.
+        let err = format!(
+            "{:#}",
+            overridden(&[("@other", Role::Reader)], &[("other", &["beta-x"])]).unwrap_err()
+        );
+        assert!(err.contains("which is not in allowed_indexes"), "{err}");
+    }
+
+    /// A scope names groups as `@name`; the gate sees the members, a listing sees the name.
+    #[test]
+    fn groups_expand_names_prefixes_and_nested_groups() {
+        let groups: &[(&str, &[&str])] = &[
+            ("bulletin", &["bulletin_hr", " bulletin_it "]),
+            ("catalog", &["@bulletin", "laws", "acts-*", "bulletin_hr"]),
+        ];
+        let ring = grouped(
+            groups,
+            scoped(
+                &[],
+                vec![tenant_key(Role::Reader, None, Some(&["@catalog"]))],
+            ),
+        )
+        .load_keyring()
+        .unwrap();
+        let entry = &ring.entries()[0];
+        for index in ["bulletin_hr", "bulletin_it", "laws", "acts-2026"] {
+            assert!(entry.allows_index(index), "{index}");
+        }
+        for index in ["bulletin", "law", "acts", "docs"] {
+            assert!(!entry.allows_index(index), "{index}");
+        }
+        assert_eq!(entry.scope_summary(), "@catalog");
+        assert_eq!(
+            ring.groups().members("catalog").unwrap(),
+            ["bulletin_hr", "bulletin_it", "laws", "acts-*"]
+        );
+    }
+
+    #[test]
+    fn a_group_cycle_an_unknown_group_and_a_bad_group_are_refused() {
+        let load = |groups: &[(&str, &[&str])], scope: &[&str]| {
+            let key = tenant_key(Role::Reader, None, Some(scope));
+            format!(
+                "{:#}",
+                grouped(groups, scoped(&[], vec![key]))
+                    .load_keyring()
+                    .unwrap_err()
+            )
+        };
+        let err = load(
+            &[("a", &["@b"]), ("b", &["x", "@c"]), ("c", &["@a"])],
+            &["x"],
+        );
+        assert!(err.contains("@a → @b → @c → @a"), "{err}");
+        let err = load(&[("self", &["@self"])], &["x"]);
+        assert!(err.contains("@self → @self"), "{err}");
+
+        let err = load(&[("a", &["@missing"])], &["x"]);
+        assert!(
+            err.contains("[security.groups.a]: names group '@missing'"),
+            "{err}"
+        );
+        let err = load(&[], &["@missing"]);
+        assert!(
+            err.contains("allowed_indexes names group '@missing'"),
+            "{err}"
+        );
+
+        for (name, members, says) in [
+            ("a b", &["x"][..], "is not a group name"),
+            ("a", &["a b"], "can match no index"),
+            ("a", &["*"], "every index"),
+            ("a", &["x*y"], "only at the end"),
+            ("a", &[], "indexes is empty"),
+            ("a", &["  "], "indexes is empty"),
+        ] {
+            let err = load(&[(name, members)], &["x"]);
+            assert!(err.contains(says), "{name} {members:?}: {err}");
+        }
+
+        // allowed_tenants names tenants, and takes no group of indexes.
+        let mut key = tenant_key(Role::Provisioner, None, None);
+        key.allowed_tenants = Some(list(&["@acme"]));
+        let err = format!(
+            "{:#}",
+            grouped(&[("acme", &["x"])], scoped(&[], vec![key]))
+                .load_keyring()
+                .unwrap_err()
+        );
+        assert!(err.contains("allowed_tenants takes names"), "{err}");
+    }
+
+    /// Tenant scopes may not overlap, and a group does not hide an overlap: the check runs on
+    /// what the groups expand to, and names the group.
+    #[test]
+    fn a_tenant_overlap_through_a_group_is_refused() {
+        let config = grouped(
+            &[("bulletin", &["bulletin_hr", "acme-news"])],
+            scoped(
+                &[
+                    ("acme", Some(&["acme-*"])),
+                    ("publisher", Some(&["@bulletin"])),
+                ],
+                vec![],
+            ),
+        );
+        let err = format!("{:#}", config.load_keyring().unwrap_err());
+        assert!(err.contains("'acme-news' (in @bulletin)"), "{err}");
+
+        // Within a tenant's scope by way of a group, a key narrows to it.
+        let config = grouped(
+            &[("bulletin", &["bulletin_hr", "bulletin_it"])],
+            scoped(
+                &[("publisher", Some(&["@bulletin"]))],
+                vec![
+                    tenant_key(Role::Writer, Some("publisher"), Some(&["bulletin_hr"])),
+                    tenant_key(Role::Writer, Some("publisher"), None),
+                ],
+            ),
+        );
+        let ring = config.load_keyring().unwrap();
+        assert!(!ring.entries()[0].allows_index("bulletin_it"));
+        assert!(ring.entries()[1].allows_index("bulletin_it"));
+        assert!(!ring.entries()[1].allows_index("laws"));
+        assert_eq!(ring.entries()[1].scope_summary(), "@bulletin (tenant)");
+    }
+
+    /// `keygen` cannot see the config's groups: it checks a group's name, and the loader
+    /// resolves it.
+    #[test]
+    fn keygen_checks_a_group_by_its_name() {
+        assert!(IndexScope::check_written(&list(&["@catalog", "docs-*"])).is_ok());
+        for bad in [&["@a b"][..], &["*"], &[" "], &[]] {
+            assert!(IndexScope::check_written(&list(bad)).is_err(), "{bad:?}");
+        }
     }
 
     /// An override cannot grant a writer `key-manage` on an index any more than `admin`.

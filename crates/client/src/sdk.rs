@@ -823,6 +823,39 @@ impl CameoClient {
         let builder = with_if_match(self.http.delete(url), if_match);
         self.send_json(builder, "Revoking a tenant key").await
     }
+
+    /// Every group the caller's scope covers, and the groups file's revision.
+    pub async fn list_groups(&self) -> Result<GroupsResponse> {
+        let url = self.base_url.join("_groups")?;
+        self.send_json(self.http.get(url), "Listing groups").await
+    }
+
+    /// One group: its list as written, and what it reaches.
+    pub async fn get_group(&self, group: &str) -> Result<GroupResponse> {
+        let url = self.base_url.join(&format!("_groups/{group}"))?;
+        self.send_json(self.http.get(url), "Reading a group").await
+    }
+
+    /// Create a group, or replace its list: index names, prefixes ending in `*`, and other
+    /// groups written `@name`. Every key and tenant naming the group reaches the new list.
+    pub async fn put_group(
+        &self,
+        group: &str,
+        indexes: &[String],
+        if_match: Option<u64>,
+    ) -> Result<GroupResponse> {
+        let url = self.base_url.join(&format!("_groups/{group}"))?;
+        let body = serde_json::json!({ "indexes": indexes });
+        let builder = with_if_match(self.http.put(url).json(&body), if_match);
+        self.send_json(builder, "Setting a group").await
+    }
+
+    /// Remove a group. Refused `409` while a key, a tenant or another group names it.
+    pub async fn delete_group(&self, group: &str, if_match: Option<u64>) -> Result<GroupsResponse> {
+        let url = self.base_url.join(&format!("_groups/{group}"))?;
+        let builder = with_if_match(self.http.delete(url), if_match);
+        self.send_json(builder, "Deleting a group").await
+    }
 }
 
 fn with_if_match(
@@ -926,6 +959,26 @@ pub struct TenantResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TenantsResponse {
     pub tenants: Vec<TenantResponse>,
+}
+
+/// A group of indexes, which a scope names `@group`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GroupResponse {
+    pub group: String,
+    /// Whether the node manages the file the group is in; an unmanaged one is never changed.
+    pub managed: bool,
+    pub revision: Option<u64>,
+    /// As written: index names, prefixes and `@group`s.
+    pub indexes: Vec<String>,
+    /// What the group reaches, the groups it names expanded.
+    pub reaches: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GroupsResponse {
+    /// `0` before the first group is written.
+    pub revision: u64,
+    pub groups: Vec<GroupResponse>,
 }
 
 /// Everything but `status` is absent for an unauthenticated caller against a node with

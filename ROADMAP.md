@@ -84,7 +84,7 @@ on one.
 | O — Post-0.3.6 review: the next-iteration base | ◐ Partial | O1 (the `wal_sync=false` durability barrier) and O2 (deadlines on every remote ask) done 2026-10-15; O4 (the request budget on the wire) 2026-11-09. Left: O3, shard-map merges on a per-owner epoch (the prerequisite N15 does not name, and since 2026-10-18 the one [OB27](#ob27--a-replaced-node-never-leaves-the-cluster)'s `forget` needs). O5 folds Rust-surface items into N16/N17; O6 reconciles the architecture doc |
 | P — Post-0.3.7 features | ✅ Done | P1, a cap on how many elements of each array a search hit carries — a node default, a node maximum, and `array N` per request — done 2026-10-19. P2, one declaration of an index's default fields — `searched_by_default` dropped, the `--id` reload keeps the list — done 2026-10-20. P3, a schema read is a schema write — `PUT` takes a `GET`, which now reports every property the thumbprint covers — done 2026-10-21. P4, ip fields queried the way addresses are — CIDR, bare addresses, IPv4-bounded ranges, a fast ip sort — done 2026-10-21. P6, a cut array leads with the elements the query matched — `_matched_elements`, on by default — done 2026-11-02. P5, native json fields — paths, typed values, dates and ranges at a path, `paths_seen` — done 2026-11-28, in 0.3.11. P7, a sort on a json path — numbers, then dates, then text, then booleans, `_sort_kinds` — done 2026-11-28, in 0.3.11 |
 | Q — Post-0.3.8 features | ✅ Done, released in 0.3.9 on 2026-11-05 | Q1, ghost fields — a column filled from another field of the stored body, for every document or under an `in` / `not_in` condition, never stored — done 2026-10-27. Q2, the Croatian analyzers read Serbian Cyrillic — done 2026-10-27. The `pt_stem`, `it_stem` and `es`/`fr`/`pt`/`de` `_stem_fold` analyzers of the same days are in the changelog, not filed here |
-| R — Key and tenant provisioning | ◐ Partial, R1 and R2 released in 0.3.9 on 2026-11-05 | R1 and R2 done 2026-11-01, single node: included key and tenant files reloaded on change, live tenant quotas and scopes, `allowed_indexes` prefixes; a provisioner minting and revoking keys through `/_keys` (no tenant) and `/_tenants`, changing a key's indexes in place with `PATCH /_keys/{key_id}`, and granting only within its own `allowed_indexes`; client, SDK and a live suite, validated on Linux under systemd and across a restart. Left: R3, every change broadcast to every node, deferred until cluster support is decided — until then a change applies on the node that received it. Agreed 2026-12-19: R4–R12. R4 and R5, two fixes (an override that matched nothing, a 32-bit `key_id` nothing kept unique), done 2026-12-19; planned: index groups in the key files, an index adopted by a tenant, the `maintainer` role, tenant administrators, read shares, suspended and expiring keys, and rate limits per key and per tenant |
+| R — Key and tenant provisioning | ◐ Partial, R1 and R2 released in 0.3.9 on 2026-11-05 | R1 and R2 done 2026-11-01, single node: included key and tenant files reloaded on change, live tenant quotas and scopes, `allowed_indexes` prefixes; a provisioner minting and revoking keys through `/_keys` (no tenant) and `/_tenants`, changing a key's indexes in place with `PATCH /_keys/{key_id}`, and granting only within its own `allowed_indexes`; client, SDK and a live suite, validated on Linux under systemd and across a restart. Left: R3, every change broadcast to every node, deferred until cluster support is decided — until then a change applies on the node that received it. Agreed 2026-12-19: R4–R12. R4 and R5, two fixes (an override that matched nothing, a 32-bit `key_id` nothing kept unique), done 2026-12-19; R6, groups of indexes in the key files, named `@name` in every scope and in overrides, managed through `/_groups`, done 2026-12-19; planned: an index adopted by a tenant, the `maintainer` role, tenant administrators, read shares, suspended and expiring keys, and rate limits per key and per tenant |
 | S — Delete by query | ✅ Done, released in 0.3.9 on 2026-11-05 | S1, `POST /api/{index}/delete` — exact clauses, refused past `max_docs` unless confirmed — done 2026-11-02 |
 | T — OAuth for MCP clients | ✅ Done, released in 0.3.9 on 2026-11-05 | T1, the node as the OAuth 2.1 authorization server for `/mcp` — discovery, dynamic client registration, an approval page taking the key the user holds, PKCE, refresh; stateless, tokens read-only and ended by revoking the key — done 2026-11-03 |
 | V — Cluster HA | ◐ Partial | V1–V13, opened 2026-11-08; V1 (a node bringing new shards refused) and V13 (a node moved to another machine) done 2026-11-09, with OB26, O4 and N17's cluster items, in 0.3.10. A cluster is partitioned (`replication_factor = 1`, today's behaviour, for systems that are not critical or whose HA is in the hardware) or replicated; two nodes are partitioned or a mirror. Phase 1, HA: the mirror — document versions, the change stream, the copy operation (V2–V5), with the schema round working with a peer down (OB26's bootstrap is done); no shard placement needed. Phase 2, a robust partitioned cluster: N11, then cluster metadata on a quorum of voters with a single-key compare-and-set, no Raft log, and shards owned by the cluster (V6–V8). Phase 3: move, drain, rebalance (V10) and replication with fewer copies than nodes (V9). Phase 4: online reindex and splitting (V11, V12) |
@@ -471,8 +471,8 @@ Agreed 2026-12-19, with no release set: [R4–R12](#r-key-and-tenant-provisionin
 access model's next step. Tenants become companies that administer their own keys, groups of
 indexes live in the key files, and `maintainer` is a new role; around them come adoption of
 existing indexes, read shares, suspended and expiring keys, and rate limits per key and per tenant.
-R4 and R5, small fixes that stand alone, are done (2026-12-19); the rest follow in the order of
-their numbers.
+R4 and R5, small fixes that stand alone, are done (2026-12-19), and R6, the groups, the same day;
+the rest follow in the order of their numbers.
 
 ## The order of work
 
@@ -564,7 +564,7 @@ first written down here, so the chronology stays visible under the cost ordering
 | [R3](#r3--changes-reach-every-node) | Changes reach every node — whole tenant file and revision broadcast, catch-up on reconnect, the response names nodes that did not apply it — deferred until cluster support for provisioning is decided | — | 2026-11-01 | 💭 |
 | [R4](docs/ROADMAP-ARCHIVE.md#r4--an-override-that-cannot-match-is-refused) | An override that cannot match is refused — `index_overrides` names checked as index names at load and at mint; a pattern there loaded and protected nothing; done 2026-12-19 | — | 2026-12-19 | ✅ |
 | [R5](docs/ROADMAP-ARCHIVE.md#r5--a-key_id-names-one-key) | A `key_id` names one key — two keys sharing the 32-bit id refused at load, naming both, a collision at mint drawn again; done 2026-12-19 | — | 2026-12-19 | ✅ |
-| [R6](#r6--index-groups-named-in-the-key-files) | Index groups, named in the key files — `[security.groups]`, `@name` in every scope, `/_groups`; flat index names gathered without a rename | — | 2026-12-19 | 📋 |
+| [R6](docs/ROADMAP-ARCHIVE.md#r6--index-groups-named-in-the-key-files) | Index groups, named in the key files — `[security.groups]`, `@name` in every scope and in `index_overrides` (names, prefixes, groups; the least role wins), `/_groups`; flat index names gathered without a rename; done 2026-12-19 | — | 2026-12-19 | ✅ |
 | [R7](#r7--an-index-adopted-by-a-tenant) | An index adopted by a tenant — an existing index given an owner, and released, through the schema round | — | 2026-12-19 | 📋 |
 | [R8](#r8--the-maintainer-role) | The `maintainer` role — read, write and index-admin, without node-admin or key-manage | — | 2026-12-19 | 📋 |
 | [R9](#r9--tenant-administrators-a-company-manages-its-own-keys) | Tenant administrators — a company mints, re-scopes and revokes its own keys; `max_keys` | — | 2026-12-19 | 📋 |
@@ -3058,7 +3058,7 @@ system index.
     maintain that data, rather than a data set only the operator can touch.
 17. **Groups of indexes live in the key files.** `[security.groups.<name>]` sits beside keys and
     tenants, written by hand or through `/_groups`, and `@name` stands for the group wherever a
-    scope is written ([R6](#r6--index-groups-named-in-the-key-files)). Flat index names are gathered
+    scope is written ([R6](docs/ROADMAP-ARCHIVE.md#r6--index-groups-named-in-the-key-files)). Flat index names are gathered
     by naming them in a group, not by renaming them: a rename is a reindex, which waits for
     [V11](#v11--online-reindex-and-index-aliases)'s aliases. Not labels on the schema: the gate
     decides from the key ring alone, and the ring is what a reload swaps.
@@ -3144,51 +3144,7 @@ what a cluster does; a `CHANGELOG.md` entry.
 
 - ✅ [**R4 — An override that cannot match is refused**](docs/ROADMAP-ARCHIVE.md#r4--an-override-that-cannot-match-is-refused)
 - ✅ [**R5 — A `key_id` names one key**](docs/ROADMAP-ARCHIVE.md#r5--a-key_id-names-one-key)
-
-### R6 — Index groups, named in the key files
-
-📋 **Planned.** Decision 17. A key's or a tenant's reach is a list of names and `prefix-*`
-patterns. Indexes named before any convention, such as one per language or one per source, are
-gathered only by listing them in every key and tenant that needs them, and a new index means
-changing each of those.
-
-**Design.**
-
-- *Definition.* `[security.groups.<name>] indexes = ["bulletin_hr", "bulletin_it", "acme-*", "@laws"]`:
-  exact names, prefixes, and other groups, with a cycle refused at load. A group's name follows
-  the API's rule for tenant names. A group defined twice is refused, naming both files (R1's
-  merge rule).
-- *Use.* `@name` is accepted wherever a scope is written: a key's and a tenant's
-  `allowed_indexes`, a provisioner's own, `index_overrides` (with `prefix-*` too), and R10's read
-  shares. It is expanded at load into the same `IndexScope`, so the gate's work per request is
-  unchanged, and an unknown group is refused at load. Tenant overlap is checked on the expansion.
-  Listings render a scope as written (`@bulletin`), and the group listing gives its members.
-- *Overrides on patterns.* An index matched by several overrides gets the least role among them.
-  Overrides only subtract, so the most restrictive one wins.
-- *API.* `GET /_groups` and `GET`/`PUT`/`DELETE /_groups/{group}` (`{"indexes": [...]}`), needing
-  `key-manage`, written to `[security.managed_files] groups` with the R2 store's lock, revision,
-  `If-Match` and rollback. A provisioner bounded by `allowed_tenants`, and a tenant administrator
-  (R9), are refused, because a group reaches keys of every tenant. A provisioner with its own
-  `allowed_indexes` adds only indexes inside them, so one scoped `@catalog` cannot grow `catalog`
-  past what it already reaches. A group still named anywhere cannot be removed: the loader refuses
-  the dangling reference, and the store answers with it.
-- *Effect.* A change to a group reaches every key, tenant and share that names it, at the reload
-  the change makes.
-- *Not an alias.* A group is a name in a scope only, never an index name on a data route: a
-  search, a write or an admin route takes the index's own name. Aliases stay
-  [V11](#v11--online-reindex-and-index-aliases)'s, a separate feature (decided 2026-12-19, when
-  groups as aliases were weighed and judged not to fit).
-- *Compatibility.* A file holding `[security.groups]` or an `@` name is refused by an earlier
-  build, as any setting it does not know is.
-
-**Tests.** Expansion of names, prefixes and nested groups; a cycle, an unknown group and a bad name
-refused at load; an overlap found through a group; an index added to a group reachable at once by a
-key that names it; the least role among overlapping overrides; a tenant-bounded provisioner refused
-on the routes, and a group grown past the caller's scope refused; a group in use refused on delete;
-rollback and `412`.
-
-**Docs.** `docs/CONFIGURATION.md` (groups and `@`), `docs/API_REFERENCE.md` (`/_groups`), the
-client and SDK (`client groups`), `CHANGELOG.md`.
+- ✅ [**R6 — Index groups, named in the key files**](docs/ROADMAP-ARCHIVE.md#r6--index-groups-named-in-the-key-files)
 
 ### R7 — An index adopted by a tenant
 

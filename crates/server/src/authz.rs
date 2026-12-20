@@ -154,6 +154,10 @@ const ROUTES: &[RouteRule] = &[
     rule("DELETE", "/_tenants/{tenant}",                Access::Needs(Capability::KeyManage)),
     rule("POST",   "/_tenants/{tenant}/keys",           Access::Needs(Capability::KeyManage)),
     rule("DELETE", "/_tenants/{tenant}/keys/{key_id}",  Access::Needs(Capability::KeyManage)),
+    rule("GET",    "/_groups",                          Access::Needs(Capability::KeyManage)),
+    rule("GET",    "/_groups/{group}",                  Access::Needs(Capability::KeyManage)),
+    rule("PUT",    "/_groups/{group}",                  Access::Needs(Capability::KeyManage)),
+    rule("DELETE", "/_groups/{group}",                  Access::Needs(Capability::KeyManage)),
 
     // MCP. Streamable HTTP uses one path for all three verbs; the GET (SSE stream) and
     // DELETE (end session) are gated too, not only the POST that carries the payload.

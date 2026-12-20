@@ -54,6 +54,7 @@ Both return `{"error": …, "message": …}`. An unknown path answers `401` with
 | `GET` `POST` `DELETE` | `/_keys`, `/_keys/{key_id}` | `key-manage` |
 | `GET` `PUT` `DELETE` | `/_tenants`, `/_tenants/{tenant}` | `key-manage` |
 | `POST` `DELETE` | `/_tenants/{tenant}/keys`, `/_tenants/{tenant}/keys/{key_id}` | `key-manage` |
+| `GET` `PUT` `DELETE` | `/_groups`, `/_groups/{group}` | `key-manage` |
 | `POST` `GET` `DELETE` | `/mcp` | `read` at the endpoint, then per tool |
 | `GET` `POST` | `/mcp/sse` | `read` at the endpoint, then per tool |
 | `POST` | `/mcp/messages` | `read` at the endpoint, then per tool |
@@ -2123,8 +2124,9 @@ with no tenant, so naming a tenant's index here is how it is shared. The
 file's `revision` starts at `0` before the first key; send it as `If-Match` to have a change
 refused with `412` if the file changed in between. `admin` and `provisioner` keys are refused
 (`403`), an `allowed_indexes` pattern the loader does not take is `400`, and so is an
-`index_overrides` name that is not an index name (an override takes one exact name, never a
-pattern). The `key_id` returned is held by no other key on the node. A missing key is `404`
+`index_overrides` entry no index can match (an override takes a name, a prefix or an `@group`).
+Both may name groups as `@group`. The `key_id` returned is held by no other key on the node. A
+missing key is `404`
 with `"code": "key_not_found"`, and without a `keys` file configured every change answers `409`.
 
 #### 🏢 Tenants and Their Keys
@@ -2183,6 +2185,54 @@ as `If-Match` to have a change refused with `412` if someone changed the tenant 
   saying so.
 - A missing tenant answers `404` with `"code": "tenant_not_found"`, a missing key
   `"code": "key_not_found"`.
+
+#### 🗂️ Groups of Indexes
+
+Gather indexes under one name that keys and tenants name `@group` in their scopes (see
+[Groups of indexes](CONFIGURATION.md#groups-of-indexes-securitygroups)). The node writes them to
+the file `[security.managed_files] groups` names, reloads the key ring, and undoes a change the
+loader refuses. A group defined anywhere else is listed and never changed (`409`).
+
+Every route needs `key-manage` held without `allowed_tenants` (`403`): a group reaches keys of
+every tenant. A caller with its own `allowed_indexes` sees and changes only groups lying wholly
+inside them, before and after the change.
+
+| Method | Path | |
+|--------|------|---|
+| `GET` | `/_groups` | Every group the caller's scope covers, and the file's `revision` |
+| `GET` | `/_groups/{group}` | The group as written, and what it reaches |
+| `PUT` | `/_groups/{group}` | Create the group, or replace its list: `{"indexes": [...]}` |
+| `DELETE` | `/_groups/{group}` | Remove it; `409` while a key, a tenant or another group names it |
+
+**Example:**
+```bash
+curl -s -X PUT http://localhost:9480/_groups/bulletin \
+  -H "Authorization: Bearer $PROVISIONER_KEY" -H "Content-Type: application/json" \
+  -H 'If-Match: 0' \
+  -d '{"indexes": ["bulletin_hr", "bulletin_it"]}'
+```
+
+**Response:**
+```json
+{
+  "group": "bulletin",
+  "managed": true,
+  "revision": 1,
+  "indexes": ["bulletin_hr", "bulletin_it"],
+  "reaches": ["bulletin_hr", "bulletin_it"]
+}
+```
+
+`indexes` is the list as written — names, prefixes ending in `*`, and other groups as `@name` —
+and `reaches` what it expands to. A change reaches every key and tenant naming the group from the
+reload it makes. The file's `revision` starts at `0`; send it as `If-Match` to have a change
+refused with `412` if the file changed in between. A name outside the tenant-name rule, an
+empty list, an entry no index can match, an undefined `@group` and a group naming itself are
+`400`; a missing group answers `404` with `"code": "group_not_found"`. Without
+`[security.managed_files] groups` every change answers `409`.
+
+A group is a name in a scope only: a search, a write or an admin route takes an index's own name,
+never `@group`.
 
 #### Key Ring Reload
 Re-resolve `[[security.api_keys]]` — and any `key_hash_file` they name — from the

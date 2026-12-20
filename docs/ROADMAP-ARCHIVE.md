@@ -6157,6 +6157,74 @@ and one byte apart both loaded; a generator returning the admin key and then an 
 answered with a key of another id; its revoke removing exactly that key; a generator returning
 only held keys answered with an error.
 
+### R6 — Index groups, named in the key files
+
+✅ **Done 2026-12-19**, single node. A key's or a tenant's reach was a list of names and `prefix-*`
+patterns. Indexes named before any convention, such as one per language or one per source, were
+gathered only by listing them in every key and tenant that needed them, and a new index meant
+changing each of those.
+
+**Built.**
+
+- *Definition.* `[security.groups.<name>] indexes = [...]`, in the main file or an included one
+  (`auth::GroupConfig`). `IndexGroups::resolve` expands every group when the keys load, depth
+  first. A cycle is refused naming its path (`@a → @b → @a`), and so are an undefined group, an
+  empty one, `*`, and a member no index can match (`storage::index_name_problem` on the name, or
+  on a prefix's text). A group's name follows the tenant-name rule. A group defined twice is
+  refused naming the file that defined it first; a stamped file holds groups alone, or keys and at
+  most one tenant.
+- *Use.* `IndexScope` keeps each pattern with the group it came through, and the list as written.
+  `@name` is taken in a key's and a tenant's `allowed_indexes`, a provisioner's own, and
+  `index_overrides`; `allowed_tenants` refuses it. A refusal names the group an entry came through
+  (`'acme-x' (in @g)`), tenant overlap is checked on the expansion, and listings show the scope as
+  written. `allows_index`, `has_on` and `role_on` keep their signatures and match the expanded
+  patterns, so a request costs what it did.
+- *Overrides.* An override takes an index name, a prefix or a group; `check_override` replaces
+  R4's name-only check. An entry no index can match, one the key's or its tenant's scope cannot
+  reach, and one named twice are refused. Where several match an index, each must hold the
+  capability, and `role_on` reports the one with the fewest.
+- *API.* `GET /_groups` and `GET`/`PUT`/`DELETE /_groups/{group}`, needing `key-manage`, written
+  to `[security.managed_files] groups` through `TenantStore`, with its lock, revision, `If-Match`
+  and rollback. `keys` and `groups` naming one file is refused at startup, and a tenant whose file
+  would be the groups file is `409`. A delete answers `409` naming every key, tenant and group that
+  still names the group. A provisioner bounded by `allowed_tenants` is `403`. One with
+  `allowed_indexes` lists, reads and changes only groups wholly inside them, as they are and as
+  the change would leave them. Key creation and `PATCH` check `@name` against the ring's groups
+  before the lock. A group written by hand is listed `managed: false` and refused for change
+  (`409`). Whether the store owns a group is told by what the groups file holds, not by its path:
+  an included file keeps the path its pattern gave, which a symlinked folder (macOS `/var`)
+  spells differently from the canonical managed `dir`.
+- *Client.* `cameodb client groups list|show|put|delete`, and the SDK's `list_groups`,
+  `get_group`, `put_group` and `delete_group`. `keygen` checks an `@name` by its syntax only,
+  since it reads no config.
+- *Not an alias.* A group is a name in a scope only, never an index name on a data route: a
+  search, a write or an admin route takes the index's own name. Aliases stay
+  [V11](../ROADMAP.md#v11--online-reindex-and-index-aliases)'s, a separate feature (decided
+  2026-12-19, when groups as aliases were weighed and judged not to fit).
+- *Compatibility.* An earlier build refuses `groups` in `[security.managed_files]` and an included
+  file holding groups, as it refuses any setting it does not know there. A main-file
+  `[security.groups]` it warns about and ignores; `@name` then loads as an exact name no index
+  can have, so a key scoped by a group reaches nothing. A 0.3 build, which would drop an `@name`
+  override unchecked, cannot read this cycle's data directory
+  ([F13](../ROADMAP.md#f13--one-redb-file-per-index-in-the-indexs-directory)).
+
+**Tests.** Names, prefixes and nested groups expanded; a cycle, an undefined group, an empty
+group, `*` and a member no index can match refused at load; an overlap found through a group;
+overrides on a prefix and a group taking the least role; `keygen` checking a group by its name.
+Groups merged from included files, one defined twice refused, and a stamped file holding groups
+and keys refused. Through the store, a key scoped `@bulletin` reaching an index added to the group
+from the reload the change makes, nested and under an override, and a hand-written group listed
+and never changed. Every store test reaches its config through a symlinked folder; on the
+path comparison the store first had, they fail. A caller scoped `docs-*` seeing and changing only
+groups inside it. The live suite (`provisioning.sh`, 81 checks) gathers `bulletin_hr` and
+`bulletin_it`, which share no prefix: a key minted `--indexes '@bulletin'` reads its member and is
+`403` elsewhere, an index added through the client is reached at once, the key lists as
+`@bulletin`, a search on `@bulletin` is `403`, a stale `If-Match` is `412`, a self-naming group is
+`400` with the group unchanged, a group in use is `409` on delete, the partner and a data key are
+`403`, the `docs-*` provisioner neither sees nor grows `bulletin` but makes and deletes a group
+inside `docs-*`, and the group survives the restart. R4's live check now sends an override no
+index can match, since `docs-*` is one R6 takes.
+
 ---
 
 ## S. Delete by query ✅ Done

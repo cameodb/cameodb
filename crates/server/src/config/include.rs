@@ -9,11 +9,11 @@
 //! include = ["keys.d/*.toml"]
 //! ```
 //!
-//! An included file **adds**: `[[security.api_keys]]` entries, `[security.tenants.<name>]`
-//! tables, and the `[provisioning]` stamp of a file the node wrote. Nothing else is accepted,
-//! so an included file cannot move a port, a profile or `[security] enabled`, and nothing in it
-//! overrides what another file says — a tenant or a digest defined twice is refused, naming both
-//! files. Merging by addition only is what keeps "why does this setting have this value" a
+//! An included file **adds**: `[[security.api_keys]]` entries, `[security.tenants.<name>]` and
+//! `[security.groups.<name>]` tables, and the `[provisioning]` stamp of a file the node wrote.
+//! Nothing else is accepted, so an included file cannot move a port, a profile or `[security]
+//! enabled`, and nothing in it overrides what another file says — a tenant, a group or a digest
+//! defined twice is refused, naming both files. Merging by addition only is what keeps "why does this setting have this value" a
 //! question with one file for an answer.
 
 use std::collections::HashMap;
@@ -23,7 +23,7 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
 use super::CameoDbConfig;
-use crate::auth::{ApiKeyConfig, ProvisioningStamp, TenantQuota, TenantSource};
+use crate::auth::{ApiKeyConfig, GroupConfig, ProvisioningStamp, TenantQuota, TenantSource};
 
 /// Tenant names a `[security.managed_files] tenant` name is tried with: an `include` pattern has to read
 /// back the file of every one of them, so a pattern that happens to match one name and not
@@ -49,6 +49,7 @@ struct IncludedFile {
 struct IncludedSecurity {
     api_keys: Vec<toml::Table>,
     tenants: HashMap<String, TenantQuota>,
+    groups: HashMap<String, GroupConfig>,
 }
 
 impl CameoDbConfig {
@@ -58,14 +59,19 @@ impl CameoDbConfig {
     /// Tenants the main file defines are recorded as its own first, so a later duplicate names
     /// both files whichever of them it was.
     pub(super) fn apply_includes(&mut self, config_path: &Path) -> Result<()> {
+        let main = TenantSource {
+            file: config_path.to_path_buf(),
+            provisioning: None,
+        };
         for tenant in self.security.tenants.keys() {
-            self.security.tenant_sources.insert(
-                tenant.clone(),
-                TenantSource {
-                    file: config_path.to_path_buf(),
-                    provisioning: None,
-                },
-            );
+            self.security
+                .tenant_sources
+                .insert(tenant.clone(), main.clone());
+        }
+        for group in self.security.groups.keys() {
+            self.security
+                .group_sources
+                .insert(group.clone(), main.clone());
         }
         let base = config_path
             .parent()
@@ -108,17 +114,18 @@ impl CameoDbConfig {
 
     /// Check `[security.managed_files]` and resolve its folder to an absolute path.
     ///
-    /// Refused: neither `keys` nor `tenant` given, a `tenant` name without `{tenant}` exactly
-    /// once, a name that could be a path or a hidden file, a folder that does not exist, and a
-    /// file no `include` pattern reads back.
+    /// Refused: none of `keys`, `tenant` and `groups` given, a `tenant` name without `{tenant}`
+    /// exactly once, a name that could be a path or a hidden file, `keys` and `groups` naming one
+    /// file, a folder that does not exist, and a file no `include` pattern reads back.
     fn resolve_managed_files(&mut self, base: &Path) -> Result<()> {
         let Some(files) = &mut self.security.managed_files else {
             return Ok(());
         };
-        if files.keys.is_none() && files.tenant.is_none() {
+        if files.keys.is_none() && files.tenant.is_none() && files.groups.is_none() {
             bail!(
-                "names neither `keys` (keys with no tenant, through /_keys) nor `tenant` (one \
-                 file per tenant, through /_tenants); give one or both, or remove the section"
+                "names none of `keys` (keys with no tenant, through /_keys), `tenant` (one file \
+                 per tenant, through /_tenants) and `groups` (groups of indexes, through \
+                 /_groups); give at least one, or remove the section"
             );
         }
         let plain = |name: &str, what: &str| -> Result<()> {
@@ -133,6 +140,12 @@ impl CameoDbConfig {
         };
         if let Some(keys) = &files.keys {
             plain(keys, "keys")?;
+        }
+        if let Some(groups) = &files.groups {
+            plain(groups, "groups")?;
+            if files.keys.as_ref() == Some(groups) {
+                bail!("keys and groups both name '{groups}'; each needs a file of its own");
+            }
         }
         if let Some(tenant) = &files.tenant {
             if tenant.matches("{tenant}").count() != 1 {
@@ -150,7 +163,7 @@ impl CameoDbConfig {
             bail!("dir {} is not a folder", dir.display());
         }
 
-        let mut written: Vec<String> = files.keys.iter().cloned().collect();
+        let mut written: Vec<String> = files.keys.iter().chain(&files.groups).cloned().collect();
         if let Some(tenant) = &files.tenant {
             written.extend(SAMPLE_TENANTS.iter().map(|t| tenant.replace("{tenant}", t)));
         }
@@ -203,8 +216,18 @@ impl CameoDbConfig {
         // A file the node wrote holds one tenant and that tenant's keys, which is what lets
         // the stamp speak for the tenant. Checked here rather than when the node writes, so a
         // hand edit that breaks it is caught too.
-        // Or no tenant and keys with none: the file of keys managed through /_keys.
-        if included.provisioning.is_some() {
+        // Or no tenant and keys with none: the file of keys managed through /_keys. Or groups
+        // alone: the file managed through /_groups, which no tenant's keys share.
+        if included.provisioning.is_some() && !included.security.groups.is_empty() {
+            if !keys.is_empty() || !included.security.tenants.is_empty() {
+                bail!(
+                    "{}: a file with [provisioning] holds groups alone, or keys and at most one \
+                     tenant; this one holds groups and {}",
+                    file.display(),
+                    if keys.is_empty() { "tenants" } else { "keys" }
+                );
+            }
+        } else if included.provisioning.is_some() {
             let mut tenants = included.security.tenants.keys();
             let tenant = match (tenants.next(), tenants.next()) {
                 (tenant, None) => tenant,
@@ -249,6 +272,23 @@ impl CameoDbConfig {
                 },
             );
             self.security.tenants.insert(tenant, quota);
+        }
+        for (group, config) in included.security.groups {
+            if let Some(existing) = self.security.group_sources.get(&group) {
+                bail!(
+                    "{}: group '{group}' is already defined in {}. A group is defined once",
+                    file.display(),
+                    existing.file.display()
+                );
+            }
+            self.security.group_sources.insert(
+                group.clone(),
+                TenantSource {
+                    file: file.to_path_buf(),
+                    provisioning: included.provisioning.clone(),
+                },
+            );
+            self.security.groups.insert(group, config);
         }
         self.security.api_keys.extend(keys);
         Ok(())
@@ -456,6 +496,66 @@ mod tests {
         assert!(err.contains("'acme'"), "{err}");
     }
 
+    /// Groups merge as tenants do: added by each file, defined once, each with the file that
+    /// defined it.
+    #[test]
+    fn groups_merge_from_included_files_and_one_defined_twice_is_refused() {
+        let (_dir, main_path) = folder(
+            "include = [\"keys.d/*.toml\"]\n[security.groups.laws]\nindexes = [\"laws\"]\n",
+            &[(
+                "keys.d/groups.toml",
+                "[security.groups.bulletin]\nindexes = [\"bulletin_hr\", \"@laws\"]\n".to_string(),
+            )],
+        );
+        let config = load(&main_path).unwrap();
+        let groups = &config.security.groups;
+        assert_eq!(groups["bulletin"].indexes, ["bulletin_hr", "@laws"]);
+        assert_eq!(groups["laws"].indexes, ["laws"]);
+        let sources = &config.security.group_sources;
+        assert!(sources["bulletin"].file.ends_with("keys.d/groups.toml"));
+        assert!(sources["laws"].file.ends_with("cameodb.toml"));
+
+        let (_dir, main_path) = folder(
+            "include = [\"keys.d/*.toml\"]\n[security.groups.laws]\nindexes = [\"laws\"]\n",
+            &[(
+                "keys.d/groups.toml",
+                "[security.groups.laws]\nindexes = [\"acts\"]\n".to_string(),
+            )],
+        );
+        let err = format!("{:#}", load(&main_path).unwrap_err()).replace('\\', "/");
+        assert!(err.contains("keys.d/groups.toml"), "{err}");
+        assert!(err.contains("cameodb.toml"), "{err}");
+        assert!(err.contains("group 'laws'"), "{err}");
+
+        // A field a group does not have is a mistake in a file a program writes.
+        let (_dir, main_path) = folder(
+            "include = [\"keys.d/*.toml\"]\n",
+            &[(
+                "keys.d/groups.toml",
+                "[security.groups.laws]\nindexes = [\"laws\"]\nowner = \"x\"\n".to_string(),
+            )],
+        );
+        assert!(load(&main_path).is_err());
+    }
+
+    /// A file the node wrote holds groups alone, or keys: never both.
+    #[test]
+    fn a_stamped_file_holding_groups_and_keys_is_refused() {
+        let stamp = "[provisioning]\nrevision = 1\nwritten_by = \"n\"\nwritten_at = \"t\"\n";
+        let (_dir, main_path) = folder(
+            "include = [\"keys.d/*.toml\"]\n",
+            &[(
+                "keys.d/groups.toml",
+                format!(
+                    "{stamp}[security.groups.laws]\nindexes = [\"laws\"]\n{}",
+                    key("jane", "acme")
+                ),
+            )],
+        );
+        let err = format!("{:#}", load(&main_path).unwrap_err());
+        assert!(err.contains("holds groups alone"), "{err}");
+    }
+
     #[test]
     fn a_digest_in_two_files_is_refused_naming_both() {
         let hash = digest();
@@ -586,7 +686,7 @@ mod tests {
         assert_eq!(files.tenant_path("acme"), None);
 
         for (include, dir, names, says) in [
-            ("keys.d/*.toml", "keys.d", "", "neither"),
+            ("keys.d/*.toml", "keys.d", "", "names none of"),
             (
                 "keys.d/*.toml",
                 "absent.d",

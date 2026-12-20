@@ -1783,6 +1783,44 @@ fn key_and_tenant_commands_parse_as_one_shot_commands() {
         }
     ));
 
+    let ClientCommand::Groups {
+        subcommand:
+            GroupsCommand::Put {
+                group,
+                indexes,
+                if_match,
+            },
+    } = parse(&[
+        "groups",
+        "put",
+        "catalog",
+        "--indexes",
+        "@bulletin, laws",
+        "--if-match",
+        "2",
+    ])
+    else {
+        panic!("groups put parsed as something else");
+    };
+    assert_eq!(group, "catalog");
+    assert_eq!(split_ids(&indexes), ["@bulletin", "laws"]);
+    assert_eq!(if_match, Some(2));
+    assert!(matches!(
+        parse(&["groups", "list"]),
+        ClientCommand::Groups {
+            subcommand: GroupsCommand::List
+        }
+    ));
+    assert!(matches!(
+        parse(&["groups", "delete", "catalog"]),
+        ClientCommand::Groups {
+            subcommand: GroupsCommand::Delete { .. }
+        }
+    ));
+    // A group's list is required: an empty one is the node's to refuse, never the default.
+    let mut argv = vec!["cameodb-client", "groups", "put", "catalog"];
+    assert!(ClientCli::try_parse_from(argv.drain(..)).is_err());
+
     // The node mints writer and reader keys only; the client does not offer more.
     let mut argv = vec!["cameodb-client", "keys", "create", "--role", "admin"];
     assert!(ClientCli::try_parse_from(argv.drain(..)).is_err());

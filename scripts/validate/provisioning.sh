@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# Keys and tenants provisioned through the node, live.
+# Keys, tenants and groups provisioned through the node, live.
 #
 # The store, the loader and the gate are unit-tested against files and rings. This suite runs
 # what a provisioning service does against a real node: keys minted through the bundled client
 # and `/_keys` for users and agents with no tenant, a hand-written users file reloaded by the
-# watcher, a company tenant beside individuals, a partner provisioner held to its tenants, and
-# all of it surviving a restart — with no minted key in the log or on disk.
+# watcher, a company tenant beside individuals, a partner provisioner held to its tenants, a
+# group of indexes with no common prefix named by a key as @group, and all of it surviving a
+# restart — with no minted key in the log or on disk.
 
 set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -75,6 +76,7 @@ enabled = true
 dir = "keys.d"
 keys = "keys.toml"
 tenant = "{tenant}.toml"
+groups = "groups.toml"
 
 [[security.api_keys]]
 key_hash_file = "$WORK/keys/ops"
@@ -163,7 +165,7 @@ check_eq "/_keys lists both, revision 2" "2" "$(body "$PORTAL_KEY" "$BASE/_keys"
 check_eq "a stale If-Match is refused"   "412" "$(code "$PORTAL_KEY" -X POST "$BASE/_keys" -H "$json" -H 'If-Match: 1' -d '{"role":"reader"}')"
 check_eq "an admin key is not minted"    "403" "$(code "$PORTAL_KEY" -X POST "$BASE/_keys" -H "$json" -d '{"role":"admin"}')"
 check_eq "a bad pattern is refused"      "400" "$(code "$PORTAL_KEY" -X POST "$BASE/_keys" -H "$json" -d '{"role":"reader","allowed_indexes":["*"]}')"
-check_eq "an override pattern is refused" "400" "$(code "$PORTAL_KEY" -X POST "$BASE/_keys" -H "$json" -d '{"role":"writer","allowed_indexes":["docs-*"],"index_overrides":{"docs-*":"reader"}}')"
+check_eq "an override no index can match is refused" "400" "$(code "$PORTAL_KEY" -X POST "$BASE/_keys" -H "$json" -d '{"role":"writer","allowed_indexes":["docs-*"],"index_overrides":{"docs public":"reader"}}')"
 check_eq "and nothing is written"        "2" "$(body "$PORTAL_KEY" "$BASE/_keys" | field revision)"
 check_eq "the provisioner reads no data" "403" "$(search "$PORTAL_KEY" docs-public)"
 check_eq "a data key manages no keys"    "403" "$(code "$JANE_KEY" "$BASE/_keys")"
@@ -238,6 +240,39 @@ check_eq "a tenant within docs-* is created"  "200" "$(code "$PRODUCT_KEY" -X PU
 check_eq "its key, scoped by the tenant, is minted" "201" "$(code "$PRODUCT_KEY" -X POST "$BASE/_tenants/beta/keys" -H "$json" -d '{"role":"reader"}')"
 check_eq "a key in acme, beyond docs-*, is refused" "403" "$(code "$PRODUCT_KEY" -X POST "$BASE/_tenants/acme/keys" -H "$json" -d '{"role":"reader"}')"
 
+section "groups of indexes"
+# Two indexes with no common prefix, as data loaded before any naming convention would be.
+write_doc "$ADMIN_KEY" bulletin_hr 1 hr >/dev/null
+write_doc "$ADMIN_KEY" bulletin_it 1 it >/dev/null
+check_eq "a group is created at revision 1" "1" \
+    "$(body "$PORTAL_KEY" -X PUT "$BASE/_groups/bulletin" -H "$json" -H 'If-Match: 0' -d '{"indexes":["bulletin_hr"]}' | field revision)"
+client "$WORK/portal.key" keys create --role reader --label iva@company.com \
+    --indexes '@bulletin' --key-out "$WORK/iva.key" 2>/dev/null
+IVA_KEY="$(cat "$WORK/iva.key" 2>/dev/null)"
+check_eq "a key scoped @bulletin reads its index" "200" "$(search "$IVA_KEY" bulletin_hr)"
+check_eq "and no index outside the group"      "403" "$(search "$IVA_KEY" bulletin_it)"
+check_eq "the key's scope is listed as written" "@bulletin" \
+    "$(body "$PORTAL_KEY" "$BASE/_keys" | python3 -I -c 'import json,sys; print([k["indexes"] for k in json.load(sys.stdin)["keys"] if k["label"]=="iva@company.com"][0])')"
+client "$WORK/portal.key" groups put bulletin --indexes 'bulletin_hr,bulletin_it' >/dev/null 2>&1
+check_eq "an index added to the group is reached at once" "200" "$(search "$IVA_KEY" bulletin_it)"
+check_eq "the group reaches both" "['bulletin_hr', 'bulletin_it']" \
+    "$(body "$PORTAL_KEY" "$BASE/_groups/bulletin" | field reaches)"
+check_eq "a search names an index, never a group" "403" "$(search "$IVA_KEY" @bulletin)"
+check_eq "a stale If-Match is refused"         "412" "$(code "$PORTAL_KEY" -X PUT "$BASE/_groups/bulletin" -H "$json" -H 'If-Match: 1' -d '{"indexes":["x"]}')"
+check_eq "a group naming itself is refused"    "400" "$(code "$PORTAL_KEY" -X PUT "$BASE/_groups/bulletin" -H "$json" -d '{"indexes":["@bulletin"]}')"
+check_eq "and the group is as it was"          "200" "$(search "$IVA_KEY" bulletin_it)"
+check_eq "a group still named is not deleted"  "409" "$(code "$PORTAL_KEY" -X DELETE "$BASE/_groups/bulletin")"
+check_eq "a tenant cannot take the groups file's name" "409" \
+    "$(code "$PORTAL_KEY" -X PUT "$BASE/_tenants/groups" -H "$json" -d '{}')"
+check_eq "a partner reaches no group"          "403" "$(code "$PARTNER_KEY" "$BASE/_groups")"
+check_eq "a data key reaches no group route"   "403" "$(code "$EVE_KEY" "$BASE/_groups")"
+check_eq "product lists no group past docs-*"  "[]" \
+    "$(body "$PRODUCT_KEY" "$BASE/_groups" | field groups)"
+check_eq "product grows no group past docs-*"  "403" "$(code "$PRODUCT_KEY" -X PUT "$BASE/_groups/bulletin" -H "$json" -d '{"indexes":["docs-a"]}')"
+check_eq "product makes no group past docs-*"  "403" "$(code "$PRODUCT_KEY" -X PUT "$BASE/_groups/mine" -H "$json" -d '{"indexes":["docs-a","wiki"]}')"
+check_eq "product makes one within docs-*"     "200" "$(code "$PRODUCT_KEY" -X PUT "$BASE/_groups/mine" -H "$json" -d '{"indexes":["docs-a","docs-b-*"]}')"
+check_eq "and deletes it"                      "200" "$(code "$PRODUCT_KEY" -X DELETE "$BASE/_groups/mine")"
+
 section "revocation"
 client "$WORK/portal.key" keys revoke "$JANE_ID" >/dev/null 2>&1
 check_eq "a revoked key is refused at once" "401" "$(search "$JANE_KEY" docs-public)"
@@ -249,6 +284,7 @@ if start_node; then pass "the node restarts on the files it wrote"; else fail "t
 check_eq "ana's tenant key survives"    "200" "$(search "$ANA_KEY" acme-docs)"
 check_eq "eve's key survives"           "200" "$(search "$EVE_KEY" acme-shared)"
 check_eq "the hand-written key survives" "200" "$(search "$HAND_KEY" docs-public)"
+check_eq "the group survives"           "200" "$(search "$IVA_KEY" bulletin_it)"
 check_eq "jane stays revoked"           "401" "$(search "$JANE_KEY" docs-public)"
 # Minted for docs-public, changed to docs-*: an index it could not reach before is now absent
 # (404), not refused (403).
@@ -256,7 +292,7 @@ check_eq "ann's changed scope survives"  "404" "$(search "$ANN_KEY" docs-later)"
 
 section "no minted key is written down"
 leaked=""
-for key in "$JANE_KEY" "$AGENT_KEY" "$ANA_KEY" "$EVE_KEY"; do
+for key in "$JANE_KEY" "$AGENT_KEY" "$ANA_KEY" "$EVE_KEY" "$IVA_KEY"; do
     if grep -rqF "$key" "$WORK/server.log" "$WORK/keys.d" "$WORK/node.toml"; then leaked="yes"; fi
 done
 if [ -z "$leaked" ]; then

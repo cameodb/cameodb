@@ -862,7 +862,8 @@ allowed_tenants = ["partner-x-*"]
 
 `allowed_indexes` applies on top of the role and holds everywhere a key can reach: naming
 another index is refused, and `/_indexes`, the MCP catalog and the MCP resource list return
-only the indexes that key may see. An entry is an exact index name or a prefix ending in `*` —
+only the indexes that key may see. An entry is an exact index name, a prefix ending in `*`, or a
+group written `@name` ([Groups of indexes](#groups-of-indexes-securitygroups)) —
 `["logs-*", "audit"]` reaches `logs-2026` and `audit`, and an index created later under the
 prefix needs no new key. A bare `*` is refused (omit the field to allow every index), and so is a
 `*` anywhere but the end.
@@ -887,9 +888,14 @@ does not is refused at startup, naming the capabilities it would have added — 
 mechanism for reducing a key's reach, never for widening it, and a config that reads as if it
 widens one is a mistake worth stopping rather than honouring. An override naming an index that
 is not in `allowed_indexes` is refused too: the key cannot reach that index at all, so the
-override would read as protection and provide none. For the same reason an override takes one
-exact index name: `{ "logs-*" = "reader" }` is refused, since no index is called `logs-*` and
-the key would keep its whole role on every `logs-` index.
+override would read as protection and provide none.
+
+**An override names an index, a prefix or a group.** `{ "audit-*" = "reader" }` covers every
+`audit-` index, and `{ "@archive" = "reader" }` every index the group holds, including ones
+added to it later. Where several overrides match one index — a prefix and a name inside it —
+the most restrictive wins, whatever order they are written in: an override only subtracts. An
+entry no index can match, such as `"a b"`, `"*"` or a group no `[security.groups]` defines, is
+refused, since the key would keep its whole role while the stanza read as if it did not.
 
 Enforced on REST and on `/mcp` alike. That is worth stating because the two check in different
 places — the HTTP gate classifies a path, while an MCP tool is checked after its arguments are
@@ -917,10 +923,46 @@ you only discover on the day you turn authentication on. These all refuse to sta
 - `allowed_indexes` holding a bare `*`, or a `*` that is not at the end
 - an `index_overrides` entry that grants more than the key's own role
 - an `index_overrides` entry naming an index outside `allowed_indexes`
-- an `index_overrides` entry that is not an index name, such as a `logs-*` pattern
+- an `index_overrides` entry no index can match, such as `"a b"` or `"*"`
 - a blank `tenant`
 - a key's `allowed_indexes` or `index_overrides` reaching past its tenant's `allowed_indexes`
-- two tenants whose `allowed_indexes` overlap
+- two tenants whose `allowed_indexes` overlap, directly or through a group
+- an `@name` that no `[security.groups]` defines, a group that names itself through others, and
+  a group with no indexes
+
+### Groups of indexes (`[security.groups]`)
+
+Indexes named before any convention — one per language, one per source — cannot be gathered by a
+prefix. A group gathers them under one name, without a rename, and a scope names it `@name`:
+
+```toml
+[security.groups.bulletin]
+indexes = ["bulletin_hr", "bulletin_it"]
+
+[security.groups.catalog]
+indexes = ["@bulletin", "laws", "acts-*"]   # names, prefixes, and other groups
+
+[[security.api_keys]]
+key_hash_file = "/etc/cameodb/keys/reader"
+role = "reader"
+allowed_indexes = ["@catalog"]               # bulletin_hr, bulletin_it, laws, acts-2026, ...
+```
+
+`@name` is taken wherever a scope is written: a key's `allowed_indexes`, a tenant's, a
+provisioner's own, and `index_overrides`. A group is expanded when the keys load, so a request
+costs the same whether its key names indexes or groups, and listings show the scope as written
+(`@catalog`). Changing a group changes what every key and tenant naming it reaches, from the
+reload that change makes. Tenant scopes are checked for overlap on what their groups expand to,
+so a group cannot carry one tenant's index into another's scope.
+
+A group's name is letters, digits, `.`, `_` and `-`, starting with a letter or digit, at most 64
+characters. Its entries are index names, prefixes ending in `*` and `@` groups; an entry no index
+can match, such as `"a b"` or `"*"`, is refused, as are an empty group, a group naming one that
+is not defined, and a group that names itself through others. A group is defined once, in the
+main file or an included one; defined twice, it is refused naming both files.
+
+A group is a name in a scope only. A request names an index by its own name: a search, a write or
+an admin route never takes `@name`.
 
 ### Tenant quotas (`[security.tenants]`)
 
@@ -1482,7 +1524,8 @@ and rename it into place, so the watcher never reads it half-written.
 
 With a `provisioner` key and this section, a provisioning service mints and revokes keys
 through the node — `/_keys` for users and agents with no tenant, `/_tenants` for tenants and
-their keys (see the API reference) — and the node writes the files itself:
+their keys, `/_groups` for the groups their scopes name (see the API reference) — and the node
+writes the files itself:
 
 ```toml
 include = ["keys.d/*.toml"]
@@ -1491,16 +1534,24 @@ include = ["keys.d/*.toml"]
 dir = "keys.d"                   # relative to this file's folder
 keys = "keys.toml"               # keys with no tenant, through /_keys
 tenant = "{tenant}.toml"         # one file per tenant, through /_tenants; any name with {tenant}
+groups = "groups.toml"           # groups of indexes, through /_groups
 ```
 
 Name only what you use: `keys` alone is a deployment with no tenants, where each key is scoped
 by its own `allowed_indexes` and nothing else; `tenant` alone manages tenants only. A name left
 out turns its routes off — they answer `409` saying so.
 
-Startup refuses a `dir` that does not exist, a section naming neither file, a `tenant` name
-without `{tenant}` exactly once, a name with a path separator, wildcard or leading dot, and a
-layout no `include` pattern reads back — a file the node writes and never loads would hold keys
-that silently never work.
+Startup refuses a `dir` that does not exist, a section naming none of the files, a `tenant` name
+without `{tenant}` exactly once, a name with a path separator, wildcard or leading dot, `keys`
+and `groups` naming one file, and a layout no `include` pattern reads back — a file the node
+writes and never loads would hold keys that silently never work.
+
+**Groups through the node.** The `groups` file holds groups alone. A group still named by a key,
+a tenant or another group cannot be deleted (`409`, naming them), and a group defined anywhere
+but that file is listed and never changed. A provisioner bounded by `allowed_tenants` reaches no
+group, since a group reaches keys of every tenant; one with its own `allowed_indexes` sees and
+changes only groups lying wholly inside them, so a portal scoped `@catalog` cannot grow
+`catalog`.
 
 **Tenants and individuals on one node.** With both names set, companies are tenants and
 individuals are keys with no tenant, side by side: their files, revisions and listings are
@@ -1514,7 +1565,7 @@ it unless they are meant to be shared.
 A managed file carries a `[provisioning]` table — `revision`, `written_by` (the node's id) and
 `written_at` — which is how the node tells its own files from yours. It never rewrites a file it
 did not write, nor a tenant defined anywhere else, and a tenant whose file would be the `keys`
-file is refused. The files it writes are mode 0600, the service's alone. The packages create `keys.d` writable by the service; `keys/` and this file
+or `groups` file is refused. The files it writes are mode 0600, the service's alone. The packages create `keys.d` writable by the service; `keys/` and this file
 stay read-only to it, so the operator's own keys — the `provisioner` key among them — are out of
 the node's reach.
 

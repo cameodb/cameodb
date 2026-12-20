@@ -19,6 +19,22 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
 
 ### Added
 
+- **Groups of indexes.** `[security.groups.<name>] indexes = [...]` gathers index names,
+  prefixes and other groups under one name, which a key's or a tenant's `allowed_indexes`, a
+  provisioner's own and `index_overrides` name `@name`. Indexes named before any convention are
+  gathered without a rename, and a change to a group reaches every key and tenant naming it at
+  the reload it makes. Groups are expanded when the keys load, so a request costs what it did;
+  listings show `@name`. Tenant scopes are checked for overlap on what their groups expand to. A
+  cycle, an undefined group, an empty group and a group defined twice are refused at startup.
+  - **`/_groups`** (`GET`, and `GET`/`PUT`/`DELETE /_groups/{group}`) manages them in the file
+    `[security.managed_files] groups` names, with the revision, `If-Match` and rollback of the
+    other managed files. A group still named is not deleted (`409`, naming who names it); a
+    provisioner bounded by `allowed_tenants` reaches no group, and one with `allowed_indexes`
+    only groups wholly inside them.
+  - **`cameodb client groups list|show|put|delete`**, and the SDK's `list_groups`, `get_group`,
+    `put_group` and `delete_group`.
+  - A group is a name in a scope only: requests still name an index by its own name.
+
 - **`cameodb migrate`** upgrades a stopped node's data to this build's layout, ahead of the
   node's first start, and reports each shard it upgraded. It claims the data directories as the
   node does, so it refuses while a node holds them.
@@ -46,10 +62,13 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
   - **The storage engine refuses an index name the HTTP API refuses**, so a name from a peer or
     a tool cannot reach the shard's own files (`_registry.redb`).
 
-- **An `index_overrides` entry must be an index name.** A pattern such as
-  `{ "logs-*" = "reader" }` loaded and matched no index, so the key kept its whole role on every
-  `logs-` index. It is now refused at startup and by `cameodb check-config`, naming the entry,
-  and by `POST /_keys` and `POST /_tenants/{tenant}/keys` with `400` before anything is written.
+- **`index_overrides` takes prefixes and groups, and refuses an entry no index can match.** A
+  pattern such as `{ "logs-*" = "reader" }` loaded and matched no index, so the key kept its whole
+  role on every `logs-` index; it now covers them, and `{ "@archive" = "reader" }` covers a
+  group's indexes. Where several overrides match one index, the most restrictive wins. An entry no
+  index can match (`"a b"`, `"*"`, an undefined `@group`) is refused at startup and by
+  `cameodb check-config`, naming the entry, and by `POST /_keys` and
+  `POST /_tenants/{tenant}/keys` with `400` before anything is written.
 
 - **Two keys with one `key_id` are refused at startup**, naming both entries. The `key_id`, the
   hash's first eight hex characters, is what revocation, `PATCH /_keys/{key_id}` and the audit

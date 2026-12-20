@@ -1,8 +1,10 @@
-//! Keys and tenants managed through the node: the files behind `/_keys` and `/_tenants`.
+//! Keys, tenants and groups managed through the node: the files behind `/_keys`, `/_tenants`
+//! and `/_groups`.
 //!
-//! The node manages two kinds of file, both where `[security.managed_files]` says. The `keys`
+//! The node manages three kinds of file, all where `[security.managed_files]` says. The `keys`
 //! file holds keys with no tenant — users and agents scoped by their own `allowed_indexes`.
-//! A tenant's file holds its `[security.tenants.<name>]` table and its keys. Each carries a
+//! A tenant's file holds its `[security.tenants.<name>]` table and its keys. The `groups` file
+//! holds `[security.groups.<name>]` tables, the indexes a scope names `@name`. Each carries a
 //! `[provisioning]` stamp that says the node wrote it.
 //!
 //! The file is the record: every change reads it, changes it, writes it to a temp name in the
@@ -23,8 +25,8 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::auth::{
-    ApiKey, ApiKeyConfig, KeyDigest, KeyReloader, ProvisioningStamp, Role, SecurityConfig,
-    TenantQuota, valid_tenant_name,
+    ApiKey, ApiKeyConfig, GroupConfig, IndexGroups, KeyDigest, KeyReloader, ProvisioningStamp,
+    Role, SecurityConfig, TenantQuota, valid_group_name, valid_tenant_name,
 };
 
 /// Why a change was refused. Each maps to one HTTP status in the routes.
@@ -40,12 +42,23 @@ pub enum TenantError {
          starting with a letter or digit, at most 64 characters"
     )]
     InvalidName(String),
+    #[error(
+        "'{0}' is not a group name the node can create: letters, digits, '.', '_' and '-', \
+         starting with a letter or digit, at most 64 characters"
+    )]
+    InvalidGroupName(String),
     #[error("no tenant '{0}'")]
     NotFound(String),
+    #[error("no group '{0}'")]
+    GroupNotFound(String),
     #[error("no key '{key_id}' {place}")]
     KeyNotFound { place: String, key_id: String },
-    #[error("tenant '{tenant}' is defined in {file}, which the node does not manage")]
-    NotManaged { tenant: String, file: PathBuf },
+    /// `what` is `tenant 'acme'` or `group 'bulletin'`.
+    #[error("{what} is defined in {file}, which the node does not manage")]
+    NotManaged { what: String, file: PathBuf },
+    /// A group still named by a key, a tenant or another group.
+    #[error("{0}")]
+    InUse(String),
     #[error("{0} exists and was not written by the node for this; it is never overwritten")]
     ForeignFile(PathBuf),
     #[error("{place} is at revision {current}, not {expected}")]
@@ -78,6 +91,36 @@ pub struct TenantSpec {
 #[serde(deny_unknown_fields)]
 pub struct KeyPatch {
     pub allowed_indexes: Vec<String>,
+}
+
+/// A group as a caller writes it: the whole list, replacing what it held.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GroupSpec {
+    pub indexes: Vec<String>,
+}
+
+/// A group as a listing describes it.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct GroupView {
+    pub group: String,
+    /// Whether the node manages the file the group is in. An unmanaged group is listed, never
+    /// changed.
+    pub managed: bool,
+    /// The groups file's revision; `None` for an unmanaged group.
+    pub revision: Option<u64>,
+    /// As written: index names, prefixes and `@group`s.
+    pub indexes: Vec<String>,
+    /// What the group reaches, the groups it names expanded.
+    pub reaches: Vec<String>,
+}
+
+/// Every group on the node, and the revision of the groups file.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct GroupsView {
+    /// `0` before the first group is written, or with no groups file configured.
+    pub revision: u64,
+    pub groups: Vec<GroupView>,
 }
 
 /// A key as a caller asks for one. The tenant, if any, is the route's; the key itself is the
@@ -133,7 +176,7 @@ pub struct MintedKey {
 }
 
 /// A managed file as the node writes it: the keys file has no tenant table, a tenant's file
-/// exactly one.
+/// exactly one, and the groups file groups alone.
 #[derive(Debug, Serialize, Deserialize)]
 struct ManagedFile {
     provisioning: ProvisioningStamp,
@@ -144,7 +187,9 @@ struct ManagedFile {
 struct FileSecurity {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     tenants: BTreeMap<String, TenantQuota>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    groups: BTreeMap<String, GroupConfig>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     api_keys: Vec<ApiKeyConfig>,
 }
 
@@ -162,6 +207,7 @@ struct AnyFile {
 enum Slot<'a> {
     Keys,
     Tenant(&'a str),
+    Groups,
 }
 
 impl Slot<'_> {
@@ -169,6 +215,16 @@ impl Slot<'_> {
         match self {
             Slot::Keys => "the keys file".to_string(),
             Slot::Tenant(tenant) => format!("tenant '{tenant}'"),
+            Slot::Groups => "the groups file".to_string(),
+        }
+    }
+
+    /// The route a change to this file goes through, for the header the node writes.
+    fn route(self) -> String {
+        match self {
+            Slot::Keys => "/_keys".to_string(),
+            Slot::Tenant(tenant) => format!("/_tenants/{tenant}"),
+            Slot::Groups => "/_groups".to_string(),
         }
     }
 }
@@ -231,7 +287,8 @@ impl TenantStore {
         if_match: Option<u64>,
     ) -> Result<KeysView, TenantError> {
         // As on mint: the pattern's own fault, before anything is written.
-        crate::auth::IndexScope::parse(&patch.allowed_indexes).map_err(TenantError::Refused)?;
+        crate::auth::IndexScope::parse(&patch.allowed_indexes, &self.groups())
+            .map_err(TenantError::Refused)?;
         let _guard = self.lock.lock().await;
         let (path, file) = self.open(Slot::Keys)?;
         let not_found = || TenantError::KeyNotFound {
@@ -319,7 +376,7 @@ impl TenantStore {
                     },
                 )]
                 .into(),
-                api_keys: Vec::new(),
+                ..Default::default()
             },
         });
         let quota = file
@@ -394,6 +451,140 @@ impl TenantStore {
         self.get(tenant)
     }
 
+    // ---- Groups: /_groups
+
+    /// The groups as the loaded ring expanded them: what a list about to be written is checked
+    /// against, as the reload that follows the write will check it.
+    pub fn groups(&self) -> IndexGroups {
+        self.keys.current().groups().clone()
+    }
+
+    /// Every group on the node, managed or not, and the groups file's revision.
+    pub fn list_groups(&self) -> GroupsView {
+        let security = self.keys.security();
+        let revision = match self.open(Slot::Groups) {
+            Ok((_, file)) => file.map_or(0, |file| file.provisioning.revision),
+            Err(_) => 0,
+        };
+        let mut names: Vec<&String> = security.groups.keys().collect();
+        names.sort();
+        GroupsView {
+            revision,
+            groups: names
+                .into_iter()
+                .map(|group| self.group_view(&security, group))
+                .collect(),
+        }
+    }
+
+    pub fn get_group(&self, group: &str) -> Result<GroupView, TenantError> {
+        let security = self.keys.security();
+        if !security.groups.contains_key(group) {
+            return Err(TenantError::GroupNotFound(group.to_string()));
+        }
+        Ok(self.group_view(&security, group))
+    }
+
+    /// Create a group, or replace its list. Every key, tenant and group that names it reaches
+    /// the new list from the reload this write makes.
+    pub async fn put_group(
+        &self,
+        group: &str,
+        spec: GroupSpec,
+        if_match: Option<u64>,
+    ) -> Result<GroupView, TenantError> {
+        if !valid_group_name(group) {
+            return Err(TenantError::InvalidGroupName(group.to_string()));
+        }
+        let _guard = self.lock.lock().await;
+        let (path, existing) = self.open(Slot::Groups)?;
+        self.check_group_is_ours(group, existing.as_ref())?;
+        check_revision(Slot::Groups, existing.as_ref(), if_match)?;
+        let mut file = existing.unwrap_or_else(|| ManagedFile {
+            provisioning: self.stamp(0),
+            security: FileSecurity::default(),
+        });
+        file.security.groups.insert(
+            group.to_string(),
+            GroupConfig {
+                indexes: spec.indexes,
+            },
+        );
+        self.commit(&path, Slot::Groups, file)?;
+        self.get_group(group)
+    }
+
+    /// Remove a group no key, tenant or group names. One still named is refused, naming who
+    /// names it: removing it would leave their scopes naming nothing, which the loader refuses.
+    pub async fn delete_group(
+        &self,
+        group: &str,
+        if_match: Option<u64>,
+    ) -> Result<GroupsView, TenantError> {
+        let _guard = self.lock.lock().await;
+        let (path, existing) = self.open(Slot::Groups)?;
+        let security = self.keys.security();
+        if !security.groups.contains_key(group) {
+            return Err(TenantError::GroupNotFound(group.to_string()));
+        }
+        self.check_group_is_ours(group, existing.as_ref())?;
+        let mut file = existing.ok_or_else(|| TenantError::GroupNotFound(group.to_string()))?;
+        check_revision(Slot::Groups, Some(&file), if_match)?;
+        let users = group_users(&security, group);
+        if !users.is_empty() {
+            return Err(TenantError::InUse(format!(
+                "group '{group}' is still named by {}; take it out of them first",
+                users.join(", ")
+            )));
+        }
+        if file.security.groups.remove(group).is_none() {
+            return Err(TenantError::GroupNotFound(group.to_string()));
+        }
+        self.commit(&path, Slot::Groups, file)?;
+        Ok(self.list_groups())
+    }
+
+    /// A group defined anywhere but the groups file is the operator's, never rewritten. Told by
+    /// what the groups file holds, not by its path: an included file keeps the path its pattern
+    /// gave, which a symlinked folder spells differently from the canonical managed `dir`.
+    fn check_group_is_ours(
+        &self,
+        group: &str,
+        groups_file: Option<&ManagedFile>,
+    ) -> Result<(), TenantError> {
+        let in_file = groups_file.is_some_and(|file| file.security.groups.contains_key(group));
+        match self.keys.security().group_sources.get(group) {
+            Some(source) if !in_file => Err(TenantError::NotManaged {
+                what: format!("group '{group}'"),
+                file: source.file.clone(),
+            }),
+            _ => Ok(()),
+        }
+    }
+
+    fn group_view(&self, security: &SecurityConfig, group: &str) -> GroupView {
+        let source = security.group_sources.get(group);
+        let revision = source
+            .and_then(|source| source.provisioning.as_ref())
+            .map(|stamp| stamp.revision);
+        GroupView {
+            group: group.to_string(),
+            managed: revision.is_some(),
+            revision,
+            indexes: security
+                .groups
+                .get(group)
+                .map(|config| config.indexes.clone())
+                .unwrap_or_default(),
+            reaches: self
+                .keys
+                .current()
+                .groups()
+                .members(group)
+                .unwrap_or_default(),
+        }
+    }
+
     // ---- Shared
 
     /// Mint a key into `slot`: the keys file, created on the first key, or a tenant's file,
@@ -413,16 +604,12 @@ impl TenantStore {
         }
         // Checked before anything is written, so the caller hears the pattern's own fault
         // rather than the loader's account of a file it then had to undo.
+        let groups = self.groups();
         if let Some(list) = &spec.allowed_indexes {
-            crate::auth::IndexScope::parse(list).map_err(TenantError::Refused)?;
+            crate::auth::IndexScope::parse(list, &groups).map_err(TenantError::Refused)?;
         }
-        if let Some(problem) = spec
-            .index_overrides
-            .iter()
-            .flat_map(HashMap::keys)
-            .find_map(|index| crate::auth::override_name_problem(index.trim()))
-        {
-            return Err(TenantError::Refused(problem));
+        for index in spec.index_overrides.iter().flat_map(HashMap::keys) {
+            crate::auth::check_override(index.trim(), &groups).map_err(TenantError::Refused)?;
         }
         let _guard = self.lock.lock().await;
         let (path, existing) = self.open(slot)?;
@@ -430,6 +617,11 @@ impl TenantStore {
         let tenant = match slot {
             Slot::Keys => None,
             Slot::Tenant(tenant) => Some(tenant.to_string()),
+            Slot::Groups => {
+                return Err(TenantError::Io(anyhow::anyhow!(
+                    "no key is minted into the groups file"
+                )));
+            }
         };
         let mut file = match (existing, &tenant) {
             (Some(file), _) => file,
@@ -505,16 +697,23 @@ impl TenantStore {
                     && source.provisioning.is_none()
                 {
                     return Err(TenantError::NotManaged {
-                        tenant: tenant.to_string(),
+                        what: format!("tenant '{tenant}'"),
                         file: source.file.clone(),
                     });
                 }
-                // `{tenant}.toml` beside `keys.toml` would make the tenant `keys` the keys file.
-                if files.and_then(|files| files.keys_path()).as_deref() == Some(path.as_path()) {
+                // `{tenant}.toml` beside `keys.toml` would make the tenant `keys` the keys
+                // file, and the tenant `groups` the groups file.
+                let taken = files
+                    .into_iter()
+                    .flat_map(|f| [f.keys_path(), f.groups_path()]);
+                if taken.flatten().any(|other| other == path) {
                     return Err(TenantError::ForeignFile(path));
                 }
                 path
             }
+            Slot::Groups => files
+                .and_then(|files| files.groups_path())
+                .ok_or(TenantError::NotConfigured("group"))?,
         };
 
         let content = match std::fs::read_to_string(&path) {
@@ -528,11 +727,15 @@ impl TenantStore {
             && match slot {
                 Slot::Keys => {
                     any.security.tenants.is_empty()
+                        && any.security.groups.is_empty()
                         && any.security.api_keys.iter().all(|key| key.tenant.is_none())
                 }
                 Slot::Tenant(tenant) => {
-                    any.security.tenants.len() == 1 && any.security.tenants.contains_key(tenant)
+                    any.security.tenants.len() == 1
+                        && any.security.tenants.contains_key(tenant)
+                        && any.security.groups.is_empty()
                 }
+                Slot::Groups => any.security.tenants.is_empty() && any.security.api_keys.is_empty(),
             };
         if !ours {
             return Err(TenantError::ForeignFile(path));
@@ -561,14 +764,11 @@ impl TenantStore {
         file.provisioning = self.stamp(file.provisioning.revision + 1);
         let revision = file.provisioning.revision;
         let body = toml::to_string(&file).map_err(|e| TenantError::Io(e.into()))?;
-        let route = match slot {
-            Slot::Keys => "/_keys".to_string(),
-            Slot::Tenant(tenant) => format!("/_tenants/{tenant}"),
-        };
         let content = format!(
-            "# Written by CameoDB: {}. Change it through {route}: the node rewrites\n\
+            "# Written by CameoDB: {}. Change it through {}: the node rewrites\n\
              # this file on every change, and a hand edit lasts until the next one.\n\n{body}",
-            slot.describe()
+            slot.describe(),
+            slot.route()
         );
         write_atomically(path, &content).map_err(TenantError::Io)?;
 
@@ -658,6 +858,56 @@ fn key_view(entry: &crate::auth::KeyEntry) -> KeyView {
         role: entry.role(),
         indexes: entry.scope_summary(),
     }
+}
+
+/// Who names `@group`: each key by its label, each tenant and each other group by name, in
+/// the order the loader reads them.
+fn group_users(security: &SecurityConfig, group: &str) -> Vec<String> {
+    let reference = format!("@{group}");
+    let names = |list: &[String]| list.iter().any(|entry| entry.trim() == reference);
+    let mut users = Vec::new();
+    for key in security.api_keys.iter().chain(&security.override_key) {
+        let in_scope = key.allowed_indexes.as_deref().is_some_and(names);
+        let in_overrides = key
+            .index_overrides
+            .iter()
+            .flatten()
+            .any(|(index, _)| index.trim() == reference);
+        if in_scope || in_overrides {
+            let label = key.label.as_deref().map(str::trim).unwrap_or_default();
+            let id = key
+                .key_hash
+                .as_deref()
+                .and_then(|hash| KeyDigest::parse(hash).ok())
+                .map(|digest| digest.key_id())
+                .unwrap_or_default();
+            users.push(match label {
+                "" => format!("key {id}"),
+                label => format!("key '{label}'"),
+            });
+        }
+    }
+    let mut tenants: Vec<&String> = security
+        .tenants
+        .iter()
+        .filter(|(_, quota)| quota.allowed_indexes.as_deref().is_some_and(names))
+        .map(|(tenant, _)| tenant)
+        .collect();
+    tenants.sort();
+    users.extend(
+        tenants
+            .into_iter()
+            .map(|tenant| format!("tenant '{tenant}'")),
+    );
+    let mut groups: Vec<&String> = security
+        .groups
+        .iter()
+        .filter(|(other, config)| *other != group && names(&config.indexes))
+        .map(|(other, _)| other)
+        .collect();
+    groups.sort();
+    users.extend(groups.into_iter().map(|other| format!("group '@{other}'")));
+    users
 }
 
 /// Drop the key with `key_id` from `file`, or say it was not there.
@@ -981,14 +1231,18 @@ mod tests {
             .unwrap();
         let path = node.root.join("keys.d/keys.toml");
         let before = std::fs::read_to_string(&path).unwrap();
-        for name in ["acme-*", "a b", "@x"] {
+        for (name, says) in [
+            ("a b", "can match no index"),
+            ("acme/../x", "can match no index"),
+            ("@x", "names group '@x'"),
+        ] {
             let spec = KeySpec {
                 index_overrides: Some([(name.to_string(), Role::Reader)].into()),
                 ..user("bob@company.com", Role::Writer, Some(&["acme-*"]))
             };
             let err = node.store.create_key(spec, None).await.unwrap_err();
             assert!(
-                matches!(&err, TenantError::Refused(reason) if reason.contains("no index can be called")),
+                matches!(&err, TenantError::Refused(reason) if reason.contains(says)),
                 "{name}: {err}"
             );
         }
@@ -1001,6 +1255,217 @@ mod tests {
         let bob = node.store.create_key(spec, Some(1)).await.unwrap();
         let entry = node.keys.current().authenticate(&bob.key).unwrap();
         assert!(!entry.has_on(crate::auth::Capability::Write, "acme-audit"));
+    }
+
+    /// A node managing keys, tenants (`{tenant}.toml`) and groups (`groups.toml`) in `keys.d`,
+    /// with one admin key in the main file and `extra` appended to it.
+    /// A node whose config is reached through a symlinked folder, as `/var` is on macOS: the
+    /// managed `dir` resolves to the real folder, while an included file keeps the linked path.
+    fn groups_node(extra: &str) -> Node {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().canonicalize().unwrap().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let root = dir.path().join("linked");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real, &root).unwrap();
+        #[cfg(not(unix))]
+        let root = real;
+        std::fs::create_dir(root.join("keys.d")).unwrap();
+        let admin = ApiKey::generate().unwrap();
+        std::fs::write(
+            root.join("cameodb.toml"),
+            format!(
+                "include = [\"keys.d/*.toml\"]\n[node]\nprofile = \"local\"\n\
+                 [security]\nenabled = true\n\
+                 [security.managed_files]\ndir = \"keys.d\"\nkeys = \"keys.toml\"\n\
+                 tenant = \"{{tenant}}.toml\"\ngroups = \"groups.toml\"\n\
+                 [[security.api_keys]]\nkey_hash = \"{}\"\nrole = \"admin\"\n{extra}",
+                admin.digest().to_config_value()
+            ),
+        )
+        .unwrap();
+        let keys = Arc::new(reloader(&root));
+        let store = TenantStore::new(Arc::clone(&keys), "node-1".to_string());
+        Node {
+            _dir: dir,
+            root,
+            keys,
+            store,
+            admin,
+        }
+    }
+
+    fn members(list: &[&str]) -> GroupSpec {
+        GroupSpec {
+            indexes: list.iter().map(|index| index.to_string()).collect(),
+        }
+    }
+
+    /// Flat indexes gathered without a rename: a key scoped `@bulletin` reaches what the group
+    /// holds, and an index added to the group from the reload its change makes.
+    #[tokio::test]
+    async fn a_group_reaches_every_key_naming_it_from_the_reload_its_change_makes() {
+        let node = groups_node("");
+        let view = node
+            .store
+            .put_group("bulletin", members(&["bulletin_hr"]), Some(0))
+            .await
+            .unwrap();
+        assert_eq!((view.revision, view.managed), (Some(1), true));
+        assert_eq!(view.reaches, ["bulletin_hr"]);
+
+        let reader = node
+            .store
+            .create_key(
+                user("reader@publisher.com", Role::Reader, Some(&["@bulletin"])),
+                None,
+            )
+            .await
+            .unwrap();
+        let entry = node.keys.current().authenticate(&reader.key).unwrap();
+        assert!(entry.allows_index("bulletin_hr") && !entry.allows_index("bulletin_it"));
+        assert_eq!(node.store.list_keys().unwrap().keys[0].indexes, "@bulletin");
+
+        node.store
+            .put_group(
+                "bulletin",
+                members(&["bulletin_hr", "bulletin_it"]),
+                Some(1),
+            )
+            .await
+            .unwrap();
+        let entry = node.keys.current().authenticate(&reader.key).unwrap();
+        assert!(entry.allows_index("bulletin_it"));
+
+        // Nested, and named by an override on a writer scoped to the outer group.
+        node.store
+            .put_group("catalog", members(&["@bulletin", "laws"]), Some(2))
+            .await
+            .unwrap();
+        assert_eq!(
+            node.store.get_group("catalog").unwrap().reaches,
+            ["bulletin_hr", "bulletin_it", "laws"]
+        );
+        let editor = node
+            .store
+            .create_key(
+                KeySpec {
+                    index_overrides: Some([("@bulletin".to_string(), Role::Reader)].into()),
+                    ..user("editor@publisher.com", Role::Writer, Some(&["@catalog"]))
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let entry = node.keys.current().authenticate(&editor.key).unwrap();
+        assert!(entry.has_on(crate::auth::Capability::Write, "laws"));
+        assert!(!entry.has_on(crate::auth::Capability::Write, "bulletin_it"));
+
+        // Refused, and the file is as it was: a stale revision, a cycle, a group that does not
+        // exist, an empty list, a name the API does not create.
+        let groups_file = node.root.join("keys.d/groups.toml");
+        let before = std::fs::read_to_string(&groups_file).unwrap();
+        let err = node
+            .store
+            .put_group("bulletin", members(&["x"]), Some(1))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, TenantError::RevisionMismatch { current: 3, .. }),
+            "{err}"
+        );
+        for (list, says) in [
+            (&["@catalog"][..], "names itself"),
+            (&["@nope"], "'@nope'"),
+            (&[], "indexes is empty"),
+        ] {
+            let err = node
+                .store
+                .put_group("bulletin", members(list), None)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&err, TenantError::Refused(reason) if reason.contains(says)),
+                "{list:?}: {err}"
+            );
+        }
+        let err = node
+            .store
+            .put_group("a b", members(&["x"]), None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, TenantError::InvalidGroupName(_)), "{err}");
+        assert_eq!(std::fs::read_to_string(&groups_file).unwrap(), before);
+        let entry = node.keys.current().authenticate(&reader.key).unwrap();
+        assert!(entry.allows_index("bulletin_it"));
+
+        // Still named: refused, naming who names it.
+        let err = node.store.delete_group("bulletin", None).await.unwrap_err();
+        let TenantError::InUse(reason) = &err else {
+            panic!("{err}");
+        };
+        for user in [
+            "key 'reader@publisher.com'",
+            "key 'editor@publisher.com'",
+            "group '@catalog'",
+        ] {
+            assert!(reason.contains(user), "{reason}");
+        }
+
+        // Named by nothing: removed.
+        node.store.revoke_key(&editor.key_id, None).await.unwrap();
+        node.store.delete_group("catalog", None).await.unwrap();
+        node.store.revoke_key(&reader.key_id, None).await.unwrap();
+        let view = node.store.delete_group("bulletin", Some(4)).await.unwrap();
+        assert_eq!(view.revision, 5);
+        assert!(view.groups.is_empty());
+        let err = node.store.delete_group("bulletin", None).await.unwrap_err();
+        assert!(matches!(err, TenantError::GroupNotFound(_)), "{err}");
+
+        // The groups file holds groups alone, and survives a restart.
+        node.store
+            .put_group("laws", members(&["laws", "acts-*"]), None)
+            .await
+            .unwrap();
+        let file = std::fs::read_to_string(&groups_file).unwrap();
+        assert!(
+            !file.contains("api_keys") && !file.contains("tenants"),
+            "{file}"
+        );
+        let restarted = reloader(&node.root);
+        assert_eq!(
+            restarted.current().groups().members("laws").unwrap(),
+            ["laws", "acts-*"]
+        );
+    }
+
+    /// A group the operator wrote is listed and never rewritten, and a tenant named after the
+    /// groups file does not get it.
+    #[tokio::test]
+    async fn a_group_written_by_hand_is_listed_and_never_changed() {
+        let node = groups_node("[security.groups.laws]\nindexes = [\"laws\"]\n");
+        let view = node.store.list_groups();
+        assert_eq!(view.revision, 0);
+        assert_eq!(view.groups.len(), 1);
+        assert_eq!(
+            (view.groups[0].managed, view.groups[0].revision),
+            (false, None)
+        );
+        let err = node
+            .store
+            .put_group("laws", members(&["acts"]), None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, TenantError::NotManaged { .. }), "{err}");
+        let err = node.store.delete_group("laws", None).await.unwrap_err();
+        assert!(matches!(err, TenantError::NotManaged { .. }), "{err}");
+
+        let err = node
+            .store
+            .put_tenant("groups", TenantSpec::default(), None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, TenantError::ForeignFile(_)), "{err}");
     }
 
     /// A drawn key whose `key_id` is held, by a key in another file or in the one being written,
