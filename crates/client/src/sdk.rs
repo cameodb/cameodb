@@ -388,12 +388,30 @@ impl CameoClient {
     }
 
     /// Send `request`, and hand back the response if the node accepted it.
+    ///
+    /// A `429` is waited out and sent again, as its `Retry-After` says (R12): a rate limit then
+    /// slows a caller down rather than failing it part-way. Every route but the NDJSON stream
+    /// refuses before it does any work, so sending the same request again is safe; the stream
+    /// resumes instead, in [`Self::stream_index_ndjson`]. A request whose body cannot be sent
+    /// twice, a wait past [`MAX_RATE_WAIT`], or more than [`MAX_RATE_RETRIES`] refusals in a row
+    /// are answered with the `429` itself.
     async fn send(&self, request: reqwest::RequestBuilder, what: &str) -> Result<Response> {
-        let response = request
-            .send()
-            .await
-            .with_context(|| format!("{what} failed: the request could not be sent"))?;
-        self.checked(response, what).await
+        let mut request = request;
+        let mut refusals = 0;
+        loop {
+            let again = request.try_clone();
+            let response = request
+                .send()
+                .await
+                .with_context(|| format!("{what} failed: the request could not be sent"))?;
+            if let (Some(again), Some(wait)) = (again, rate_wait(&response, refusals)) {
+                tokio::time::sleep(wait).await;
+                refusals += 1;
+                request = again;
+                continue;
+            }
+            return self.checked(response, what).await;
+        }
     }
 
     /// The response if the node accepted the request, or its refusal as an [`HttpFailure`]: the
@@ -648,16 +666,79 @@ impl CameoClient {
             .await
     }
 
+    /// Stream NDJSON into `index`, and the node's summary of it.
+    ///
+    /// A `429` from a spent write allowance may come after part of the body was written, so the
+    /// body is not sent again whole (R12): the summary's `resume_from_line` says where the
+    /// unwritten part starts, and after the wait `Retry-After` gives, only that part is sent.
+    /// The answer adds up every part: `items_written` and `errors` are the whole body's, and a
+    /// reason's `line N` counts from the start of `body`. A node that names no resume line is
+    /// sent the body again only if it wrote none of it; otherwise its `429` is returned.
     pub async fn stream_index_ndjson(&self, index: &str, body: Vec<u8>) -> Result<JsonValue> {
+        const WHAT: &str = "Streaming ingest";
         let url = self
             .base_url
             .join(&format!("api/{}/document/stream", index))?;
-        let request = self
-            .http
-            .post(url)
-            .header(header::CONTENT_TYPE, "application/x-ndjson")
-            .body(body);
-        self.send_json(request, "Streaming ingest").await
+        let mut part = body;
+        // Lines of `body` before `part`, every one written or listed in `settled`.
+        let mut offset: u64 = 0;
+        let mut settled = StreamTotals::default();
+        let mut refusals = 0;
+        loop {
+            let response = self
+                .http
+                .post(url.clone())
+                .header(header::CONTENT_TYPE, "application/x-ndjson")
+                .body(part.clone())
+                .send()
+                .await
+                .with_context(|| format!("{WHAT} failed: the request could not be sent"))?;
+            if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                let wait = rate_wait(&response, refusals);
+                let status = response.status();
+                let text = response.text().await.unwrap_or_default();
+                let summary: JsonValue = serde_json::from_str(&text).unwrap_or(JsonValue::Null);
+                let written = summary["items_written"].as_u64().unwrap_or(0);
+                let listed = summary["errors"].as_array().map_or(0, Vec::len);
+                let resume = match summary["resume_from_line"].as_u64() {
+                    Some(line) if line >= 1 => Some(line),
+                    _ if written == 0 && listed == 0 => Some(1),
+                    _ => None,
+                };
+                if let (Some(wait), Some(resume)) = (wait, resume) {
+                    settled.add(&summary, offset, Some(resume));
+                    let skip = usize::try_from(resume - 1).unwrap_or(usize::MAX);
+                    part = part.split_off(after_lines(&part, skip));
+                    offset += resume - 1;
+                    // A refusal that let nothing through counts towards giving up; one that
+                    // moved the load on does not.
+                    refusals = if resume > 1 { 0 } else { refusals + 1 };
+                    tokio::time::sleep(wait).await;
+                    continue;
+                }
+                return Err(HttpFailure::new(
+                    status,
+                    format!(
+                        "{WHAT} failed: {status} - {}{}",
+                        refusal_text(&text),
+                        self.refusal_hint(status)
+                    ),
+                )
+                .into());
+            }
+            let mut answer: JsonValue = self
+                .checked(response, WHAT)
+                .await?
+                .json()
+                .await
+                .with_context(|| format!("{WHAT}: the answer could not be read"))?;
+            if offset == 0 && settled.is_empty() {
+                return Ok(answer);
+            }
+            settled.add(&answer, offset, None);
+            settled.write_into(&mut answer);
+            return Ok(answer);
+        }
     }
 
     /// Client for fetching remote schema/data sources. It carries no API key: the node's own
@@ -929,6 +1010,91 @@ fn with_if_match(
     }
 }
 
+/// The most `429`s in a row a request waits out before the refusal is returned (R12).
+pub const MAX_RATE_RETRIES: u32 = 20;
+
+/// The longest single wait a `429` is obeyed for; one asking longer is returned instead.
+pub const MAX_RATE_WAIT: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// How long to wait before sending a rate-limited request again: its `Retry-After`, in seconds,
+/// or `None` for any other answer, a wait past [`MAX_RATE_WAIT`], or after `refusals` reaches
+/// [`MAX_RATE_RETRIES`].
+fn rate_wait(response: &Response, refusals: u32) -> Option<std::time::Duration> {
+    if response.status() != reqwest::StatusCode::TOO_MANY_REQUESTS || refusals >= MAX_RATE_RETRIES {
+        return None;
+    }
+    let seconds = response
+        .headers()
+        .get(header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(1)
+        .max(1);
+    let wait = std::time::Duration::from_secs(seconds);
+    (wait <= MAX_RATE_WAIT).then_some(wait)
+}
+
+/// The byte offset just past the first `lines` newline-terminated lines of `body`, or its end.
+fn after_lines(body: &[u8], lines: usize) -> usize {
+    if lines == 0 {
+        return 0;
+    }
+    body.iter()
+        .enumerate()
+        .filter(|(_, byte)| **byte == b'\n')
+        .nth(lines - 1)
+        .map_or(body.len(), |(at, _)| at + 1)
+}
+
+/// What the parts of a resumed stream added up to.
+#[derive(Default)]
+struct StreamTotals {
+    written: u64,
+    errors: Vec<JsonValue>,
+    suppressed: u64,
+}
+
+impl StreamTotals {
+    fn is_empty(&self) -> bool {
+        self.written == 0 && self.errors.is_empty() && self.suppressed == 0
+    }
+
+    /// Add one part's summary, its reasons' lines moved on by `offset` to count from the start
+    /// of the body. A refused part's reasons from `resume` on are left out: those lines are sent
+    /// again, and the next part reports them.
+    fn add(&mut self, summary: &JsonValue, offset: u64, resume: Option<u64>) {
+        self.written += summary["items_written"].as_u64().unwrap_or(0);
+        self.suppressed += summary["suppressed_errors"].as_u64().unwrap_or(0);
+        for reason in summary["errors"].as_array().into_iter().flatten() {
+            let Some(text) = reason.as_str() else {
+                self.errors.push(reason.clone());
+                continue;
+            };
+            let line = text
+                .strip_prefix("line ")
+                .and_then(|rest| rest.split_once(':'))
+                .and_then(|(number, tail)| Some((number.parse::<u64>().ok()?, tail)));
+            match line {
+                Some((number, _)) if resume.is_some_and(|resume| number >= resume) => {}
+                Some((number, tail)) => self.errors.push(JsonValue::String(format!(
+                    "line {}:{tail}",
+                    number + offset
+                ))),
+                None => self.errors.push(reason.clone()),
+            }
+        }
+    }
+
+    /// Put the totals into the last part's answer.
+    fn write_into(self, answer: &mut JsonValue) {
+        if let Some(object) = answer.as_object_mut() {
+            object.insert("items_written".into(), self.written.into());
+            object.insert("errors".into(), JsonValue::Array(self.errors));
+            object.insert("suppressed_errors".into(), self.suppressed.into());
+        }
+    }
+}
+
 /// A key as a caller asks for one: `role` is `maintainer`, `writer` or `reader`, or
 /// `provisioner` for a tenant's administrator.
 #[derive(Debug, Clone, Default, Serialize)]
@@ -944,6 +1110,24 @@ pub struct KeyRequest {
     /// An RFC 3339 instant from which the key is refused. Omitted, it lasts until revoked.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<String>,
+    /// The key's own rates; omitted, the node's defaults.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limits: Option<RateLimits>,
+}
+
+/// Rates for a key or a tenant, as `[security.limits]` takes them. A meter left out is not set:
+/// on a key the node's default applies, on a tenant there is no shared bucket. On a key, `0`
+/// lifts a meter for that key alone.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RateLimits {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_calls_per_minute: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_burst: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_documents_per_minute: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_burst: Option<u32>,
 }
 
 /// A change to a key, made in place; an omitted field keeps its value, and at least one is
@@ -959,6 +1143,10 @@ pub struct KeyPatchRequest {
     /// `Some(Some(instant))` sets an expiry, `Some(None)` removes it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<Option<String>>,
+    /// `Some(Some(limits))` replaces the key's rates, `Some(None)` returns it to the node's
+    /// defaults.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limits: Option<Option<RateLimits>>,
 }
 
 impl KeyPatchRequest {
@@ -988,6 +1176,9 @@ pub struct TenantRequest {
     /// Suspend every key of the tenant (`true`) or resume them (`false`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub disabled: Option<bool>,
+    /// The allowance the tenant's keys share; an empty one removes it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limits: Option<RateLimits>,
 }
 
 /// A key as a listing describes it: never the key, never its digest.
@@ -1004,6 +1195,9 @@ pub struct ManagedKey {
     /// When the key stops working, in UTC.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<String>,
+    /// The key's own rates; absent, the node's defaults.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limits: Option<RateLimits>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1063,6 +1257,9 @@ pub struct TenantResponse {
     /// The tenant is suspended: every key of it is refused.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub disabled: bool,
+    /// The allowance its keys share.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limits: Option<RateLimits>,
     pub keys: Vec<ManagedKey>,
     /// The indexes the tenant owns; present when one tenant is read.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1821,5 +2018,136 @@ mod http_failure_tests {
             refusal_text("Too many concurrent requests"),
             "Too many concurrent requests"
         );
+    }
+}
+
+#[cfg(test)]
+mod rate_retry_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// A node that answers each request with the next of `answers` — status, extra headers, body
+    /// — and keeps every request body it received.
+    async fn canned(
+        answers: Vec<(u16, &'static str, String)>,
+    ) -> (String, Arc<Mutex<Vec<Vec<u8>>>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let received: Arc<Mutex<Vec<Vec<u8>>>> = Arc::default();
+        let kept = Arc::clone(&received);
+        tokio::spawn(async move {
+            for (status, headers, body) in answers {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let mut chunk = [0u8; 4096];
+                // Headers, then a Content-Length body.
+                let (head_end, length) = loop {
+                    let n = socket.read(&mut chunk).await.unwrap();
+                    request.extend_from_slice(&chunk[..n]);
+                    if let Some(at) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&request[..at]).to_lowercase();
+                        let length = head
+                            .lines()
+                            .find_map(|line| line.strip_prefix("content-length:"))
+                            .map_or(0, |n| n.trim().parse::<usize>().unwrap());
+                        break (at + 4, length);
+                    }
+                };
+                while request.len() < head_end + length {
+                    let n = socket.read(&mut chunk).await.unwrap();
+                    request.extend_from_slice(&chunk[..n]);
+                }
+                kept.lock().unwrap().push(request[head_end..].to_vec());
+                let reply = format!(
+                    "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\n{headers}\
+                     content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        (url, received)
+    }
+
+    fn client(url: &str) -> CameoClient {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        CameoClient::new(url).unwrap()
+    }
+
+    /// R12: a request refused `429` is sent again after its `Retry-After`, the same request.
+    #[tokio::test]
+    async fn a_429_is_waited_out_and_sent_again() {
+        let keys = r#"{"revision": 3, "keys": []}"#.to_string();
+        let (url, received) = canned(vec![
+            (
+                429,
+                "retry-after: 1\r\n",
+                r#"{"error":"Too Many Requests"}"#.to_string(),
+            ),
+            (200, "", keys),
+        ])
+        .await;
+        let started = std::time::Instant::now();
+        let listed = client(&url).list_keys().await.unwrap();
+        assert_eq!(listed.revision, 3);
+        assert_eq!(received.lock().unwrap().len(), 2);
+        assert!(started.elapsed() >= std::time::Duration::from_secs(1));
+    }
+
+    /// A wait past [`MAX_RATE_WAIT`] is not waited out: the `429` is the answer.
+    #[tokio::test]
+    async fn a_429_asking_too_long_a_wait_is_returned() {
+        let (url, received) = canned(vec![(
+            429,
+            "retry-after: 86400\r\n",
+            r#"{"error":"Too Many Requests"}"#.to_string(),
+        )])
+        .await;
+        let err = client(&url).list_keys().await.unwrap_err();
+        assert_eq!(failure_status(&err), Some(429));
+        assert_eq!(received.lock().unwrap().len(), 1);
+    }
+
+    /// R12: a stream refused part-way is resumed from `resume_from_line`, only the unwritten
+    /// lines sent again; the answer adds up both parts, its reasons counted from the start of
+    /// the body, and a reason for a line sent again is reported once.
+    #[tokio::test]
+    async fn a_stream_refused_part_way_resumes_from_its_line() {
+        let refused = serde_json::json!({
+            "status": "refused", "items_written": 1, "resume_from_line": 3,
+            "errors": ["line 2: bad json", "line 4: reported again"], "suppressed_errors": 0
+        });
+        let finished = serde_json::json!({
+            "status": "ok", "items_written": 2,
+            "errors": ["line 2: reported again"], "suppressed_errors": 0
+        });
+        let (url, received) = canned(vec![
+            (429, "retry-after: 1\r\n", refused.to_string()),
+            (200, "", finished.to_string()),
+        ])
+        .await;
+        let body = b"{\"a\":1}\nnot json\n{\"a\":3}\n{\"a\":4\n{\"a\":5}\n".to_vec();
+        let answer = client(&url)
+            .stream_index_ndjson("docs", body)
+            .await
+            .unwrap();
+        let received = received.lock().unwrap();
+        assert_eq!(received.len(), 2);
+        assert_eq!(received[1], b"{\"a\":3}\n{\"a\":4\n{\"a\":5}\n");
+        assert_eq!(answer["items_written"], 3);
+        assert_eq!(
+            answer["errors"],
+            serde_json::json!(["line 2: bad json", "line 4: reported again"])
+        );
+    }
+
+    #[test]
+    fn lines_are_skipped_whole() {
+        let body = b"a\nbb\n\nccc";
+        assert_eq!(after_lines(body, 0), 0);
+        assert_eq!(after_lines(body, 1), 2);
+        assert_eq!(after_lines(body, 3), 6);
+        assert_eq!(after_lines(body, 9), body.len());
     }
 }

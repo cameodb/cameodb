@@ -104,6 +104,22 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
   `update_tenant_key`, `KeyPatchRequest`, `KeyRequest::expires_at`, `TenantRequest::disabled`,
   and `disabled`/`expires_at` on `ManagedKey` and `TenantResponse`.
 
+- **Rates per key and per tenant, and a client that waits out a `429`.** `limits` on a key and
+  on `[security.tenants.<name>]`, taking the four rates of `[security.limits]`, set by hand or
+  through `POST`/`PATCH` on the key routes and `PUT /_tenants/{tenant}`. Before, one rate held
+  for every caller, so a shared public key, an ingestion key and a person's key had the same
+  budget, and a tenant minting keys multiplied its allowance. A key's own rate replaces the
+  node's default for it (`0` lifting a meter); a tenant's is one bucket its keys share, charged
+  with the key's own, both or neither. A key's rate lies within its tenant's (`400`), a tenant's
+  administrator divides its tenant's allowance and raises nothing (`403`), and a reload changing
+  a rate keeps the buckets. A stream's `429` names `resume_from_line`. The client and SDK send a
+  request refused `429` again after its `Retry-After`, and `data load` resumes a refused batch
+  from its resume line, so a limited load slows down instead of failing part-way. The client's
+  `--tool-calls-per-minute`, `--tool-call-burst`, `--write-documents-per-minute` and
+  `--write-burst` on `keys create`/`update`, `tenants create-key`/`update-key` and
+  `tenants put`, and `--no-limits`; the SDK's `RateLimits`, on the key and tenant requests and
+  responses.
+
 - **`cameodb migrate`** upgrades a stopped node's data to this build's layout, ahead of the
   node's first start, and reports each shard it upgraded. It claims the data directories as the
   node does, so it refuses while a node holds them.

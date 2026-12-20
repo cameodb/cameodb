@@ -307,7 +307,7 @@ fn api_key_fields() -> std::collections::HashSet<String> {
         };
     // Left out when unset, so a written file carries no `disabled = false` on every key, and so
     // missing from a default's serialisation.
-    fields.extend(["disabled", "expires_at"].map(str::to_string));
+    fields.extend(["disabled", "expires_at", "limits"].map(str::to_string));
     fields
 }
 

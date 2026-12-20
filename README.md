@@ -385,7 +385,8 @@ its own people through a tenant administrator — a `provisioner` key minted int
 which mints, rescopes and revokes that tenant's keys and nothing else, up to `max_keys`. A
 tenant's `read_shares` let its keys read indexes it does not own, such as a published
 catalogue, and change nothing in them. A key, or a whole tenant, is suspended and resumed in
-place, and a key can carry an expiry. A
+place, and a key can carry an expiry. Rates are set per key and per tenant, a tenant's shared by
+its keys, and the client waits out a `429` rather than failing a load. A
 provisioner key with `allowed_indexes` of its own grants only within them, so two services can
 share a node.
 The node writes the keys, as digests, into a folder the config `include`s, and the key ring

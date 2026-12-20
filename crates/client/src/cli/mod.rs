@@ -20,7 +20,7 @@ pub(crate) use shell::*;
 
 use crate::sdk::{
     CameoClient, ClientAuth, Credential, DeleteByQueryOptions, IndexInfo, KeyPatchRequest,
-    KeyRequest, ListIndexesResponse, MintedKey, SearchRequest, TenantRequest, TlsTrust,
+    KeyRequest, ListIndexesResponse, MintedKey, RateLimits, SearchRequest, TenantRequest, TlsTrust,
 };
 use anyhow::{Context, Result, anyhow};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -645,12 +645,46 @@ pub struct MintArgs {
     /// works until it is revoked
     #[arg(long, value_name = "TIME")]
     expires_at: Option<String>,
+    /// The key's own rates; left out, the node's defaults
+    #[command(flatten)]
+    limits: LimitArgs,
     /// Write the key to this new file (mode 0600) instead of standard output
     #[arg(long, value_name = "PATH")]
     key_out: Option<PathBuf>,
     /// The revision last seen: refused if the file has changed since
     #[arg(long)]
     if_match: Option<u64>,
+}
+
+/// Rates for a key or a tenant, as `[security.limits]` takes them: shared by minting, `update`
+/// and `tenants put`. A meter left out is not set.
+#[derive(clap::Args)]
+pub struct LimitArgs {
+    /// Tool calls and searches per minute; on a key, 0 lifts the meter for that key
+    #[arg(long, value_name = "N")]
+    tool_calls_per_minute: Option<u32>,
+    /// How many of those may be spent at once (0 = one minute's worth)
+    #[arg(long, value_name = "N", requires = "tool_calls_per_minute")]
+    tool_call_burst: Option<u32>,
+    /// Documents written per minute; on a key, 0 lifts the meter for that key
+    #[arg(long, value_name = "N")]
+    write_documents_per_minute: Option<u32>,
+    /// How many of those may be written at once (0 = one minute's worth)
+    #[arg(long, value_name = "N", requires = "write_documents_per_minute")]
+    write_burst: Option<u32>,
+}
+
+impl LimitArgs {
+    /// The rates given, or `None` when none is.
+    fn limits(&self) -> Option<RateLimits> {
+        let limits = RateLimits {
+            tool_calls_per_minute: self.tool_calls_per_minute,
+            tool_call_burst: self.tool_call_burst,
+            write_documents_per_minute: self.write_documents_per_minute,
+            write_burst: self.write_burst,
+        };
+        (limits != RateLimits::default()).then_some(limits)
+    }
 }
 
 /// A change to a key, made in place: shared by `keys update` and `tenants update-key`. At least
@@ -674,6 +708,12 @@ pub struct KeyPatchArgs {
     /// Remove the key's expiry: it works until it is revoked
     #[arg(long)]
     no_expiry: bool,
+    /// The key's own rates, replacing those it had
+    #[command(flatten)]
+    limits: LimitArgs,
+    /// Return the key to the node's default rates
+    #[arg(long, conflicts_with_all = ["tool_calls_per_minute", "write_documents_per_minute"])]
+    no_limits: bool,
     /// The revision last seen: refused if the file has changed since
     #[arg(long)]
     if_match: Option<u64>,
@@ -693,11 +733,20 @@ impl KeyPatchArgs {
                 (None, true) => Some(None),
                 (None, false) => None,
             },
+            limits: match (self.limits.limits(), self.no_limits) {
+                (Some(limits), _) => Some(Some(limits)),
+                (None, true) => Some(None),
+                (None, false) => None,
+            },
         };
-        if patch.allowed_indexes.is_none() && patch.disabled.is_none() && patch.expires_at.is_none()
+        if patch.allowed_indexes.is_none()
+            && patch.disabled.is_none()
+            && patch.expires_at.is_none()
+            && patch.limits.is_none()
         {
             return Err(anyhow!(
-                "name a change: --indexes, --suspend, --resume, --expires-at or --no-expiry"
+                "name a change: --indexes, --suspend, --resume, --expires-at, --no-expiry, a \
+                 rate or --no-limits"
             ));
         }
         Ok(patch)
@@ -777,6 +826,12 @@ pub enum TenantsCommand {
         /// Resume a suspended tenant
         #[arg(long)]
         resume: bool,
+        /// The allowance every key of the tenant shares, replacing the one it had
+        #[command(flatten)]
+        limits: LimitArgs,
+        /// Remove the tenant's shared allowance
+        #[arg(long, conflicts_with_all = ["tool_calls_per_minute", "write_documents_per_minute"])]
+        no_limits: bool,
         #[arg(long)]
         if_match: Option<u64>,
     },
@@ -862,6 +917,7 @@ impl MintArgs {
             allowed_indexes: self.indexes.as_deref().map(split_ids),
             index_overrides: None,
             expires_at: self.expires_at.clone(),
+            limits: self.limits.limits(),
         }
     }
 }
@@ -1376,6 +1432,8 @@ pub async fn run_cli() -> Result<()> {
                 read_shares,
                 suspend,
                 resume,
+                limits,
+                no_limits,
                 if_match,
             } => {
                 let request = TenantRequest {
@@ -1388,6 +1446,11 @@ pub async fn run_cli() -> Result<()> {
                         (true, _) => Some(true),
                         (_, true) => Some(false),
                         _ => None,
+                    },
+                    limits: match (limits.limits(), no_limits) {
+                        (Some(limits), _) => Some(limits),
+                        (None, true) => Some(RateLimits::default()),
+                        (None, false) => None,
                     },
                 };
                 print_json(&client.put_tenant(&tenant, &request, if_match).await?)?

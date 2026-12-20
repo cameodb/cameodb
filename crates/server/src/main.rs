@@ -828,9 +828,14 @@ async fn run(args: Vec<String>) -> Result<()> {
         stream_batch_size: cameodb_config.search.stream_batch_size,
         max_record_size_bytes: cameodb_config.limits.max_record_size_mb * 1024 * 1024,
         max_body_size_bytes: cameodb_config.effective_max_body_size_mb() * 1024 * 1024,
-        rate_limiter: std::sync::Arc::new(ratelimit::RateLimiter::new(
-            cameodb_config.security.limits.clone(),
-        )),
+        rate_limiter: std::sync::Arc::new(
+            ratelimit::RateLimiter::new(cameodb_config.security.limits.clone()).with_key_rates({
+                // A key's own rates and its tenant's live in the key ring, so a reload changes
+                // them on the next request, and the buckets the limiter keeps stay (R12).
+                let keys = Arc::clone(&keyring);
+                Arc::new(move |key_id: &str| keys.current().rates_of(key_id))
+            }),
+        ),
         max_search_limit: cameodb_config.security.limits.max_search_limit,
         max_federated_indexes: cameodb_config.security.limits.max_federated_indexes,
         default_array_limit: cameodb_config.search.default_array_limit,

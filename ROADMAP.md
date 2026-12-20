@@ -84,7 +84,7 @@ on one.
 | O — Post-0.3.6 review: the next-iteration base | ◐ Partial | O1 (the `wal_sync=false` durability barrier) and O2 (deadlines on every remote ask) done 2026-10-15; O4 (the request budget on the wire) 2026-11-09. Left: O3, shard-map merges on a per-owner epoch (the prerequisite N15 does not name, and since 2026-10-18 the one [OB27](#ob27--a-replaced-node-never-leaves-the-cluster)'s `forget` needs). O5 folds Rust-surface items into N16/N17; O6 reconciles the architecture doc |
 | P — Post-0.3.7 features | ✅ Done | P1, a cap on how many elements of each array a search hit carries — a node default, a node maximum, and `array N` per request — done 2026-10-19. P2, one declaration of an index's default fields — `searched_by_default` dropped, the `--id` reload keeps the list — done 2026-10-20. P3, a schema read is a schema write — `PUT` takes a `GET`, which now reports every property the thumbprint covers — done 2026-10-21. P4, ip fields queried the way addresses are — CIDR, bare addresses, IPv4-bounded ranges, a fast ip sort — done 2026-10-21. P6, a cut array leads with the elements the query matched — `_matched_elements`, on by default — done 2026-11-02. P5, native json fields — paths, typed values, dates and ranges at a path, `paths_seen` — done 2026-11-28, in 0.3.11. P7, a sort on a json path — numbers, then dates, then text, then booleans, `_sort_kinds` — done 2026-11-28, in 0.3.11 |
 | Q — Post-0.3.8 features | ✅ Done, released in 0.3.9 on 2026-11-05 | Q1, ghost fields — a column filled from another field of the stored body, for every document or under an `in` / `not_in` condition, never stored — done 2026-10-27. Q2, the Croatian analyzers read Serbian Cyrillic — done 2026-10-27. The `pt_stem`, `it_stem` and `es`/`fr`/`pt`/`de` `_stem_fold` analyzers of the same days are in the changelog, not filed here |
-| R — Key and tenant provisioning | ◐ Partial, R1 and R2 released in 0.3.9 on 2026-11-05 | R1 and R2 done 2026-11-01, single node: included key and tenant files reloaded on change, live tenant quotas and scopes, `allowed_indexes` prefixes; a provisioner minting and revoking keys through `/_keys` (no tenant) and `/_tenants`, changing a key's indexes in place with `PATCH /_keys/{key_id}`, and granting only within its own `allowed_indexes`; client, SDK and a live suite, validated on Linux under systemd and across a restart. Left: R3, every change broadcast to every node, deferred until cluster support is decided — until then a change applies on the node that received it. Agreed 2026-12-19: R4–R12. R4 and R5, two fixes (an override that matched nothing, a 32-bit `key_id` nothing kept unique), done 2026-12-19; R6, groups of indexes in the key files, named `@name` in every scope and in overrides, managed through `/_groups`, done 2026-12-19; R7, an index adopted by a tenant or released, through the schema round, done 2026-12-20; R8, the `maintainer` role, with every tenant scoped (`<tenant>-*` when it declares none), done 2026-12-20; R9, tenant administrators managing their company's keys, with `max_keys`, done 2026-12-20; R10, read shares, done 2026-12-20; R11, suspended and expiring keys and suspended tenants, done 2026-12-20; planned: rate limits per key and per tenant (R12) |
+| R — Key and tenant provisioning | ◐ Partial, R1 and R2 released in 0.3.9 on 2026-11-05 | R1 and R2 done 2026-11-01, single node: included key and tenant files reloaded on change, live tenant quotas and scopes, `allowed_indexes` prefixes; a provisioner minting and revoking keys through `/_keys` (no tenant) and `/_tenants`, changing a key's indexes in place with `PATCH /_keys/{key_id}`, and granting only within its own `allowed_indexes`; client, SDK and a live suite, validated on Linux under systemd and across a restart. Left: R3, every change broadcast to every node, deferred until cluster support is decided — until then a change applies on the node that received it. Agreed 2026-12-19: R4–R12. R4 and R5, two fixes (an override that matched nothing, a 32-bit `key_id` nothing kept unique), done 2026-12-19; R6, groups of indexes in the key files, named `@name` in every scope and in overrides, managed through `/_groups`, done 2026-12-19; R7, an index adopted by a tenant or released, through the schema round, done 2026-12-20; R8, the `maintainer` role, with every tenant scoped (`<tenant>-*` when it declares none), done 2026-12-20; R9, tenant administrators managing their company's keys, with `max_keys`, done 2026-12-20; R10, read shares, done 2026-12-20; R11, suspended and expiring keys and suspended tenants, done 2026-12-20; R12, rate limits per key and per tenant, its client retry and limits built 2026-12-20, measured defaults left |
 | S — Delete by query | ✅ Done, released in 0.3.9 on 2026-11-05 | S1, `POST /api/{index}/delete` — exact clauses, refused past `max_docs` unless confirmed — done 2026-11-02 |
 | T — OAuth for MCP clients | ✅ Done, released in 0.3.9 on 2026-11-05 | T1, the node as the OAuth 2.1 authorization server for `/mcp` — discovery, dynamic client registration, an approval page taking the key the user holds, PKCE, refresh; stateless, tokens read-only and ended by revoking the key — done 2026-11-03 |
 | V — Cluster HA | ◐ Partial | V1–V13, opened 2026-11-08; V1 (a node bringing new shards refused) and V13 (a node moved to another machine) done 2026-11-09, with OB26, O4 and N17's cluster items, in 0.3.10. A cluster is partitioned (`replication_factor = 1`, today's behaviour, for systems that are not critical or whose HA is in the hardware) or replicated; two nodes are partitioned or a mirror. Phase 1, HA: the mirror — document versions, the change stream, the copy operation (V2–V5), with the schema round working with a peer down (OB26's bootstrap is done); no shard placement needed. Phase 2, a robust partitioned cluster: N11, then cluster metadata on a quorum of voters with a single-key compare-and-set, no Raft log, and shards owned by the cluster (V6–V8). Phase 3: move, drain, rebalance (V10) and replication with fewer copies than nodes (V9). Phase 4: online reindex and splitting (V11, V12) |
@@ -473,7 +473,8 @@ indexes live in the key files, and `maintainer` is a new role; around them come 
 existing indexes, read shares, suspended and expiring keys, and rate limits per key and per tenant.
 R4 and R5, small fixes that stand alone, are done (2026-12-19), R6, the groups, the same day, and
 R7, adoption, R8, the `maintainer` role, R9, tenant administrators, R10, read shares, and R11,
-suspended and expiring keys, on 2026-12-20; R12, rate limits, follows.
+suspended and expiring keys, on 2026-12-20. R12's client retry and rates per key and per tenant
+followed the same day; its measured defaults are left.
 
 ## The order of work
 
@@ -571,7 +572,7 @@ first written down here, so the chronology stays visible under the cost ordering
 | [R9](docs/ROADMAP-ARCHIVE.md#r9--tenant-administrators-a-company-manages-its-own-keys) | Tenant administrators — a company mints, re-scopes and revokes its own keys; `max_keys`; usage in the tenant view; done 2026-12-20 | — | 2026-12-19 | ✅ |
 | [R10](docs/ROADMAP-ARCHIVE.md#r10--read-shares-a-tenants-keys-read-what-it-does-not-own) | Read shares — a tenant's keys read indexes it does not own, read only; left out of the overlap check; done 2026-12-20 | — | 2026-12-19 | ✅ |
 | [R11](docs/ROADMAP-ARCHIVE.md#r11--a-key-suspended-a-key-that-expires-and-a-tenant-suspended) | A key suspended, a key that expires, and a tenant suspended — `disabled`, `expires_at`, checked at authentication; done 2026-12-20 | — | 2026-12-19 | ✅ |
-| [R12](#r12--rate-limits-per-key-and-per-tenant) | Rate limits per key and per tenant — the client's 429 retry first, then the limits, then measured defaults | — | 2026-12-19 | 📋 |
+| [R12](#r12--rate-limits-per-key-and-per-tenant) | Rate limits per key and per tenant — the client's 429 retry first, then the limits, then measured defaults; the first two built 2026-12-20 | — | 2026-12-19 | ◐ |
 | [S1](docs/ROADMAP-ARCHIVE.md#s1--delete-the-documents-a-query-matches) | Delete by query — `POST /api/{index}/delete`: every shard deletes the matches it holds; exact clauses only (`text` checked against the stored value); over `max_docs` refused with the count, `confirm` to proceed. Paced since: rounds of 10k spread over the node's shards rather than 10k per shard, no commit decided per round, and a budget stop that answers `remaining` for the request that continues it — regular writes keep their writer lanes | — | 2026-11-02 | ✅ |
 | [T1](docs/ROADMAP-ARCHIVE.md#t1--oauth-for-mcp-clients) | OAuth for MCP clients — browser-based and desktop MCP clients connect with the OAuth flow the MCP specification defines; the user approves once with their existing key, and the token they get is that key's authority, read only — done 2026-11-03 | — | 2026-11-03 | ✅ |
 | [U1](docs/ROADMAP-ARCHIVE.md#u1--cjk-analyzers-chinese-japanese-and-korean-searchable-by-word) | CJK analyzers — `cjk` indexes each Chinese, Japanese or Korean character alone and paired with the next, at one position, so a character, a word or a clause matches exactly; `cjk_fold` folds traditional Chinese to simplified first (a 12 KB table of 2,974 pairs derived from OpenCC's character list, with reviewed overrides), so either script finds both. done 2026-11-06 | — | 2026-11-06 | ✅ |
@@ -3157,7 +3158,7 @@ what a cluster does; a `CHANGELOG.md` entry.
 
 ### R12 — Rate limits per key and per tenant
 
-📋 **Planned.** `[security.limits]` sets one rate for every caller, bound at startup. A shared
+◐ **Partial: steps 1 and 2 built 2026-12-20; step 3, measured defaults, left.** `[security.limits]` sets one rate for every caller, bound at startup. A shared
 public key, an ingestion key and a person's key all get the same budget. Once R9 lets a company
 mint keys, buckets per key alone would let it multiply its allowance by minting more, which is
 why M4 metered quotas per tenant. Packaged configurations ship no limits until rates can be set
@@ -3176,8 +3177,43 @@ this way (agreed 2026-10-23).
 3. *Measured defaults* in the packaged `internal` configurations, measured with `cameodb-bench` on
    the target machine.
 
-**Tests.** The client's retry; a key's own rate; a tenant's bucket shared by two keys; a key's limit
-refused above its tenant's; a reload changing a rate without resetting a bucket.
+**Built 2026-12-20 (steps 1 and 2).**
+
+- *The client waits.* The SDK sends a request refused `429` again after its `Retry-After`, up to
+  20 refusals in a row and a wait of five minutes. The NDJSON stream is the one route that can be
+  refused after writing part of its body, so its `429` now names `resume_from_line`, the first
+  line not written. The SDK resends only the body from there and adds up the parts, a reason's
+  line counted from the start of the body, so `data load` slows down and writes no row twice.
+- *Rates per key and per tenant.* `limits` on a key and on a tenant (`RateLimits`, the four rates
+  of `[security.limits]`). The key ring keeps, by `key_id`, each key's own rates and its tenant's
+  (`rates_of`). The limiter looks them up per request, so call sites are unchanged, and keeps its
+  buckets across a reload: per key as before, and per tenant in a map of its own.
+  - A key's own meter replaces the default for it, `0` lifting it. A tenant's meter is one bucket
+    its keys share, charged with the key's own, both or neither, with the longer wait.
+  - The loader refuses a key's rate past its tenant's (`Rate::within`), which also refuses a
+    tenant lowered below one of its keys, and a burst without its rate.
+  - Set through `POST`/`PATCH` on the key routes (`null` returns a key to the defaults) and
+    `PUT /_tenants/{t}` (`{}` removes the tenant's). A tenant's administrator sets its keys'
+    rates within the tenant's, or the node's default where the tenant sets none (`403`), and is
+    refused the tenant's own with every other tenant setting. Listings show `limits`.
+  - The client's rate flags on mint, `update`, `update-key` and `tenants put`, with
+    `--no-limits`.
+
+**Tests.** The limiter: a key's own rate above, below and lifting the default; a tenant's bucket
+shared by two keys, a refusal taking from neither, the longer wait, a refund to both; a changed rate
+keeping the bucket; limits read, a burst alone refused, `within`. The loader: rates by `key_id`, a
+key past its tenant's refused. The store: limits set, shown and removed on a tenant and a key, a key
+past its tenant's undone. The client, against a canned node: a `429` waited out and resent, one
+asking too long a wait returned, a stream resumed from its line with its reasons counted once.
+Through the real binary (`tests/rate_limits.rs`): an ingestion key loading what a person's key may
+not; two tenant keys sharing a bucket; the administrator refused a rate past the tenant's and the
+tenant's own; the service refused a key past it; a raised rate keeping the spent bucket; a tenant
+lowered below a key's refused; a stream refused after its first batch naming line 11. The live
+suite (`provisioning.sh`, 162 checks): a `data load` of 1,000 rows past its key's burst of 400 waits
+and leaves exactly 1,000; a tenant's allowance divided by its administrator, who raises nothing.
+
+**Left: step 3**, measured defaults in the packaged `internal` configurations — measured with
+`cameodb-bench` on the target machine, which this work did not have.
 
 **Docs.** `docs/CONFIGURATION.md`, the client README, `CHANGELOG.md`.
 

@@ -8,8 +8,8 @@
 # group of indexes with no common prefix named by a key as @group, an index loaded before its
 # tenant adopted by it and released, a tenant's maintainer declaring, changing and dropping its
 # indexes, a company administering its own keys, a tenant reading a shared index, keys suspended
-# and expiring and a tenant suspended, and all of it surviving a restart — with no minted key in
-# the log or on disk.
+# and expiring and a tenant suspended, rates per key and per tenant with a load that waits out
+# its limit, and all of it surviving a restart — with no minted key in the log or on disk.
 
 set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -420,6 +420,47 @@ check_eq "a key with no tenant keeps working" "200" "$(search "$EVE_KEY" acme-sh
 client "$WORK/portal.key" tenants put acme --resume >/dev/null 2>&1
 check_eq "resumed, its keys work again"      "200" "$(search "$ANA_KEY" acme-docs)"
 
+section "rate limits per key and per tenant"
+# limit_of <key> <path> <label or ''> — the write rate in a listing's limits, of one key or the tenant.
+limit_of() {
+    body "$1" "$BASE$2" | python3 -I -c 'import json,sys
+view = json.load(sys.stdin)
+if sys.argv[1]:
+    view = next(k for k in view["keys"] if k["label"] == sys.argv[1])
+print((view.get("limits") or {}).get("write_documents_per_minute"))' "$3"
+}
+python3 -I -c 'print("id,t"); [print(f"r{i},row {i}") for i in range(1000)]' > "$WORK/rows.csv"
+client "$WORK/portal.key" keys create --role maintainer --label loader@company.com --indexes docs-rated \
+    --write-documents-per-minute 24000 --write-burst 400 --key-out "$WORK/loader.key" 2>/dev/null
+LOADER_KEY="$(cat "$WORK/loader.key" 2>/dev/null)"
+check_eq "a key is minted with its own rate"  "24000" "$(limit_of "$PORTAL_KEY" /_keys loader@company.com)"
+# 1,000 rows in one request, past a burst of 400: refused part-way, resumed after each wait.
+if client "$WORK/loader.key" data load docs-rated "$WORK/rows.csv" --batch-size 1000 >"$WORK/load.out" 2>&1; then
+    pass "a load past its key's burst waits and finishes"
+else
+    fail "a load past its key's burst waits and finishes" "$(tail -5 "$WORK/load.out")"
+fi
+rows=""
+for _ in $(seq 1 40); do
+    rows="$(body "$LOADER_KEY" -X POST "$BASE/api/docs-rated/search" -H "$json" -d '{"query":"*"}' | field total_hits 2>/dev/null)"
+    [ "$rows" = "1000" ] && break
+    sleep 0.25
+done
+check_eq "every row is in the index, once"   "1000" "$rows"
+client "$WORK/portal.key" tenants put acme --write-documents-per-minute 6000 --write-burst 1000 >/dev/null 2>&1
+check_eq "a tenant's shared allowance is set" "6000" "$(limit_of "$PORTAL_KEY" /_tenants/acme '')"
+check_eq "its administrator divides it"      "200" \
+    "$(code "$ACME_ADMIN_KEY" -X PATCH "$BASE/_tenants/acme/keys/$ANA_ID" -H "$json" -d '{"limits":{"write_documents_per_minute":600}}')"
+check_eq "and gives no key more"             "403" \
+    "$(code "$ACME_ADMIN_KEY" -X PATCH "$BASE/_tenants/acme/keys/$ANA_ID" -H "$json" -d '{"limits":{"write_documents_per_minute":60000}}')"
+check_eq "nor raises the tenant's"           "403" \
+    "$(code "$ACME_ADMIN_KEY" -X PUT "$BASE/_tenants/acme" -H "$json" -d '{"limits":{"write_documents_per_minute":60000}}')"
+check_eq "a key within it still writes"      "200" "$(write_doc "$ANA_KEY" acme-docs 7 z)"
+client "$WORK/acme-admin.key" tenants update-key acme "$ANA_ID" --no-limits >/dev/null 2>&1
+check_eq "a key returns to the defaults"     "None" "$(limit_of "$PORTAL_KEY" /_tenants/acme ana@acme.com)"
+client "$WORK/portal.key" tenants put acme --no-limits >/dev/null 2>&1
+check_eq "and the shared allowance is removed" "None" "$(limit_of "$PORTAL_KEY" /_tenants/acme '')"
+
 section "revocation"
 client "$WORK/portal.key" keys revoke "$JANE_ID" >/dev/null 2>&1
 check_eq "a revoked key is refused at once" "401" "$(search "$JANE_KEY" docs-public)"
@@ -442,10 +483,11 @@ check_eq "jane stays revoked"           "401" "$(search "$JANE_KEY" docs-public)
 # (404), not refused (403).
 check_eq "ann's changed scope survives"  "404" "$(search "$ANN_KEY" docs-later)"
 check_eq "a suspended key stays suspended" "403" "$(search "$TEMP_KEY" docs-public)"
+check_eq "a key's own rate survives"     "24000" "$(limit_of "$PORTAL_KEY" /_keys loader@company.com)"
 
 section "no minted key is written down"
 leaked=""
-for key in "$JANE_KEY" "$AGENT_KEY" "$ANA_KEY" "$EVE_KEY" "$IVA_KEY" "$KEEPER_KEY" "$ACME_ADMIN_KEY" "$BO_KEY" "$TEMP_KEY"; do
+for key in "$JANE_KEY" "$AGENT_KEY" "$ANA_KEY" "$EVE_KEY" "$IVA_KEY" "$KEEPER_KEY" "$ACME_ADMIN_KEY" "$BO_KEY" "$TEMP_KEY" "$LOADER_KEY"; do
     if grep -rqF "$key" "$WORK/server.log" "$WORK/keys.d" "$WORK/node.toml"; then leaked="yes"; fi
 done
 if [ -z "$leaked" ]; then

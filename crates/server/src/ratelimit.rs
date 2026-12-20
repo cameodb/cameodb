@@ -266,16 +266,35 @@ impl McpLimitsConfig {
     }
 }
 
-/// One allowance: a sustained rate, and how much of it may be spent at once.
-#[derive(Debug, Clone, Copy)]
-struct Rate {
-    per_minute: u32,
-    burst: u32,
+/// One allowance: a sustained rate, and how much of it may be spent at once. A `per_minute` of
+/// `0` meters nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rate {
+    pub per_minute: u32,
+    pub burst: u32,
 }
 
 impl Rate {
     fn enabled(self) -> bool {
         self.per_minute > 0
+    }
+
+    /// Whether this allowance stays within `ceiling` (R12): a ceiling metering nothing holds any
+    /// rate; otherwise the rate may be neither unmetered nor faster, nor spend more at once.
+    pub fn within(self, ceiling: Rate) -> bool {
+        !ceiling.enabled()
+            || (self.enabled()
+                && self.per_minute <= ceiling.per_minute
+                && self.capacity() <= ceiling.capacity())
+    }
+
+    /// As a reason names it: `600/min, burst 1200`.
+    pub fn describe(self) -> String {
+        match (self.per_minute, self.burst) {
+            (0, _) => "unmetered".to_string(),
+            (rate, 0) => format!("{rate}/min"),
+            (rate, burst) => format!("{rate}/min, burst {burst}"),
+        }
     }
 
     /// Bucket capacity in tokens.
@@ -292,6 +311,111 @@ impl Rate {
         f64::from(self.per_minute) / 60.0
     }
 }
+
+/// The rates a key or a tenant carries (R12): `limits = { … }` in its stanza, taking the rates of
+/// `[security.limits]`. A meter left out falls back — a key's to the node's default, a tenant's
+/// to no shared bucket. On a key, `0` lifts the meter for that key alone; on a tenant, `0` sets
+/// no shared bucket. A burst is set with its rate, and `0` there is one minute's worth.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RateLimits {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_calls_per_minute: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_burst: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_documents_per_minute: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_burst: Option<u32>,
+}
+
+impl RateLimits {
+    /// Whether it sets nothing: what an API caller sends to remove a stanza's limits.
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// The two meters it sets, refusing a burst written without its rate: it would read as a
+    /// limit and change nothing the operator could predict.
+    pub fn rates(&self) -> Result<MeterRates, String> {
+        let meter = |rate: Option<u32>, burst: Option<u32>, names: (&str, &str)| match (rate, burst)
+        {
+            (Some(per_minute), burst) => Ok(Some(Rate {
+                per_minute,
+                burst: burst.unwrap_or(0),
+            })),
+            (None, Some(_)) => Err(format!(
+                "limits sets {} without {}: a burst is set with its rate",
+                names.1, names.0
+            )),
+            (None, None) => Ok(None),
+        };
+        Ok(MeterRates {
+            tools: meter(
+                self.tool_calls_per_minute,
+                self.tool_call_burst,
+                ("tool_calls_per_minute", "tool_call_burst"),
+            )?,
+            writes: meter(
+                self.write_documents_per_minute,
+                self.write_burst,
+                ("write_documents_per_minute", "write_burst"),
+            )?,
+        })
+    }
+}
+
+impl From<MeterRates> for RateLimits {
+    /// As a listing shows them: each meter set, its burst only where it is not the default.
+    fn from(rates: MeterRates) -> Self {
+        let burst = |rate: Option<Rate>| rate.map(|r| r.burst).filter(|b| *b > 0);
+        Self {
+            tool_calls_per_minute: rates.tools.map(|r| r.per_minute),
+            tool_call_burst: burst(rates.tools),
+            write_documents_per_minute: rates.writes.map(|r| r.per_minute),
+            write_burst: burst(rates.writes),
+        }
+    }
+}
+
+/// What one key or one tenant sets of each meter; `None` sets nothing there.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MeterRates {
+    pub tools: Option<Rate>,
+    pub writes: Option<Rate>,
+}
+
+impl MeterRates {
+    pub fn is_empty(&self) -> bool {
+        self.tools.is_none() && self.writes.is_none()
+    }
+
+    /// The first meter of `self` past `ceiling`'s, named with both rates: what a key's limits
+    /// are refused for inside its tenant's.
+    pub fn first_past(&self, ceiling: &MeterRates) -> Option<String> {
+        let past = |name: &str, own: Option<Rate>, cap: Option<Rate>| match (own, cap) {
+            (Some(own), Some(cap)) if !own.within(cap) => Some(format!(
+                "{name} {} is past {}",
+                own.describe(),
+                cap.describe()
+            )),
+            _ => None,
+        };
+        past("tool calls", self.tools, ceiling.tools)
+            .or_else(|| past("writes", self.writes, ceiling.writes))
+    }
+}
+
+/// The rates a key's requests are charged against: its own, and its tenant's shared bucket.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CallerRates {
+    pub key: MeterRates,
+    /// The tenant, and its rates, when it sets any.
+    pub tenant: Option<(String, MeterRates)>,
+}
+
+/// How the limiter finds a key's rates: the live key ring, which a reload swaps.
+pub type RateLookup = std::sync::Arc<dyn Fn(&str) -> Option<CallerRates> + Send + Sync>;
 
 /// Who a request is metered as, decided once at the gate.
 ///
@@ -367,6 +491,9 @@ struct Buckets {
     keyed: HashMap<String, Bucket>,
     /// Keyed by address group. Bounded by [`MAX_ANONYMOUS_BUCKETS`].
     anon: HashMap<String, Bucket>,
+    /// One per tenant that sets a rate, shared by its keys (R12). Bounded by the key ring's
+    /// tenants.
+    tenants: HashMap<String, Bucket>,
 }
 
 /// Which map a caller's bucket lives in, once the decision has been made.
@@ -374,6 +501,7 @@ struct Buckets {
 /// Separated from taking the bucket out so that each arm below borrows one map once. Deciding
 /// and borrowing in the same expression is the shape the borrow checker refuses, and working
 /// around it with a lookup per arm would hash the same key twice.
+#[derive(Clone)]
 enum Slot {
     Keyed(String),
     Anon(String),
@@ -449,8 +577,16 @@ fn address_group(ip: IpAddr) -> String {
 /// One allowance and the buckets that account for it.
 #[derive(Debug)]
 struct Meter {
+    /// The node's default: what a caller with no rate of its own is charged against.
     rate: Rate,
     buckets: Mutex<Buckets>,
+}
+
+/// One request's charge on one meter: the caller's own rate, and its tenant's when it sets one.
+#[derive(Clone, Copy)]
+struct Charge<'a> {
+    own: Rate,
+    tenant: Option<(&'a str, Rate)>,
 }
 
 impl Meter {
@@ -461,16 +597,37 @@ impl Meter {
         }
     }
 
+    /// The node's default alone: a caller with no rate of its own and no tenant's.
+    fn default_charge(&self) -> Charge<'static> {
+        Charge {
+            own: self.rate,
+            tenant: None,
+        }
+    }
+
+    #[cfg(test)]
     fn check_at(&self, caller: &Caller, cost: u32, now: Instant) -> Verdict {
-        if !self.rate.enabled() {
+        self.check_charge(caller, self.default_charge(), cost, now)
+    }
+
+    /// Spend `cost` from the caller's own bucket and its tenant's, both or neither (R12): a
+    /// tenant's keys share one allowance, and a key's own rate divides it among them. Refused
+    /// with the longer of the two waits, so obeying it is enough for both.
+    fn check_charge(
+        &self,
+        caller: &Caller,
+        charge: Charge<'_>,
+        cost: u32,
+        now: Instant,
+    ) -> Verdict {
+        let tenant = charge.tenant.filter(|(_, rate)| rate.enabled());
+        if !charge.own.enabled() && tenant.is_none() {
             return Verdict::Allow;
         }
-        let capacity = self.rate.capacity();
-        let refill = self.rate.refill_per_sec();
-        // A cost above the bucket's whole capacity would never be affordable, and the caller
+        // A cost above a bucket's whole capacity would never be affordable, and the caller
         // would be refused forever with a retry time that never comes true. Spending the
         // bucket dry is the honest charge: it is everything the caller has.
-        let cost = f64::from(cost.max(1)).min(capacity);
+        let cost_in = |rate: Rate| f64::from(cost.max(1)).min(rate.capacity());
 
         // A poisoned lock here must not take the node down, and must not silently stop
         // enforcing either. Recovering the guard keeps the limiter working: the data behind
@@ -480,27 +637,47 @@ impl Meter {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-        let slot = buckets.slot_for(caller, capacity, refill, now);
-        let bucket = buckets.bucket(slot, capacity, now);
-
-        bucket.tokens = bucket.refilled(capacity, refill, now);
-        bucket.last = now;
-
-        if bucket.tokens >= cost {
-            bucket.tokens -= cost;
-            Verdict::Allow
-        } else {
-            let deficit = cost - bucket.tokens;
-            let wait = if refill > 0.0 { deficit / refill } else { 1.0 };
-            Verdict::Deny {
-                retry_after_secs: wait.ceil().max(1.0) as u64,
-            }
+        let mut wait: f64 = 0.0;
+        let mut own_slot = None;
+        if charge.own.enabled() {
+            let (capacity, refill) = (charge.own.capacity(), charge.own.refill_per_sec());
+            let slot = buckets.slot_for(caller, capacity, refill, now);
+            let bucket = buckets.bucket(slot.clone(), capacity, now);
+            bucket.tokens = bucket.refilled(capacity, refill, now);
+            bucket.last = now;
+            wait = wait.max(shortfall(bucket.tokens, cost_in(charge.own), refill));
+            own_slot = Some(slot);
         }
+        if let Some((name, rate)) = tenant {
+            let (capacity, refill) = (rate.capacity(), rate.refill_per_sec());
+            let bucket = buckets
+                .tenants
+                .entry(name.to_string())
+                .or_insert_with(|| Bucket::full(capacity, now));
+            bucket.tokens = bucket.refilled(capacity, refill, now);
+            bucket.last = now;
+            wait = wait.max(shortfall(bucket.tokens, cost_in(rate), refill));
+        }
+        if wait > 0.0 {
+            return Verdict::Deny {
+                retry_after_secs: wait.ceil().max(1.0) as u64,
+            };
+        }
+        if let Some(slot) = own_slot {
+            let bucket = buckets.bucket(slot, charge.own.capacity(), now);
+            bucket.tokens -= cost_in(charge.own);
+        }
+        if let Some((name, rate)) = tenant
+            && let Some(bucket) = buckets.tenants.get_mut(name)
+        {
+            bucket.tokens -= cost_in(rate);
+        }
+        Verdict::Allow
     }
 
-    /// Give back what an admitted `charged` did not use: `check_at` took `charged` — capped
-    /// at capacity, as it caps it — and the work came to `used`. The bucket refills by the
-    /// difference, never past capacity.
+    /// Give back what an admitted `charged` did not use: `check_charge` took `charged` — capped
+    /// at each bucket's capacity, as it caps it — and the work came to `used`. Each bucket
+    /// refills by its difference, never past capacity.
     ///
     /// For the one route whose cost is not known until it has run. A delete by query is
     /// admitted on what it matched, so the gate is the one every write meets — a caller needs
@@ -508,26 +685,54 @@ impl Meter {
     /// pays only for what it deleted, which its budget may have cut short. Nothing is given
     /// back when the work failed: the caller is not told what it removed, so it pays for the
     /// whole of what it was admitted to.
-    fn refund_unused_at(&self, caller: &Caller, charged: u32, used: u32, now: Instant) {
-        if !self.rate.enabled() {
+    fn refund_unused_at(
+        &self,
+        caller: &Caller,
+        charge: Charge<'_>,
+        charged: u32,
+        used: u32,
+        now: Instant,
+    ) {
+        let tenant = charge.tenant.filter(|(_, rate)| rate.enabled());
+        if !charge.own.enabled() && tenant.is_none() {
             return;
         }
-        let capacity = self.rate.capacity();
-        let refill = self.rate.refill_per_sec();
-        // What `check_at` actually took for `charged`, not `charged` itself.
-        let taken = f64::from(charged.max(1)).min(capacity);
-        let unused = (taken - f64::from(used)).max(0.0);
-        if unused == 0.0 {
-            return;
-        }
+        // What `check_charge` actually took for `charged`, not `charged` itself.
+        let unused = |rate: Rate| {
+            let taken = f64::from(charged.max(1)).min(rate.capacity());
+            (taken - f64::from(used)).max(0.0)
+        };
         let mut buckets = self
             .buckets
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let slot = buckets.slot_for(caller, capacity, refill, now);
-        let bucket = buckets.bucket(slot, capacity, now);
-        bucket.tokens = (bucket.refilled(capacity, refill, now) + unused).min(capacity);
-        bucket.last = now;
+        if charge.own.enabled() && unused(charge.own) > 0.0 {
+            let (capacity, refill) = (charge.own.capacity(), charge.own.refill_per_sec());
+            let slot = buckets.slot_for(caller, capacity, refill, now);
+            let bucket = buckets.bucket(slot, capacity, now);
+            bucket.tokens =
+                (bucket.refilled(capacity, refill, now) + unused(charge.own)).min(capacity);
+            bucket.last = now;
+        }
+        if let Some((name, rate)) = tenant
+            && unused(rate) > 0.0
+            && let Some(bucket) = buckets.tenants.get_mut(name)
+        {
+            let (capacity, refill) = (rate.capacity(), rate.refill_per_sec());
+            bucket.tokens = (bucket.refilled(capacity, refill, now) + unused(rate)).min(capacity);
+            bucket.last = now;
+        }
+    }
+}
+
+/// Seconds until a bucket holding `tokens` can pay `cost`; `0` when it already can.
+fn shortfall(tokens: f64, cost: f64, refill: f64) -> f64 {
+    if tokens >= cost {
+        0.0
+    } else if refill > 0.0 {
+        (cost - tokens) / refill
+    } else {
+        1.0
     }
 }
 
@@ -543,10 +748,22 @@ pub enum Verdict {
 }
 
 /// Both meters: what a caller may ask of this node, and what it may write to it.
-#[derive(Debug)]
 pub struct RateLimiter {
     tools: Meter,
     writes: Meter,
+    /// A key's own rates and its tenant's, looked up per request in the live key ring (R12).
+    /// `None` charges every caller the node's defaults.
+    rates: Option<RateLookup>,
+}
+
+impl std::fmt::Debug for RateLimiter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RateLimiter")
+            .field("tools", &self.tools)
+            .field("writes", &self.writes)
+            .field("rates", &self.rates.is_some())
+            .finish()
+    }
 }
 
 impl RateLimiter {
@@ -554,6 +771,47 @@ impl RateLimiter {
         Self {
             tools: Meter::new(config.tool_rate()),
             writes: Meter::new(config.write_rate()),
+            rates: None,
+        }
+    }
+
+    /// Charge keys their own rates and their tenants', as `lookup` finds them (R12).
+    pub fn with_key_rates(mut self, lookup: RateLookup) -> Self {
+        self.rates = Some(lookup);
+        self
+    }
+
+    /// The node's defaults, `[security.limits]`: what a key with no rate of its own is charged.
+    pub fn defaults(&self) -> MeterRates {
+        MeterRates {
+            tools: Some(self.tools.rate),
+            writes: Some(self.writes.rate),
+        }
+    }
+
+    fn caller_rates(&self, caller: &Caller) -> Option<CallerRates> {
+        match (caller, &self.rates) {
+            (Caller::Key(key_id), Some(lookup)) => lookup(key_id),
+            _ => None,
+        }
+    }
+
+    /// The charge on one meter: the key's own rate where it sets one, else the node's, and
+    /// its tenant's where that sets one.
+    fn charge<'a>(
+        meter: &Meter,
+        rates: Option<&'a CallerRates>,
+        pick: fn(&MeterRates) -> Option<Rate>,
+    ) -> Charge<'a> {
+        let Some(rates) = rates else {
+            return meter.default_charge();
+        };
+        Charge {
+            own: pick(&rates.key).unwrap_or(meter.rate),
+            tenant: rates
+                .tenant
+                .as_ref()
+                .and_then(|(name, tenant)| pick(tenant).map(|rate| (name.as_str(), rate))),
         }
     }
 
@@ -562,7 +820,10 @@ impl RateLimiter {
     /// The cost is what the call asks the node to do — a federated search over five indexes is
     /// five searches — so that the budget measures work rather than requests.
     pub fn check(&self, caller: &Caller, cost: u32) -> Verdict {
-        self.tools.check_at(caller, cost, Instant::now())
+        let rates = self.caller_rates(caller);
+        let charge = Self::charge(&self.tools, rates.as_ref(), |m| m.tools);
+        self.tools
+            .check_charge(caller, charge, cost, Instant::now())
     }
 
     /// Spend `documents` write tokens, or report how long to wait.
@@ -570,14 +831,19 @@ impl RateLimiter {
     /// Charged against a separate allowance from [`RateLimiter::check`], and in a different
     /// unit: see `write_documents_per_minute`.
     pub fn check_write(&self, caller: &Caller, documents: u32) -> Verdict {
-        self.writes.check_at(caller, documents, Instant::now())
+        let rates = self.caller_rates(caller);
+        let charge = Self::charge(&self.writes, rates.as_ref(), |m| m.writes);
+        self.writes
+            .check_charge(caller, charge, documents, Instant::now())
     }
 
     /// Give back the part of an admitted write charge the work did not use — see
     /// `Meter::refund_unused_at`.
     pub fn refund_unused_write(&self, caller: &Caller, charged: u32, written: u32) {
+        let rates = self.caller_rates(caller);
+        let charge = Self::charge(&self.writes, rates.as_ref(), |m| m.writes);
         self.writes
-            .refund_unused_at(caller, charged, written, Instant::now())
+            .refund_unused_at(caller, charge, charged, written, Instant::now())
     }
 }
 
@@ -1030,5 +1296,188 @@ mod tests {
             "a cost past capacity takes the bucket; the bucket was full, not overfull"
         );
         assert!(matches!(limiter.check_write(&k5, 1), Verdict::Deny { .. }));
+    }
+
+    /// A limiter whose key rates come from a table the test changes, as a reload changes the
+    /// key ring.
+    fn rated_limiter(
+        defaults: McpLimitsConfig,
+    ) -> (
+        RateLimiter,
+        std::sync::Arc<Mutex<HashMap<String, CallerRates>>>,
+    ) {
+        let table: std::sync::Arc<Mutex<HashMap<String, CallerRates>>> = Default::default();
+        let lookup = {
+            let table = std::sync::Arc::clone(&table);
+            std::sync::Arc::new(move |key_id: &str| table.lock().unwrap().get(key_id).cloned())
+        };
+        (RateLimiter::new(defaults).with_key_rates(lookup), table)
+    }
+
+    fn writes(per_minute: u32, burst: u32) -> MeterRates {
+        MeterRates {
+            tools: None,
+            writes: Some(Rate { per_minute, burst }),
+        }
+    }
+
+    /// R12: a key's own rate replaces the node's default for that key alone — above it for an
+    /// ingestion key, below it for a person's, `0` lifting it — and a key with none keeps the
+    /// default.
+    #[test]
+    fn a_keys_own_rate_replaces_the_default_for_that_key() {
+        let (limiter, table) = rated_limiter(McpLimitsConfig {
+            write_documents_per_minute: 600,
+            write_burst: 100,
+            ..Default::default()
+        });
+        let own = |rates: MeterRates| CallerRates {
+            key: rates,
+            tenant: None,
+        };
+        {
+            let mut table = table.lock().unwrap();
+            table.insert("sync".into(), own(writes(60_000, 10_000)));
+            table.insert("person".into(), own(writes(60, 10)));
+            table.insert("free".into(), own(writes(0, 0)));
+        }
+        assert_eq!(limiter.check_write(&key("sync"), 5_000), Verdict::Allow);
+        assert_eq!(limiter.check_write(&key("sync"), 5_000), Verdict::Allow);
+        assert!(matches!(
+            limiter.check_write(&key("sync"), 1),
+            Verdict::Deny { .. }
+        ));
+        assert_eq!(limiter.check_write(&key("person"), 10), Verdict::Allow);
+        assert!(matches!(
+            limiter.check_write(&key("person"), 1),
+            Verdict::Deny { .. }
+        ));
+        for _ in 0..10 {
+            assert_eq!(limiter.check_write(&key("free"), 5_000), Verdict::Allow);
+        }
+        assert_eq!(limiter.check_write(&key("other"), 100), Verdict::Allow);
+        assert!(matches!(
+            limiter.check_write(&key("other"), 1),
+            Verdict::Deny { .. }
+        ));
+        assert_eq!(
+            limiter.defaults().writes,
+            Some(Rate {
+                per_minute: 600,
+                burst: 100
+            })
+        );
+    }
+
+    /// R12: a tenant's keys share one bucket, so minting keys multiplies nothing. A charge one
+    /// of the two buckets cannot pay takes from neither, and the wait is the longer one.
+    #[test]
+    fn a_tenants_keys_share_one_bucket_and_a_refusal_takes_from_neither() {
+        let (limiter, table) = rated_limiter(McpLimitsConfig::default());
+        let member = |own: MeterRates| CallerRates {
+            key: own,
+            tenant: Some(("acme".to_string(), writes(600, 100))),
+        };
+        {
+            let mut table = table.lock().unwrap();
+            table.insert("ana".into(), member(MeterRates::default()));
+            table.insert("bo".into(), member(writes(60, 30)));
+        }
+        let now = Instant::now();
+        let spend = |id: &str, cost: u32, at: Instant| {
+            let rates = limiter.caller_rates(&key(id));
+            let charge = RateLimiter::charge(&limiter.writes, rates.as_ref(), |m| m.writes);
+            limiter.writes.check_charge(&key(id), charge, cost, at)
+        };
+        let refund = |id: &str, charged: u32, at: Instant| {
+            let rates = limiter.caller_rates(&key(id));
+            let charge = RateLimiter::charge(&limiter.writes, rates.as_ref(), |m| m.writes);
+            limiter
+                .writes
+                .refund_unused_at(&key(id), charge, charged, 0, at)
+        };
+        assert_eq!(spend("ana", 80, now), Verdict::Allow);
+        // bo's own bucket holds 30, the tenant's 20: refused, and neither is touched.
+        assert_eq!(
+            spend("bo", 25, now),
+            Verdict::Deny {
+                retry_after_secs: 1
+            }
+        );
+        assert_eq!(spend("bo", 20, now), Verdict::Allow);
+        assert!(matches!(spend("ana", 1, now), Verdict::Deny { .. }));
+        // Two seconds on, bo's own bucket holds 12 (1/s) and the tenant's 20 (10/s): 15 waits
+        // the 3s bo's own needs, the longer of the two.
+        let later = now + Duration::from_secs(2);
+        match spend("bo", 15, later) {
+            Verdict::Deny { retry_after_secs } => assert_eq!(retry_after_secs, 3),
+            verdict => panic!("{verdict:?}"),
+        }
+        // A refund returns to both.
+        refund("bo", 10, later);
+        assert_eq!(spend("bo", 10, later), Verdict::Allow);
+    }
+
+    /// R12: a reload that changes a rate keeps the bucket: what a caller spent stays spent, and
+    /// a raised rate refills it faster from there rather than handing it a full one.
+    #[test]
+    fn a_changed_rate_keeps_the_bucket() {
+        let (limiter, table) = rated_limiter(McpLimitsConfig::default());
+        let tenant = |rate: u32| CallerRates {
+            key: MeterRates::default(),
+            tenant: Some(("acme".to_string(), writes(rate, rate))),
+        };
+        table.lock().unwrap().insert("ana".into(), tenant(60));
+        assert_eq!(limiter.check_write(&key("ana"), 60), Verdict::Allow);
+        table.lock().unwrap().insert("ana".into(), tenant(6_000));
+        assert!(
+            matches!(limiter.check_write(&key("ana"), 60), Verdict::Deny { .. }),
+            "a raised rate must not refill the bucket at once"
+        );
+        // A lowered one caps what the bucket holds.
+        table.lock().unwrap().insert("ana".into(), tenant(6));
+        assert!(matches!(
+            limiter.check_write(&key("ana"), 7),
+            Verdict::Deny { .. }
+        ));
+    }
+
+    /// R12: a stanza's limits name a burst with its rate, and a rate within a ceiling is neither
+    /// unmetered nor faster nor larger at once; a ceiling metering nothing holds anything.
+    #[test]
+    fn limits_are_read_and_held_within_a_ceiling() {
+        let limits = RateLimits {
+            write_documents_per_minute: Some(600),
+            write_burst: Some(1_200),
+            ..Default::default()
+        };
+        assert_eq!(limits.rates().unwrap(), writes(600, 1_200));
+        assert!(RateLimits::default().rates().unwrap().is_empty());
+        let burst_alone = RateLimits {
+            tool_call_burst: Some(5),
+            ..Default::default()
+        };
+        let err = burst_alone.rates().unwrap_err();
+        assert!(
+            err.contains("tool_call_burst without tool_calls_per_minute"),
+            "{err}"
+        );
+
+        let rate = |per_minute, burst| Rate { per_minute, burst };
+        assert!(rate(60, 0).within(rate(600, 0)));
+        assert!(!rate(601, 0).within(rate(600, 0)));
+        assert!(
+            !rate(60, 700).within(rate(600, 0)),
+            "a burst past the ceiling's capacity"
+        );
+        assert!(
+            !rate(0, 0).within(rate(600, 0)),
+            "unmetered is past any ceiling"
+        );
+        assert!(rate(0, 0).within(rate(0, 0)));
+        let past = writes(700, 0).first_past(&writes(600, 0)).unwrap();
+        assert_eq!(past, "writes 700/min is past 600/min");
+        assert_eq!(writes(700, 0).first_past(&MeterRates::default()), None);
+        assert_eq!(RateLimits::from(writes(600, 0)).write_burst, None);
     }
 }

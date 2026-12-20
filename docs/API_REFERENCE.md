@@ -162,13 +162,15 @@ close`, and a client mid-upload may see the connection close instead.
 | `503`, *request abandoned: spent …ms of a …ms budget* | On a cluster, the node that owns a share of the request refused it because the request's time was already spent by the time it got there — the first node passes on how much it has used, and the owner judges the share against what is left. A bulk write or delete may have landed on the other owners; one write or delete forwarded and retried may have landed on the owner before the retry was refused | Retry the whole request: writes and deletes are keyed by id, so applying one twice leaves the same document |
 | `503`, *… did not answer within …; not confirmed, it may still have taken effect* | On a cluster, the node that owns a write or delete was sent it and did not answer in time. It may still be running it, so the write is neither confirmed nor refused, and it is not resent. In a bulk answer the same text marks each document of a forwarded share that got no answer: those are counted under `errors`, but *not confirmed* means they may be stored | Treat as unknown, like a `408`: read the documents back, or retry, since writes and deletes are keyed by id |
 | `408` | The request timeout fired on work already in progress | Treat as unknown: a write may or may not have landed |
-| `429` + `Retry-After` | A rate limit, not a capacity limit — the per-caller token buckets in [`[security.limits]`](CONFIGURATION.md#rate-limiting-tool-calls-search-and-writes-securitylimits). One meters MCP tool calls and both search routes; the other meters the five write routes, in documents. Both off by default | Wait what the header says; the node is not overloaded |
+| `429` + `Retry-After` | A rate limit, not a capacity limit — the per-caller token buckets in [`[security.limits]`](CONFIGURATION.md#rate-limiting-tool-calls-search-and-writes-securitylimits), or a key's or its tenant's own `limits`. One meters MCP tool calls and both search routes; the other meters the five write routes, in documents. Both off by default | Wait what the header says; the node is not overloaded. The bundled client and SDK do |
 
 A `429` on the write routes is refused **before** any of the request is applied, so nothing
 landed and it is safe to resend whole. The one exception is `POST /api/{index}/document/stream`,
 whose total is not known until the body has been read: it stops mid-file and answers `429` with
 the same summary the size limit gives — `items_written`, `lines_received`, `batches` and
-`retry_after_secs` — so a client knows where to resume.
+`retry_after_secs` — and `resume_from_line`, the first line not written: every line before it was
+written or is listed in `errors`, so a client resends the body from that line on. A reason listed
+for a line at or past it is given again with the resent part.
 
 `408` under load is the outcome worth alerting on: a `503` costs the node almost nothing, while
 a `408` means a client waited its whole budget. `/_cluster/health` and `/_admin/*` are exempt
@@ -2107,8 +2109,8 @@ with no tenant would manage every tenant (`403`).
 | Method | Path | |
 |--------|------|---|
 | `GET` | `/_keys` | The file's keys and `revision` |
-| `POST` | `/_keys` | Mint a key: `role` (`maintainer`, `writer` or `reader`), `label`, `allowed_indexes`, `index_overrides`, `expires_at` |
-| `PATCH` | `/_keys/{key_id}` | Change a key in place — `allowed_indexes`, `disabled`, `expires_at`; the holder keeps the key |
+| `POST` | `/_keys` | Mint a key: `role` (`maintainer`, `writer` or `reader`), `label`, `allowed_indexes`, `index_overrides`, `expires_at`, `limits` |
+| `PATCH` | `/_keys/{key_id}` | Change a key in place — `allowed_indexes`, `disabled`, `expires_at`, `limits`; the holder keeps the key |
 | `DELETE` | `/_keys/{key_id}` | Revoke a key, from its next request on |
 
 **Example:**
@@ -2168,11 +2170,11 @@ adoption or a release is the exception: a schema change, stored on every node.
 | Method | Path | |
 |--------|------|---|
 | `GET` | `/_tenants` | Every tenant the caller may manage |
-| `PUT` | `/_tenants/{tenant}` | Create, or change `max_indexes`, `max_bytes`, `max_keys`, `allowed_indexes`, `read_shares`, `disabled` |
+| `PUT` | `/_tenants/{tenant}` | Create, or change `max_indexes`, `max_bytes`, `max_keys`, `allowed_indexes`, `read_shares`, `disabled`, `limits` |
 | `GET` | `/_tenants/{tenant}` | Settings, keys, the indexes it owns, and its `usage` on this node |
 | `DELETE` | `/_tenants/{tenant}` | The tenant and its keys; `409` while it owns an index |
-| `POST` | `/_tenants/{tenant}/keys` | Mint a key: `role` (`provisioner`, `maintainer`, `writer` or `reader`), `label`, `allowed_indexes`, `index_overrides`, `expires_at` |
-| `PATCH` | `/_tenants/{tenant}/keys/{key_id}` | Change a key in place — `allowed_indexes`, `disabled`, `expires_at`; the holder keeps the key |
+| `POST` | `/_tenants/{tenant}/keys` | Mint a key: `role` (`provisioner`, `maintainer`, `writer` or `reader`), `label`, `allowed_indexes`, `index_overrides`, `expires_at`, `limits` |
+| `PATCH` | `/_tenants/{tenant}/keys/{key_id}` | Change a key in place — `allowed_indexes`, `disabled`, `expires_at`, `limits`; the holder keeps the key |
 | `DELETE` | `/_tenants/{tenant}/keys/{key_id}` | Revoke a key, from its next request on |
 | `PUT` | `/_tenants/{tenant}/indexes/{index}` | Adopt an index no tenant owns |
 | `DELETE` | `/_tenants/{tenant}/indexes/{index}` | Release an index the tenant owns; the index stays, owned by nobody |
@@ -2232,6 +2234,14 @@ as `If-Match` to have a change refused with `412` if someone changed the tenant 
   `{"disabled": false}` resumes it. Its keys, scope, quota and indexes stay as they are. The
   tenant's view shows `"disabled": true` while it is suspended. A tenant's administrator,
   suspended with it, cannot resume it: that is the provisioning service's.
+- **Rates.** `limits` takes the rates of `[security.limits]` — `tool_calls_per_minute`,
+  `tool_call_burst`, `write_documents_per_minute`, `write_burst` — on a key (mint and `PATCH`,
+  `null` returning it to the node's defaults) and on a tenant (`PUT`, `{}` removing it). A
+  key's replace the node's default for it; a tenant's are one bucket its keys share. A key's
+  rate past its tenant's, a tenant lowered below one of its keys', and a burst without its
+  rate are `400`. A tenant's administrator sets its keys' rates within the tenant's, or the
+  node's default where the tenant sets none (`403`), and never the tenant's own. Listings show
+  `limits` where set. See the configuration guide, "Rates per key and per tenant".
 - **Read shares.** `read_shares` lists indexes past the tenant's scope — names, prefixes,
   `@group`s — that every key of the tenant may read and never change: a write, a schema change
   or a drop there is `403`, naming the share. They must lie within the caller's own

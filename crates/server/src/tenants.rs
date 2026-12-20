@@ -24,6 +24,8 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use crate::ratelimit::RateLimits;
+
 use crate::auth::{
     ApiKey, ApiKeyConfig, GroupConfig, IndexGroups, IndexScope, KeyDigest, KeyReloader,
     ProvisioningStamp, Role, SecurityConfig, TenantQuota, valid_group_name, valid_tenant_name,
@@ -91,6 +93,8 @@ pub struct TenantSpec {
     pub read_shares: Option<Vec<String>>,
     /// Suspend every key of the tenant (`true`) or resume them (`false`) (R11).
     pub disabled: Option<bool>,
+    /// The allowance every key of the tenant shares (R12); `{}` removes it.
+    pub limits: Option<RateLimits>,
 }
 
 /// A change to a key the node holds, rewritten in place so the holder keeps the key it has:
@@ -108,11 +112,17 @@ pub struct KeyPatch {
     /// already past ends the key now, and leaves it in the file until it is revoked.
     #[serde(default, deserialize_with = "present")]
     pub expires_at: Option<Option<String>>,
+    /// The key's own rates (R12), replacing what it had, or `null` for the node's defaults.
+    #[serde(default, deserialize_with = "present")]
+    pub limits: Option<Option<RateLimits>>,
 }
 
 impl KeyPatch {
     pub fn is_empty(&self) -> bool {
-        self.allowed_indexes.is_none() && self.disabled.is_none() && self.expires_at.is_none()
+        self.allowed_indexes.is_none()
+            && self.disabled.is_none()
+            && self.expires_at.is_none()
+            && self.limits.is_none()
     }
 
     /// Whether the patch stops a key working: suspends it, or gives it an expiry.
@@ -182,6 +192,8 @@ pub struct KeySpec {
     pub index_overrides: Option<HashMap<String, Role>>,
     /// An RFC 3339 instant from which the key is refused (R11); one already past is refused.
     pub expires_at: Option<String>,
+    /// The key's own rates (R12); omitted, the node's defaults.
+    pub limits: Option<RateLimits>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -201,6 +213,9 @@ pub struct TenantView {
     /// The tenant is suspended: every key of it is refused (R11).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub disabled: bool,
+    /// The allowance its keys share (R12).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limits: Option<RateLimits>,
     pub keys: Vec<KeyView>,
 }
 
@@ -225,6 +240,9 @@ pub struct KeyView {
     /// When the key stops working, in UTC (R11).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<String>,
+    /// The key's own rates (R12); absent, the node's defaults.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limits: Option<RateLimits>,
 }
 
 /// The one response that carries a key.
@@ -468,6 +486,10 @@ impl TenantStore {
         if let Some(disabled) = spec.disabled {
             quota.disabled = disabled;
         }
+        if let Some(limits) = spec.limits {
+            limits.rates().map_err(TenantError::Refused)?;
+            quota.limits = (!limits.is_empty()).then_some(limits);
+        }
         self.commit(&path, slot, file)?;
         self.get(tenant)
     }
@@ -688,9 +710,13 @@ impl TenantStore {
     ) -> Result<u64, TenantError> {
         if patch.is_empty() {
             return Err(TenantError::Refused(
-                "a key patch names at least one of allowed_indexes, disabled and expires_at"
+                "a key patch names at least one of allowed_indexes, disabled, expires_at and \
+                 limits"
                     .to_string(),
             ));
+        }
+        if let Some(Some(limits)) = &patch.limits {
+            limits.rates().map_err(TenantError::Refused)?;
         }
         // As on mint: the pattern's own fault, before anything is written.
         if let Some(list) = &patch.allowed_indexes {
@@ -735,6 +761,9 @@ impl TenantStore {
         if let Some(expires_at) = expires_at {
             entry.expires_at = expires_at;
         }
+        if let Some(limits) = patch.limits {
+            entry.limits = limits.filter(|limits| !limits.is_empty());
+        }
         self.commit(&path, slot, file)
     }
 
@@ -775,6 +804,9 @@ impl TenantStore {
         }
         for index in spec.index_overrides.iter().flat_map(HashMap::keys) {
             crate::auth::check_override(index.trim(), &groups).map_err(TenantError::Refused)?;
+        }
+        if let Some(limits) = &spec.limits {
+            limits.rates().map_err(TenantError::Refused)?;
         }
         // A key minted expired could never be used: a mistake, most likely in the year.
         let expires_at = match &spec.expires_at {
@@ -843,6 +875,7 @@ impl TenantStore {
             index_overrides: spec.index_overrides,
             tenant: tenant.clone(),
             expires_at,
+            limits: spec.limits.filter(|limits| !limits.is_empty()),
             ..Default::default()
         });
         let revision = self.commit(&path, slot, file)?;
@@ -1051,6 +1084,7 @@ impl TenantStore {
             allowed_indexes: Some(quota.scope_list(tenant)),
             read_shares: quota.read_shares,
             disabled: quota.disabled,
+            limits: quota.limits,
             keys,
         }
     }
@@ -1064,6 +1098,7 @@ fn key_view(entry: &crate::auth::KeyEntry) -> KeyView {
         indexes: entry.scope_summary(),
         disabled: entry.disabled(),
         expires_at: entry.expires_at().map(crate::auth::format_expiry),
+        limits: (!entry.rates().is_empty()).then(|| RateLimits::from(entry.rates())),
     }
 }
 
@@ -1314,6 +1349,7 @@ mod tests {
             allowed_indexes: indexes.map(|list| list.iter().map(|i| i.to_string()).collect()),
             index_overrides: None,
             expires_at: None,
+            limits: None,
         }
     }
 
@@ -1451,6 +1487,7 @@ mod tests {
             let spec = KeySpec {
                 index_overrides: Some([(name.to_string(), Role::Reader)].into()),
                 expires_at: None,
+                limits: None,
                 ..user("bob@company.com", Role::Writer, Some(&["acme-*"]))
             };
             let err = node.store.create_key(spec, None).await.unwrap_err();
@@ -1464,6 +1501,7 @@ mod tests {
         let spec = KeySpec {
             index_overrides: Some([("acme-audit".to_string(), Role::Reader)].into()),
             expires_at: None,
+            limits: None,
             ..user("bob@company.com", Role::Writer, Some(&["acme-*"]))
         };
         let bob = node.store.create_key(spec, Some(1)).await.unwrap();
@@ -1566,6 +1604,7 @@ mod tests {
                 KeySpec {
                     index_overrides: Some([("@bulletin".to_string(), Role::Reader)].into()),
                     expires_at: None,
+                    limits: None,
                     ..user("editor@publisher.com", Role::Writer, Some(&["@catalog"]))
                 },
                 None,
@@ -2095,6 +2134,7 @@ mod tests {
             allowed_indexes: None,
             index_overrides: None,
             expires_at: None,
+            limits: None,
         }
     }
 
@@ -2696,6 +2736,89 @@ mod tests {
                 .is_none()
         );
         assert_eq!(standing(&acme.key), KeyStanding::Live);
+    }
+
+    /// R12: a tenant's shared allowance and a key's own rates are set, shown and removed with
+    /// them; a key's rate past its tenant's is the loader's to refuse, and is undone.
+    #[tokio::test]
+    async fn limits_are_set_shown_and_removed_for_tenants_and_keys() {
+        let node = node("tenant-{tenant}.toml", "");
+        let writes = |per_minute: u32| RateLimits {
+            write_documents_per_minute: Some(per_minute),
+            ..Default::default()
+        };
+        let view = node
+            .store
+            .put_tenant(
+                "acme",
+                TenantSpec {
+                    limits: Some(writes(600)),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(view.limits, Some(writes(600)));
+        let minted = node
+            .store
+            .create_tenant_key(
+                "acme",
+                KeySpec {
+                    limits: Some(writes(100)),
+                    ..writer()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let rates = || {
+            node.keys
+                .current()
+                .rates_of(&minted.key_id)
+                .expect("the key has rates")
+        };
+        assert_eq!(rates().key.writes.unwrap().per_minute, 100);
+        assert_eq!(rates().tenant.unwrap().1.writes.unwrap().per_minute, 600);
+        let view = node.store.get("acme").unwrap();
+        assert_eq!(view.keys[0].limits, Some(writes(100)));
+
+        let patch = |limits: Option<RateLimits>| KeyPatch {
+            limits: Some(limits),
+            ..Default::default()
+        };
+        let err = node
+            .store
+            .update_tenant_key("acme", &minted.key_id, patch(Some(writes(900))), None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, TenantError::Refused(reason) if reason.contains("past 600/min")),
+            "{err}"
+        );
+        assert_eq!(rates().key.writes.unwrap().per_minute, 100);
+        let view = node
+            .store
+            .update_tenant_key("acme", &minted.key_id, patch(None), None)
+            .await
+            .unwrap();
+        assert_eq!(view.keys[0].limits, None);
+        assert!(rates().key.is_empty());
+
+        let view = node
+            .store
+            .put_tenant(
+                "acme",
+                TenantSpec {
+                    limits: Some(RateLimits::default()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(view.limits, None);
+        assert_eq!(node.keys.current().rates_of(&minted.key_id), None);
     }
 
     /// The loader decides, and a change it refuses is undone on disk and in the ring.

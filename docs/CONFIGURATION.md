@@ -1204,8 +1204,9 @@ one instant and says nothing about how many arrive in an hour.
   and there is nothing for the caller to reconcile. The streaming route is the one exception
   and cannot be otherwise: how many documents the body holds is not known until it has been
   read. When a stream runs out mid-file it stops, and answers `429` with the same summary the
-  size limit gives — `items_written`, `lines_received`, `batches` and `retry_after_secs` — so
-  the caller knows exactly where to resume.
+  size limit gives — `items_written`, `lines_received`, `batches` and `retry_after_secs` — and
+  `resume_from_line`: every line before it was written or is listed in `errors`, and the body
+  from that line on was not written. The bundled client sends only that part again.
 - **Set the burst above the sustained rate** more readily than on the read side. An import is
   one burst of many documents and then nothing; a burst equal to a minute's sustained rate
   refuses the second half of a file that a burst of twice that accepts whole.
@@ -1217,6 +1218,42 @@ one instant and says nothing about how many arrive in an hour.
 
 `check-config` reports the state of both meters under the `rate` rule, and warns on a
 non-`local` profile when either one is open.
+
+#### Rates per key and per tenant
+
+`[security.limits]` is the node's default, one rate for every caller. A key or a tenant sets its
+own with `limits`, which takes the four rates above:
+
+```toml
+[[security.api_keys]]
+key_hash_file = "/etc/cameodb/keys/sync"
+role = "writer"
+label = "sync"
+limits = { write_documents_per_minute = 120000, write_burst = 20000 }
+
+[security.tenants.acme]
+limits = { tool_calls_per_minute = 600, write_documents_per_minute = 6000 }
+```
+
+- **A key's own rate replaces the default for that key**, above it for an ingestion key or
+  below it for a shared public one. A meter the key leaves out keeps the default, and `0`
+  lifts the meter for that key alone.
+- **A tenant's rate is one bucket its keys share.** Every request of a tenant key is charged
+  against its own bucket and the tenant's, both or neither, so a tenant cannot multiply its
+  allowance by minting keys. A refusal names the longer of the two waits. A meter the tenant
+  leaves out, or sets to `0`, has no shared bucket.
+- **A key's rate lies within its tenant's**: neither unmetered nor faster, nor spending more at
+  once. A key past it is refused at startup and by the API (`400`), and so is a tenant lowered
+  below a rate one of its keys holds.
+- **A burst is set with its rate**; a burst alone is refused. `0` is one minute's worth, as
+  above.
+- **Changed on reload, buckets kept.** Rates live with the keys, so a change through the API
+  or a file holds from the next request, and what a caller has spent stays spent: a raised
+  rate refills faster from there rather than handing out a full bucket.
+- **Who sets them.** The provisioning service sets a tenant's, and any key's. A tenant's
+  administrator divides its tenant's allowance among its keys: a rate it gives a key lies within
+  the tenant's, or, for a meter the tenant leaves out, within the node's default (`403`
+  otherwise).
 
 #### `max_search_limit` — how much one search may ask for
 

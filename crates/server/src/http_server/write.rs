@@ -351,6 +351,8 @@ pub(super) async fn write_stream_handler(
     // stream stops, what was written stays written and is reported, and the summary says why.
     let caller = caller_of(caller);
     let mut rate_limited: Option<u64> = None;
+    // The first line of the batch a spent allowance refused: where a client resumes.
+    let mut resume_from_line: Option<usize> = None;
 
     let batch_size = state.stream_batch_size.max(1);
     let max_record_size_bytes = state.max_record_size_bytes;
@@ -469,6 +471,7 @@ pub(super) async fn write_stream_handler(
                     state.rate_limiter.check_write(&caller, batch.len() as u32)
                 {
                     rate_limited = Some(retry_after_secs);
+                    resume_from_line = batch.first().map(|(line, _)| *line);
                     break 'body;
                 }
                 let flushed = std::mem::replace(&mut batch, Vec::with_capacity(batch_size));
@@ -500,7 +503,10 @@ pub(super) async fn write_stream_handler(
 
     if !batch.is_empty() {
         match state.rate_limiter.check_write(&caller, batch.len() as u32) {
-            Verdict::Deny { retry_after_secs } => rate_limited = Some(retry_after_secs),
+            Verdict::Deny { retry_after_secs } => {
+                rate_limited = Some(retry_after_secs);
+                resume_from_line = batch.first().map(|(line, _)| *line);
+            }
             Verdict::Allow => {
                 let (batch_written, batch_errors) =
                     flush_lines(&state, &index, batch, tenant.as_deref()).await;
@@ -549,10 +555,14 @@ pub(super) async fn write_stream_handler(
             items_written = written,
             "Write stream refused: the caller's write allowance is spent"
         );
+        // Where a client resumes (R12): every line before it was written or is listed in
+        // `errors`; this line and those after it were not written. A reason listed for a line
+        // at or past it is given again when the rest is sent.
         let result = serde_json::json!({
             "status": "refused",
             "error": write_rate_message(batch_size),
             "retry_after_secs": retry_after_secs,
+            "resume_from_line": resume_from_line,
             "items_written": written,
             "lines_received": documents,
             "batches": batches,

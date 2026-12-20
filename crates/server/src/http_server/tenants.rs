@@ -243,6 +243,7 @@ pub(super) async fn create_tenant_key_handler(
     Json(spec): Json<KeySpec>,
 ) -> Result<Response, AppError> {
     check_tenant(authz.as_deref(), &tenant)?;
+    check_divided_rates(&state, authz.as_deref(), &tenant, spec.limits.as_ref())?;
     // A key with no list of its own reaches what its tenant does.
     match &spec.allowed_indexes {
         Some(list) => check_grant(authz.as_deref(), Some(list), &state.tenants.groups())?,
@@ -305,6 +306,12 @@ pub(super) async fn update_tenant_key_handler(
 ) -> Result<Response, AppError> {
     check_tenant(authz.as_deref(), &tenant)?;
     check_patch(authz.as_deref(), &key_id, &patch, &state.tenants.groups())?;
+    check_divided_rates(
+        &state,
+        authz.as_deref(),
+        &tenant,
+        patch.limits.as_ref().and_then(Option::as_ref),
+    )?;
     let view = state
         .tenants
         .update_tenant_key(&tenant, &key_id, patch, if_match(&headers)?)
@@ -554,6 +561,47 @@ fn check_patch(
         ));
     }
     Ok(())
+}
+
+/// A tenant's administrator divides its tenant's allowance among its keys (R12, decision 19): a
+/// key's rate lies within the tenant's, or, for a meter the tenant leaves out, within the
+/// node's default. Raising a key past either is the provisioning service's.
+fn check_divided_rates(
+    state: &AppState,
+    authz: Option<&Authz>,
+    tenant: &str,
+    limits: Option<&crate::ratelimit::RateLimits>,
+) -> Result<(), AppError> {
+    let (Some(Authz::Key(entry)), Some(limits)) = (authz, limits) else {
+        return Ok(());
+    };
+    if entry.administers().is_none() {
+        return Ok(());
+    }
+    // A malformed stanza is the store's to refuse, with its own reason.
+    let Ok(own) = limits.rates() else {
+        return Ok(());
+    };
+    let shared = state
+        .tenants
+        .get(tenant)
+        .ok()
+        .and_then(|view| view.limits)
+        .and_then(|limits| limits.rates().ok())
+        .unwrap_or_default();
+    let defaults = state.rate_limiter.defaults();
+    let ceiling = crate::ratelimit::MeterRates {
+        tools: shared.tools.or(defaults.tools),
+        writes: shared.writes.or(defaults.writes),
+    };
+    match own.first_past(&ceiling) {
+        Some(past) => Err(AppError::forbidden(format!(
+            "a tenant's administrator divides its tenant's allowance: limits {past}, the \
+             tenant's or else the node's default. A rate past it is the provisioning service's \
+             to give"
+        ))),
+        None => Ok(()),
+    }
 }
 
 /// A caller with its own `allowed_indexes` grants only indexes within them: a portal scoped

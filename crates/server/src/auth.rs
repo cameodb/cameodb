@@ -381,6 +381,12 @@ pub struct TenantQuota {
     /// Its keys, indexes and quota stay as they are, so resuming it restores what it had.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub disabled: bool,
+
+    /// One allowance every key of the tenant shares (R12), taking the rates of
+    /// `[security.limits]`: a key's own rate divides it, and a tenant cannot multiply it by
+    /// minting keys. A meter it leaves out, or sets to `0`, has no shared bucket.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limits: Option<crate::ratelimit::RateLimits>,
 }
 
 fn is_zero(value: &usize) -> bool {
@@ -409,6 +415,8 @@ struct TenantReach {
     shares: Option<IndexScope>,
     /// The tenant is suspended (R11): its keys are refused at authentication.
     disabled: bool,
+    /// The tenant's shared allowance (R12).
+    rates: crate::ratelimit::MeterRates,
 }
 
 /// Parse a key's `expires_at`: an RFC 3339 instant, with its offset.
@@ -1168,6 +1176,16 @@ pub struct ApiKeyConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<String>,
 
+    /// This key's own rates (R12), taking the rates of `[security.limits]`: a meter it sets
+    /// replaces the node's default for this key, `0` lifting it. In a tenant that sets a rate,
+    /// the key's must lie within it, and the tenant's bucket is charged too.
+    ///
+    /// ```toml
+    /// limits = { write_documents_per_minute = 120000, write_burst = 20000 }
+    /// ```
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limits: Option<crate::ratelimit::RateLimits>,
+
     /// The included file this entry came from, set by the loader; `None` for the main file
     /// and the command-line key. Not part of the file format.
     #[serde(skip)]
@@ -1403,13 +1421,30 @@ impl SecurityConfig {
                     );
                 }
             }
-            let (tenant_scope, tenant_shares, tenant_disabled) = match reach {
+            let rates = match &entry.limits {
+                Some(limits) => limits
+                    .rates()
+                    .map_err(|e| anyhow::anyhow!("{origin}: {e}"))?,
+                None => Default::default(),
+            };
+            // A key divides its tenant's allowance and never exceeds it: a rate past the
+            // tenant's would read as an allowance the shared bucket does not give.
+            if let (Some(reach), Some(tenant)) = (&reach, tenant.as_deref())
+                && let Some(past) = rates.first_past(&reach.rates)
+            {
+                bail!(
+                    "{origin}: limits {past}, tenant '{tenant}''s. A key's rate lies within its \
+                     tenant's"
+                );
+            }
+            let (tenant_scope, tenant_shares, tenant_disabled, tenant_rates) = match reach {
                 Some(TenantReach {
                     scope,
                     shares,
                     disabled,
-                }) => (Some(scope), shares, disabled),
-                None => (None, None, false),
+                    rates,
+                }) => (Some(scope), shares, disabled, rates),
+                None => (None, None, false, Default::default()),
             };
             let expires_at = entry
                 .expires_at
@@ -1436,14 +1471,21 @@ impl SecurityConfig {
                 disabled: entry.disabled,
                 expires_at,
                 tenant_disabled,
+                rates,
+                tenant_rates,
             }));
             origins.push(origin);
         }
 
+        let rated = resolved
+            .iter()
+            .filter_map(|entry| Some((entry.key_id(), entry.caller_rates()?)))
+            .collect();
         Ok(KeyRing {
             enabled: self.enabled,
             entries: resolved,
             groups,
+            rated,
         })
     }
 
@@ -1531,10 +1573,17 @@ impl SecurityConfig {
                     .map(|list| IndexScope::parse_field(list, "read_shares", Some(groups)))
                     .transpose()
                     .map_err(|e| anyhow::anyhow!("{}: {e}", origin(tenant)))?;
+                let rates = match quota.and_then(|quota| quota.limits.as_ref()) {
+                    Some(limits) => limits
+                        .rates()
+                        .map_err(|e| anyhow::anyhow!("{}: {e}", origin(tenant)))?,
+                    None => Default::default(),
+                };
                 let reach = TenantReach {
                     scope,
                     shares,
                     disabled: quota.is_some_and(|quota| quota.disabled),
+                    rates,
                 };
                 Ok((tenant.to_string(), reach))
             })
@@ -1699,6 +1748,10 @@ pub struct KeyEntry {
     expires_at: Option<chrono::DateTime<chrono::Utc>>,
     /// Its tenant is suspended; see [`TenantQuota::disabled`].
     tenant_disabled: bool,
+    /// Its own rates; see [`ApiKeyConfig::limits`].
+    rates: crate::ratelimit::MeterRates,
+    /// Its tenant's shared allowance; see [`TenantQuota::limits`].
+    tenant_rates: crate::ratelimit::MeterRates,
 }
 
 impl KeyEntry {
@@ -1732,6 +1785,26 @@ impl KeyEntry {
 
     pub fn expires_at(&self) -> Option<chrono::DateTime<chrono::Utc>> {
         self.expires_at
+    }
+
+    /// What the rate limiter charges this key's requests against (R12): its own rates, and
+    /// its tenant's shared allowance. `None` when neither sets one, so the node's defaults
+    /// apply with nothing to look up.
+    pub fn caller_rates(&self) -> Option<crate::ratelimit::CallerRates> {
+        let tenant = self
+            .tenant
+            .as_ref()
+            .filter(|_| !self.tenant_rates.is_empty())
+            .map(|tenant| (tenant.clone(), self.tenant_rates));
+        (!self.rates.is_empty() || tenant.is_some()).then_some(crate::ratelimit::CallerRates {
+            key: self.rates,
+            tenant,
+        })
+    }
+
+    /// The key's own rates, as set; empty when it uses the node's defaults.
+    pub fn rates(&self) -> crate::ratelimit::MeterRates {
+        self.rates
     }
 
     /// Whether the key may be used at `now` (R11). Expiry first: a key past it stays refused
@@ -1930,9 +2003,17 @@ pub struct KeyRing {
     /// The groups the entries' scopes were expanded with: what the API checks a list it is
     /// about to write against, as the next load will.
     groups: IndexGroups,
+    /// By `key_id`, what the rate limiter charges each key that has rates of its own or a
+    /// tenant's (R12). Empty on a node that sets none, so the limiter's lookup costs a miss.
+    rated: std::collections::HashMap<String, crate::ratelimit::CallerRates>,
 }
 
 impl KeyRing {
+    /// What the rate limiter charges `key_id`'s requests against beyond the node's defaults.
+    pub fn rates_of(&self, key_id: &str) -> Option<crate::ratelimit::CallerRates> {
+        self.rated.get(key_id).cloned()
+    }
+
     pub fn enabled(&self) -> bool {
         self.enabled
     }
@@ -2355,8 +2436,11 @@ is how a working node stops working.";
             disabled: false,
             expires_at: None,
             tenant_disabled: false,
+            rates: Default::default(),
+            tenant_rates: Default::default(),
         })],
         groups: IndexGroups::default(),
+        rated: Default::default(),
     };
     if ring.authenticate(key.expose()).is_none() {
         bail!("internal error: a freshly minted key does not verify against its own digest");
@@ -3963,6 +4047,105 @@ mod tests {
         );
     }
 
+    /// R12: a key's and a tenant's limits load into what the rate limiter charges; a key's rate
+    /// lies within its tenant's, and a burst without its rate is refused.
+    #[test]
+    fn limits_load_per_key_and_per_tenant_and_a_key_stays_within_its_tenant() {
+        use crate::ratelimit::{CallerRates, MeterRates, Rate, RateLimits};
+        let writes = |per_minute: u32, burst: Option<u32>| RateLimits {
+            write_documents_per_minute: Some(per_minute),
+            write_burst: burst,
+            ..Default::default()
+        };
+        let mut sync = tenant_key(Role::Writer, None, Some(&["docs"]));
+        sync.limits = Some(writes(120_000, Some(20_000)));
+        let mut ana = tenant_key(Role::Writer, Some("acme"), None);
+        ana.limits = Some(writes(300, None));
+        let plain = tenant_key(Role::Reader, None, Some(&["docs"]));
+        let bo = tenant_key(Role::Reader, Some("acme"), None);
+        let config = SecurityConfig {
+            enabled: true,
+            api_keys: vec![sync, ana, plain, bo],
+            tenants: [(
+                "acme".to_string(),
+                TenantQuota {
+                    limits: Some(writes(600, Some(1_000))),
+                    ..Default::default()
+                },
+            )]
+            .into(),
+            ..Default::default()
+        };
+        let ring = config.load_keyring().unwrap();
+        let id = |n: usize| ring.entries()[n].key_id();
+        let acme = Some((
+            "acme".to_string(),
+            MeterRates {
+                tools: None,
+                writes: Some(Rate {
+                    per_minute: 600,
+                    burst: 1_000,
+                }),
+            },
+        ));
+        assert_eq!(
+            ring.rates_of(&id(0)).unwrap().key.writes,
+            Some(Rate {
+                per_minute: 120_000,
+                burst: 20_000
+            })
+        );
+        assert_eq!(
+            ring.rates_of(&id(1)),
+            Some(CallerRates {
+                key: MeterRates {
+                    tools: None,
+                    writes: Some(Rate {
+                        per_minute: 300,
+                        burst: 0
+                    }),
+                },
+                tenant: acme.clone(),
+            })
+        );
+        assert_eq!(
+            ring.rates_of(&id(2)),
+            None,
+            "no rate of its own: the defaults"
+        );
+        assert_eq!(
+            ring.rates_of(&id(3)),
+            Some(CallerRates {
+                key: MeterRates::default(),
+                tenant: acme,
+            })
+        );
+
+        for (limits, why) in [
+            (
+                writes(601, None),
+                "writes 601/min is past 600/min, burst 1000",
+            ),
+            (writes(0, None), "writes unmetered is past"),
+            (
+                RateLimits {
+                    write_burst: Some(5),
+                    ..Default::default()
+                },
+                "write_burst without write_documents_per_minute",
+            ),
+        ] {
+            let mut past = tenant_key(Role::Writer, Some("acme"), None);
+            past.limits = Some(limits);
+            let bad = SecurityConfig {
+                api_keys: vec![past],
+                ..config.clone()
+            };
+            let err = format!("{:#}", bad.load_keyring().unwrap_err());
+            assert!(err.contains(why), "{err}");
+        }
+    }
+
     /// `maintainer` sits between `admin` and `writer`: it holds `index-admin` besides read and
     /// write, and neither node administration nor key management (R8).
     #[test]
@@ -4038,6 +4221,7 @@ mod tests {
             allowed_tenants: None,
             disabled: false,
             expires_at: None,
+            limits: None,
             source: None,
         }
     }

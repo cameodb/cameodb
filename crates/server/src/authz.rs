@@ -1393,6 +1393,7 @@ mod tests {
             allowed_tenants: None,
             disabled: false,
             expires_at: None,
+            limits: None,
             source: None,
         };
         (key, config)
