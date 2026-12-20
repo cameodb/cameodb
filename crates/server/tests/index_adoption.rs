@@ -16,7 +16,7 @@ mod common;
 /// A node with indexes no tenant owns, and three tenants to give them to.
 ///
 /// `publisher` takes `bulletin_*` and may own two indexes; `small` takes `small-*` and may
-/// occupy one byte; `open` has no scope, so any index is inside it.
+/// occupy one byte; `open` takes `other*`. `idle` declares no scope, so it takes `idle-*`.
 struct TestNode {
     child: Child,
     url: String,
@@ -95,6 +95,9 @@ max_bytes = 1
 allowed_indexes = ["small-*"]
 
 [security.tenants.open]
+allowed_indexes = ["other*"]
+
+[security.tenants.idle]
 "#,
                 data = posix(&data),
                 operator_hash = posix(&operator_hash),
@@ -194,8 +197,7 @@ impl Drop for TestNode {
 }
 
 /// Indexes loaded before their tenant existed are adopted, counted and listed as its own, and
-/// released back to nobody; the ceilings and both scopes hold the adoption, and a transfer is
-/// a release and then an adoption.
+/// released back to nobody; the ceilings and both scopes hold the adoption.
 #[tokio::test]
 async fn an_index_nobody_owns_is_adopted_and_released() {
     let node = TestNode::start().await;
@@ -271,16 +273,23 @@ async fn an_index_nobody_owns_is_adopted_and_released() {
         404
     );
     assert_eq!(
-        node.owner(&node.service, true, "open", "missing").await.0,
+        node.owner(&node.service, true, "open", "other-missing")
+            .await
+            .0,
         404
     );
+    // A tenant that declares no scope takes the indexes named after it, and no other.
+    let (status, body) = node.owner(&node.service, true, "idle", "other").await;
+    assert_eq!(status, 400, "{body}");
+    assert!(detail(&body).contains("idle-*"), "{body}");
 
-    // Owned elsewhere: refused both ways, and the owner stays.
-    let (status, body) = node.owner(&node.service, true, "open", "bulletin_hr").await;
-    assert_eq!(status, 409, "{body}");
-    assert!(
-        detail(&body).contains("release it from 'publisher'"),
-        "{body}"
+    // Owned elsewhere: no other tenant's scope reaches the index, and a release by another
+    // tenant is refused; the owner stays.
+    assert_eq!(
+        node.owner(&node.service, true, "open", "bulletin_hr")
+            .await
+            .0,
+        400
     );
     assert_eq!(
         node.owner(&node.service, false, "open", "bulletin_hr")
@@ -291,7 +300,7 @@ async fn an_index_nobody_owns_is_adopted_and_released() {
     assert_eq!(node.listed_owner("bulletin_hr").await, json!("publisher"));
 
     // Released: the index and its document stay, owned by nobody, and a release made again
-    // changes nothing. Then a transfer's second step.
+    // changes nothing.
     let (status, body) = node
         .owner(&node.product, false, "publisher", "bulletin_hr")
         .await;
@@ -307,10 +316,10 @@ async fn an_index_nobody_owns_is_adopted_and_released() {
         node.tenant_indexes("publisher").await,
         json!(["bulletin_it"])
     );
-    let (status, body) = node.owner(&node.service, true, "open", "bulletin_hr").await;
+    let (status, body) = node.owner(&node.service, true, "open", "other").await;
     assert_eq!(status, 200, "{body}");
-    assert_eq!(node.listed_owner("bulletin_hr").await, json!("open"));
-    // Searched until the write's commit lands; the document stays through both steps.
+    assert_eq!(node.listed_owner("other").await, json!("open"));
+    // Searched until the write's commit lands; the document stays through the release.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     loop {
         let hits: Value = http()

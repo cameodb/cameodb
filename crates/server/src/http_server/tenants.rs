@@ -74,7 +74,9 @@ pub(super) async fn put_tenant_handler(
     // A new tenant with no list is scoped to `{tenant}-*`; an update without one keeps its own.
     let scope = match &spec.allowed_indexes {
         Some(list) => Some(list.clone()),
-        None if state.tenants.get(&tenant).is_err() => Some(vec![format!("{tenant}-*")]),
+        None if state.tenants.get(&tenant).is_err() => {
+            Some(crate::auth::default_tenant_scope(&tenant))
+        }
         None => None,
     };
     if let Some(scope) = scope {

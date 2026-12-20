@@ -68,8 +68,14 @@ impl Capability {
 /// A named bundle of capabilities.
 ///
 /// Named roles rather than a free-form capability list per key: a key's authority has to be
-/// legible at a glance in a config file and in an audit line. A key that needs something
-/// *between* two roles gets a per-index override (`index_overrides`), not another role.
+/// legible at a glance in a config file and in an audit line. The roles that touch data are
+/// ordered — admin, maintainer, writer, reader — each holding the next one's capabilities and
+/// more. A per-index override (`index_overrides`) reaches *below* a key's role, to a lesser one
+/// on the indexes it names, never between two roles or above one.
+///
+/// `maintainer` is the data's own administrator: it reads, writes and declares, changes and
+/// drops indexes, but cannot run the node or manage keys. Every route needing `index-admin`
+/// names an `{index}`, so a maintainer's scope bounds what it can drop as it bounds the rest.
 ///
 /// `provisioner` is the one role that is not a point on that line. It holds `key-manage` and
 /// nothing else — it reads and writes no data — because the service that signs tenants up and
@@ -80,6 +86,9 @@ impl Capability {
 pub enum Role {
     /// Everything, including node administration.
     Admin,
+    /// Read and write documents, and declare, change and drop indexes; not node
+    /// administration or key management.
+    Maintainer,
     /// Read and write documents, but not index or node administration.
     Writer,
     /// Read only.
@@ -91,11 +100,18 @@ pub enum Role {
 impl Role {
     /// Every role, most privileged first. Iterated wherever roles are reported, so the
     /// order a summary appears in does not depend on the order keys were configured.
-    pub const ALL: [Role; 4] = [Role::Admin, Role::Writer, Role::Reader, Role::Provisioner];
+    pub const ALL: [Role; 5] = [
+        Role::Admin,
+        Role::Maintainer,
+        Role::Writer,
+        Role::Reader,
+        Role::Provisioner,
+    ];
 
     pub fn as_str(self) -> &'static str {
         match self {
             Role::Admin => "admin",
+            Role::Maintainer => "maintainer",
             Role::Writer => "writer",
             Role::Reader => "reader",
             Role::Provisioner => "provisioner",
@@ -105,11 +121,12 @@ impl Role {
     pub fn parse(s: &str) -> Result<Self, String> {
         match s.trim().to_ascii_lowercase().as_str() {
             "admin" => Ok(Role::Admin),
+            "maintainer" => Ok(Role::Maintainer),
             "writer" => Ok(Role::Writer),
             "reader" => Ok(Role::Reader),
             "provisioner" => Ok(Role::Provisioner),
             other => Err(format!(
-                "unknown role '{}' (expected one of: admin, writer, reader, provisioner)",
+                "unknown role '{}' (expected one of: admin, maintainer, writer, reader, provisioner)",
                 other
             )),
         }
@@ -125,6 +142,7 @@ impl Role {
                 Capability::NodeAdmin,
                 Capability::KeyManage,
             ],
+            Role::Maintainer => &[Capability::Read, Capability::Write, Capability::IndexAdmin],
             Role::Writer => &[Capability::Read, Capability::Write],
             Role::Reader => &[Capability::Read],
             Role::Provisioner => &[Capability::KeyManage],
@@ -336,15 +354,28 @@ pub struct TenantQuota {
     #[serde(default)]
     pub max_bytes: u64,
 
-    /// The indexes every key of this tenant is bounded to: exact names, or prefixes ending in
-    /// `*` (`"acme-*"`). A key's own `allowed_indexes` narrows within it. Omitted, the tenant
-    /// bounds nothing and its keys are scoped by their own lists alone, as before tenants had
-    /// a scope.
+    /// The indexes every key of this tenant is bounded to: exact names, prefixes ending in `*`
+    /// (`"acme-*"`), or `@group`s. A key's own `allowed_indexes` narrows within it. Omitted, the
+    /// tenant is scoped to `<tenant>-*` ([`TenantQuota::scope_list`]), as one the API makes is.
     ///
     /// Not a quota, but it lives in the same `[security.tenants.<name>]` table: it is the
     /// other half of what a tenant is, and moves with a reload the same way.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowed_indexes: Option<Vec<String>>,
+}
+
+impl TenantQuota {
+    /// The scope `tenant`'s keys are bounded to: its `allowed_indexes`, or `<tenant>-*`.
+    pub fn scope_list(&self, tenant: &str) -> Vec<String> {
+        self.allowed_indexes
+            .clone()
+            .unwrap_or_else(|| default_tenant_scope(tenant))
+    }
+}
+
+/// The scope of a tenant that declares none: the indexes named after it.
+pub fn default_tenant_scope(tenant: &str) -> Vec<String> {
+    vec![format!("{tenant}-*")]
 }
 
 /// An index scope: exact index names, prefixes written with a trailing `*`, and groups written
@@ -1283,6 +1314,10 @@ impl SecurityConfig {
 
     /// Each tenant's index scope, refusing a malformed one and two that overlap.
     ///
+    /// Every tenant has one: a `[security.tenants.<t>]` with no `allowed_indexes`, and a tenant
+    /// a key names that has no table at all, is scoped to `<t>-*`, as a tenant made through the
+    /// API is. A tenant bounding nothing would let its keys reach every other tenant's indexes.
+    ///
     /// Overlap is refused because the scope is what keeps one tenant's keys off another's
     /// indexes: an index name both scopes match is an index both tenants' keys can reach. It is
     /// checked on what the groups expand to, so a group cannot carry one tenant's index into
@@ -1291,32 +1326,57 @@ impl SecurityConfig {
         &self,
         groups: &IndexGroups,
     ) -> Result<std::collections::HashMap<String, IndexScope>> {
-        let origin = |tenant: &str| match self.tenant_sources.get(tenant) {
-            Some(source) => format!("{}: [security.tenants.{tenant}]", source.file.display()),
-            None => format!("[security.tenants.{tenant}]"),
-        };
+        let origin =
+            |tenant: &str| match (self.tenant_sources.get(tenant), self.tenants.get(tenant)) {
+                (Some(source), _) => {
+                    format!("{}: [security.tenants.{tenant}]", source.file.display())
+                }
+                (None, Some(_)) => format!("[security.tenants.{tenant}]"),
+                (None, None) => format!("tenant '{tenant}', named by a key and given no table"),
+            };
 
-        let mut names: Vec<&String> = self.tenants.keys().collect();
-        names.sort();
+        let named_by_keys = self
+            .api_keys
+            .iter()
+            .chain(&self.override_key)
+            .filter_map(|key| key.tenant.as_deref().map(str::trim))
+            .filter(|tenant| !tenant.is_empty());
+        let names: std::collections::BTreeSet<&str> = self
+            .tenants
+            .keys()
+            .map(String::as_str)
+            .chain(named_by_keys)
+            .collect();
         let mut scopes: Vec<(&str, IndexScope)> = Vec::new();
         for tenant in names {
-            let Some(list) = &self.tenants[tenant].allowed_indexes else {
-                continue;
+            let declared = self
+                .tenants
+                .get(tenant)
+                .and_then(|quota| quota.allowed_indexes.as_ref());
+            let scope = match declared {
+                Some(list) => IndexScope::parse(list, groups)
+                    .map_err(|e| anyhow::anyhow!("{}: {e}", origin(tenant)))?,
+                None => IndexScope::parse(&default_tenant_scope(tenant), groups).map_err(|e| {
+                    anyhow::anyhow!(
+                        "{}: with no allowed_indexes it is scoped to '{tenant}-*', and {e}. \
+                         Give the tenant allowed_indexes",
+                        origin(tenant)
+                    )
+                })?,
             };
-            let scope = IndexScope::parse(list, groups)
-                .map_err(|e| anyhow::anyhow!("{}: {e}", origin(tenant)))?;
             for (other, other_scope) in &scopes {
                 if let Some((mine, theirs)) = scope.overlap_with(other_scope) {
                     bail!(
                         "{}: allowed_indexes {mine} overlaps tenant '{other}''s {theirs} \
                          ({}). Two tenants' keys would reach the same indexes; give each \
-                         tenant a scope of its own",
+                         tenant a scope of its own (a tenant with no allowed_indexes is \
+                         scoped to '<tenant>-*')",
                         origin(tenant),
                         origin(other)
                     );
                 }
             }
-            scopes.push((tenant.as_str(), scope));
+            scopes.push((tenant, scope));
         }
         Ok(scopes
             .into_iter()
@@ -1918,13 +1978,14 @@ where
 cameodb keygen — mint an API key
 
 Usage:
-  cameodb keygen --role <admin|writer|reader|provisioner> [--label <NAME>]
+  cameodb keygen --role <admin|maintainer|writer|reader|provisioner> [--label <NAME>]
                  [--allowed-indexes <A,B>]
                  [--key-out <PATH>] [--hash-out <PATH>]
   cameodb keygen --oauth-secret-out <PATH>
 
 Options:
-  --role <ROLE>             admin (everything), writer (read and write), reader (read only),
+  --role <ROLE>             admin (everything), maintainer (read, write, and declare, change
+                            and drop indexes), writer (read and write), reader (read only),
                             provisioner (tenants and their keys through /_tenants, no data)
   --label <NAME>            Audit identity for logs — a team or service name, not a secret
   --allowed-indexes <A,B>   Restrict this key to these indexes (default: every index)
@@ -2004,8 +2065,7 @@ is how a working node stops working.";
         return write_oauth_secret(&path);
     }
 
-    let role = role
-        .ok_or_else(|| anyhow::anyhow!("keygen needs --role <admin|writer|reader>\n\n{USAGE}"))?;
+    let role = role.ok_or_else(|| anyhow::anyhow!("keygen needs --role <ROLE>\n\n{USAGE}"))?;
 
     let key = ApiKey::generate()?;
     let digest = key.digest();
@@ -3129,25 +3189,51 @@ mod tests {
         );
     }
 
-    /// Tenants are opt-in: no tenant, or a tenant with no scope, is today's behaviour — the
-    /// key's own list and nothing else, now with prefixes.
+    /// A key with no tenant is scoped by its own list alone. A tenant that declares no scope,
+    /// and one a key names with no table at all, is scoped to `<tenant>-*`, as one the API
+    /// makes is: a tenant bounding nothing would let its keys reach every index.
     #[test]
-    fn without_a_tenant_scope_a_key_is_scoped_by_its_own_list_alone() {
+    fn a_tenant_with_no_scope_is_scoped_to_its_own_name() {
         let ring = scoped(
             &[("acme", None)],
             vec![
                 tenant_key(Role::Reader, None, Some(&["logs-*"])),
                 tenant_key(Role::Reader, Some("acme"), None),
-                tenant_key(Role::Reader, Some("acme"), Some(&["beta-docs"])),
+                tenant_key(Role::Reader, Some("beta"), None),
             ],
         )
         .load_keyring()
         .unwrap();
         assert!(ring.entries()[0].allows_index("logs-2026"));
         assert!(!ring.entries()[0].allows_index("audit"));
-        assert!(ring.entries()[1].allows_index("anything"));
-        assert!(!ring.entries()[1].is_index_scoped());
+        assert!(ring.entries()[1].allows_index("acme-docs"));
+        assert!(!ring.entries()[1].allows_index("anything"));
+        assert!(ring.entries()[1].is_index_scoped());
         assert!(ring.entries()[2].allows_index("beta-docs"));
+        assert!(!ring.entries()[2].allows_index("acme-docs"));
+
+        // A key list past the default scope is refused as past a declared one.
+        let err = scoped(
+            &[("acme", None)],
+            vec![tenant_key(Role::Reader, Some("acme"), Some(&["beta-docs"]))],
+        )
+        .load_keyring()
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("outside tenant 'acme'"),
+            "{err:#}"
+        );
+
+        // Two default scopes overlap when one tenant's name extends the other's.
+        let err = scoped(
+            &[("acme", None)],
+            vec![tenant_key(Role::Reader, Some("acme-eu"), None)],
+        )
+        .load_keyring()
+        .unwrap_err();
+        let err = format!("{err:#}");
+        assert!(err.contains("overlaps"), "{err}");
+        assert!(err.contains("named by a key"), "{err}");
     }
 
     /// `provisioner` manages tenants and their keys and touches no data; `admin` can do both.
@@ -3444,6 +3530,68 @@ mod tests {
         key.index_overrides = Some([("docs".to_string(), Role::Provisioner)].into());
         let err = format!("{:#}", scoped(&[], vec![key]).load_keyring().unwrap_err());
         assert!(err.contains("key-manage"), "{err}");
+    }
+
+    /// `maintainer` sits between `admin` and `writer`: it holds `index-admin` besides read and
+    /// write, and neither node administration nor key management (R8).
+    #[test]
+    fn a_maintainer_holds_index_admin_and_neither_node_nor_key_management() {
+        assert_eq!(
+            Role::Maintainer.capabilities(),
+            &[Capability::Read, Capability::Write, Capability::IndexAdmin]
+        );
+        assert!(!Role::Maintainer.has(Capability::NodeAdmin));
+        assert!(!Role::Maintainer.has(Capability::KeyManage));
+        assert_eq!(Role::parse("maintainer"), Ok(Role::Maintainer));
+        assert_eq!(Role::Maintainer.as_str(), "maintainer");
+        assert_eq!(Role::ALL[1], Role::Maintainer);
+
+        // Each data role holds the next one's capabilities.
+        for pair in Role::ALL[..4].windows(2) {
+            let (above, below) = (pair[0], pair[1]);
+            for capability in below.capabilities() {
+                assert!(
+                    above.has(*capability),
+                    "{above} lacks {}",
+                    capability.as_str()
+                );
+            }
+        }
+    }
+
+    /// An override reaches below a maintainer and an admin down to `maintainer`; it never
+    /// gives a writer `index-admin` (R8).
+    #[test]
+    fn a_maintainer_override_subtracts_and_never_widens() {
+        let mut maintainer = tenant_key(Role::Maintainer, None, Some(&["docs-*"]));
+        maintainer.index_overrides = Some(
+            [
+                ("docs-audit".to_string(), Role::Writer),
+                ("docs-archive".to_string(), Role::Reader),
+            ]
+            .into(),
+        );
+        let mut admin = tenant_key(Role::Admin, None, None);
+        admin.index_overrides = Some([("laws".to_string(), Role::Maintainer)].into());
+        let ring = scoped(&[], vec![maintainer, admin]).load_keyring().unwrap();
+        let entry = &ring.entries()[0];
+        assert!(entry.has_on(Capability::IndexAdmin, "docs-hr"));
+        assert!(!entry.has_on(Capability::IndexAdmin, "docs-audit"));
+        assert!(entry.has_on(Capability::Write, "docs-audit"));
+        assert!(!entry.has_on(Capability::Write, "docs-archive"));
+        assert_eq!(entry.role_on("docs-audit"), Role::Writer);
+        let admin = &ring.entries()[1];
+        assert!(admin.has_on(Capability::IndexAdmin, "laws"));
+        assert!(!admin.has_on(Capability::NodeAdmin, "laws"));
+        assert!(admin.has(Capability::NodeAdmin));
+
+        let mut writer = tenant_key(Role::Writer, None, Some(&["docs-*"]));
+        writer.index_overrides = Some([("docs-hr".to_string(), Role::Maintainer)].into());
+        let err = format!(
+            "{:#}",
+            scoped(&[], vec![writer]).load_keyring().unwrap_err()
+        );
+        assert!(err.contains("index-admin"), "{err}");
     }
 
     /// Every optional field unset, so a test names only what it is about.

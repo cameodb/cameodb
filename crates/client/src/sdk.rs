@@ -888,7 +888,7 @@ fn with_if_match(
     }
 }
 
-/// A key as a caller asks for one: `role` is `writer` or `reader`.
+/// A key as a caller asks for one: `role` is `maintainer`, `writer` or `reader`.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct KeyRequest {
     pub role: String,

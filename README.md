@@ -323,10 +323,11 @@ digests, so a leaked config file contains nothing that can authenticate:
 cameodb keygen --role writer --label team-a --allowed-indexes docs,wiki
 ```
 
-The key is printed once to stdout and the `[[security.api_keys]]` stanza to stderr. Four
-roles bundle five capabilities — `admin` (everything), `writer` (read and write), `reader`
-(read only) and `provisioner` (manages keys through the node and reaches no data) — and
-`allowed_indexes` restricts a key to named indexes for every role.
+The key is printed once to stdout and the `[[security.api_keys]]` stanza to stderr. Five
+roles bundle five capabilities — `admin` (everything), `maintainer` (reads and writes, and
+declares, changes and drops indexes), `writer` (read and write), `reader` (read only) and
+`provisioner` (manages keys through the node and reaches no data) — and `allowed_indexes`
+restricts a key to named indexes for every role.
 
 `--key-out` and `--hash-out` write the two files the rest of the design already expects, never
 overwritten: the key `0600`, and the digest `0640` in the group of its directory, so in the

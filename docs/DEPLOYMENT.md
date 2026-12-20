@@ -384,8 +384,9 @@ cameodb client --api-key-file portal.key tenants adopt publisher bulletin_hr
 | `/etc/cameodb/keys.d/*` | `640` | cameodb | Written by the node, a temp file renamed into place; a hand edit lasts until the next change through the API |
 
 The portal's key is the operator's: it lives in `keys/` or `cameodb.toml`, which the node
-cannot write, and the API mints only `writer` and `reader` keys, so a portal can never mint
-itself an admin or another provisioner. Rotate it like any key. `allowed_tenants` on it bounds
+cannot write, and the API mints only `maintainer`, `writer` and `reader` keys — a maintainer
+only with a scope, its own or its tenant's — so a portal can never mint itself an admin or
+another provisioner. Rotate it like any key. `allowed_tenants` on it bounds
 it to some tenants; `allowed_indexes` on it bounds what it grants — every key it mints or
 changes, and every tenant scope it sets, must lie within that list, so a portal for one product
 cannot hand out keys to another's indexes.

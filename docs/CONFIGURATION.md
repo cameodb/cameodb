@@ -808,7 +808,8 @@ implicit_index_creation = true
 [[security.api_keys]]
 # The SHA-256 digest of the key — never the key itself
 key_hash = "sha256:1db44a37dcf74ef70439a8887862839803d9686a41fe7c9d75d8fdfa0c72cdb1"
-# admin (everything) | writer (read + write) | reader (read only)
+# admin (everything) | maintainer (read + write + index-admin) | writer (read + write)
+# | reader (read only) | provisioner (key-manage only)
 role = "writer"
 # Audit identity used in logs. Not a secret, not a credential.
 label = "team-a"
@@ -841,9 +842,21 @@ Roles bundle five capabilities:
 | Role | `read` | `write` | `index-admin` | `node-admin` | `key-manage` |
 |------|:---:|:---:|:---:|:---:|:---:|
 | `admin` | ✅ | ✅ | ✅ | ✅ | ✅ |
+| `maintainer` | ✅ | ✅ | ✅ | | |
 | `writer` | ✅ | ✅ | | | |
 | `reader` | ✅ | | | | |
 | `provisioner` | | | | | ✅ |
+
+The roles that touch data are ordered — `admin`, `maintainer`, `writer`, `reader` — each holding
+the next one's capabilities and more, and an `index_overrides` entry may name any role below the
+key's own. `maintainer` is the data's own administrator: it declares, changes and drops indexes
+(`PUT /_config`, `PATCH /_schema`, `DELETE /api/{index}`) besides reading and writing, and
+reaches neither `/_admin/*` nor the key routes. Each of those routes names its index, so
+`allowed_indexes`, and a tenant's scope, bound what a maintainer can drop as they bound the
+rest; an index a tenant's maintainer declares is the tenant's and counts against its
+`max_indexes`. An override to `writer` withholds `index-admin` on the indexes it names. Give a
+maintainer a scope: one reaching every index can drop every index, and the API mints none
+without one.
 
 `provisioner` is for a service that signs tenants up and mints their keys: `key-manage` guards
 the tenant routes and nothing else, so it reads and writes no data and reaches no `/_admin/*`
@@ -926,7 +939,8 @@ you only discover on the day you turn authentication on. These all refuse to sta
 - an `index_overrides` entry no index can match, such as `"a b"` or `"*"`
 - a blank `tenant`
 - a key's `allowed_indexes` or `index_overrides` reaching past its tenant's `allowed_indexes`
-- two tenants whose `allowed_indexes` overlap, directly or through a group
+- two tenants whose scopes overlap, directly or through a group — a tenant without
+  `allowed_indexes` counting as `<tenant>-*`
 - an `@name` that no `[security.groups]` defines, a group that names itself through others, and
   a group with no indexes
 
@@ -985,10 +999,10 @@ Both ceilings default to `0`, unlimited, and a tenant with no `[security.tenants
 ceiling at all — so an upgrade, or a key given a tenant before anyone has decided its limits,
 changes nothing. Several keys may name one tenant; they share its quota.
 
-**A tenant can scope its keys' indexes.** Without it, a tenant only meters: a key with a tenant
-and no `allowed_indexes` of its own reaches every index on the node, other tenants' included.
-`allowed_indexes` on the tenant bounds every key that names it, and a key's own list narrows
-within that:
+**A tenant scopes its keys' indexes.** `allowed_indexes` on the tenant bounds every key that
+names it, and a key's own list narrows within that. A tenant that declares none — and one a key
+names with no `[security.tenants]` entry at all — is scoped to `<tenant>-*`, as a tenant made
+through the API is, so no key of a tenant reaches another tenant's indexes:
 
 ```toml
 [security.tenants.acme]
@@ -1004,8 +1018,8 @@ allowed_indexes = ["acme-wiki"]  # narrower still; ["beta-docs"] would be refuse
 A key's list or `index_overrides` reaching past its tenant's scope is refused rather than
 silently cut down, and two tenants whose scopes overlap — `acme-*` and `acme-eu-*`, or two lists
 naming one index — are refused, since an index both match is one both tenants' keys can reach.
-A tenant without `allowed_indexes`, and a key with no `tenant`, behave as they always have: the
-key's own list is its whole scope.
+A key with no `tenant` is scoped by its own list alone; without one it reaches every index,
+tenants' included, which is how one key reads several tenants' indexes.
 
 **Ownership is decided once, when the index is created,** and stamped on its schema. The stamp
 comes from the key, never the request body: a write or `PUT /_config` naming someone else's

@@ -6,8 +6,8 @@
 # and `/_keys` for users and agents with no tenant, a hand-written users file reloaded by the
 # watcher, a company tenant beside individuals, a partner provisioner held to its tenants, a
 # group of indexes with no common prefix named by a key as @group, an index loaded before its
-# tenant adopted by it and released, and all of it surviving a restart — with no minted key in
-# the log or on disk.
+# tenant adopted by it and released, a tenant's maintainer declaring, changing and dropping its
+# indexes, and all of it surviving a restart — with no minted key in the log or on disk.
 
 set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -308,6 +308,27 @@ check_eq "it belongs to nobody again"      "None" "$(owner_of bulletin_hr)"
 check_eq "and its key still reads it"      "200" "$(search "$IVA_KEY" bulletin_hr)"
 check_eq "a tenant owning an index is not deleted" "409" "$(code "$PORTAL_KEY" -X DELETE "$BASE/_tenants/publisher")"
 
+section "a maintainer administers its tenant's indexes"
+client "$WORK/portal.key" tenants create-key acme --role maintainer --label ops@acme.com \
+    --key-out "$WORK/keeper.key" 2>/dev/null
+KEEPER_KEY="$(cat "$WORK/keeper.key" 2>/dev/null)"
+schema='{"fields":{"t":{"name":"t","field_type":"text","indexed":true}}}'
+check_eq "the maintainer drops an index of acme's" "200" \
+    "$(code "$KEEPER_KEY" -X DELETE "$BASE/api/acme-shared?delete_schema=true")"
+check_eq "and declares it again"            "200" "$(code "$KEEPER_KEY" -X PUT "$BASE/api/acme-shared/_config" -H "$json" -d "$schema")"
+check_eq "owned by acme"                    "acme" "$(owner_of acme-shared)"
+check_eq "and changes its schema"           "200" \
+    "$(code "$KEEPER_KEY" -X PATCH "$BASE/api/acme-shared/_schema" -H "$json" -d '{"field_updates":{"t":false}}')"
+check_eq "it writes there"                  "200" "$(write_doc "$KEEPER_KEY" acme-shared 1 again)"
+check_eq "it declares nothing outside acme" "403" "$(code "$KEEPER_KEY" -X PUT "$BASE/api/docs-new/_config" -H "$json" -d "$schema")"
+check_eq "it drops nothing outside acme"    "403" "$(code "$KEEPER_KEY" -X DELETE "$BASE/api/docs-public")"
+check_eq "it runs no node route"            "403" "$(code "$KEEPER_KEY" -X POST "$BASE/_admin/index/acme-docs/commit")"
+check_eq "it manages no keys"               "403" "$(code "$KEEPER_KEY" "$BASE/_keys")"
+check_eq "a maintainer reaching every index is not minted" "403" \
+    "$(code "$PORTAL_KEY" -X POST "$BASE/_keys" -H "$json" -d '{"role":"maintainer"}')"
+check_eq "one with a list is"               "201" \
+    "$(code "$PORTAL_KEY" -X POST "$BASE/_keys" -H "$json" -d '{"role":"maintainer","allowed_indexes":["docs-*"],"label":"docs-ops"}')"
+
 section "revocation"
 client "$WORK/portal.key" keys revoke "$JANE_ID" >/dev/null 2>&1
 check_eq "a revoked key is refused at once" "401" "$(search "$JANE_KEY" docs-public)"
@@ -331,7 +352,7 @@ check_eq "ann's changed scope survives"  "404" "$(search "$ANN_KEY" docs-later)"
 
 section "no minted key is written down"
 leaked=""
-for key in "$JANE_KEY" "$AGENT_KEY" "$ANA_KEY" "$EVE_KEY" "$IVA_KEY"; do
+for key in "$JANE_KEY" "$AGENT_KEY" "$ANA_KEY" "$EVE_KEY" "$IVA_KEY" "$KEEPER_KEY"; do
     if grep -rqF "$key" "$WORK/server.log" "$WORK/keys.d" "$WORK/node.toml"; then leaked="yes"; fi
 done
 if [ -z "$leaked" ]; then

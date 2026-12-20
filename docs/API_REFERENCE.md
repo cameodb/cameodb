@@ -63,8 +63,10 @@ Both return `{"error": …, "message": …}`. An unknown path answers `401` with
 | `POST` | `/oauth/register`, `/oauth/token` | none (public), with OAuth on |
 | `GET` `POST` | `/oauth/authorize` | none (public) — the page takes a key, with OAuth on |
 
-Roles bundle these: `admin` holds all five, `writer` holds `read` and `write`, `reader` holds
-`read`, and `provisioner` holds `key-manage` alone. Where a path contains `{index}`, a key restricted with `allowed_indexes` is refused
+Roles bundle these: `admin` holds all five, `maintainer` holds `read`, `write` and
+`index-admin`, `writer` holds `read` and `write`, `reader` holds `read`, and `provisioner` holds
+`key-manage` alone. Every `index-admin` route names an `{index}`, so a maintainer's scope bounds
+the indexes it may declare, change and drop. Where a path contains `{index}`, a key restricted with `allowed_indexes` is refused
 unless that index is in its list.
 
 A `write` call on an index that does not exist creates it — the documents are sampled into a
@@ -2103,7 +2105,7 @@ Every route needs `key-manage` — the `provisioner` role, or `admin` — held w
 | Method | Path | |
 |--------|------|---|
 | `GET` | `/_keys` | The file's keys and `revision` |
-| `POST` | `/_keys` | Mint a key: `role` (`writer` or `reader`), `label`, `allowed_indexes`, `index_overrides` |
+| `POST` | `/_keys` | Mint a key: `role` (`maintainer`, `writer` or `reader`), `label`, `allowed_indexes`, `index_overrides` |
 | `DELETE` | `/_keys/{key_id}` | Revoke a key, from its next request on |
 
 **Example:**
@@ -2119,16 +2121,16 @@ curl -s -X POST http://localhost:9480/_keys \
 {"key": "cameo_v1_…", "key_id": "b9b140f4", "revision": 1}
 ```
 
-A key without `allowed_indexes` reaches every index, as any key without the list does —
-tenants' indexes included: a tenant's scope bounds its own keys and reserves nothing from keys
-with no tenant, so naming a tenant's index here is how it is shared. The
-file's `revision` starts at `0` before the first key; send it as `If-Match` to have a change
-refused with `412` if the file changed in between. `admin` and `provisioner` keys are refused
-(`403`), an `allowed_indexes` pattern the loader does not take is `400`, and so is an
-`index_overrides` entry no index can match (an override takes a name, a prefix or an `@group`).
-Both may name groups as `@group`. The `key_id` returned is held by no other key on the node. A
-missing key is `404`
-with `"code": "key_not_found"`, and without a `keys` file configured every change answers `409`.
+A key without `allowed_indexes` reaches every index, as any key without the list does — tenants'
+indexes included: a tenant's scope bounds its own keys and reserves nothing from keys with no
+tenant, so naming a tenant's index here is how it is shared. The file's `revision` starts at `0`
+before the first key; send it as `If-Match` to have a change refused with `412` if the file changed
+in between. `admin` and `provisioner` keys are refused (`403`), and so is a `maintainer` without
+`allowed_indexes`, which could drop every index; an `allowed_indexes` pattern the loader does not
+take is `400`, and so is an `index_overrides` entry no index can match (an override takes a name, a
+prefix or an `@group`). Both may name groups as `@group`. The `key_id` returned is held by no other
+key on the node. A missing key is `404` with `"code": "key_not_found"`, and without a `keys` file
+configured every change answers `409`.
 
 #### 🏢 Tenants and Their Keys
 
@@ -2151,7 +2153,7 @@ adoption or a release is the exception: a schema change, stored on every node.
 | `PUT` | `/_tenants/{tenant}` | Create, or change `max_indexes`, `max_bytes`, `allowed_indexes` |
 | `GET` | `/_tenants/{tenant}` | Settings, keys and the indexes it owns |
 | `DELETE` | `/_tenants/{tenant}` | The tenant and its keys; `409` while it owns an index |
-| `POST` | `/_tenants/{tenant}/keys` | Mint a key: `role` (`writer` or `reader`), `label`, `allowed_indexes`, `index_overrides` |
+| `POST` | `/_tenants/{tenant}/keys` | Mint a key: `role` (`maintainer`, `writer` or `reader`), `label`, `allowed_indexes`, `index_overrides` |
 | `DELETE` | `/_tenants/{tenant}/keys/{key_id}` | Revoke a key, from its next request on |
 | `PUT` | `/_tenants/{tenant}/indexes/{index}` | Adopt an index no tenant owns |
 | `DELETE` | `/_tenants/{tenant}/indexes/{index}` | Release an index the tenant owns; the index stays, owned by nobody |
@@ -2178,12 +2180,15 @@ as `If-Match` to have a change refused with `412` if someone changed the tenant 
 
 - **Names.** A tenant the node creates is letters, digits, `.`, `_` and `-`, starting with a
   letter or digit, at most 64 characters (`400` otherwise) — it becomes a file name.
-- **Defaults.** A new tenant without `allowed_indexes` is scoped to `["{tenant}-*"]`. On a
+- **Defaults.** A new tenant without `allowed_indexes` is scoped to `["{tenant}-*"]`, as a
+  tenant written in a file without them is, and the tenant's view reports that scope. On a
   change, an omitted field keeps its value. A key without `allowed_indexes` has its tenant's
   whole scope; one reaching past it is refused `400`, as is anything else the loader refuses —
   a scope overlapping another tenant's, for one.
-- **No escalation.** The API mints `writer` and `reader` keys only (`403` for `admin` or
-  `provisioner`), always in the route's tenant. A listing shows each key's `key_id`, `label`,
+- **No escalation.** The API mints `maintainer`, `writer` and `reader` keys only (`403` for
+  `admin` or `provisioner`), always in the route's tenant. A tenant's maintainer declares,
+  changes and drops indexes within the tenant's scope; each index it declares is the tenant's
+  and counts against `max_indexes`. A listing shows each key's `key_id`, `label`,
   `role` and scope, never a digest.
 - **Not configured.** Without `[security.managed_files] tenant` every change answers `409`
   saying so.

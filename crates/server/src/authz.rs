@@ -1427,6 +1427,53 @@ mod tests {
         );
     }
 
+    /// A maintainer declares, changes and drops the indexes its scope reaches, and nothing
+    /// outside them; `/_admin/*` and the key routes stay closed to it; an override to `writer`
+    /// withholds `index-admin` on the index it names (R8).
+    #[test]
+    fn a_maintainer_administers_indexes_in_its_scope_and_nothing_else() {
+        let (key, config) = key_with_override(
+            Role::Maintainer,
+            Some(vec!["docs-*"]),
+            &[("docs-audit", Role::Writer)],
+        );
+        let ring = ring(vec![config]);
+        let headers = headers_with(Some(&key));
+        for (method, path) in [
+            ("PUT", "/api/docs-hr/_config"),
+            ("PATCH", "/api/docs-hr/_schema"),
+            ("DELETE", "/api/docs-hr"),
+            ("POST", "/api/docs-hr/_bulk"),
+            ("POST", "/api/docs-hr/search"),
+            ("POST", "/api/docs-audit/_bulk"),
+        ] {
+            assert!(
+                decide(&ring, method, path, &headers).is_ok(),
+                "{method} {path}"
+            );
+        }
+        for (method, path) in [
+            ("PUT", "/api/wiki/_config"),
+            ("DELETE", "/api/wiki"),
+            ("PUT", "/api/docs-audit/_config"),
+            ("DELETE", "/api/docs-audit"),
+            ("GET", "/_admin/memory"),
+            ("POST", "/_admin/index/docs-hr/commit"),
+            ("POST", "/_admin/keys/reload"),
+            ("GET", "/_keys"),
+            ("POST", "/_keys"),
+            ("POST", "/_tenants/acme/keys"),
+            ("PUT", "/_tenants/acme/indexes/docs-hr"),
+            ("PUT", "/_groups/docs"),
+        ] {
+            assert_eq!(
+                status_of(&decide(&ring, method, path, &headers)),
+                Some(StatusCode::FORBIDDEN),
+                "{method} {path}"
+            );
+        }
+    }
+
     /// The refusal says which of the two reasons it was.
     ///
     /// "Your role cannot do this anywhere" and "your role cannot do this *here*" send an

@@ -40,17 +40,38 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
   lists it and counts it against its `max_indexes` and `max_bytes`; `DELETE` releases it, and the
   index stays, owned by nobody. Before, such an index could get an owner only by being dropped
   and loaded again. The change moves the owner alone, through the schema round, so every node
-  records it at one version. An index another tenant owns is refused (`409`): a transfer is a
-  release and then an adoption. The tenant's `allowed_indexes` must reach the index (`400`), the
+  records it at one version. A release by a tenant that does not own the index is refused
+  (`409`), and so is an adoption of an index another tenant owns: a transfer is a release and
+  then an adoption, by a tenant whose scope reaches the index. The tenant's `allowed_indexes` must reach the index (`400`), the
   caller must reach it (`403`), and an adoption past either ceiling is refused (`403`). The
   client's `tenants adopt` and `tenants release`, and the SDK's `adopt_index` and
   `release_index`.
+
+- **The `maintainer` role.** It reads, writes, and declares, changes and drops indexes
+  (`index-admin`), and neither runs the node nor manages keys; the roles that touch data are
+  ordered `admin`, `maintainer`, `writer`, `reader`. Before, declaring a schema or dropping an
+  index took `admin`, so an ingestion job that declared its schema needed a key that could run
+  the node, and a tenant could not change or drop its own indexes. Every `index-admin` route
+  names its index, so a key's and a tenant's scope bound what a maintainer drops; an index a
+  tenant's maintainer declares is the tenant's and counts against `max_indexes`, and an
+  `index_overrides` entry may hold it to `writer` on some indexes. `keygen --role maintainer`;
+  `/_keys` and `/_tenants/{tenant}/keys` mint it, but not for a key that would reach every
+  index (`403`); the client's `--role maintainer`.
 
 - **`cameodb migrate`** upgrades a stopped node's data to this build's layout, ahead of the
   node's first start, and reports each shard it upgraded. It claims the data directories as the
   node does, so it refuses while a node holds them.
 
 ### Changed
+
+- **A tenant that declares no `allowed_indexes` is scoped to `<tenant>-*`**, as a tenant made
+  through `/_tenants` is, and so is a tenant a key names that has no `[security.tenants]` entry.
+  Before, such a tenant only metered, and its keys reached every index their own lists did,
+  other tenants' included. **Check before upgrading:** a key of such a tenant whose own
+  `allowed_indexes` or `index_overrides` names an index outside `<tenant>-*` now refuses to load,
+  as do two such tenants whose names make their scopes overlap (`acme` and `acme-eu`); the
+  refusal names the tenant. Give the tenant `allowed_indexes`, or move a key that reads several
+  tenants' indexes out of the tenant. `GET /_tenants/{tenant}` reports the scope in force.
 
 - **One redb file per index** (`shard-<uuid>/<index>/store.redb`, beside the index's Tantivy
   segments), with a per-shard `_registry.redb` listing the indexes and the drop markers. Before,

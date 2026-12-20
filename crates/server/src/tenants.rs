@@ -365,10 +365,8 @@ impl TenantStore {
         let Some(quota) = security.tenants.get(tenant) else {
             return Err(TenantError::NotFound(tenant.to_string()));
         };
-        let Some(list) = &quota.allowed_indexes else {
-            return Ok(());
-        };
-        let scope = IndexScope::parse(list, &self.groups()).map_err(TenantError::Refused)?;
+        let scope = IndexScope::parse(&quota.scope_list(tenant), &self.groups())
+            .map_err(TenantError::Refused)?;
         if scope.allows(index) {
             Ok(())
         } else {
@@ -397,7 +395,7 @@ impl TenantStore {
                 tenants: [(
                     tenant.to_string(),
                     TenantQuota {
-                        allowed_indexes: Some(vec![format!("{tenant}-*")]),
+                        allowed_indexes: Some(crate::auth::default_tenant_scope(tenant)),
                         ..Default::default()
                     },
                 )]
@@ -614,17 +612,18 @@ impl TenantStore {
     // ---- Shared
 
     /// Mint a key into `slot`: the keys file, created on the first key, or a tenant's file,
-    /// which must exist. At most `writer`: a key the API mints can never manage keys or the
-    /// node.
+    /// which must exist. At most `maintainer`: a key the API mints can never manage keys or the
+    /// node. A maintainer only with a scope — its own list, or its tenant's — since one reaching
+    /// every index could drop every index.
     async fn mint(
         &self,
         slot: Slot<'_>,
         spec: KeySpec,
         if_match: Option<u64>,
     ) -> Result<MintedKey, TenantError> {
-        if !matches!(spec.role, Role::Writer | Role::Reader) {
+        if !matches!(spec.role, Role::Maintainer | Role::Writer | Role::Reader) {
             return Err(TenantError::Forbidden(format!(
-                "the API mints writer and reader keys only, not '{}'",
+                "the API mints maintainer, writer and reader keys only, not '{}'",
                 spec.role
             )));
         }
@@ -657,6 +656,15 @@ impl TenantStore {
             },
             (None, Some(tenant)) => return Err(TenantError::NotFound(tenant.clone())),
         };
+        // Every tenant has a scope (`<tenant>-*` when it declares none), so only a key in the
+        // keys file can reach every index.
+        if spec.role == Role::Maintainer && tenant.is_none() && spec.allowed_indexes.is_none() {
+            return Err(TenantError::Forbidden(
+                "a maintainer key outside a tenant needs allowed_indexes: one reaching every \
+                 index could drop every index"
+                    .to_string(),
+            ));
+        }
 
         let key = self.draw_key(&file)?;
         let digest = key.digest();
@@ -871,7 +879,7 @@ impl TenantStore {
             revision,
             max_indexes: quota.max_indexes,
             max_bytes: quota.max_bytes,
-            allowed_indexes: quota.allowed_indexes,
+            allowed_indexes: Some(quota.scope_list(tenant)),
             keys,
         }
     }
@@ -2003,7 +2011,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_api_mints_no_key_above_writer() {
+    async fn the_api_mints_no_key_above_maintainer() {
         let node = node("{tenant}.toml", "");
         node.store
             .put_tenant("acme", TenantSpec::default(), None)
@@ -2018,6 +2026,68 @@ mod tests {
                 .unwrap_err();
             assert!(matches!(err, TenantError::Forbidden(_)), "{err}");
         }
+    }
+
+    /// A maintainer is minted with a scope — its own list, or its tenant's — and never without:
+    /// one reaching every index could drop every index (R8). A tenant always has one.
+    #[tokio::test]
+    async fn a_maintainer_is_minted_only_with_a_scope() {
+        let node = node("tenant-{tenant}.toml", "");
+
+        let err = node
+            .store
+            .create_key(user("ops", Role::Maintainer, None), None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, TenantError::Forbidden(_)), "{err}");
+        assert!(!node.root.join("keys.d/keys.toml").exists());
+
+        let minted = node
+            .store
+            .create_key(user("ops", Role::Maintainer, Some(&["docs-*"])), None)
+            .await
+            .unwrap();
+        let ring = node.keys.current();
+        let entry = ring.authenticate(&minted.key).unwrap();
+        assert_eq!(entry.role(), Role::Maintainer);
+        assert!(entry.has_on(crate::auth::Capability::IndexAdmin, "docs-hr"));
+        assert!(!entry.allows_index("wiki"));
+
+        // A tenant's scope bounds a key with no list of its own.
+        node.store
+            .put_tenant("acme", TenantSpec::default(), None)
+            .await
+            .unwrap();
+        let minted = node
+            .store
+            .create_tenant_key("acme", user("ana@acme.com", Role::Maintainer, None), None)
+            .await
+            .unwrap();
+        let ring = node.keys.current();
+        let entry = ring.authenticate(&minted.key).unwrap();
+        assert!(entry.allows_index("acme-docs"));
+        assert!(!entry.allows_index("docs-hr"));
+
+        // A tenant whose file was edited to declare no scope is scoped to `acme-*` all the same.
+        let path = node.root.join("keys.d/tenant-acme.toml");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let edited = text.replace("allowed_indexes = [\"acme-*\"]\n", "");
+        assert_ne!(edited, text, "{text}");
+        std::fs::write(&path, edited).unwrap();
+        node.keys.reload().unwrap();
+        let minted = node
+            .store
+            .create_tenant_key("acme", user("bo@acme.com", Role::Maintainer, None), None)
+            .await
+            .unwrap();
+        let ring = node.keys.current();
+        let entry = ring.authenticate(&minted.key).unwrap();
+        assert!(entry.allows_index("acme-wiki"));
+        assert!(!entry.allows_index("wiki"));
+        assert_eq!(
+            node.store.get("acme").unwrap().allowed_indexes,
+            Some(vec!["acme-*".to_string()])
+        );
     }
 
     /// The loader decides, and a change it refuses is undone on disk and in the ring.

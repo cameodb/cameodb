@@ -388,7 +388,7 @@ async fn run(args: Vec<String>) -> Result<()> {
              cameodb [OPTIONS]\n  \
              cameodb generate-config\n  \
              cameodb check-config [-c <PATH>] [--allow-unauthenticated]\n  \
-             cameodb keygen --role <admin|writer|reader>\n  \
+             cameodb keygen --role <admin|maintainer|writer|reader|provisioner>\n  \
              cameodb compact [-c <PATH>] [--index <NAME>]... [--dry-run] [--jobs <N>] [--rewrite [--keep]]\n  \
              cameodb migrate [-c <PATH>]\n  \
              cameodb unlock <DATA PATH>...\n  \

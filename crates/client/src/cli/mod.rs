@@ -628,14 +628,16 @@ pub enum ClientCommand {
 /// What a minted key is: shared by `keys create` and `tenants create-key`.
 #[derive(clap::Args)]
 pub struct MintArgs {
-    /// writer (read and write) or reader (read only); the node mints nothing more
+    /// maintainer (read, write, and declare, change and drop indexes), writer (read and write)
+    /// or reader (read only); the node mints nothing more, and a maintainer only with a scope
     #[arg(long, value_enum)]
     role: MintRole,
     /// Who the key is for — an email address, an agent's name. Shown in listings and logs
     #[arg(long)]
     label: Option<String>,
     /// Indexes the key may reach: names, prefixes ending in `*` and @groups, comma-separated.
-    /// Omitted, it reaches every index — and, beside tenants, every tenant's too
+    /// Omitted, it reaches every index — and, beside tenants, every tenant's too; in a
+    /// tenant, every index of the tenant's
     #[arg(long = "indexes", value_name = "INDEX[,INDEX...]")]
     indexes: Option<String>,
     /// Write the key to this new file (mode 0600) instead of standard output
@@ -648,6 +650,7 @@ pub struct MintArgs {
 
 #[derive(Copy, Clone, Debug, ValueEnum)]
 pub enum MintRole {
+    Maintainer,
     Writer,
     Reader,
 }
@@ -751,6 +754,7 @@ impl MintArgs {
     fn request(&self) -> KeyRequest {
         KeyRequest {
             role: match self.role {
+                MintRole::Maintainer => "maintainer",
                 MintRole::Writer => "writer",
                 MintRole::Reader => "reader",
             }

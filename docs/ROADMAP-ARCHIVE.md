@@ -6276,6 +6276,59 @@ the last one and deletes the tenant. The cluster suite adopts through one node a
 through another, every node reporting each owner at one schema version. The unknown-setting
 sweep passes a tenant and a group and still reports a typo beside them.
 
+### R8 — The `maintainer` role
+
+✅ **Done 2026-12-20.** Decision 18. `index-admin` (declaring a schema, changing it, dropping an
+index) was held by `admin` alone, together with `node-admin` and `key-manage`. An ingestion job
+that declared its schema needed a key that could run the node; a tenant could not change or drop
+its own indexes; and a tenant that owned an index could not be removed without the operator.
+
+**Built.**
+
+- *The role.* `Role::Maintainer` holds `read`, `write` and `index-admin`. The roles that touch
+  data are ordered admin, maintainer, writer, reader, then provisioner, each holding the next
+  one's capabilities. Every `index-admin` route names an `{index}`, so scope bounds them as it
+  bounds any route; `/_admin/*` and the key routes stay `403`. An index a tenant's maintainer
+  declares is stamped with the tenant and counted against `max_indexes` by the existing mint path.
+  Overrides were already checked capability by capability, so `index_overrides` holds a maintainer
+  to `writer` or `reader`, lets an admin hold `maintainer` on an index, and refuses `maintainer`
+  on a writer. The note on `Role` now says an override reaches below a role, never between two.
+- *Minting.* `/_keys` and `/_tenants/{t}/keys` mint `maintainer`, `writer` and `reader`. A
+  maintainer in the keys file needs its own `allowed_indexes` (`403` without): one reaching every
+  index could drop every index. A tenant's maintainer is bounded by the tenant's scope.
+- *Every tenant is scoped.* A tenant that declared no `allowed_indexes`, written in a file, and a
+  tenant a key named with no `[security.tenants]` table, bounded nothing: its keys reached every
+  index, other tenants' included. Both are now scoped to `<tenant>-*`, as a tenant made through
+  the API already was (`default_tenant_scope`, `TenantQuota::scope_list`). The loader checks
+  these scopes like declared ones: a key list past one, and two that overlap (`acme`, `acme-eu`),
+  are refused, naming the tenant. Adoption checks against the scope in force, and
+  `GET /_tenants/{t}` reports it. With scopes now disjoint, adopting an index another tenant owns
+  is refused `400` by the scope check before R7's `409`. That `409` is left for a scope changed
+  after the adoption. A release by the wrong tenant still answers `409`.
+- *Tools.* `cameodb keygen --role maintainer`, and the client's `--role maintainer` on
+  `keys create` and `tenants create-key`.
+
+**Tests.** The role's capabilities, its place in the order, and parsing. Overrides below a
+maintainer and down to one from admin, with one granting `maintainer` to a writer refused. The
+gate: a maintainer declares, changes and drops within `docs-*`, and is `403` outside it, on the
+overridden index, on `/_admin/*`, `/_keys`, `/_tenants` and `/_groups`. The store mints a
+maintainer with a list, and into a tenant, including one whose file was edited to declare no
+scope, but refuses one with no list in the keys file. The loader scopes a tenant with no list,
+and a tenant named only by a key, to `<tenant>-*`, refusing a key list past it and two default
+scopes that overlap. Through the real binary (`tests/maintainer_role.rs`), with keys from
+`keygen`:
+- a tenant's maintainer declares an index, stamped with the tenant, then changes its schema;
+- it is refused at the tenant's index ceiling and outside `acme-*`, and on node and key routes;
+- it drops the index, which frees the slot;
+- a maintainer with no tenant declares an index nobody owns;
+- its override to `writer` leaves writing and refuses declaring and dropping.
+
+`tests/index_adoption.rs` adds a tenant with no scope, refused outside `<tenant>-*`. The live
+suite (`provisioning.sh`, 112 checks) mints a maintainer into a tenant through the client. It
+drops one of the tenant's indexes, declares it again (owned by the tenant), changes its schema
+and writes to it. It is refused outside the tenant, on a node route and on `/_keys`. A maintainer with no list
+is refused at `/_keys`, and one with a list is minted.
+
 ---
 
 ## S. Delete by query ✅ Done
