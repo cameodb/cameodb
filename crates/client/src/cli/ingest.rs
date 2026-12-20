@@ -919,7 +919,7 @@ pub(crate) struct BatchSender {
     client: CameoClient,
     index: String,
     parallel: usize,
-    in_flight: tokio::task::JoinSet<Result<(JsonValue, SourceLines)>>,
+    in_flight: tokio::task::JoinSet<(Result<JsonValue>, SourceLines)>,
     pub(crate) total_sent: usize,
     pub(crate) total_failed: usize,
 }
@@ -958,11 +958,14 @@ impl BatchSender {
         let client = self.client.clone();
         let index = self.index.clone();
         self.in_flight.spawn(async move {
-            let body = tokio::task::spawn_blocking(build)
-                .await
-                .map_err(|e| anyhow!("Building a batch failed: {e}"))??;
-            let response = client.stream_index_ndjson(&index, body).await?;
-            Ok((response, lines))
+            let sent = async {
+                let body = tokio::task::spawn_blocking(build)
+                    .await
+                    .map_err(|e| anyhow!("Building a batch failed: {e}"))??;
+                client.stream_index_ndjson(&index, body).await
+            }
+            .await;
+            (sent, lines)
         });
         Ok(())
     }
@@ -974,28 +977,41 @@ impl BatchSender {
         let Some(joined) = self.in_flight.join_next().await else {
             return Ok(());
         };
-        match joined
-            .map_err(|e| anyhow!("Sending a batch failed: {e}"))
-            .and_then(|sent| sent)
-        {
-            Ok((response, lines)) => {
+        let (err, stopped_at) = match joined {
+            Ok((Ok(response), lines)) => {
                 self.record(&response, &lines);
-                Ok(())
+                return Ok(());
             }
-            Err(err) => {
-                // The batches still in flight may already be written: let them finish and count
-                // them, so the totals said with the error are the index's, not a guess.
-                while let Some(joined) = self.in_flight.join_next().await {
-                    if let Ok(Ok((response, lines))) = joined {
-                        self.record(&response, &lines);
-                    }
-                }
-                Err(err.context(format!(
-                    "the load stopped after {} rows were loaded and {} refused",
-                    self.total_sent, self.total_failed
-                )))
+            Ok((Err(err), lines)) => {
+                // A stream given up on part-way (R12) wrote what its summary says: counted, so
+                // the totals below are the index's, with where in the source it stopped.
+                let summary = err
+                    .downcast_ref::<crate::HttpFailure>()
+                    .and_then(crate::HttpFailure::summary);
+                let stopped_at = summary.and_then(|summary| {
+                    self.record(summary, &lines);
+                    lines.locate(summary["resume_from_line"].as_u64()?)
+                });
+                (err, stopped_at)
+            }
+            Err(e) => (anyhow!("Sending a batch failed: {e}"), None),
+        };
+        // The batches still in flight may already be written: let them finish and count them, so
+        // the totals said with the error are the index's, not a guess.
+        while let Some(joined) = self.in_flight.join_next().await {
+            if let Ok((Ok(response), lines)) = joined {
+                self.record(&response, &lines);
             }
         }
+        let stopped_at = stopped_at
+            .map(|at| {
+                format!("; the batch it stopped in was not written from {at} of the source on")
+            })
+            .unwrap_or_default();
+        Err(err.context(format!(
+            "the load stopped after {} rows were loaded and {} refused{stopped_at}",
+            self.total_sent, self.total_failed
+        )))
     }
 
     fn record(&mut self, response: &JsonValue, lines: &SourceLines) {

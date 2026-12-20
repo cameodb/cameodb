@@ -216,6 +216,7 @@ pub struct ClientAuth {
 pub struct HttpFailure {
     status: u16,
     message: String,
+    summary: Option<JsonValue>,
 }
 
 impl HttpFailure {
@@ -223,12 +224,21 @@ impl HttpFailure {
         Self {
             status: status.as_u16(),
             message,
+            summary: None,
         }
     }
 
     /// The HTTP status the node answered with.
     pub fn status(&self) -> u16 {
         self.status
+    }
+
+    /// What a stream refused part-way had done with its whole body, when
+    /// [`CameoClient::stream_index_ndjson`] gave up on it: `items_written`, `errors` and
+    /// `suppressed_errors` across every part sent, and `resume_from_line`, the first line of the
+    /// body not written, counted from its start. `None` for any other failure.
+    pub fn summary(&self) -> Option<&JsonValue> {
+        self.summary.as_ref()
     }
 }
 
@@ -716,15 +726,35 @@ impl CameoClient {
                     tokio::time::sleep(wait).await;
                     continue;
                 }
-                return Err(HttpFailure::new(
+                // Given up on. The node's summary is this part's alone; the caller is told the
+                // whole body's, so what the earlier parts wrote stays counted and the resume line
+                // counts from the start of `body`.
+                let whole = summary.is_object().then(|| {
+                    let last = summary["resume_from_line"]
+                        .as_u64()
+                        .filter(|line| *line >= 1);
+                    settled.add(&summary, offset, last);
+                    let mut whole = summary.clone();
+                    settled.write_into(&mut whole);
+                    if let Some(line) = last {
+                        whole["resume_from_line"] = (offset + line).into();
+                    }
+                    whole
+                });
+                let text = match &whole {
+                    Some(whole) if offset > 0 => whole.to_string(),
+                    _ => text,
+                };
+                let mut failure = HttpFailure::new(
                     status,
                     format!(
                         "{WHAT} failed: {status} - {}{}",
                         refusal_text(&text),
                         self.refusal_hint(status)
                     ),
-                )
-                .into());
+                );
+                failure.summary = whole;
+                return Err(failure.into());
             }
             let mut answer: JsonValue = self
                 .checked(response, WHAT)
@@ -2140,6 +2170,39 @@ mod rate_retry_tests {
             answer["errors"],
             serde_json::json!(["line 2: bad json", "line 4: reported again"])
         );
+    }
+
+    /// A stream given up on after a part of it was written reports the whole body: what every
+    /// part wrote, and where the body's unwritten part starts, counted from its start — not the
+    /// last part's figures, which leave out what the earlier parts wrote.
+    #[tokio::test]
+    async fn a_stream_given_up_on_part_way_reports_the_whole_body() {
+        let first = serde_json::json!({
+            "status": "refused", "items_written": 2, "resume_from_line": 3,
+            "errors": [], "suppressed_errors": 0
+        });
+        let second = serde_json::json!({
+            "status": "refused", "items_written": 1, "resume_from_line": 2,
+            "errors": ["line 1: bad json"], "suppressed_errors": 0
+        });
+        let (url, received) = canned(vec![
+            (429, "retry-after: 1\r\n", first.to_string()),
+            (429, "retry-after: 86400\r\n", second.to_string()),
+        ])
+        .await;
+        let body = b"{\"a\":1}\n{\"a\":2}\nnot json\n{\"a\":4}\n{\"a\":5}\n".to_vec();
+        let err = client(&url)
+            .stream_index_ndjson("docs", body)
+            .await
+            .unwrap_err();
+        assert_eq!(received.lock().unwrap().len(), 2);
+        let failure = err.downcast_ref::<HttpFailure>().unwrap();
+        assert_eq!(failure.status(), 429);
+        let whole = failure.summary().unwrap();
+        assert_eq!(whole["items_written"], 3);
+        assert_eq!(whole["resume_from_line"], 4);
+        assert_eq!(whole["errors"], serde_json::json!(["line 3: bad json"]));
+        assert!(err.to_string().contains("\"resume_from_line\":4"), "{err}");
     }
 
     #[test]

@@ -138,7 +138,8 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
   `data load` there writes at most 120,000 documents a second once its burst is spent, about
   four-fifths of what it reached alone. Give an ingestion or service key its own `limits`, or
   raise the defaults. With authentication off behind a reverse proxy, every caller is the
-  proxy's one address and shares one allowance.
+  proxy's one address and shares one allowance, and so is every client of the Docker image
+  under Docker Desktop, and every client on the host itself, which arrive from Docker's gateway.
 
 - **A `provisioner` key that carries `tenant` manages that tenant alone**, as its administrator.
   Before, a provisioner's `tenant` changed nothing about which tenants it managed. **Check before

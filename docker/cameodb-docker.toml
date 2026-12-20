@@ -77,9 +77,12 @@ enabled = false
 # What one caller may spend per minute: a key, or with authentication off the caller's address.
 # Measured 2026-12-20 on 8 cores, these give one caller at most half of the node — of 77,000
 # searches a minute over a 500,000-document index, and of 14.8 million bulk-loaded documents — so
-# a runaway caller always leaves the other half; a smaller machine gives a caller more of itself. A key or tenant that needs more, such
-# as an ingestion or a service key, sets its own `limits` (0 lifts a meter). With authentication
-# off behind a reverse proxy every caller is one address: turn authentication on, or raise these.
+# a runaway caller always leaves the other half; a smaller machine gives a caller more of itself.
+# A key or tenant that needs more, such as an ingestion or a service key, sets its own `limits`
+# (0 lifts a meter). With authentication off the caller is its address, and every caller can be
+# one address: behind a reverse proxy, from this host through the published port, and from
+# anywhere under Docker Desktop, where all of them arrive from Docker's gateway and share one
+# allowance. Turn authentication on, or raise these.
 [security.limits]
 tool_calls_per_minute = 36000           # MCP tool calls and HTTP searches; 0 disables the meter
 tool_call_burst = 6000                  # spendable at once: ten seconds of the rate

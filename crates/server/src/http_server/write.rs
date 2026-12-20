@@ -501,7 +501,10 @@ pub(super) async fn write_stream_handler(
         }
     }
 
-    if !batch.is_empty() {
+    // Not after a refusal: the batch still held is the one just refused, and checking it again
+    // could pass on the tokens refilled since. It would then be written under a 429 naming its
+    // first line as where to resume, and a client resuming there writes it twice.
+    if rate_limited.is_none() && !batch.is_empty() {
         match state.rate_limiter.check_write(&caller, batch.len() as u32) {
             Verdict::Deny { retry_after_secs } => {
                 rate_limited = Some(retry_after_secs);

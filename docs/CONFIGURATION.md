@@ -1204,7 +1204,10 @@ is ten seconds of the rate for calls, and 120 of the batches `data load` sends f
 smaller machine gives a caller a larger share of itself; re-measure on yours, and give a key that
 needs more — an ingestion or service key — its own `limits`, as below. With authentication off,
 the caller is the address, so behind a reverse proxy every caller shares the proxy's one
-allowance: turn authentication on there, or raise the defaults.
+allowance: turn authentication on there, or raise the defaults. A container's published port is
+the same case. Docker Desktop delivers every client from its gateway's address, and a Linux host
+does that for clients on the host itself, so the Docker image's allowance is shared by all of
+them; remote clients of a Linux host keep their own addresses.
 
 #### `write_documents_per_minute` — metering the write surface
 

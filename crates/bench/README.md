@@ -16,6 +16,13 @@ cargo run --release -p bench -- --url http://localhost:9480 --mode search --rate
 `--rate` and `--concurrency` are mutually exclusive: one is a statement about how much work is
 outstanding, the other about how much arrives, and no run is both.
 
+**Lift the node's rates first.** The packaged configurations meter each caller at half of an
+8-core node, and the harness is one caller — one key, or with authentication off one address,
+which every client of a container under Docker Desktop is. Measured through them, a run reports
+the meter: its `429`s are the limit, not the node. Set `tool_calls_per_minute` and
+`write_documents_per_minute` to `0` in the config the node runs, or give the key the bench uses
+`limits = { tool_calls_per_minute = 0, write_documents_per_minute = 0 }`.
+
 ## Why it exists
 
 The ROADMAP's performance targets are written in percentiles — "write p99 reduced by 20-40%"
