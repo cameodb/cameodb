@@ -205,7 +205,7 @@ What each suite proves, and why none of them could be a unit test, is tabulated 
 ```bash
 cargo run --release --bin cameodb                      # ./cameodb.toml, or built-in defaults
 cargo run --release --bin cameodb -- -c path/to.toml   # explicit config
-./target/release/cameodb generate-config > cameodb.toml
+./target/release/cameodb generate-config > cameodb.toml   # --profile internal|external
 ./target/release/cameodb check-config -c cameodb.toml  # posture report, no server started
 ```
 

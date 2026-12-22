@@ -446,6 +446,10 @@ it, and not the mirror:
   shard, with its cache budget measured and built: done 2026-12-22. Its upgrade is one-way, so it
   is released and used before replication is built on it.
 - [R4–R12](#r-key-and-tenant-provisioning--partial), the access model: done 2026-12-20.
+- The four settings that moved to `[limits]` in 0.3.3 no longer read under their old names, as
+  0.3.3 announced for 0.4.0: a file that sets one is refused, naming its new place. Done
+  2026-12-22, with the configs `config-manager.sh` writes, which still used them. Those now
+  state a profile, and `generate-config --profile` writes what each profile requires.
 
 **Moved out of 0.4.0:** V's phase 1, the mirror
 ([V2](#v2--document-versions-and-delete-markers)–[V5](#v5--the-mirror-two-nodes-every-document-on-both)),

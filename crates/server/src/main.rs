@@ -2,7 +2,7 @@
 #[global_allocator]
 static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use kameo::actor::Spawn;
 use std::sync::Arc;
 use std::time::Duration;
@@ -191,13 +191,34 @@ async fn run(args: Vec<String>) -> Result<()> {
             println!(
                 "cameodb generate-config — print a sample configuration file\n\n\
                  Usage:\n  \
-                 cameodb generate-config > cameodb.toml\n\n\
-                 Every setting, at its default, as TOML. Check a file made from it with\n\
-                 `cameodb check-config -c <PATH>`."
+                 cameodb generate-config [--profile <local|internal|external>] > cameodb.toml\n\n\
+                 Options:\n  \
+                 --profile <NAME>   Who can reach the node (default: local, this machine only).\n  \
+                 \u{20}                  internal is a trusted network: every interface, with an API\n  \
+                 \u{20}                  key and rate limits. external is an untrusted one: TLS and an\n  \
+                 \u{20}                  audit trail too, and no /_admin/* routes\n  \
+                 -h, --help         Show this message\n\n\
+                 Every setting, at its default, as TOML, with what the profile requires filled in.\n\
+                 The files it needs, a key's digest or a certificate, are listed at the top. Check\n\
+                 the result with `cameodb check-config -c <PATH>`."
             );
             return Ok(());
         }
-        println!("{}", CameoDbConfig::generate_sample_config()?);
+        let mut profile = posture::Profile::Local;
+        let mut rest = args.into_iter().skip(2);
+        while let Some(arg) = rest.next() {
+            let value = match arg.split_once('=') {
+                Some(("--profile", value)) => value.to_string(),
+                None if arg == "--profile" => rest
+                    .next()
+                    .context("--profile needs a value: local, internal or external")?,
+                _ => {
+                    anyhow::bail!("unknown argument '{arg}'; see `cameodb generate-config --help`")
+                }
+            };
+            profile = posture::Profile::parse(&value).map_err(anyhow::Error::msg)?;
+        }
+        print!("{}", CameoDbConfig::generate_sample_config(profile)?);
         return Ok(());
     }
 
@@ -386,7 +407,7 @@ async fn run(args: Vec<String>) -> Result<()> {
             "cameodb {}\n\n\
              Usage:\n  \
              cameodb [OPTIONS]\n  \
-             cameodb generate-config\n  \
+             cameodb generate-config [--profile <local|internal|external>]\n  \
              cameodb check-config [-c <PATH>] [--allow-unauthenticated]\n  \
              cameodb keygen --role <admin|maintainer|writer|reader|provisioner>\n  \
              cameodb compact [-c <PATH>] [--index <NAME>]... [--dry-run] [--jobs <N>] [--rewrite [--keep]]\n  \

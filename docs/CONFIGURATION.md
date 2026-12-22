@@ -20,12 +20,21 @@ This guide covers comprehensive configuration management for CameoDB, including 
 ### 1. Generate Default Configuration
 
 ```bash
-# Generate sample configuration file
-cargo run --release --bin cameodb generate-config > cameodb.toml
+# Every setting, at its default, for a node only this machine reaches
+cameodb generate-config > cameodb.toml
 
-# Or use the configuration manager
-./scripts/setup/config-manager.sh generate
+# For a node other hosts reach: a trusted network, or an untrusted one
+cameodb generate-config --profile internal > cameodb.toml
+cameodb generate-config --profile external > cameodb.toml
+
+# The same through the configuration manager
+./scripts/setup/config-manager.sh generate cameodb.toml internal
 ```
+
+The file states its [security profile](#security-profiles-node-profile) and what that profile
+requires: an API key and rate limits for `internal`; TLS, an audit trail and no `/_admin/*` as
+well for `external`. The files it names, such as the key's digest, are listed at its top with the
+command that makes them.
 
 ### 2. Basic Configuration
 
@@ -253,8 +262,9 @@ than ignored, so a typo cannot leave a limit silently at its default.
 
 #### The spellings these replaced
 
-These four were scattered across three tables and the file root before 0.3.3. A file still using
-the old names starts, applies them, and says where each one went:
+These four were scattered across three tables and the file root before 0.3.3. Until 0.4.0 the old
+names were still read, with a warning. They no longer are: a node whose file sets one does not
+start, and `cameodb check-config` fails, naming each one and where it went. Move the values:
 
 | Old | New |
 |---|---|
@@ -264,11 +274,9 @@ the old names starts, applies them, and says where each one went:
 | `security.limits.max_response_bytes` | `limits.max_response_bytes` |
 
 ```
-WARN cameodb.toml: max_record_size_mb has moved to limits.max_record_size_mb; applying 420.
-     Move it before 0.4.0, when the old spelling goes.
+old.toml: search.total_memory_limit_mb is now total_memory_limit_mb = 96000 under [limits].
+The old names are no longer read; move them and start again.
 ```
-
-`[limits]` wins where it names the setting itself. The old names are removed in 0.4.0.
 
 ### Node Configuration
 
@@ -2325,11 +2333,8 @@ data_paths = ["/data1/cameodb", "/data2/cameodb"]
 #### 3. Configuration Validation
 
 ```bash
-# Validate configuration syntax
-./scripts/setup/config-manager.sh validate cameodb.toml
-
-# Test configuration loading
-cargo run --release --bin cameodb  # Should start without errors
+# Check a configuration as the node would, without starting it
+cameodb check-config -c cameodb.toml
 ```
 
 #### 4. Performance Issues
@@ -2364,9 +2369,8 @@ RUST_LOG=debug cargo run --release --bin cameodb
 ### Production
 
 ```bash
-./scripts/setup/config-manager.sh generate
-# Edit data_paths, memory limits, and the [security] section — a non-loopback bind needs a
-# declared profile, and internal/external both require decisions about TLS and keys
+cameodb generate-config --profile external > cameodb.toml   # or internal
+# Make the files listed at its top, then edit data_paths and the memory limits
 ```
 
 ### High-Performance
@@ -2382,6 +2386,9 @@ RUST_LOG=debug cargo run --release --bin cameodb
 ./scripts/setup/config-manager.sh multi-disk
 # Customize mount points
 ```
+
+The last three listen on this machine only. For a node other hosts reach, set `profile` and
+`bind_address` and add what the profile requires, as `generate-config --profile` writes it.
 
 ---
 

@@ -73,6 +73,9 @@ pub enum ConfigError {
     #[error("Logging configuration error: {message}")]
     LoggingConfig { message: String },
 
+    #[error("Moved settings: {message}")]
+    MovedSettings { message: String },
+
     #[error("{message}\n\nRun `cameodb --help` for the list of options.")]
     CommandLine { message: String },
 }
@@ -120,7 +123,8 @@ pub struct CameoDbConfig {
     #[serde(default)]
     pub logging: LoggingConfig,
 
-    /// Moved to `[limits] max_record_size_mb`. Read from here until 0.4.0.
+    /// Moved to `[limits] max_record_size_mb`. Kept only to refuse a file that sets it here, naming the new
+    /// place; see `refuse_moved_settings`.
     #[serde(default)]
     pub max_record_size_mb: Option<usize>,
 }
@@ -396,7 +400,8 @@ pub struct HttpConfig {
     #[serde(default)]
     pub tls: TlsConfig,
 
-    /// Moved to `[limits] max_body_size_mb`. Read from here until 0.4.0.
+    /// Moved to `[limits] max_body_size_mb`. Kept only to refuse a file that sets it here, naming the new
+    /// place; see `refuse_moved_settings`.
     #[serde(default)]
     pub max_body_size_mb: Option<usize>,
 }
@@ -878,7 +883,8 @@ pub struct SearchConfig {
     #[serde(default = "default_grep_max_candidates")]
     pub grep_max_candidates: usize,
 
-    /// Moved to `[limits] total_memory_limit_mb`. Read from here until 0.4.0.
+    /// Moved to `[limits] total_memory_limit_mb`. Kept only to refuse a file that sets it here, naming the new
+    /// place; see `refuse_moved_settings`.
     #[serde(default)]
     pub total_memory_limit_mb: Option<usize>,
 }
@@ -1142,7 +1148,7 @@ impl CameoDbConfig {
     /// indistinguishable from an omitted one — it silently leaves the default in place. So
     /// every key that survived parsing without landing anywhere is reported.
     fn parse_config_content(content: &str, path: &str) -> Result<Self> {
-        let mut config: Self = if path.ends_with(".toml") {
+        let config: Self = if path.ends_with(".toml") {
             toml::from_str(content).with_context(|| "Failed to parse TOML configuration")?
         } else if path.ends_with(".yaml") || path.ends_with(".yml") {
             serde_saphyr::from_str(content).with_context(|| "Failed to parse YAML configuration")?
@@ -1153,7 +1159,7 @@ impl CameoDbConfig {
                 .with_context(|| "Failed to parse configuration (tried TOML and YAML)")?
         };
 
-        config.adopt_moved_settings(path);
+        config.refuse_moved_settings(path)?;
 
         for key in unrecognized_keys(content) {
             warn!("Ignoring unknown setting in {}: {}", path, key);
@@ -1162,51 +1168,52 @@ impl CameoDbConfig {
         Ok(config)
     }
 
-    /// Fold the pre-`[limits]` spellings into `[limits]`, naming where each one went.
+    /// Refuse a file that still sets any of the four ceilings under the name it had before
+    /// `[limits]`, naming where each one went.
     ///
-    /// The four ceilings were scattered across three tables and the file root before they
-    /// were grouped, and an operator's file outlives a release. Each old key is still read
-    /// and applied, so an upgrade changes nothing until the file is edited, and each one
-    /// warns, so the edit is not deferred forever. They go in 0.4.0.
-    ///
-    /// `[limits]` wins where it says anything: an old key is adopted only when its
-    /// counterpart is still at the default, which is the closest thing to "the operator did
-    /// not set it" that survives both TOML and YAML.
-    fn adopt_moved_settings(&mut self, path: &str) {
-        let defaults = LimitsConfig::default();
+    /// The old names were read, with a warning, from 0.3.3 until 0.4.0. Refused rather than
+    /// left to the unknown-key report, which is a line in the log and a node that starts: a
+    /// memory limit or a record ceiling back at its default is not a node the operator
+    /// configured, and the first sign of it would be the writes it refuses. All of them are
+    /// named at once, so one edit fixes the file.
+    fn refuse_moved_settings(&self, path: &str) -> Result<()> {
+        let moved: Vec<String> = [
+            (
+                "max_record_size_mb",
+                "max_record_size_mb",
+                self.max_record_size_mb,
+            ),
+            (
+                "network.http.max_body_size_mb",
+                "max_body_size_mb",
+                self.network.http.max_body_size_mb,
+            ),
+            (
+                "search.total_memory_limit_mb",
+                "total_memory_limit_mb",
+                self.search.total_memory_limit_mb,
+            ),
+            (
+                "security.limits.max_response_bytes",
+                "max_response_bytes",
+                self.security.limits.max_response_bytes,
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(old, new, value)| Some((old, new, value?)))
+        .map(|(old, new, value)| format!("{old} is now {new} = {value} under [limits]"))
+        .collect();
 
-        adopt_moved(
-            path,
-            "max_record_size_mb",
-            "max_record_size_mb",
-            self.max_record_size_mb.take(),
-            &mut self.limits.max_record_size_mb,
-            &defaults.max_record_size_mb,
-        );
-        adopt_moved(
-            path,
-            "network.http.max_body_size_mb",
-            "max_body_size_mb",
-            self.network.http.max_body_size_mb.take(),
-            &mut self.limits.max_body_size_mb,
-            &defaults.max_body_size_mb,
-        );
-        adopt_moved(
-            path,
-            "search.total_memory_limit_mb",
-            "total_memory_limit_mb",
-            self.search.total_memory_limit_mb.take(),
-            &mut self.limits.total_memory_limit_mb,
-            &defaults.total_memory_limit_mb,
-        );
-        adopt_moved(
-            path,
-            "security.limits.max_response_bytes",
-            "max_response_bytes",
-            self.security.limits.max_response_bytes.take(),
-            &mut self.limits.max_response_bytes,
-            &defaults.max_response_bytes,
-        );
+        if moved.is_empty() {
+            return Ok(());
+        }
+        Err(ConfigError::MovedSettings {
+            message: format!(
+                "{path}: {}. The old names are no longer read; move them and start again.",
+                moved.join("; ")
+            ),
+        }
+        .into())
     }
 
     /// Apply the environment and then the command line over `config`.
@@ -1721,11 +1728,121 @@ impl CameoDbConfig {
         Ok(posture)
     }
 
-    /// Generate a sample configuration file for reference
-    pub fn generate_sample_config() -> Result<String> {
-        let sample_config = Self::default();
-        toml::to_string_pretty(&sample_config)
-            .with_context(|| "Failed to serialize sample configuration")
+    /// A configuration file for `profile`: every setting at its default, and what the profile
+    /// requires filled in, so a node starts on it once the files it names exist.
+    ///
+    /// Serialized from the settings themselves, so it cannot fall behind them. What only the
+    /// operator has — a key's digest, a certificate — is named by path, and listed at the top.
+    pub fn generate_sample_config(profile: crate::posture::Profile) -> Result<String> {
+        use crate::posture::Profile;
+
+        let dir = if cfg!(windows) {
+            r"C:\ProgramData\CameoDB"
+        } else {
+            "/etc/cameodb"
+        };
+        let in_dir = |parts: &[&str]| parts.iter().fold(PathBuf::from(dir), |p, x| p.join(x));
+
+        let mut config = Self::default();
+        config.node.profile = Some(profile);
+        let mut needs = Vec::new();
+        if profile != Profile::Local {
+            let http = &mut config.network.http;
+            http.bind_address = "0.0.0.0".to_string();
+            // Bodies in flight are held in memory: this many of them fill the default budget.
+            http.max_concurrent_requests = 16;
+
+            let digest = in_dir(&["keys", "admin.hash"]);
+            needs.push(format!(
+                "an API key: cameodb keygen --role admin --label admin --hash-out {} --key-out admin.key",
+                digest.display()
+            ));
+            config.security.enabled = true;
+            config.security.api_keys = vec![crate::auth::ApiKeyConfig {
+                key_hash_file: Some(digest),
+                role: Some(crate::auth::Role::Admin),
+                label: Some("admin".to_string()),
+                ..Default::default()
+            }];
+
+            // The packaged configurations' rates: half of what an 8-core node serves.
+            let limits = &mut config.security.limits;
+            limits.tool_calls_per_minute = 36_000;
+            limits.tool_call_burst = 6_000;
+            limits.write_documents_per_minute = 7_200_000;
+            limits.write_burst = 480_000;
+        }
+        if profile == Profile::External {
+            let (cert, key) = (
+                in_dir(&["certs", "cert.pem"]),
+                in_dir(&["certs", "key.pem"]),
+            );
+            needs.push(format!(
+                "a TLS certificate and its key: {} and {}",
+                cert.display(),
+                key.display()
+            ));
+            let tls = &mut config.network.http.tls;
+            tls.enabled = true;
+            tls.cert_file = Some(cert);
+            tls.key_file = Some(key);
+            config.network.http.admin_enabled = false;
+
+            // In a file: the copy in memory is read through /_admin/audit, which is off here.
+            let trail = if cfg!(windows) {
+                in_dir(&["logs", "audit.jsonl"])
+            } else {
+                PathBuf::from("/var/log/cameodb/audit.jsonl")
+            };
+            needs.push(format!(
+                "a folder the node can write its audit trail in: {}",
+                trail.parent().unwrap_or(&trail).display()
+            ));
+            config.security.audit.enabled = true;
+            config.security.audit.file = Some(trail);
+        }
+
+        let body = toml::to_string_pretty(&config)
+            .with_context(|| "Failed to serialize sample configuration")?;
+
+        let mut out = format!(
+            "# CameoDB configuration for the '{profile}' profile, every setting at its default except\n\
+             # what the profile requires. Check it with `cameodb check-config -c <this file>`.\n"
+        );
+        if profile == Profile::Local {
+            out.push_str(
+                "#\n# Reachable from this machine only. For a node other hosts reach:\n\
+                 # `cameodb generate-config --profile internal`, or `external`.\n",
+            );
+        } else {
+            out.push_str("#\n# The node starts once these exist:\n");
+            for need in &needs {
+                out.push_str(&format!("#   - {need}\n"));
+            }
+        }
+        out.push('\n');
+        for line in body.lines() {
+            // The core count of the machine that ran this, which would cap a larger one.
+            if line.starts_with("search_threads = ") {
+                out.push_str("# search_threads = 8    # unset: the cores the node has\n");
+                continue;
+            }
+            if line == "[network.http.tls]" && profile == Profile::Internal {
+                out.push_str(
+                    "# Without TLS every API key crosses the network in the clear. To enable it, set\n\
+                     # enabled = true, cert_file and key_file.\n",
+                );
+            }
+            if line == "[network.cluster]" {
+                out.push_str(
+                    "# A cluster needs one pre-shared key on every node: `openssl rand -hex 32` into a file\n\
+                     # named here as psk_file. Required unless the profile is local.\n",
+                );
+            }
+            out.push_str(line);
+            out.push('\n');
+        }
+        Ok(out)
     }
 }
 

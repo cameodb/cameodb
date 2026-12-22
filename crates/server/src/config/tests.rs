@@ -6,6 +6,9 @@ use super::*;
 #[allow(clippy::module_inception)]
 mod tests {
     use super::*;
+    use crate::posture::Profile;
+
+    const PROFILES: [Profile; 3] = [Profile::Local, Profile::Internal, Profile::External];
 
     fn cli(args: &[&str]) -> CliOverrides {
         CliOverrides::parse(args.iter().map(|arg| arg.to_string())).expect("parse")
@@ -214,77 +217,12 @@ mod tests {
         }
     }
 
-    /// The pre-`[limits]` file every existing deployment still has on disk. It must resolve
-    /// to exactly what the grouped spelling resolves to — an upgrade that quietly reverts a
-    /// 420MB record ceiling to 64 is a node that starts and then refuses the writes it was
-    /// configured for.
+    /// A file from before `[limits]` stops the node, naming every setting that moved and where
+    /// to. Started with those settings ignored, a node with a 420MB record ceiling would be back
+    /// at 64 and refuse the writes it was configured for.
     #[test]
-    fn the_pre_limits_spellings_are_adopted_into_limits() {
-        let old = CameoDbConfig::parse_config_content(
-            r#"
-max_record_size_mb = 420
-
-[network.http]
-max_body_size_mb = 512
-
-[search]
-total_memory_limit_mb = 96000
-
-[security.limits]
-max_response_bytes = 16777216
-"#,
-            "old.toml",
-        )
-        .expect("the old shape still parses");
-
-        assert_eq!(old.limits.max_record_size_mb, 420);
-        assert_eq!(old.limits.max_body_size_mb, 512);
-        assert_eq!(old.limits.total_memory_limit_mb, 96000);
-        assert_eq!(old.limits.max_response_bytes, Some(16777216));
-
-        // Consumed, so nothing downstream reads them and no dump writes them back out.
-        assert_eq!(old.max_record_size_mb, None);
-        assert_eq!(old.network.http.max_body_size_mb, None);
-        assert_eq!(old.search.total_memory_limit_mb, None);
-        assert_eq!(old.security.limits.max_response_bytes, None);
-    }
-
-    #[test]
-    fn limits_wins_where_both_spellings_are_present() {
-        let config = CameoDbConfig::parse_config_content(
-            r#"
-max_record_size_mb = 420
-
-[limits]
-max_record_size_mb = 128
-"#,
-            "both.toml",
-        )
-        .expect("parse");
-
-        assert_eq!(config.limits.max_record_size_mb, 128);
-    }
-
-    /// `[security.limits]` refuses unknown keys, so the moved setting has to be a field there
-    /// rather than something the unknown-key sweep can warn about: without it, an operator
-    /// upgrading with the old spelling gets a node that will not start.
-    #[test]
-    fn the_moved_mcp_response_ceiling_does_not_stop_the_node() {
-        let config = CameoDbConfig::parse_config_content(
-            "[security.limits]\nmax_search_limit = 10000\nmax_response_bytes = 900\n",
-            "old.toml",
-        )
-        .expect("the old shape still parses");
-
-        assert_eq!(config.limits.max_response_bytes, Some(900));
-        assert_eq!(config.security.limits.max_search_limit, 10000);
-    }
-
-    /// A moved setting is a known key, not a typo — the sweep must stay quiet about it, or
-    /// every upgraded deployment reads "Ignoring" next to a value that was in fact applied.
-    #[test]
-    fn the_moved_spellings_are_not_reported_as_unknown() {
-        let content = r#"
+    fn the_pre_limits_spellings_are_refused_naming_where_they_went() {
+        let toml = r#"
 max_record_size_mb = 420
 
 [network.http]
@@ -296,7 +234,43 @@ total_memory_limit_mb = 96000
 [security.limits]
 max_response_bytes = 16777216
 "#;
-        assert_eq!(unrecognized_keys(content), Vec::<String>::new());
+        let yaml = "max_record_size_mb: 420\nnetwork:\n  http:\n    max_body_size_mb: 512\n\
+                    search:\n  total_memory_limit_mb: 96000\n\
+                    security:\n  limits:\n    max_response_bytes: 16777216\n";
+        for (content, path) in [(toml, "old.toml"), (yaml, "old.yaml")] {
+            let error = CameoDbConfig::parse_config_content(content, path)
+                .expect_err("the old names are refused")
+                .to_string();
+            for named in [
+                path,
+                "max_record_size_mb is now max_record_size_mb = 420 under [limits]",
+                "network.http.max_body_size_mb is now max_body_size_mb = 512 under [limits]",
+                "search.total_memory_limit_mb is now total_memory_limit_mb = 96000 under [limits]",
+                "security.limits.max_response_bytes is now max_response_bytes = 16777216 under \
+                 [limits]",
+            ] {
+                assert!(error.contains(named), "{path}: {named:?} not in {error}");
+            }
+        }
+    }
+
+    /// Refused beside the new spelling as well, naming only the one that moved: a file that says
+    /// both is one its reader can take either way.
+    #[test]
+    fn one_old_spelling_is_refused_beside_the_new_one() {
+        let error = CameoDbConfig::parse_config_content(
+            "max_record_size_mb = 420\n\n[limits]\nmax_record_size_mb = 128\n",
+            "both.toml",
+        )
+        .expect_err("the old name is refused")
+        .to_string();
+        assert!(error.contains("max_record_size_mb = 420"), "{error}");
+        assert!(!error.contains("max_body_size_mb"), "{error}");
+
+        let config =
+            CameoDbConfig::parse_config_content("[limits]\nmax_record_size_mb = 128\n", "new.toml")
+                .expect("the new name alone is read");
+        assert_eq!(config.limits.max_record_size_mb, 128);
     }
 
     /// Every config file this repository ships, relative to `crates/server`.
@@ -317,13 +291,37 @@ max_response_bytes = 16777216
     fn every_shipped_config_parses_with_no_unrecognized_keys() {
         for path in SHIPPED_CONFIGS {
             let content = shipped(path);
-            toml::from_str::<CameoDbConfig>(&content)
-                .unwrap_or_else(|e| panic!("{path} does not parse: {e}"));
+            CameoDbConfig::parse_config_content(&content, path)
+                .unwrap_or_else(|e| panic!("{path} does not load: {e:#}"));
             assert_eq!(
                 unrecognized_keys(&content),
                 Vec::<String>::new(),
                 "{path} names settings no field claims"
             );
+        }
+    }
+
+    /// The files `config-manager.sh` writes for an operator load too: they are here-documents in
+    /// a script, which nothing else reads, and they kept the pre-`[limits]` names long after the
+    /// shipped files had moved.
+    #[test]
+    fn every_generated_config_loads() {
+        let script = shipped("../../scripts/setup/config-manager.sh");
+        let configs: Vec<&str> = script
+            .split("<< 'EOF'\n")
+            .skip(1)
+            .map(|rest| rest.split("\nEOF\n").next().expect("a closing EOF"))
+            .filter(|text| text.contains("[node]"))
+            .collect();
+        assert!(configs.len() >= 3, "found {}", configs.len());
+        for content in configs {
+            let name = content.lines().next().unwrap_or_default();
+            let config = CameoDbConfig::parse_config_content(content, "generated.toml")
+                .unwrap_or_else(|e| panic!("{name}: {e:#}"));
+            assert!(config.node.profile.is_some(), "{name} states no profile");
+            config
+                .check_posture()
+                .unwrap_or_else(|e| panic!("{name}: {e:#}"));
         }
     }
 
@@ -406,11 +404,14 @@ max_response_bytes = 16777216
         );
         assert_eq!(unknown, vec!["network.http.prot", "storrage"]);
 
-        let sample = CameoDbConfig::generate_sample_config().expect("sample");
-        assert!(
-            unrecognized_keys(&sample).is_empty(),
-            "the generated sample must not report against its own schema"
-        );
+        for profile in PROFILES {
+            let sample = CameoDbConfig::generate_sample_config(profile).expect("sample");
+            assert_eq!(
+                unrecognized_keys(&sample),
+                Vec::<String>::new(),
+                "the {profile} sample must not report against its own schema"
+            );
+        }
     }
 
     /// A tenant's or a group's name is the operator's, not a setting: the default config holds
@@ -513,12 +514,59 @@ max_response_bytes = 16777216
 
     #[test]
     fn test_sample_config_generation() {
-        let sample = CameoDbConfig::generate_sample_config().unwrap();
+        let sample = CameoDbConfig::generate_sample_config(Profile::Local).unwrap();
         assert!(sample.contains("port = 9480"));
         assert!(sample.contains("indexer_memory_min_mb = 64"));
         assert!(sample.contains("default_batch_size = 1000"));
         assert!(sample.contains("max_record_size_mb = 64"));
         assert!(sample.contains("data_paths"));
+    }
+
+    /// Every generated file states its profile and starts under it, given the key it names: what
+    /// a profile requires is in the file, not left for the refusal to teach. The machine that
+    /// generated it leaves no trace, its core count least of all.
+    #[test]
+    fn a_generated_config_meets_its_own_profile() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let digest = dir.path().join("admin.hash");
+        let key = crate::auth::ApiKey::generate().unwrap();
+        std::fs::write(&digest, key.digest().to_config_value()).expect("digest");
+
+        for profile in PROFILES {
+            let sample = CameoDbConfig::generate_sample_config(profile).expect("sample");
+            let mut config = CameoDbConfig::parse_config_content(&sample, "cameodb.toml")
+                .unwrap_or_else(|e| panic!("{profile}: {e:#}"));
+            assert_eq!(config.node.profile, Some(profile));
+            assert!(
+                !sample
+                    .lines()
+                    .any(|line| line.starts_with("search_threads")),
+                "{profile} carries this machine's core count"
+            );
+            for entry in &mut config.security.api_keys {
+                let named = entry.key_hash_file.replace(digest.clone()).expect("a file");
+                assert!(
+                    sample.contains(&format!("--hash-out {}", named.display())),
+                    "{profile} does not say how to make {}",
+                    named.display()
+                );
+            }
+            let tls = &mut config.network.http.tls;
+            for file in [&mut tls.cert_file, &mut tls.key_file]
+                .into_iter()
+                .flatten()
+            {
+                assert!(sample.contains(&file.display().to_string()));
+                *file = digest.clone(); // any file: only that it is there is checked
+            }
+            config
+                .validate()
+                .unwrap_or_else(|e| panic!("{profile}: {e:#}"));
+            let posture = config
+                .check_posture()
+                .unwrap_or_else(|e| panic!("{profile}: {e:#}"));
+            assert!(!posture.unauthenticated_off_box(), "{profile} is open");
+        }
     }
 
     /// `--data-paths` is split as `PATH` is, so a Windows drive letter is not a separator.

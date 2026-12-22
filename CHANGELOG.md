@@ -132,6 +132,11 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
   node's first start, and reports each shard it upgraded. It claims the data directories as the
   node does, so it refuses while a node holds them.
 
+- **`cameodb generate-config --profile <local|internal|external>`** writes a configuration that
+  meets its profile: an API key and rate limits for `internal`, and TLS, an audit trail and no
+  `/_admin/*` as well for `external`. The files it names are listed at its top with the command
+  that makes them. Without the option it writes `local`, now stated in the file.
+
 ### Changed
 
 - **The packaged configurations meter each caller** — the DEB and RPM's, the Windows
@@ -209,6 +214,13 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
 
 ### Removed
 
+- **The four settings that moved to `[limits]` in 0.3.3 are no longer read under their old names:**
+  `max_record_size_mb` at the file root, `network.http.max_body_size_mb`,
+  `search.total_memory_limit_mb` and `security.limits.max_response_bytes`. They were read with a
+  warning until now. **Check before upgrading:** a node whose file still sets one does not start,
+  naming each and where it went, rather than running with that limit at its default.
+  `cameodb check-config` reports the same.
+
 - **The SDK's `http()`**, which handed out the HTTP client that carries the API key in its
   default headers. Nothing called it, and a request sent through it to any other host would
   have carried the key there. Remote sources are fetched with `source_http()`, which carries
@@ -216,6 +228,11 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
 
 ### Fixed
 
+- **`generate-config` no longer writes the core count of the machine it ran on** as
+  `search_threads`, which held a larger server to that many concurrent searches.
+- **The templates of `config-manager.sh` start.** `performance` and `multi-disk`, and the
+  environment template, listened on every address without the profile that needs, so the node
+  refused them. `validate` runs `cameodb check-config`; it called any file valid before.
 - **A search that overlaps a clear returns the documents it found.** Rows read from before the
   clear were decoded with the index's current compression dictionary, not their own: the search
   failed naming a corrupt index, or read the wrong bytes once new documents were written.

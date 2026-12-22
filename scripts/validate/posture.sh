@@ -33,7 +33,9 @@ trap cleanup EXIT
 require_free_port "$PORT"
 
 cat > "$WORK/node.toml" <<EOF
+[limits]
 max_record_size_mb = 1
+max_body_size_mb = 8
 
 [node]
 label = "posture-probe"
@@ -43,7 +45,6 @@ profile = "local"
 bind_address = "127.0.0.1"
 port = $PORT
 request_timeout_secs = 5
-max_body_size_mb = 8
 max_concurrent_requests = 4
 cors_allowed_origins = ["https://app.example.com"]
 admin_enabled = true

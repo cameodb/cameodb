@@ -17,8 +17,11 @@ show_help() {
 Usage: $0 <command> [options]
 
 Commands:
-  generate [FILE]     Generate sample configuration (default: cameodb.toml)
-  validate [FILE]     Validate configuration file
+  generate [FILE] [PROFILE]
+                      Generate a full configuration (default: cameodb.toml, local) for a
+                      profile: local (this machine only), internal (a trusted network) or
+                      external (an untrusted one)
+  validate [FILE]     Check a configuration as the node would, without starting it
   env-template        Generate environment variable template
   multi-disk          Generate multi-disk configuration template
   performance         Generate high-performance configuration template
@@ -29,7 +32,7 @@ Options:
 
 Examples:
   $0 generate                          # Generate default config
-  $0 generate config/production.toml   # Generate config to specific file
+  $0 generate config/production.toml external   # For an untrusted network
   $0 validate cameodb.toml            # Validate existing config
   $0 env-template                     # Show environment variables
   $0 multi-disk                       # Multi-disk configuration
@@ -37,55 +40,50 @@ Examples:
 EOF
 }
 
+# The node's own binary, built if it is not there yet.
+cameodb() {
+    if [[ ! -f "$PROJECT_ROOT/target/release/cameodb" ]]; then
+        echo "Building CameoDB binary..." >&2
+        (cd "$PROJECT_ROOT" && cargo build --release --bin cameodb) >&2
+    fi
+    "$PROJECT_ROOT/target/release/cameodb" "$@"
+}
+
 # Function to generate sample configuration
 generate_config() {
     local output_file="${1:-cameodb.toml}"
-    
-    echo "📝 Generating sample configuration: $output_file"
-    
-    # Use CameoDB binary to generate config
-    cd "$PROJECT_ROOT"
-    if [[ ! -f "target/release/cameodb" ]]; then
-        echo "Building CameoDB binary..."
-        cargo build --release --bin cameodb
-    fi
-    
-    ./target/release/cameodb generate-config > "$output_file"
-    
+    local profile="${2:-local}"
+    local content
+
+    echo "📝 Generating configuration for the '$profile' profile: $output_file"
+
+    # Held until it is whole, so a refused profile leaves the file as it was.
+    content="$(cameodb generate-config --profile "$profile")"
+    printf '%s\n' "$content" > "$output_file"
+
     echo "✅ Configuration generated: $output_file"
-    echo "   Edit this file to customize your CameoDB setup"
-    echo "   Documentation: https://docs.cameodb.io/config"
+    if [[ "$profile" != "local" ]]; then
+        echo "   The files it needs before the node starts are listed at its top"
+    fi
+    echo "   Check it with: $0 validate $output_file"
 }
 
 # Function to validate configuration
 validate_config() {
     local config_file="${1:-cameodb.toml}"
-    
+
     if [[ ! -f "$config_file" ]]; then
         echo "❌ Configuration file not found: $config_file"
         exit 1
     fi
-    
+
     echo "🔍 Validating configuration: $config_file"
-    
-    cd "$PROJECT_ROOT"
-    
-    # Try to load the configuration by starting CameoDB in dry-run mode
-    # Since we don't have a dry-run mode yet, we'll do a basic TOML validation
-    if command -v toml &> /dev/null; then
-        if toml validate "$config_file" 2>/dev/null; then
-            echo "✅ Configuration syntax is valid"
-        else
-            echo "❌ Configuration syntax errors found"
-            exit 1
-        fi
-    else
-        echo "⚠️  TOML validator not found, skipping syntax check"
-        echo "   Install with: cargo install toml-cli"
+
+    if ! cameodb check-config -c "$config_file"; then
+        echo "❌ The configuration did not pass"
+        exit 1
     fi
-    
-    echo "✅ Configuration appears valid"
-    echo "   To test runtime validation, run: cargo run --release --bin cameodb"
+    echo "✅ Configuration is valid"
 }
 
 # Function to generate environment variable template
@@ -97,16 +95,26 @@ generate_env_template() {
     cat << EOF
 # HTTP Server Configuration
 export CAMEODB_HTTP_PORT=9480
-export CAMEODB_HTTP_BIND_ADDRESS="0.0.0.0"
+export CAMEODB_HTTP_BIND_ADDRESS="127.0.0.1"
 
 # Node Configuration
 export CAMEODB_NODE_LABEL="cameo-node-01"
 export CAMEODB_NODE_ZONE="default"
+# Who can reach the node: local, internal or external. An address other than loopback above
+# needs internal or external.
+export CAMEODB_PROFILE="local"
 
-# Cluster Configuration
-export CAMEODB_CLUSTER_ENABLED=true
-export CAMEODB_CLUSTER_PORT=9580
-export CAMEODB_SEED_NODES="10.0.1.5:9580,10.0.1.6:9580"
+# Authentication: the digest \`cameodb keygen --role admin\` prints
+# export CAMEODB_SECURITY_ENABLED=true
+# export CAMEODB_API_KEY_HASH="sha256:..."
+# export CAMEODB_API_KEY_ROLE=admin
+
+# Cluster Configuration. The pre-shared key is one 32-byte hex key, the same on every node
+# (openssl rand -hex 32), and required unless the profile is local.
+# export CAMEODB_CLUSTER_ENABLED=true
+# export CAMEODB_CLUSTER_PORT=9580
+# export CAMEODB_SEED_NODES="10.0.1.5:9580,10.0.1.6:9580"
+# export CAMEODB_CLUSTER_PSK_FILE="/etc/cameodb/cluster.psk"
 
 # Storage Configuration (colon-separated paths for multi-disk)
 export CAMEODB_DATA_PATHS="./data/cameodb:/mnt/disk1/cameodb:/mnt/disk2/cameodb"
@@ -135,13 +143,15 @@ generate_multi_disk_config() {
 
 [node]
 label = "cameodb-multi-disk"
+# This machine only. For a node other hosts reach, set "internal" or "external" with the bind
+# address below: `cameodb generate-config --profile internal` shows what each needs.
+profile = "local"
 
 [network.http]
 port = 9480
-bind_address = "0.0.0.0"
+bind_address = "127.0.0.1"
 request_timeout_secs = 60  # Longer timeout for large operations
-max_body_size_mb = 50      # Larger request size
-cors_allowed_origins = ["*"]
+cors_allowed_origins = []
 
 [storage]
 # Multiple mount points for distributed data
@@ -156,10 +166,13 @@ wal_sync = true
 wal_segment_size_mb = 128    # Larger WAL segments
 max_shards_per_node = 50     # More shards for multi-disk setup
 
+[limits]
+max_body_size_mb = 50  # Larger request size
+total_memory_limit_mb = 4096  # 4GB total limit
+
 [search]
 indexer_memory_min_mb = 32
 indexer_memory_max_mb = 512   # More memory per shard
-total_memory_limit_mb = 4096 # 4GB total limit
 memory_pressure_threshold_percent = 75
 search_threads = 16          # More threads for parallel search
 default_search_limit = 20
@@ -181,12 +194,14 @@ generate_performance_config() {
 
 [node]
 label = "cameodb-high-perf"
+# This machine only. For a node other hosts reach, set "internal" or "external" with the bind
+# address below: `cameodb generate-config --profile internal` shows what each needs.
+profile = "local"
 
 [network.http]
 port = 9480
-bind_address = "0.0.0.0"
+bind_address = "127.0.0.1"
 request_timeout_secs = 15    # Aggressive timeout
-max_body_size_mb = 100       # Large request size
 cors_allowed_origins = []    # Disable CORS for performance
 
 [storage]
@@ -197,10 +212,13 @@ wal_sync = false             # No fsync. Reloadable data only: a crash loses the
 wal_segment_size_mb = 256    # Large WAL segments
 max_shards_per_node = 100    # Many shards for parallelism
 
+[limits]
+max_body_size_mb = 100  # Large request size
+total_memory_limit_mb = 8192  # 8GB total limit
+
 [search]
 indexer_memory_min_mb = 64    # Higher baseline memory
 indexer_memory_max_mb = 1024  # Maximum memory allocation
-total_memory_limit_mb = 8192 # 8GB total limit
 memory_pressure_threshold_percent = 90  # High memory usage
 search_threads = 32          # Maximum parallelism
 default_search_limit = 50
@@ -222,6 +240,9 @@ generate_minimal_config() {
 
 [node]
 label = "cameodb-minimal"
+# This machine only. For a node other hosts reach, set "internal" or "external" with the bind
+# address below: `cameodb generate-config --profile internal` shows what each needs.
+profile = "local"
 
 [network.http]
 port = 9480
@@ -231,10 +252,12 @@ bind_address = "127.0.0.1"
 data_paths = ["./data/cameodb"]
 max_shards_per_node = 5
 
+[limits]
+total_memory_limit_mb = 256
+
 [search]
 indexer_memory_min_mb = 16
 indexer_memory_max_mb = 64
-total_memory_limit_mb = 256
 search_threads = 2
 default_search_limit = 5
 EOF
@@ -246,7 +269,7 @@ EOF
 # Main command processing
 case "${1:-help}" in
     generate)
-        generate_config "$2"
+        generate_config "$2" "$3"
         ;;
     validate)
         validate_config "$2"

@@ -134,15 +134,16 @@ debugging; use the pipeline for releases.
 #### `config-manager.sh <command> [options]`
 **Purpose**: Configuration management and template generation
 - **Commands**:
-  - `generate [file]` - Generate sample configuration
-  - `validate [file]` - Validate configuration syntax
+  - `generate [file] [profile]` - Generate a full configuration for `local`, `internal` or `external`
+  - `validate [file]` - Check a configuration as the node would, with `cameodb check-config`
   - `env-template` - Show environment variables
   - `multi-disk` - Multi-disk configuration template
   - `performance` - High-performance configuration
   - `minimal` - Minimal/development configuration
 - **Usage**:
   ```bash
-  ./scripts/setup/config-manager.sh generate          # Basic config
+  ./scripts/setup/config-manager.sh generate          # Basic config, this machine only
+  ./scripts/setup/config-manager.sh generate cameodb.toml internal   # Trusted network
   ./scripts/setup/config-manager.sh performance       # High-perf config
   ./scripts/setup/config-manager.sh validate cameodb.toml
   ```

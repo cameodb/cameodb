@@ -140,11 +140,8 @@ pub struct McpLimitsConfig {
     #[serde(default = "default_max_default_fields")]
     pub max_default_fields: usize,
 
-    /// Moved to `[limits] max_response_bytes`. Read from here until 0.4.0.
-    ///
-    /// Kept as a field rather than left to fall through as an unknown key, because this
-    /// section refuses unknown keys: an operator upgrading with the old spelling would not
-    /// get a warning, they would get a node that will not start.
+    /// Moved to `[limits] max_response_bytes`. Kept only to refuse a file that sets it here,
+    /// naming the new place, where this section's refusal of unknown keys would name none.
     #[serde(default)]
     pub max_response_bytes: Option<usize>,
 }

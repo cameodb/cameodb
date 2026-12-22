@@ -1,9 +1,8 @@
 //! The command-line and environment override layer: the flag table, `CliOverrides`,
-//! unknown-key reporting and the moved-key adoption protocol.
+//! and unknown-key reporting.
 
 use super::*;
 use anyhow::Result;
-use tracing::warn;
 
 /// Whether a flag carries a value or is a bare switch.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -442,40 +441,6 @@ fn unrecognized_key_fields(parsed: &toml::Value) -> Vec<String> {
                 .map(move |field| format!("security.api_keys[{at}].{field}"))
         })
         .collect()
-}
-
-/// Report where a setting moved to, and whether the value there was taken from it.
-fn moved(file: &str, old: &str, new: &str, applied: bool, value: &dyn std::fmt::Display) {
-    if applied {
-        warn!(
-            "{file}: {old} has moved to limits.{new}; applying {value}. \
-             Move it before 0.4.0, when the old spelling goes."
-        );
-    } else {
-        warn!("{file}: {old} has moved to limits.{new}, which is already set; old key ignored.");
-    }
-}
-
-/// The one take/adopt/warn step `adopt_moved_settings` repeats per moved key: if the old
-/// spelling was written at all, adopt it into `slot` when the slot is still at its
-/// default — `[limits]` wins where it says anything — and warn either way.
-pub(crate) fn adopt_moved<T, S>(
-    path: &str,
-    old_key: &str,
-    new_key: &str,
-    old: Option<T>,
-    slot: &mut S,
-    default: &S,
-) where
-    S: PartialEq + From<T>,
-    T: std::fmt::Display,
-{
-    let Some(value) = old else { return };
-    let free = *slot == *default;
-    moved(path, old_key, new_key, free, &value);
-    if free {
-        *slot = S::from(value);
-    }
 }
 
 /// Settings a config file may set that no serialization can contain, and which therefore
