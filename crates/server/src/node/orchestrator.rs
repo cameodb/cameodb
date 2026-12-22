@@ -4927,6 +4927,11 @@ impl NodeOrchestrator {
     /// file — a full repair after an unclean exit without `quick_repair` — and replaying its WAL
     /// tail before the permit is released. The replay's CPU is bounded separately, node-wide,
     /// by the storage crate's recovery gate.
+    ///
+    /// A shard in an older layout is upgraded first, and one that cannot be stops the start: its
+    /// data is whole and the error says what is in the way, where serving without it would give
+    /// partial answers and place its keys' writes in other shards. A shard that then fails to
+    /// open is reported and the others serve, unless none opens — see the end.
     pub(super) async fn hydrate_existing_shards(&mut self) -> Result<(), OrchestratorError> {
         let mut existing_shards = self.discover_existing_shards()?;
         // Sorted so ordinals — and therefore worker and core placement — come out the same
@@ -4943,6 +4948,13 @@ impl NodeOrchestrator {
                 unserved = ?unserved,
                 "More shards on disk than max_shards_per_node allows; the rest are not opened"
             );
+        }
+
+        // One at a time: the copies an upgrade makes are what the disk has to have room for.
+        let quick_repair = self.config.quick_repair;
+        for &shard_id in &existing_shards {
+            let shard_path = self.deterministic_shard_directory(shard_id);
+            blocking(move || storage::upgrade_shard(&shard_path, quick_repair)).await?;
         }
 
         let cpu_cores = std::thread::available_parallelism()
@@ -5014,6 +5026,16 @@ impl NodeOrchestrator {
                     error!("Shard hydration task panicked: {}", e);
                 }
             }
+        }
+
+        // A node with no shard open is given new ones by its caller, which is for a node that has
+        // none. Beside shards that hold data they would answer as an empty node, and take writes.
+        if self.shards.is_empty() && !existing_shards.is_empty() {
+            return Err(OrchestratorError::NotReady(format!(
+                "none of the {} shards on disk could be opened, each for the reason logged above; \
+                 the node does not start on new, empty shards beside them",
+                existing_shards.len()
+            )));
         }
 
         let hydrate_elapsed = hydrate_start.elapsed();
@@ -5665,7 +5687,10 @@ impl NodeOrchestrator {
         serde_json::to_value(records).map_err(|e| OrchestratorError::Io(std::io::Error::other(e)))
     }
 
-    /// Delete an index and all its data from all local shards (parallel)
+    /// Delete an index and all its data from all local shards (parallel).
+    ///
+    /// A shard that could not finish is an error, never a note beside a success: a shard without
+    /// the index has nothing to fail at, so each failure is data still on disk.
     pub(super) async fn orch_delete_index(
         &self,
         index: &str,
@@ -5712,7 +5737,7 @@ impl NodeOrchestrator {
                         shard_id = %shard_id,
                         index = %index,
                         error = %e,
-                        "Failed to delete index from shard (may not exist)"
+                        "Failed to delete index from shard"
                     );
                     errors.push(format!("shard {}: {}", shard_id, e));
                 }
@@ -5739,12 +5764,25 @@ impl NodeOrchestrator {
             }
         }
 
+        if !errors.is_empty() {
+            let finished_by = if delete_schema {
+                "the index is recorded as dropped, and the node's next start, or the next write \
+                 to its name, removes what is left"
+            } else {
+                "repeat the delete to finish it"
+            };
+            return Err(OrchestratorError::Io(std::io::Error::other(format!(
+                "deleting index '{index}' did not finish on {} of {} shard(s): {}; {finished_by}",
+                errors.len(),
+                self.shards.len(),
+                errors.join("; ")
+            ))));
+        }
         Ok(serde_json::json!({
             "success": true,
             "index": index,
             "deleted_from_shards": deleted_from_shards,
             "total_shards": self.shards.len(),
-            "errors": errors
         }))
     }
 

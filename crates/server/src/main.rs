@@ -639,7 +639,8 @@ async fn run(args: Vec<String>) -> Result<()> {
 
     // NOW initialize default shards (after coordinator is set)
     // Shards are the node's: created here only on empty data paths, and found on disk on every
-    // later start, when num_shards_init is not read. The report below says which happened.
+    // later start, when num_shards_init is not read. The report below says which happened. No
+    // shard open is empty paths: a node that found some and could open none did not start.
     let init_shards = cameodb_config.storage.num_shards_init;
     let mut shards_created = false;
     if orchestrator.shard_count() == 0 && init_shards > 0 {

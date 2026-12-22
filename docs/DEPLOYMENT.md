@@ -744,6 +744,12 @@ systemctl start cameodb
   grows; `cameodb compact --index <NAME>` gives it back to the disk. A copy the disk has no room
   for stops the upgrade with an error and is deleted; the original is as it was. Free space and
   run it again.
+- **A node does not start on a shard it could not upgrade.** It exits with the error, which names
+  the shard and what is in the way: no room for a copy, or a file in `indices/` that is no index
+  (a `.DS_Store`, say). Its data is as it was; clear the cause and start it again.
+- **Two indexes whose names differ only in case** (`Logs` and `logs`) stop the upgrade on a disk
+  that ignores case, as macOS and Windows disks do by default: they shared one directory there.
+  Drop one with the release the data came from, then upgrade.
 - **Interrupting it is safe.** Stopped at any point, by Ctrl+C, a kill or a crash, the next
   `migrate` or node start carries on where it was.
 - **No way back.** A 0.3 node does not read the new layout. Take a backup of the data directory

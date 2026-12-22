@@ -1034,6 +1034,7 @@ fn copy_table(src: &ReadTransaction, dst: &Database, name: &str, stop: &AtomicBo
         || try_copy::<u64, &[u8]>(src, dst, name, stop)?
         || try_copy::<&str, u64>(src, dst, name, stop)?
         || try_copy::<&[u8], &[u8]>(src, dst, name, stop)?
+        || try_copy::<&str, ()>(src, dst, name, stop)?
     {
         return Ok(());
     }
@@ -1661,6 +1662,40 @@ mod tests {
             &AtomicBool::new(false),
             &DiskReservations::default(),
         )
+    }
+
+    /// Every file a shard has, the registry among them: its table of live indexes has a type of
+    /// its own, and a rewrite failed on it in every shard.
+    #[test]
+    fn a_rewrite_takes_every_file_of_a_real_shard() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || {
+            let config = storage::StorageConfig {
+                shard_path: dir.path().to_path_buf(),
+                ..Default::default()
+            };
+            storage::HybridStore::new(config, 1).unwrap()
+        };
+        {
+            let store = open();
+            for index in ["kept", "dropped"] {
+                store
+                    .store_schema_and_cache(index, &storage::IndexSchema::default())
+                    .unwrap();
+            }
+            store.delete_index_data("dropped", true).unwrap();
+            store.shutdown().unwrap();
+        }
+        let files = shard_redb_files(dir.path());
+        assert!(files.contains(&dir.path().join("_registry.redb")));
+        for file in &files {
+            rewrite(file, false).unwrap_or_else(|e| panic!("{}: {e:#}", file.display()));
+        }
+        let store = open();
+        assert_eq!(store.get_index_names().unwrap(), ["kept"]);
+        assert!(!store.index_exists("dropped"));
+        let marker = store.get_schema("dropped").unwrap().expect("its marker");
+        assert_eq!(marker.state, storage::SchemaState::Dropped);
     }
 
     /// Many small rows, then large ones written last, at the top of the file; then most of the

@@ -73,6 +73,11 @@ const MIGRATING_DIR: &str = "_migrating";
 /// An index's file while the upgrade copies it, in the index's directory.
 const SPLIT_PART_FILE: &str = "store.redb.split";
 
+/// In an index's directory while the index is being cleared: made before anything is deleted and
+/// removed last, so a clear that failed or was stopped is finished before the index is next used.
+/// No name of Tantivy's starts with `_`.
+pub(crate) const CLEAR_MARKER: &str = "_clearing";
+
 /// The cache the single-file layout's shard file is read with while it is split.
 const SPLIT_CACHE_BYTES: usize = 64 * 1024 * 1024;
 
@@ -104,13 +109,12 @@ pub fn upgrade_shard(shard: &Path, quick_repair: bool) -> Result<bool, StoreErro
     let old_file = shard.join(OLD_SHARD_FILE);
     let indices = shard.join(OLD_INDICES_DIR);
     let migrating = shard.join(MIGRATING_DIR);
-    // An index named `store.redb` or `indices` has a directory of that name once upgraded: only a
-    // `store.redb` file, or an `indices/` with no `store.redb` file in it, is the old layout
-    // (`indices/store.redb/` is the old layout's directory of an index named `store.redb`).
+    // An index named `store.redb` has a directory of that name once upgraded, so only a
+    // `store.redb` file is the old layout; for `indices/`, see [`is_old_indices_dir`].
     let old_layout = in_place_file.is_file()
         || old_file.exists()
         || migrating.exists()
-        || (indices.is_dir() && !indices.join(crate::store::INDEX_STORE_FILE).is_file());
+        || is_old_indices_dir(&indices);
     if !old_layout {
         return Ok(false);
     }
@@ -135,7 +139,7 @@ pub fn upgrade_shard(shard: &Path, quick_repair: bool) -> Result<bool, StoreErro
         fs::rename(&in_place_file, &old_file)?;
         sync_dir(shard)?;
     }
-    if indices.is_dir() && !indices.join(crate::store::INDEX_STORE_FILE).is_file() {
+    if is_old_indices_dir(&indices) {
         if migrating.exists() {
             return Err(upgrade_error(shard, "both indices/ and _migrating/ exist"));
         }
@@ -185,6 +189,25 @@ pub fn upgrade_shard(shard: &Path, quick_repair: bool) -> Result<bool, StoreErro
     Ok(true)
 }
 
+/// Whether `dir`, a shard's `indices/`, is the single-file layout's directory of indexes, rather
+/// than the directory of an index named `indices`.
+///
+/// The old one holds directories only: `indices/store.redb/` in it is an index of that name. An
+/// index's own holds its files, and has its Tantivy ones from the moment the upgrade moves it
+/// here, before the split gives it a `store.redb`: an upgrade stopped in between finds it so.
+fn is_old_indices_dir(dir: &Path) -> bool {
+    dir.is_dir()
+        && !["meta.json", ".managed.json", crate::store::INDEX_STORE_FILE]
+            .iter()
+            .any(|file| dir.join(file).is_file())
+}
+
+/// Whether the disk `shard` is on ignores case in file names, as macOS and Windows do by
+/// default: asked of `file`, one of the shard's own files, by its name in capitals.
+pub(crate) fn disk_ignores_case(shard: &Path, file: &str) -> bool {
+    shard.join(file.to_ascii_uppercase()).exists()
+}
+
 fn upgrade_error(shard: &Path, what: &str) -> StoreError {
     StoreError::CorruptIndex(format!(
         "upgrading {} to one storage file per index: {what}",
@@ -206,6 +229,7 @@ struct OldShardFile {
 fn read_old_shard_file(shard: &Path, db: &Database) -> Result<OldShardFile, StoreError> {
     use std::collections::{BTreeMap, BTreeSet};
 
+    let ignores_case = disk_ignores_case(shard, OLD_SHARD_FILE);
     let txn = db.begin_read()?;
     let mut rows: BTreeMap<String, Option<u64>> = BTreeMap::new();
     match txn.open_table(crate::store::TABLE_SCHEMA) {
@@ -247,8 +271,27 @@ fn read_old_shard_file(shard: &Path, db: &Database) -> Result<OldShardFile, Stor
             && let Some(name) = entry.file_name().to_str()
             && index_name_problem(name).is_none()
             && !rows.contains_key(name)
+            && !(ignores_case && rows.keys().any(|row| row.eq_ignore_ascii_case(name)))
         {
             live.insert(name.to_string());
+        }
+    }
+    // Two such indexes had one Tantivy directory between them, and would have one file now.
+    if ignores_case {
+        let mut names: Vec<&String> = live.iter().collect();
+        names.sort_by_key(|name| name.to_ascii_lowercase());
+        if let Some(pair) = names
+            .windows(2)
+            .find(|pair| pair[0].eq_ignore_ascii_case(pair[1]))
+        {
+            return Err(upgrade_error(
+                shard,
+                &format!(
+                    "the indexes '{}' and '{}' differ only in case, and this disk would keep \
+                     both in one directory; drop one of them with the release this data came from",
+                    pair[0], pair[1]
+                ),
+            ));
         }
     }
     for index in &live {
@@ -300,7 +343,7 @@ fn split_shard_file(shard: &Path, old: &Path, quick_repair: bool) -> Result<(), 
     }
 
     // The registry first, so a stop from here on finds every index and marker recorded.
-    let (registry, _) = Registry::open(shard, quick_repair)?;
+    let registry = Registry::open(shard, quick_repair)?;
     registry.register_all(&held.live, &held.dropped)?;
 
     let Some(keep) = largest(&db, &held.live)? else {
@@ -541,7 +584,7 @@ fn move_file(from: &Path, to: &Path) -> Result<(), StoreError> {
     }
 }
 
-fn remove_if_present(path: &Path) -> Result<(), StoreError> {
+pub(crate) fn remove_if_present(path: &Path) -> Result<(), StoreError> {
     match fs::remove_file(path) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
         _ => Ok(()),
@@ -566,14 +609,13 @@ pub(crate) fn sync_dir(_dir: &Path) -> Result<(), StoreError> {
 /// A directory of an index the registry does not list is a drop whose directory delete did not
 /// finish, or a create that did not reach its registration — the caller was never told it
 /// succeeded — and is deleted. Only a directory that looks like an index's is: one holding an
-/// index file, a Tantivy index, or nothing; anything else is left, with a warning. When the
-/// registry was only just `created`, it has never listed anything: each directory holding an
-/// index file is taken as the index it is, rather than deleted.
-pub(crate) fn settle_shard(
-    shard: &Path,
-    registry: &Registry,
-    created: bool,
-) -> Result<(), StoreError> {
+/// index file, a Tantivy index, or nothing; anything else is left, with a warning. A registry
+/// that has [never recorded](Registry::is_recorded) what the shard holds lists nothing for that
+/// reason alone: each directory holding an index file is taken as the index it is, rather than
+/// deleted, and what was found is recorded, even when it is nothing.
+pub(crate) fn settle_shard(shard: &Path, registry: &Registry) -> Result<(), StoreError> {
+    let recorded = registry.is_recorded()?;
+    let ignores_case = disk_ignores_case(shard, crate::registry::REGISTRY_FILE);
     let live: std::collections::HashSet<String> = registry.live_names()?.into_iter().collect();
     let mut adopted = Vec::new();
     for entry in fs::read_dir(shard)? {
@@ -589,20 +631,17 @@ pub(crate) fn settle_shard(
         else {
             continue;
         };
-        if live.contains(&name) {
+        if live.contains(&name)
+            || (ignores_case && live.iter().any(|held| held.eq_ignore_ascii_case(&name)))
+        {
             continue;
         }
         let dir = entry.path();
-        let has_file = dir.join(crate::store::INDEX_STORE_FILE).exists();
-        if created && has_file {
+        if !recorded && dir.join(crate::store::INDEX_STORE_FILE).exists() {
             adopted.push(name);
             continue;
         }
-        let looks_like_an_index = has_file
-            || dir.join("meta.json").exists()
-            || dir.join(".managed.json").exists()
-            || fs::read_dir(&dir)?.next().is_none();
-        if !looks_like_an_index {
+        if !looks_like_an_index(&dir)? {
             tracing::warn!(
                 shard = %shard.display(),
                 directory = %name,
@@ -625,7 +664,37 @@ pub(crate) fn settle_shard(
             indexes = ?adopted,
             "The shard had no registry; its index directories are registered as found"
         );
+    }
+    if !recorded {
         registry.register_all(&adopted, &[])?;
     }
+    Ok(())
+}
+
+/// Whether the directory `dir` is what an index leaves: its file, a Tantivy index, or nothing.
+fn looks_like_an_index(dir: &Path) -> Result<bool, StoreError> {
+    Ok(dir.join(crate::store::INDEX_STORE_FILE).exists()
+        || crate::store::unfinished(&dir.join(crate::store::INDEX_STORE_FILE)).exists()
+        || dir.join("meta.json").exists()
+        || dir.join(".managed.json").exists()
+        || fs::read_dir(dir)?.next().is_none())
+}
+
+/// Delete what an earlier index left in `dir`, before a new one of its name is made there.
+///
+/// Only for an index the registry does not list. A drop is decided in the registry and its
+/// directory deleted after, so a delete that failed part way leaves files behind that are
+/// nobody's, and that the next start would remove. Made over them, the new index would open the
+/// old one's file and serve its documents. A directory that does not look like an index's is
+/// left as it is, as [`settle_shard`] leaves it.
+pub(crate) fn clear_leftovers(dir: &Path) -> Result<(), StoreError> {
+    if !dir.is_dir() || !looks_like_an_index(dir)? {
+        return Ok(());
+    }
+    tracing::warn!(
+        directory = %dir.display(),
+        "Deleting what a drop that did not finish left of an index, before it is made again"
+    );
+    fs::remove_dir_all(dir)?;
     Ok(())
 }

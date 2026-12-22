@@ -203,6 +203,25 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
 
 ### Fixed
 
+- **A node no longer starts beside shards it could not open.** A shard that failed to open was
+  logged and skipped, and a node with every shard skipped took its data paths for empty ones: it
+  created new shards, answered as an empty node and accepted writes into them. A node with shards
+  on disk, none of which opens, now exits with an error. So does one with a shard whose upgrade to
+  this release's layout fails, naming what is in the way; shards are upgraded one at a time before
+  any opens. A single damaged shard is still reported while the others serve.
+- **A delete a shard could not finish is no longer answered as a success.** It is a `500`, with
+  each shard and its reason in the node's log.
+- **Two index names that differ only in case no longer share files on macOS and Windows.** `logs`
+  beside `Logs` was one directory on a disk that ignores case, so a write to either damaged the
+  other and dropping one deleted both. The second name is now refused (`400`), naming the index
+  that has it; Linux keeps the two apart as before. An upgrade from 0.3 that finds such a pair on
+  such a disk stops, naming both.
+- **A clear that fails or is interrupted is finished.** `DELETE /api/{index}` deletes the
+  documents, then their search segments; stopped in between, searches went on counting documents
+  that no longer existed. The next search or write of the index now finishes it first.
+- **Crash recovery fails on data it cannot read, rather than treating it as absent.** An index
+  whose documents could not be read while its last writes were replayed had those documents
+  removed from search; the open is now an error, and the documents stay.
 - **A tenant or a group in the main config file is no longer reported as an ignored setting.**
   Every `[security.tenants.<name>]` written in `cameodb.toml`, and every
   `[security.groups.<name>]`, logged "Ignoring unknown setting" at startup while it was applied.

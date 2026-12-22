@@ -3,6 +3,7 @@
 //! warmup, and schema storage.
 use crate::doc_codec::{DocDict, TABLE_DOC_DICT};
 use crate::index_state::{IndexLock, IndexLockGuard, IndexStates, WriterArc};
+use crate::layout::CLEAR_MARKER;
 use crate::*;
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -118,13 +119,14 @@ pub(crate) fn commit_writer_at(writer: &mut IndexWriter, seq: u64) -> Result<(),
 ///
 /// Reads `meta.json` and nothing else, so the cost does not move with the size of the index.
 /// `None` means the last commit predates the stamp; the caller resolves those from redb.
-pub(crate) fn tantivy_checkpoint_seq(tantivy_index: &Index) -> Option<u64> {
-    tantivy_index
-        .load_metas()
-        .ok()?
+/// A `meta.json` that cannot be read is an error: taken for no stamp, it would seed the sequence
+/// counter from an older checkpoint, below numbers already used.
+pub(crate) fn tantivy_checkpoint_seq(tantivy_index: &Index) -> Result<Option<u64>, StoreError> {
+    Ok(tantivy_index
+        .load_metas()?
         .payload
         .as_deref()
-        .and_then(decode_checkpoint_payload)
+        .and_then(decode_checkpoint_payload))
 }
 
 /// How many times a write reopens an index whose writer was detached under it before it
@@ -320,8 +322,30 @@ pub(crate) fn create_tantivy_index(path: &Path, schema: Schema) -> Result<Index,
 /// The name of an index's redb file in its directory, beside the Tantivy segments.
 pub(crate) const INDEX_STORE_FILE: &str = "store.redb";
 
+/// The name the redb file for `path` is made under, before it takes its own.
+pub(crate) fn unfinished(path: &Path) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".new");
+    path.with_file_name(name)
+}
+
+/// Make a new redb file at `path`: under another name, renamed once it is complete.
+///
+/// redb writes a new file in several steps, and one stopped among them is a file no open takes,
+/// not even to make it again: a shard whose registry was left so could not open.
+fn create_redb_file(builder: &redb::Builder, path: &Path) -> Result<Database, StoreError> {
+    let part = unfinished(path);
+    crate::layout::remove_if_present(&part)?;
+    let db = builder.create(&part)?;
+    fs::rename(&part, path)?;
+    if let Some(dir) = path.parent() {
+        crate::layout::sync_dir(dir)?;
+    }
+    Ok(db)
+}
+
 /// Open the redb file at `path` with a cache of `cache_bytes`, creating it if `create` and it
-/// does not exist.
+/// does not exist or is empty: an empty file holds nothing, and redb opens none.
 ///
 /// redb repairs a file it was not closed cleanly on before `open` returns, and without a
 /// recorded allocator state that repair walks the whole file. It is invisible unless reported:
@@ -334,9 +358,10 @@ pub(crate) fn open_redb_file(
     let mut builder = redb::Builder::new();
     builder.set_cache_size(cache_bytes);
     let file_size = match fs::metadata(path) {
+        Ok(metadata) if metadata.len() == 0 && create => return create_redb_file(&builder, path),
         Ok(metadata) => metadata.len(),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && create => {
-            return Ok(builder.create(path)?);
+            return create_redb_file(&builder, path);
         }
         Err(e) => return Err(e.into()),
     };
@@ -487,6 +512,12 @@ pub(crate) fn warm_segment(index: &str, segment_reader: &tantivy::SegmentReader)
 pub struct HybridStore {
     /// The shard's `_registry.redb`: which indexes it holds, and the drop markers.
     pub(crate) registry: Registry,
+    /// Whether the shard's disk ignores case in file names, so that two indexes whose names
+    /// differ only in case would share one directory.
+    ignores_case: bool,
+    /// Held while an index is made on such a disk, so two names that differ only in case are not
+    /// both found free.
+    creating: Mutex<()>,
     /// The cache an index's redb file is opened with; see [`Self::index_cache_bytes`].
     pub(crate) index_cache_bytes: usize,
     /// Everything this shard holds in memory for each index — writer, reader, counters,
@@ -560,8 +591,8 @@ impl HybridStore {
 
         crate::layout::upgrade_shard(&config.shard_path, config.quick_repair)?;
 
-        let (registry, created) = Registry::open(&config.shard_path, config.quick_repair)?;
-        crate::layout::settle_shard(&config.shard_path, &registry, created)?;
+        let registry = Registry::open(&config.shard_path, config.quick_repair)?;
+        crate::layout::settle_shard(&config.shard_path, &registry)?;
 
         let index_cache_bytes = Self::index_cache_bytes(&config);
         tracing::info!(
@@ -572,6 +603,11 @@ impl HybridStore {
         );
 
         Ok(HybridStore {
+            ignores_case: crate::layout::disk_ignores_case(
+                &config.shard_path,
+                crate::registry::REGISTRY_FILE,
+            ),
+            creating: Mutex::new(()),
             registry,
             index_cache_bytes,
             indexes: IndexStates::new(),
@@ -814,6 +850,22 @@ impl HybridStore {
         cache_bytes: usize,
         _file: &IndexLockGuard<'_>,
     ) -> Result<Option<Database>, StoreError> {
+        let new = create && !self.registry.is_live(index)?;
+        // Until it is registered, and asked again under the lock: a name that differs only in
+        // case may have been made since `path` was resolved, and the directory is then its own.
+        let _creating = (new && self.ignores_case).then(|| {
+            self.creating
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+        });
+        if new {
+            self.index_dir(index)?;
+            if let Some(dir) = path.parent()
+                && dir.exists()
+            {
+                crate::layout::clear_leftovers(dir)?;
+            }
+        }
         if path.exists() {
             let db = open_redb_file(path, cache_bytes, false)?;
             if create {
@@ -1276,7 +1328,7 @@ impl HybridStore {
         index: &str,
         tantivy_index: &Index,
     ) -> Result<u64, StoreError> {
-        let stamped = tantivy_checkpoint_seq(tantivy_index);
+        let stamped = tantivy_checkpoint_seq(tantivy_index)?;
         let persisted = self.get_persisted_committed_seq(index)?;
 
         if let Some(seq) = stamped.into_iter().chain(persisted).max() {
@@ -1428,17 +1480,23 @@ impl HybridStore {
 
         let wal_table = match read_txn.open_table(wal_table_def) {
             Ok(table) => table,
-            Err(_) => {
+            Err(redb::TableError::TableDoesNotExist(_)) => {
                 tracing::debug!(index = %index, "No WAL table found");
                 return Ok((0, max_wal_seq, last_committed_seq));
             }
+            Err(err) => return Err(err.into()),
         };
 
         // The document bodies, read from the same snapshot as the WAL so the two cannot
-        // disagree about what was committed.
+        // disagree about what was committed. No table means every document is deleted; one that
+        // cannot be read means nothing, and fails the open rather than delete them all.
         let data_table_name = format!("data_{}", index);
         let data_table_def = TableDefinition::<&str, &[u8]>::new(&data_table_name);
-        let data_table = read_txn.open_table(data_table_def).ok();
+        let data_table = match read_txn.open_table(data_table_def) {
+            Ok(table) => Some(table),
+            Err(redb::TableError::TableDoesNotExist(_)) => None,
+            Err(err) => return Err(err.into()),
+        };
 
         // Get schema for building documents
         let index_schema = self
@@ -1917,8 +1975,27 @@ impl HybridStore {
     /// separator, or one starting with the `_` of the shard's own files — can never become a
     /// path. That includes names read back from the registry or the filesystem: one
     /// construction site is what keeps the guarantee checkable.
+    ///
+    /// On a disk that ignores case, a name that differs only in case from an index this shard
+    /// holds is refused too: its directory is that index's, whose documents it would read, write
+    /// over and delete.
     pub fn index_dir(&self, index: &str) -> Result<PathBuf, StoreError> {
-        resolve_index_dir(&self.config.shard_path, index)
+        let dir = resolve_index_dir(&self.config.shard_path, index)?;
+        if self.ignores_case
+            && let Some(held) = self.registry.case_twin(index)?
+        {
+            return Err(StoreError::InvalidIndexName(format!(
+                "'{index}' differs only in case from the index '{held}', and this node's disk \
+                 keeps both in one directory"
+            )));
+        }
+        Ok(dir)
+    }
+
+    /// Whether the index directory `index_path` holds a built Tantivy index: not while a clear of
+    /// it is unfinished, whose segments are of documents already deleted.
+    pub(crate) fn is_built(index_path: &Path) -> bool {
+        index_path.join("meta.json").exists() && !index_path.join(CLEAR_MARKER).exists()
     }
 
     /// Opens `index`'s Tantivy index and writer, creating them from the stored schema if this
@@ -2010,6 +2087,8 @@ impl HybridStore {
         // reach the `create_dir_all` below.
         let index_path = self.index_dir(index)?;
         let init_start = Instant::now();
+
+        self.finish_clear(index, &index_path)?;
 
         // The index's file first, created and registered if this is a new index: the replay
         // below reads its WAL tail, and every write the writer takes goes to it. Opening it
@@ -2788,7 +2867,8 @@ impl HybridStore {
     ///
     /// **Without** `delete_schema`, the index stays, with its schema: its file loses the
     /// documents, the WAL, the dictionary and the recovery checkpoint in one transaction, and
-    /// the Tantivy files go, so the next write builds the index afresh.
+    /// the Tantivy files go, so the next write builds the index afresh. One that fails or is
+    /// stopped once the documents are gone is finished before the index is next used.
     pub fn delete_index_data(&self, index: &str, delete_schema: bool) -> Result<(), StoreError> {
         // Resolve (and validate) the directory before mutating any state, so an
         // invalid name cannot drop caches or redb tables on its way to failing.
@@ -2850,10 +2930,53 @@ impl HybridStore {
             return Ok(());
         }
 
-        // The documents only. The file is cleared through the handle the index holds, kept
-        // past the caches it is dropped with, or opened for this alone if it holds none.
+        if !index_path.exists() {
+            self.drop_index_caches(index, &reload, &file);
+            self.forget_doc_dict(index);
+            return Ok(());
+        }
+        let marker = index_path.join(CLEAR_MARKER);
+        fs::File::create(&marker)?.sync_all()?;
+        crate::layout::sync_dir(&index_path)?;
+        self.clear_documents(index, &index_path, &reload, &file)?;
+        tracing::debug!(index = %index, "Index cleared; its schema is kept");
+        Ok(())
+    }
+
+    /// Finish a clear of `index` that failed or was stopped, before the index is used again.
+    ///
+    /// Its rows and its segments go in two steps, so one that did only the first left a search
+    /// index of documents that no longer exist. Every open of an index's writer or reader comes
+    /// here first; without a marker it costs one look at the directory.
+    pub(crate) fn finish_clear(&self, index: &str, index_path: &Path) -> Result<(), StoreError> {
+        let marker = index_path.join(CLEAR_MARKER);
+        if !marker.exists() {
+            return Ok(());
+        }
+        let reload = self.indexes.lock(index, IndexLock::Reload);
+        let file = self.indexes.lock(index, IndexLock::File);
+        // Or a clear that was only under way, and has finished.
+        if !marker.exists() {
+            return Ok(());
+        }
+        tracing::warn!(index = %index, "Finishing a clear of the index that did not complete");
+        self.clear_documents(index, index_path, &reload, &file)
+    }
+
+    /// Delete the documents of `index`, whose directory holds the clear marker, and the marker.
+    /// Safe to run again after stopping at any point.
+    fn clear_documents(
+        &self,
+        index: &str,
+        index_path: &Path,
+        reload: &IndexLockGuard<'_>,
+        file: &IndexLockGuard<'_>,
+    ) -> Result<(), StoreError> {
+        // The file is cleared through the handle the index holds, kept past the caches it is
+        // dropped with, or opened for this alone if it holds none.
         let held = self.indexes.db(index);
-        self.drop_index_caches(index, &reload, &file);
+        self.drop_index_caches(index, reload, file);
+        let committing = std::cell::Cell::new(false);
         let clear = |db: &Database| -> Result<(), StoreError> {
             let mut write_txn = self.begin_write(db)?;
             write_txn.set_durability(Durability::Immediate)?;
@@ -2874,32 +2997,40 @@ impl HybridStore {
                 let mut meta_table = write_txn.open_table(TABLE_RECOVERY_META)?;
                 let _ = meta_table.remove(index)?;
             }
+            committing.set(true);
             write_txn.commit()?;
             Ok(())
         };
-        match held {
-            Some(db) => clear(&db)?,
-            None => {
-                self.with_index_db_locked(index, false, &file, clear)?;
+        let cleared = match held {
+            Some(db) => clear(&db),
+            None => self
+                .with_index_db_locked(index, false, file, clear)
+                .map(drop),
+        };
+        if let Err(err) = cleared {
+            // Refused before the commit, nothing was deleted, and nothing is left to finish.
+            if !committing.get() {
+                let _ = fs::remove_file(index_path.join(CLEAR_MARKER));
             }
+            return Err(err);
         }
         self.forget_doc_dict(index);
-        tracing::debug!(index = %index, "Index cleared; its schema is kept");
 
-        // The Tantivy files: everything in the directory but the index's own file.
-        if index_path.exists() {
-            for entry in fs::read_dir(&index_path)? {
-                let entry = entry?;
-                if entry.file_name() == INDEX_STORE_FILE {
-                    continue;
-                }
-                if entry.file_type()?.is_dir() {
-                    fs::remove_dir_all(entry.path())?;
-                } else {
-                    fs::remove_file(entry.path())?;
-                }
+        // The Tantivy files: everything in the directory but the index's own file, and the
+        // marker, which goes last.
+        for entry in fs::read_dir(index_path)? {
+            let entry = entry?;
+            if entry.file_name() == INDEX_STORE_FILE || entry.file_name() == CLEAR_MARKER {
+                continue;
+            }
+            if entry.file_type()?.is_dir() {
+                fs::remove_dir_all(entry.path())?;
+            } else {
+                fs::remove_file(entry.path())?;
             }
         }
+        crate::layout::sync_dir(index_path)?;
+        fs::remove_file(index_path.join(CLEAR_MARKER))?;
         Ok(())
     }
 
@@ -2954,7 +3085,7 @@ impl HybridStore {
 
         // A Tantivy index, not just the directory: the index's file is in the directory from
         // before its first segment.
-        if index_path.join("meta.json").exists() {
+        if Self::is_built(&index_path) {
             let tantivy_index = open_tantivy_index(&index_path)?;
 
             // Derive schema from Tantivy (indexed fields only, excludes 'id')
@@ -3068,7 +3199,7 @@ impl HybridStore {
         fields: &[String],
     ) -> Result<Vec<String>, StoreError> {
         let index_path = self.index_dir(index)?;
-        if !index_path.join("meta.json").exists() {
+        if !Self::is_built(&index_path) {
             return Ok(Vec::new());
         }
         let built = open_tantivy_index(&index_path)?.schema();
@@ -3093,7 +3224,8 @@ impl HybridStore {
             match read_txn.open_table(wal_table_def) {
                 Ok(table) => Ok(table.len()?),
                 // No table at all: the index has never been written to.
-                Err(_) => Ok(0),
+                Err(redb::TableError::TableDoesNotExist(_)) => Ok(0),
+                Err(err) => Err(err.into()),
             }
         })?;
         Ok(pending.unwrap_or(0))
@@ -3139,7 +3271,8 @@ impl HybridStore {
         let persisted = self.read_index(index, |read_txn| {
             match read_txn.open_table(TABLE_RECOVERY_META) {
                 Ok(meta_table) => Ok(meta_table.get(index)?.map(|guard| guard.value())),
-                Err(_) => Ok(None), // Table doesn't exist yet
+                Err(redb::TableError::TableDoesNotExist(_)) => Ok(None),
+                Err(err) => Err(err.into()),
             }
         })?;
         Ok(persisted.flatten())

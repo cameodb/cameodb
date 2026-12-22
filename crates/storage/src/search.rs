@@ -605,7 +605,8 @@ impl HybridStore {
 
         // Slow path: Index not cached, need to open and cache it
         let index_path = self.index_dir(index)?;
-        if !index_path.exists() || !index_path.join("meta.json").exists() {
+        self.finish_clear(index, &index_path)?;
+        if !Self::is_built(&index_path) {
             return Ok(None);
         }
 
@@ -2016,7 +2017,7 @@ impl HybridStore {
                 // This ensures empty indexes (after schema creation) are counted
                 let tantivy_index_exists = self
                     .index_dir(index_name)
-                    .map(|p| p.join("meta.json").exists())
+                    .map(|p| Self::is_built(&p))
                     .unwrap_or(false);
 
                 per_index.insert(
@@ -2119,7 +2120,7 @@ impl HybridStore {
             return Some(reader.searcher().schema().clone());
         }
         let index_path = self.index_dir(index).ok()?;
-        if !index_path.join("meta.json").exists() {
+        if !Self::is_built(&index_path) {
             return None;
         }
         match open_tantivy_index(&index_path) {
@@ -2176,7 +2177,7 @@ impl HybridStore {
         let Ok(index_path) = self.index_dir(index) else {
             return listed;
         };
-        if !index_path.join("meta.json").exists() {
+        if !Self::is_built(&index_path) {
             return listed;
         }
         let searcher = match open_tantivy_index(&index_path).and_then(|opened| {

@@ -4131,6 +4131,120 @@ async fn a_first_boot_budgets_every_shard_as_one_of_all() {
     assert_eq!(budgets, vec![2, 2]);
 }
 
+/// A node on `dir`, opening the shards it finds there.
+async fn node_on(dir: &std::path::Path) -> Result<NodeOrchestrator, OrchestratorError> {
+    NodeOrchestrator::new(
+        NodeConfig {
+            storage_path: dir.to_path_buf(),
+            storage_paths: vec![dir.to_path_buf()],
+            max_shards: 4,
+            ..NodeConfig::default()
+        },
+        NodeIdentity::new(),
+        10,
+        4,
+    )
+    .await
+}
+
+/// The shard directories under `dir`, sorted, of a node started there with `count` new shards
+/// and stopped.
+async fn stopped_node_with_shards(dir: &std::path::Path, count: usize) -> Vec<PathBuf> {
+    let mut orchestrator = node_on(dir).await.expect("a first start");
+    assert_eq!(orchestrator.create_initial_shards(count).await, count);
+    orchestrator.shutdown_all_shards().await.expect("shutdown");
+    drop(orchestrator);
+    shard_directories(dir)
+}
+
+fn shard_directories(dir: &std::path::Path) -> Vec<PathBuf> {
+    let mut shards: Vec<PathBuf> = std::fs::read_dir(dir)
+        .expect("read the data directory")
+        .map(|entry| entry.expect("entry").path())
+        .filter(|path| {
+            path.file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with("shard-"))
+        })
+        .collect();
+    shards.sort();
+    shards
+}
+
+/// A shard whose upgrade fails stops the start, naming what to do. It used to be skipped: the
+/// node served without that shard's documents, and with every shard skipped it created new empty
+/// ones beside them and took writes there.
+#[tokio::test]
+async fn a_shard_that_cannot_be_upgraded_stops_the_start() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let shards = stopped_node_with_shards(dir.path(), 2).await;
+    // The old layout's `indices/`, holding what is no index: the upgrade refuses it.
+    let stray = shards[1].join("indices");
+    std::fs::create_dir(&stray).expect("indices/");
+    std::fs::write(stray.join(".DS_Store"), b"").expect("a stray file");
+
+    let err = node_on(dir.path())
+        .await
+        .expect_err("a start with a shard left behind")
+        .to_string();
+    assert!(err.contains(".DS_Store"), "{err}");
+    assert_eq!(shard_directories(dir.path()), shards, "no shard was added");
+
+    // The remedy the error names, and the node is whole again.
+    std::fs::remove_dir_all(shards[1].join("_migrating")).expect("remove the stray file");
+    let node = node_on(dir.path()).await.expect("a start");
+    assert_eq!(node.shard_count(), 2);
+}
+
+/// One damaged shard of several is reported and the others serve, as before. None opening is no
+/// node to start: its caller creates shards on a node that has none, and would put new empty
+/// ones beside the data.
+#[tokio::test]
+async fn a_node_none_of_whose_shards_open_does_not_start() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let shards = stopped_node_with_shards(dir.path(), 2).await;
+    std::fs::write(shards[0].join("_registry.redb"), b"damaged").expect("damage");
+    let mut node = node_on(dir.path()).await.expect("one shard opens");
+    assert_eq!(node.shard_count(), 1);
+    node.shutdown_all_shards().await.expect("shutdown");
+    drop(node);
+
+    std::fs::write(shards[1].join("_registry.redb"), b"damaged").expect("damage");
+    let err = node_on(dir.path())
+        .await
+        .expect_err("a start with no shard open")
+        .to_string();
+    assert!(err.contains("none of the 2 shards"), "{err}");
+    assert_eq!(shard_directories(dir.path()), shards);
+}
+
+/// A shard that could not finish a delete is the delete's answer, not a line in the log beside
+/// a success.
+#[tokio::test]
+async fn a_delete_a_shard_could_not_finish_is_not_a_success() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let mut node = node_on(dir.path()).await.expect("a first start");
+    assert_eq!(node.create_initial_shards(1).await, 1);
+    // A file where the index's directory would be: there is no directory to delete.
+    let shard = shard_directories(dir.path()).remove(0);
+    std::fs::write(shard.join("docs"), b"not a directory").expect("write");
+
+    let err = node
+        .orch_delete_index("docs", true)
+        .await
+        .expect_err("the shard could not delete it")
+        .to_string();
+    assert!(
+        err.contains("docs") && err.contains("1 of 1 shard"),
+        "{err}"
+    );
+
+    let done = node
+        .orch_delete_index("other", true)
+        .await
+        .expect("nothing to delete");
+    assert_eq!(done["success"], true);
+}
+
 /// A shadow field as the schema records one: the caller's name for the key, carrying no
 /// column of its own.
 fn shadow_field(name: &str) -> FieldDef {

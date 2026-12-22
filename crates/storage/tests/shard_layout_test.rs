@@ -555,6 +555,88 @@ fn a_drop_stopped_after_its_marker_is_finished_on_the_next_start() {
     assert_eq!(stored(&store, "keep", 3), Some(body("keep", 3)));
 }
 
+/// A shard whose registry is lost takes its index directories as the indexes they are. A start
+/// that creates the new registry and stops before it lists them must not leave the next one
+/// reading "no index is listed" as "every directory is a drop to finish".
+#[test]
+fn a_start_stopped_before_a_lost_registry_is_rebuilt_loses_no_index() {
+    let temp = TempDir::new().unwrap();
+    let shard = temp.path();
+    {
+        let store = open(shard);
+        fill(&store, "alpha", 10);
+        fill(&store, "beta", 5);
+        store.shutdown().expect("shutdown");
+    }
+    std::fs::remove_file(shard.join("_registry.redb")).unwrap();
+    // What the stopped start leaves: a registry file with nothing recorded in it.
+    drop(Database::create(shard.join("_registry.redb")).unwrap());
+
+    {
+        let store = open(shard);
+        assert_eq!(store.get_index_names().unwrap(), ["alpha", "beta"]);
+        assert_eq!(stored(&store, "alpha", 3), Some(body("alpha", 3)));
+        assert_eq!(hits(&store, "beta", "*"), 5);
+        store.shutdown().expect("shutdown");
+    }
+
+    // Listed from then on: a directory it does not list is an unfinished create again.
+    std::fs::create_dir_all(shard.join("unfinished")).unwrap();
+    std::fs::write(shard.join("unfinished/store.redb"), b"").unwrap();
+    let store = open(shard);
+    assert!(!shard.join("unfinished").exists());
+    assert_eq!(store.get_index_names().unwrap(), ["alpha", "beta"]);
+}
+
+/// A shard that has never held an index settles its registry at its first open, so an
+/// unfinished create found at the second is undone rather than taken for an index.
+#[test]
+fn a_new_shard_settles_its_registry_at_its_first_open() {
+    let temp = TempDir::new().unwrap();
+    let shard = temp.path();
+    open(shard).shutdown().expect("shutdown");
+    std::fs::create_dir_all(shard.join("unfinished")).unwrap();
+    std::fs::write(shard.join("unfinished/store.redb"), b"").unwrap();
+    let store = open(shard);
+    assert!(!shard.join("unfinished").exists());
+    assert!(store.get_index_names().unwrap().is_empty());
+}
+
+/// A drop whose directory delete failed part way leaves files of the old index behind while the
+/// node runs on. The name created again is a new index: none of them is served as its own.
+#[test]
+fn a_name_created_over_the_leftovers_of_its_drop_starts_empty() {
+    for leftover in ["everything", "only the segments"] {
+        let temp = TempDir::new().unwrap();
+        let shard = temp.path().join("shard");
+        let aside = temp.path().join("aside");
+        {
+            let store = open(&shard);
+            fill(&store, "doomed", 10);
+            store.shutdown().expect("shutdown");
+        }
+        copy_dir(&shard.join("doomed"), &aside);
+        if leftover == "only the segments" {
+            std::fs::remove_file(aside.join("store.redb")).unwrap();
+        }
+
+        let store = open(&shard);
+        store.delete_index_data("doomed", true).unwrap();
+        // The files the delete could not remove.
+        copy_dir(&aside, &shard.join("doomed"));
+
+        fill(&store, "doomed", 2);
+        assert_eq!(store.document_count("doomed").unwrap(), 2, "{leftover}");
+        assert_eq!(hits(&store, "doomed", "*"), 2, "{leftover}");
+        assert_eq!(stored(&store, "doomed", 7), None, "{leftover}");
+        assert_eq!(
+            stored(&store, "doomed", 1),
+            Some(body("doomed", 1)),
+            "{leftover}"
+        );
+    }
+}
+
 #[test]
 fn a_dropped_index_is_its_directory_deleted() {
     let temp = TempDir::new().unwrap();
@@ -605,8 +687,284 @@ fn the_storage_crate_refuses_a_name_the_http_rule_refuses() {
     drop(store);
     let registry = Database::open(shard.join("_registry.redb")).expect("the registry is intact");
     let txn = registry.begin_read().unwrap();
-    let listed = txn.list_tables().unwrap().count();
+    let listed = txn.open_table(LIVE).unwrap().iter().unwrap().count();
     assert_eq!(listed, 0, "nothing was registered");
+}
+
+/// Whether the disk `dir` is on ignores case in file names.
+fn ignores_case(dir: &Path) -> bool {
+    std::fs::write(dir.join("_probe"), b"").unwrap();
+    let ignores = dir.join("_PROBE").exists();
+    std::fs::remove_file(dir.join("_probe")).unwrap();
+    ignores
+}
+
+/// On a disk that ignores case, `logs` is the directory of `Logs`: the name is refused, before
+/// anything is read, written or deleted there. On any other the two are two indexes.
+#[test]
+fn a_name_that_differs_only_in_case_never_touches_the_index_that_has_it() {
+    let temp = TempDir::new().unwrap();
+    let shard = temp.path().join("shard");
+    let store = open(&shard);
+    fill(&store, "Logs", 10);
+    store.shutdown().expect("shutdown");
+    drop(store);
+
+    // Closed, the older index's file would open under the other name too.
+    let store = open(&shard);
+    if ignores_case(temp.path()) {
+        let put = WalOp::Put {
+            id: "x".to_string(),
+            json_blob: Some(json!({"n": 1})),
+        };
+        for refused in [
+            store.store_schema_and_cache("logs", &IndexSchema::default()),
+            store.apply_write("logs", put).map(drop),
+            store.delete_index_data("logs", false),
+            store.delete_index_data("logs", true),
+        ] {
+            let Err(StoreError::InvalidIndexName(why)) = &refused else {
+                panic!("{refused:?}");
+            };
+            assert!(why.contains("'Logs'"), "{why}");
+        }
+        assert_eq!(store.get_index_names().unwrap(), ["Logs"]);
+    } else {
+        fill(&store, "logs", 3);
+        assert_eq!(hits(&store, "logs", "*"), 3);
+        store.delete_index_data("logs", true).unwrap();
+    }
+    assert_eq!(hits(&store, "Logs", "*"), 10);
+    assert_eq!(stored(&store, "Logs", 4), Some(body("Logs", 4)));
+
+    // Dropped, the name is free in either case.
+    store.delete_index_data("Logs", true).unwrap();
+    fill(&store, "logs", 2);
+    assert_eq!(hits(&store, "logs", "*"), 2);
+    store.shutdown().expect("shutdown");
+    drop(store);
+    let store = open(&shard);
+    assert_eq!(store.get_index_names().unwrap(), ["logs"]);
+    assert_eq!(hits(&store, "logs", "*"), 2);
+}
+
+/// Two indexes of the old layout that differ only in case cannot each have a directory on a disk
+/// that ignores it: the upgrade says so, and leaves the shard's file as it was.
+#[test]
+fn an_upgrade_does_not_merge_two_names_that_differ_only_in_case() {
+    let temp = TempDir::new().unwrap();
+    let shard = temp.path().join("shard");
+    {
+        let store = open(&shard);
+        fill(&store, "Logs", 10);
+        store.shutdown().expect("shutdown");
+    }
+    fold_into_old_layout(&shard);
+    {
+        let db = Database::open(shard.join("store.redb")).unwrap();
+        let txn = db.begin_write().unwrap();
+        {
+            let mut schemas = txn.open_table(SCHEMA).unwrap();
+            let row = schemas.get("Logs").unwrap().unwrap().value().to_vec();
+            schemas.insert("logs", row.as_slice()).unwrap();
+            let name = "data_logs";
+            txn.open_table(TableDefinition::<&str, &[u8]>::new(name))
+                .unwrap()
+                .insert("doc-0", b"{}".as_slice())
+                .unwrap();
+        }
+        txn.commit().unwrap();
+    }
+    let opened = HybridStore::new(config(&shard), 1);
+    if !ignores_case(temp.path()) {
+        assert_eq!(opened.unwrap().get_index_names().unwrap(), ["Logs", "logs"]);
+        return;
+    }
+    let why = opened.err().expect("refused").to_string();
+    assert!(why.contains("'Logs' and 'logs'"), "{why}");
+    let (tables, rows) = tables_and_schema_rows(&shard.join("_store.redb"));
+    assert_eq!(rows, ["Logs", "logs"]);
+    assert!(tables.contains(&"data_Logs".to_string()), "{tables:?}");
+}
+
+/// The index named `indices` moved to its place by an upgrade stopped before the split: its
+/// directory is not the old layout's, and is not taken apart as one.
+#[test]
+fn an_upgrade_stopped_with_the_index_named_indices_moved_finishes() {
+    for all_moved in [false, true] {
+        let temp = TempDir::new().unwrap();
+        let shard = temp.path();
+        let names = ["indices", "other"];
+        let before = {
+            let store = open(shard);
+            for name in names {
+                fill(&store, name, 20);
+            }
+            let before = snapshot(&store, &names, 20);
+            store.shutdown().expect("shutdown");
+            before
+        };
+        fold_into_old_layout(shard);
+        std::fs::rename(shard.join("store.redb"), shard.join("_store.redb")).unwrap();
+        std::fs::rename(shard.join("indices"), shard.join("_migrating")).unwrap();
+        std::fs::rename(shard.join("_migrating/indices"), shard.join("indices")).unwrap();
+        if all_moved {
+            std::fs::rename(shard.join("_migrating/other"), shard.join("other")).unwrap();
+            std::fs::remove_dir(shard.join("_migrating")).unwrap();
+        }
+
+        let store = open(shard);
+        assert_new_layout(shard, &names);
+        assert_eq!(snapshot(&store, &names, 20), before, "{all_moved}");
+        for name in names {
+            assert_eq!(hits(&store, name, "*"), 20, "{name} {all_moved}");
+        }
+    }
+}
+
+/// A file whose create was cut short is made again, and the shard opens with what it holds.
+#[test]
+fn a_storage_file_left_empty_or_unfinished_is_made_again() {
+    let temp = TempDir::new().unwrap();
+    let shard = temp.path();
+    {
+        let store = open(shard);
+        fill(&store, "alpha", 10);
+        store.shutdown().expect("shutdown");
+    }
+    std::fs::write(shard.join("_registry.redb"), b"").unwrap();
+    std::fs::write(shard.join("_registry.redb.new"), b"half a file").unwrap();
+    std::fs::create_dir_all(shard.join("beta")).unwrap();
+    std::fs::write(shard.join("beta/store.redb.new"), b"half a file").unwrap();
+
+    let store = open(shard);
+    assert_eq!(store.get_index_names().unwrap(), ["alpha"]);
+    assert_eq!(hits(&store, "alpha", "*"), 10);
+    assert!(!shard.join("beta").exists(), "a create that did not finish");
+    fill(&store, "beta", 3);
+    assert_eq!(hits(&store, "beta", "*"), 3);
+    for file in ["_registry.redb.new", "beta/store.redb.new"] {
+        assert!(!shard.join(file).exists(), "{file}");
+    }
+}
+
+/// A clear stopped after the documents' rows went and before their segments did. The next use of
+/// the index finishes it, a search or a write, and what is written after stays.
+#[test]
+fn a_clear_stopped_half_way_is_finished_before_the_index_is_used() {
+    for write_first in [false, true] {
+        let temp = TempDir::new().unwrap();
+        let shard = temp.path().join("shard");
+        let aside = temp.path().join("aside");
+        {
+            let store = open(&shard);
+            fill(&store, "docs", 10);
+            store.shutdown().expect("shutdown");
+        }
+        copy_dir(&shard.join("docs"), &aside);
+        std::fs::remove_file(aside.join("store.redb")).unwrap();
+        {
+            let store = open(&shard);
+            store.delete_index_data("docs", false).unwrap();
+            assert!(!shard.join("docs/_clearing").exists());
+            store.shutdown().expect("shutdown");
+        }
+        // As the stop left it: the rows gone, the segments and the marker there.
+        copy_dir(&aside, &shard.join("docs"));
+        std::fs::write(shard.join("docs/_clearing"), b"").unwrap();
+
+        let store = open(&shard);
+        if !write_first {
+            assert_eq!(hits(&store, "docs", "*"), 0);
+        }
+        fill(&store, "docs", 2);
+        assert_eq!(hits(&store, "docs", "*"), 2, "{write_first}");
+        assert!(!shard.join("docs/_clearing").exists());
+        store.shutdown().expect("shutdown");
+        drop(store);
+        let store = open(&shard);
+        assert_eq!(hits(&store, "docs", "*"), 2, "{write_first}");
+        assert_eq!(store.document_count("docs").unwrap(), 2);
+    }
+}
+
+/// A clear that fails on a file it cannot delete, in a node that runs on: the deleted documents
+/// are not searched, and once the cause is gone the next use finishes it.
+#[cfg(unix)]
+#[test]
+fn a_clear_that_failed_serves_none_of_the_deleted_documents() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = TempDir::new().unwrap();
+    let shard = temp.path();
+    let store = open(shard);
+    fill(&store, "docs", 10);
+    let stuck = shard.join("docs/stuck");
+    std::fs::create_dir_all(&stuck).unwrap();
+    std::fs::write(stuck.join("file"), b"").unwrap();
+    let mode = |mode| std::fs::set_permissions(&stuck, PermissionsExt::from_mode(mode)).unwrap();
+    mode(0o555);
+
+    let cleared = store.delete_index_data("docs", false);
+    let searched = store.search_documents("docs", "*", 10, None);
+    mode(0o755);
+    cleared.expect_err("a file could not be deleted");
+    if let Ok(found) = searched {
+        assert_eq!(found.hits.len(), 0);
+    }
+    assert_eq!(hits(&store, "docs", "*"), 0);
+    fill(&store, "docs", 2);
+    assert_eq!(hits(&store, "docs", "*"), 2);
+}
+
+/// A tail to replay, and a documents table that cannot be read: the open fails, rather than take
+/// every document in the tail for a deleted one.
+#[test]
+fn a_replay_that_cannot_read_the_documents_fails_and_deletes_none() {
+    let temp = TempDir::new().unwrap();
+    let live = temp.path().join("live");
+    let crashed = temp.path().join("crashed");
+    let store = open(&live);
+    fill(&store, "docs", 10);
+    for n in 0..5 {
+        store
+            .apply_write(
+                "docs",
+                WalOp::Put {
+                    id: format!("doc-{n}"),
+                    json_blob: Some(body("docs", n + 100)),
+                },
+            )
+            .expect("write");
+    }
+    copy_dir(&live, &crashed);
+    drop(store);
+
+    let data = TableDefinition::<&str, &[u8]>::new("data_docs");
+    let aside = TableDefinition::<&str, &[u8]>::new("aside");
+    let unreadable = TableDefinition::<u64, u64>::new("data_docs");
+    let file = crashed.join("docs/store.redb");
+    {
+        let db = Database::open(&file).unwrap();
+        let txn = db.begin_write().unwrap();
+        txn.rename_table(data, aside).unwrap();
+        txn.open_table(unreadable).unwrap();
+        txn.commit().unwrap();
+    }
+    {
+        let store = open(&crashed);
+        assert!(store.open_index("docs").is_err());
+    }
+    {
+        let db = Database::open(&file).unwrap();
+        let txn = db.begin_write().unwrap();
+        txn.delete_table(unreadable).unwrap();
+        txn.rename_table(aside, data).unwrap();
+        txn.commit().unwrap();
+    }
+    let store = open(&crashed);
+    store.open_index("docs").expect("open");
+    assert_eq!(hits(&store, "docs", "*"), 10);
+    assert_eq!(stored(&store, "docs", 2), Some(body("docs", 102)));
 }
 
 /// Whether some other open of `path` would succeed: redb refuses a file this process has open.

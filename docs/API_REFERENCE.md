@@ -1610,13 +1610,21 @@ curl -s -X DELETE http://localhost:9480/api/books
 **Response:**
 ```json
 {
-  "success": true,
+  "status": "success",
+  "message": "Index deleted everywhere it was held",
   "index": "books",
-  "deleted_from_shards": 4,
-  "total_shards": 4,
-  "errors": null
+  "delete_schema": false
 }
 ```
+
+A delete this node could not finish, a file it could not remove for instance, is a `500`; the
+node's log names each shard and its reason. Repeat it; with `?delete_schema=true` the index is
+gone all the same, and what is left on disk is removed by the next write to its name or the
+node's next start. Without it, once the documents have started to go the next search or write of
+the index finishes the delete.
+
+On macOS and Windows, whose disks ignore case in file names by default, a name that differs only
+in case from an index the node holds is refused on every route (`400`), naming that index.
 
 By default the schema is kept, so the name keeps its declared fields and the next write rebuilds
 the data against them — the rebuild path above. `?delete_schema=true` drops the schema too: the

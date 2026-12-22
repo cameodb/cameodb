@@ -32,12 +32,24 @@ pub(crate) struct Registry {
 }
 
 impl Registry {
-    /// Open the shard's registry, creating it if there is none; whether it was created.
-    pub(crate) fn open(shard_path: &Path, quick_repair: bool) -> Result<(Self, bool), StoreError> {
+    /// Open the shard's registry, creating it if there is none.
+    pub(crate) fn open(shard_path: &Path, quick_repair: bool) -> Result<Self, StoreError> {
         let path = shard_path.join(REGISTRY_FILE);
-        let created = !path.exists();
         let db = crate::store::open_redb_file(&path, REGISTRY_CACHE_BYTES, true)?;
-        Ok((Self { db, quick_repair }, created))
+        Ok(Self { db, quick_repair })
+    }
+
+    /// Whether this registry has ever recorded what the shard holds, an empty list included.
+    ///
+    /// Asked of the table and not of the file: a start creates the file first and records the
+    /// list last, and one stopped in between leaves a registry that lists nothing because
+    /// nobody has written to it. Read as a list, it would name every index directory a leftover.
+    pub(crate) fn is_recorded(&self) -> Result<bool, StoreError> {
+        match self.db.begin_read()?.open_table(TABLE_LIVE) {
+            Ok(_) => Ok(true),
+            Err(redb::TableError::TableDoesNotExist(_)) => Ok(false),
+            Err(err) => Err(err.into()),
+        }
     }
 
     fn begin_write(&self) -> Result<redb::WriteTransaction, StoreError> {
@@ -70,6 +82,18 @@ impl Registry {
             Err(redb::TableError::TableDoesNotExist(_)) => Ok(false),
             Err(err) => Err(err.into()),
         }
+    }
+
+    /// The index this shard holds whose name differs from `index` only in case, when it does not
+    /// hold `index` itself. On a disk that ignores case the two would share one directory.
+    pub(crate) fn case_twin(&self, index: &str) -> Result<Option<String>, StoreError> {
+        if self.is_live(index)? {
+            return Ok(None);
+        }
+        Ok(self
+            .live_names()?
+            .into_iter()
+            .find(|held| held.eq_ignore_ascii_case(index)))
     }
 
     /// The version `index` was dropped at, if a drop marker for it is kept.
