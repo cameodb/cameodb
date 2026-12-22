@@ -1,6 +1,8 @@
 # Release checklist
 
-CameoDB has no CI. Verification is manual and this file is the record of it — copy the
+CI runs `deps.sh` and `cargo test --workspace` on every push and pull request to `develop`
+and `main`, and on `main` also the tests on macOS and the Windows build. The other suites,
+the cluster, the upgrade and the benchmarks run by hand, and this file is the record of them — copy the
 template to the bottom of this document, fill it in per release, and commit it. An empty
 box is a question that has not been answered, not a formality.
 

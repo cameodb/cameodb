@@ -696,6 +696,12 @@ const SEED_REDIAL_CONNECTED_CHECK: Duration = Duration::from_secs(5);
 /// else dials a node that is not itself a seed. Only a node with *no* connection redials: one
 /// connected peer is enough for Kademlia to find the rest, and dialing a seed by address alone
 /// while connected to it would open a duplicate connection.
+///
+/// From a fresh port, never the listening one that libp2p dials from by default. Two nodes started
+/// together dial each other at once, between the same two listening ports, and when those dials
+/// collide the system holds that pair of addresses for a while. macOS then refuses each redial
+/// over it with "address already in use", which libp2p does not take as a reason to try another
+/// port, and both nodes redial in step: they stayed apart for over a minute.
 struct SeedRedial {
     seeds: Vec<Multiaddr>,
     backoff: Duration,
@@ -736,7 +742,11 @@ impl SeedRedial {
             "No connected peers; redialing seed nodes"
         );
         for addr in &self.seeds {
-            if let Err(e) = swarm.dial(addr.clone()) {
+            let opts = DialOpts::unknown_peer_id()
+                .address(addr.clone())
+                .allocate_new_port()
+                .build();
+            if let Err(e) = swarm.dial(opts) {
                 debug!("Seed redial to {} not started: {}", addr, e);
             }
         }
@@ -755,7 +765,7 @@ impl SeedRedial {
 /// again: seeds are not redialed while any peer is connected, and Kademlia raises no event for a
 /// peer it already knows. Dialed by peer id, so Kademlia supplies the addresses it holds, and
 /// only when not connected or dialing, so a dial left hanging on a frozen peer is not stacked on:
-/// it completes when the peer resumes.
+/// it completes when the peer resumes. From a fresh port, as [`SeedRedial`] does and why.
 #[derive(Default)]
 struct LostPeerRedial {
     peers: HashMap<PeerId, (Duration, tokio::time::Instant)>,
@@ -808,6 +818,7 @@ impl LostPeerRedial {
             }
             let opts = DialOpts::peer_id(*peer)
                 .condition(PeerCondition::DisconnectedAndNotDialing)
+                .allocate_new_port()
                 .build();
             match swarm.dial(opts) {
                 Ok(()) => debug!(%peer, next_in_secs = backoff.as_secs(), "Redialing lost peer"),
@@ -1300,6 +1311,85 @@ mod tests {
         let (again_key, again) = load_node_identity(dir.path()).expect("second boot");
         assert_eq!(first.uuid, again.uuid);
         assert_eq!(first_key.public(), again_key.public());
+    }
+
+    /// Redials leave from a port of their own: the listening port, where a plain dial starts, can
+    /// be refused for the pair of addresses it makes with the peer's.
+    #[tokio::test]
+    async fn redials_do_not_leave_from_the_listening_port() {
+        /// The port the next connection to `seed` comes from, with `swarm` driven meanwhile.
+        async fn dialed_from(
+            swarm: &mut libp2p::Swarm<DhtBehaviour>,
+            seed: &tokio::net::TcpListener,
+        ) -> u16 {
+            let accepted = async {
+                loop {
+                    select! {
+                        accepted = seed.accept() => break accepted.expect("accept").1.port(),
+                        _ = swarm.select_next_some() => {}
+                    }
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(10), accepted)
+                .await
+                .expect("the seed is dialed")
+        }
+
+        let keypair = Keypair::generate_ed25519();
+        let behaviour = DhtBehaviour::new(
+            PeerId::from(keypair.public()),
+            Some(libp2p::kad::Mode::Server),
+            keypair.public(),
+            Uuid::new_v4(),
+            "redial".to_string(),
+            1024 * 1024,
+            5,
+        )
+        .expect("behaviour");
+        let mut swarm = SwarmBuilder::with_existing_identity(keypair)
+            .with_tokio()
+            .with_tcp(
+                tcp::Config::default(),
+                noise::Config::new,
+                yamux::Config::default,
+            )
+            .expect("transport")
+            .with_behaviour(|_| Ok(behaviour))
+            .expect("swarm")
+            .build();
+        swarm
+            .listen_on("/ip4/127.0.0.1/tcp/0".parse().unwrap())
+            .expect("listen");
+        let own = loop {
+            if let SwarmEvent::NewListenAddr { address, .. } = swarm.select_next_some().await {
+                let port = address.iter().find_map(|part| match part {
+                    libp2p::multiaddr::Protocol::Tcp(port) => Some(port),
+                    _ => None,
+                });
+                break port.expect("a TCP port");
+            }
+        };
+        // Accepts and never answers, so the swarm stays without a peer.
+        let seed = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("seed");
+        let addr: Multiaddr = format!("/ip4/127.0.0.1/tcp/{}", seed.local_addr().unwrap().port())
+            .parse()
+            .unwrap();
+
+        swarm.dial(addr.clone()).expect("dial");
+        assert_eq!(dialed_from(&mut swarm, &seed).await, own, "a plain dial");
+
+        SeedRedial::new(vec![addr.clone()]).check(&mut swarm, &mut SwarmRuntimeMetrics::default());
+        assert_ne!(dialed_from(&mut swarm, &seed).await, own, "a seed redial");
+
+        let peer = PeerId::random();
+        swarm.behaviour_mut().kademlia.add_address(&peer, addr);
+        let mut lost = LostPeerRedial::default();
+        lost.peers
+            .insert(peer, (SEED_REDIAL_FIRST, tokio::time::Instant::now()));
+        lost.redial_due(&mut swarm);
+        assert_ne!(dialed_from(&mut swarm, &seed).await, own, "a lost peer's");
     }
 
     /// A file that is there and cannot be used stops the start, and is left as it was for an

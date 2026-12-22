@@ -228,6 +228,10 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
 
 ### Fixed
 
+- **Two nodes started at the same moment find each other.** Nodes dial from their cluster port, so
+  two that dial each other at once use the same pair of addresses. When the dials collided, macOS
+  refused every redial over that pair with "address already in use", and the nodes stayed apart
+  for over a minute. A redial now leaves from a port of its own.
 - **`generate-config` no longer writes the core count of the machine it ran on** as
   `search_threads`, which held a larger server to that many concurrent searches.
 - **The templates of `config-manager.sh` start.** `performance` and `multi-disk`, and the

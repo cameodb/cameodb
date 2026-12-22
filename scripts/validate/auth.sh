@@ -142,8 +142,10 @@ check_eq "POST /mcp"                         "401" "$(code '' -X POST "$BASE/mcp
 check_eq "GET  /mcp (SSE stream)"            "401" "$(code '' "$BASE/mcp")"
 check_eq "DELETE /mcp (end session)"         "401" "$(code '' -X DELETE "$BASE/mcp")"
 
-# A 401 has to say what to send. Without this a client is left guessing the scheme.
-if curl -s -D - -o /dev/null -m 10 "$BASE/_indexes" | grep -qi '^www-authenticate: *Bearer'; then
+# A 401 has to say what to send. Without this a client is left guessing the scheme. Not
+# `grep -q`, which closes the pipe at the match: curl, still writing, then fails the pipeline.
+if curl -s -D - -o /dev/null -m 10 "$BASE/_indexes" \
+    | grep -i '^www-authenticate: *Bearer' > /dev/null; then
     pass "401 carries WWW-Authenticate: Bearer"
 else
     fail "401 carries WWW-Authenticate: Bearer"
@@ -629,7 +631,7 @@ server.timeout = 0.5
 while True:
     server.handle_request()
 PY
-    SRC_PORT="${AUTH_SOURCE_PORT:-19493}"
+    SRC_PORT="${AUTH_SOURCE_PORT:-19494}"
 
     # probe <label> <body> <client argv...>
     probe_source() {

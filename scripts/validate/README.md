@@ -1,8 +1,8 @@
 # Validation suite
 
-Manual verification for CameoDB. There is no CI by design — these scripts are the gate,
-and running them is a deliberate act before a release or after a change to configuration,
-TLS, limits, or dependencies.
+Verification for CameoDB. CI runs `deps` and `unit` on every push and pull request to
+`develop` and `main`; the other suites run by hand, before a release or after a change to
+configuration, TLS, limits, or dependencies.
 
 ```bash
 cargo build --release          # or export CAMEODB_BIN=/path/to/cameodb

@@ -450,6 +450,12 @@ it, and not the mirror:
   0.3.3 announced for 0.4.0: a file that sets one is refused, naming its new place. Done
   2026-12-22, with the configs `config-manager.sh` writes, which still used them. Those now
   state a profile, and `generate-config --profile` writes what each profile requires.
+- The checks, on 2026-12-22: the workspace tests, every suite and the cluster suite on a build of
+  the final code; data written by 0.3.11 opened with every document, after a clean stop and after
+  a kill; and the benchmark against the 0.3.11 image. Over four rounds in alternating order, bulk
+  loads were 1% slower and searches 2%, within the spread of the rounds; single writes took 3–8%
+  longer in three rounds and 28% less in one. The tests found two nodes started at the same moment
+  staying apart on macOS, since redials left from the cluster port: fixed.
 
 **Moved out of 0.4.0:** V's phase 1, the mirror
 ([V2](#v2--document-versions-and-delete-markers)–[V5](#v5--the-mirror-two-nodes-every-document-on-both)),

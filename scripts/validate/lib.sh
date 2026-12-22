@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Shared helpers for the validation suite.
 #
-# The suite is run by hand — there is no CI — so every check prints its own verdict as it
+# Most suites are run by hand, so every check prints its own verdict as it
 # goes. A run that scrolls past without a FAIL line is the record that the checks passed.
 
 set -uo pipefail
