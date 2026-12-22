@@ -117,7 +117,10 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
   administrator divides its tenant's allowance and raises nothing (`403`), and a reload changing
   a rate keeps the buckets. A stream's `429` names `resume_from_line`. The client and SDK send a
   request refused `429` again after its `Retry-After`, and `data load` resumes a refused batch
-  from its resume line, so a limited load slows down instead of failing part-way. The client's
+  from its resume line, so a limited load slows down instead of failing part-way. A stream that
+  fails in the end carries how far it got (the SDK's `stream_stopped`), and a load that stops says
+  which lines were not written and which may have been. The SDK's `without_rate_waits` returns the
+  `429` instead of waiting, as `cameodb-bench` now does for what it measures. The client's
   `--tool-calls-per-minute`, `--tool-call-burst`, `--write-documents-per-minute` and
   `--write-burst` on `keys create`/`update`, `tenants create-key`/`update-key` and
   `tenants put`, and `--no-limits`; the SDK's `RateLimits`, on the key and tenant requests and
@@ -206,6 +209,12 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
 
 ### Fixed
 
+- **A write stream stopped part-way is answered, not cut off.** The node answered the `429` or
+  `413` of `POST /api/{index}/document/stream` without reading the rest of the body, so a client
+  still sending a large one could find the connection broken in place of the answer that says what
+  was written. The rest is now read first, within limits, and the `413` names `resume_from_line`.
+- **A parallel load that stops counts every batch in flight.** Only the first one to fail was
+  counted.
 - **A node no longer starts beside shards it could not open.** A shard that failed to open was
   logged and skipped, and a node with every shard skipped took its data paths for empty ones: it
   created new shards, answered as an empty node and accepted writes into them. A node with shards

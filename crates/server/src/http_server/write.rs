@@ -1,5 +1,7 @@
 //! Getting documents in: one at a time, in bulk, and as an NDJSON stream — and taking one out.
 
+use std::time::Duration;
+
 use axum::{
     Extension, Json,
     body::Body,
@@ -90,11 +92,28 @@ impl BoundedErrors {
         }
     }
 
+    /// Where the reasons stand now, for [`Self::back_to`].
+    fn mark(&self) -> (usize, u64) {
+        (self.listed.len(), self.suppressed)
+    }
+
+    /// Forget every reason pushed since `mark` was taken.
+    fn back_to(&mut self, (listed, suppressed): (usize, u64)) {
+        self.listed.truncate(listed);
+        self.suppressed = suppressed;
+    }
+
     /// The number of reasons held, listed or suppressed — every bad line the body held.
     fn total(&self) -> u64 {
         self.listed.len() as u64 + self.suppressed
     }
 }
+
+/// The longest a stream stopped part-way reads the rest of its body before it answers, and the
+/// longest it waits for the next of it. Longer than the door gives a request it refuses: a
+/// stream is the largest body there is, and its answer says where to resume.
+const STOPPED_BODY_DRAIN_TIME: Duration = Duration::from_secs(5);
+const STOPPED_BODY_DRAIN_IDLE: Duration = Duration::from_secs(1);
 
 /// Handler for document write operations
 pub(super) async fn write_handler(
@@ -353,6 +372,9 @@ pub(super) async fn write_stream_handler(
     let mut rate_limited: Option<u64> = None;
     // The first line of the batch a spent allowance refused: where a client resumes.
     let mut resume_from_line: Option<usize> = None;
+    // The reasons held when the batch being gathered got its first line. A refusal goes back to
+    // them: the lines from there on are sent again, and are reported then.
+    let mut before_batch = (0, 0);
 
     let batch_size = state.stream_batch_size.max(1);
     let max_record_size_bytes = state.max_record_size_bytes;
@@ -456,7 +478,12 @@ pub(super) async fn write_stream_handler(
             }
 
             match serde_json::from_slice::<DocPayload>(line) {
-                Ok(doc) => batch.push((line_number, doc)),
+                Ok(doc) => {
+                    if batch.is_empty() {
+                        before_batch = errors.mark();
+                    }
+                    batch.push((line_number, doc));
+                }
                 Err(e) => {
                     unparseable += 1;
                     errors.push(format!("line {line_number}: {e}"));
@@ -493,7 +520,12 @@ pub(super) async fn write_stream_handler(
         documents += 1;
         let line = buf.freeze();
         match serde_json::from_slice::<DocPayload>(&line) {
-            Ok(doc) => batch.push((line_number, doc)),
+            Ok(doc) => {
+                if batch.is_empty() {
+                    before_batch = errors.mark();
+                }
+                batch.push((line_number, doc));
+            }
             Err(e) => {
                 unparseable += 1;
                 errors.push(format!("line {line_number}: {e}"));
@@ -520,6 +552,23 @@ pub(super) async fn write_stream_handler(
         }
     }
 
+    if rate_limited.is_some() {
+        errors.back_to(before_batch);
+    }
+    // Stopped with the client perhaps still sending: read what is left, so it reads the answer
+    // rather than finding the connection closed under its body, which loses the resume line. No
+    // more than one body's allowance again, no parse, and the connection closes if that was not
+    // all of it.
+    let stopped = over_limit || rate_limited.is_some();
+    let close = stopped
+        && !super::door::drain(
+            &mut body_stream,
+            max_body_size_bytes as u64,
+            STOPPED_BODY_DRAIN_TIME,
+            STOPPED_BODY_DRAIN_IDLE,
+        )
+        .await;
+
     // Refused, and the refusal reports what landed before it. A 413 alone would leave the
     // caller unable to tell whether the documents it sent are in the index, which on a
     // partially-consumed stream is the one thing it cannot work out for itself. The status is
@@ -538,13 +587,20 @@ pub(super) async fn write_stream_handler(
                 "request body exceeded the {max_body_size_bytes}-byte limit after decompression; \
                  the stream was stopped and the documents already written are reported below"
             ),
+            // Every complete line read was written or is in `errors`, unless the last batch of
+            // them was itself past the caller's rate.
+            "resume_from_line": resume_from_line.unwrap_or(line_number + 1),
             "items_written": written,
             "lines_received": documents,
             "batches": batches,
             "errors": errors.listed,
             "suppressed_errors": errors.suppressed,
         });
-        return Ok(json_response(StatusCode::PAYLOAD_TOO_LARGE, &result));
+        let mut response = json_response(StatusCode::PAYLOAD_TOO_LARGE, &result);
+        if close {
+            close_after(&mut response);
+        }
+        return Ok(response);
     }
 
     // The same bargain the 413 above makes, for the other reason a stream can be cut short.
@@ -559,8 +615,7 @@ pub(super) async fn write_stream_handler(
             "Write stream refused: the caller's write allowance is spent"
         );
         // Where a client resumes (R12): every line before it was written or is listed in
-        // `errors`; this line and those after it were not written. A reason listed for a line
-        // at or past it is given again when the rest is sent.
+        // `errors`; this line and those after it were not written, and are not in `errors`.
         let result = serde_json::json!({
             "status": "refused",
             "error": write_rate_message(batch_size),
@@ -584,6 +639,9 @@ pub(super) async fn write_stream_handler(
                 "{} {written} items were written before it.",
                 write_rate_message(batch_size)
             )));
+        if close {
+            close_after(&mut response);
+        }
         return Ok(response);
     }
 
@@ -660,6 +718,13 @@ fn json_response(status: StatusCode, body: &JsonValue) -> Response {
         HeaderValue::from_static("application/json"),
     );
     resp
+}
+
+/// Close the connection once `response` is sent: part of the request's body is still unread.
+fn close_after(response: &mut Response) {
+    response
+        .headers_mut()
+        .insert(header::CONNECTION, HeaderValue::from_static("close"));
 }
 
 /// The one wording for a line larger than a single record may be.

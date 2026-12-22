@@ -156,23 +156,42 @@ pub(crate) async fn drain_refused_body(req: axum::extract::Request) -> bool {
     if declared.is_some_and(|length| length > REFUSED_BODY_DRAIN_BYTES) {
         return false;
     }
-    let mut body = req.into_body().into_data_stream();
+    drain(
+        &mut req.into_body().into_data_stream(),
+        REFUSED_BODY_DRAIN_BYTES,
+        REFUSED_BODY_DRAIN_TIME,
+        REFUSED_BODY_DRAIN_TIME,
+    )
+    .await
+}
+
+/// Read and discard `body`, up to `max_bytes`, for at most `within`, and waiting no longer than
+/// `idle` for any one chunk of it; `true` when the whole body was read.
+pub(crate) async fn drain(
+    body: &mut axum::body::BodyDataStream,
+    max_bytes: u64,
+    within: Duration,
+    idle: Duration,
+) -> bool {
     let drain = async {
         let mut read = 0u64;
-        while let Some(chunk) = body.next().await {
+        loop {
+            let Ok(next) = tokio::time::timeout(idle, body.next()).await else {
+                return false;
+            };
+            let Some(chunk) = next else {
+                return true;
+            };
             let Ok(chunk) = chunk else {
                 return false;
             };
             read += chunk.len() as u64;
-            if read > REFUSED_BODY_DRAIN_BYTES {
+            if read > max_bytes {
                 return false;
             }
         }
-        true
     };
-    tokio::time::timeout(REFUSED_BODY_DRAIN_TIME, drain)
-        .await
-        .unwrap_or(false)
+    tokio::time::timeout(within, drain).await.unwrap_or(false)
 }
 
 #[cfg(test)]

@@ -216,7 +216,6 @@ pub struct ClientAuth {
 pub struct HttpFailure {
     status: u16,
     message: String,
-    summary: Option<JsonValue>,
 }
 
 impl HttpFailure {
@@ -224,21 +223,12 @@ impl HttpFailure {
         Self {
             status: status.as_u16(),
             message,
-            summary: None,
         }
     }
 
     /// The HTTP status the node answered with.
     pub fn status(&self) -> u16 {
         self.status
-    }
-
-    /// What a stream refused part-way had done with its whole body, when
-    /// [`CameoClient::stream_index_ndjson`] gave up on it: `items_written`, `errors` and
-    /// `suppressed_errors` across every part sent, and `resume_from_line`, the first line of the
-    /// body not written, counted from its start. `None` for any other failure.
-    pub fn summary(&self) -> Option<&JsonValue> {
-        self.summary.as_ref()
     }
 }
 
@@ -256,6 +246,54 @@ impl std::error::Error for HttpFailure {}
 /// TLS failure, a read that timed out mid-body, a response whose JSON would not parse.
 pub fn failure_status(error: &anyhow::Error) -> Option<u16> {
     error.downcast_ref::<HttpFailure>().map(HttpFailure::status)
+}
+
+/// What [`CameoClient::stream_index_ndjson`] had done with its body when it failed part-way: a
+/// layer over the failure itself, whose status [`failure_status`] still gives. Read it with
+/// [`stream_stopped`].
+#[derive(Debug, Clone)]
+pub struct StreamStopped {
+    /// The answer a finished stream gives — `items_written`, `lines_received`, `batches`,
+    /// `errors` and `suppressed_errors` — for what the node said of the whole body, every part
+    /// of it.
+    pub summary: JsonValue,
+    pub at: StreamStop,
+}
+
+/// Where in its body, counted from the first line, a stream stopped. Every line before it was
+/// written or is listed in the summary's `errors`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamStop {
+    /// Nothing from this line on was written.
+    Unwritten(u64),
+    /// What was sent from this line on may have been written or not: the connection broke, the
+    /// node timed out, or it failed without saying.
+    Unconfirmed(u64),
+}
+
+impl fmt::Display for StreamStopped {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let written = self.summary["items_written"].as_u64().unwrap_or(0);
+        write!(f, "the stream stopped with {written} documents confirmed ")?;
+        match self.at {
+            StreamStop::Unwritten(line) => {
+                write!(
+                    f,
+                    "written, and nothing from line {line} of its body on written"
+                )
+            }
+            StreamStop::Unconfirmed(line) => write!(
+                f,
+                "written; from line {line} of its body on they may have been written or not"
+            ),
+        }
+    }
+}
+
+/// How far a stream got before `error` stopped it. `None` when it stopped before any of its
+/// body was taken: nothing was written.
+pub fn stream_stopped(error: &anyhow::Error) -> Option<&StreamStopped> {
+    error.downcast_ref::<StreamStopped>()
 }
 
 /// What a delete by query asks for besides the query: see [`CameoClient::delete_by_query`].
@@ -306,6 +344,8 @@ pub struct CameoClient {
     source_http: Client,
     /// Kept for reporting only — the key itself rides in `http`'s default headers.
     credential: Option<Credential>,
+    /// Whether a `429` is waited out; see [`Self::without_rate_waits`].
+    wait_out_rates: bool,
 }
 
 impl CameoClient {
@@ -359,7 +399,23 @@ impl CameoClient {
             source_http: build(trust.insecure_source, None)?,
             base_url,
             credential: auth.credential,
+            wait_out_rates: true,
         })
+    }
+
+    /// This client, answering a `429` with the `429` instead of waiting it out: for a caller that
+    /// paces itself, or measures the node, to which the wait would read as the node's latency.
+    #[must_use]
+    pub fn without_rate_waits(mut self) -> Self {
+        self.wait_out_rates = false;
+        self
+    }
+
+    /// [`rate_wait`], or `None` from a client that does not wait.
+    fn rate_wait(&self, response: &Response, refusals: u32) -> Option<std::time::Duration> {
+        self.wait_out_rates
+            .then(|| rate_wait(response, refusals))
+            .flatten()
     }
 
     /// Fingerprint of the key in use, if any. Never the key.
@@ -406,6 +462,13 @@ impl CameoClient {
     /// twice, a wait past [`MAX_RATE_WAIT`], or more than [`MAX_RATE_RETRIES`] refusals in a row
     /// are answered with the `429` itself.
     async fn send(&self, request: reqwest::RequestBuilder, what: &str) -> Result<Response> {
+        let response = self.answer(request, what).await?;
+        self.checked(response, what).await
+    }
+
+    /// The node's answer to `request`, whatever its status, a `429` waited out as [`Self::send`]
+    /// describes.
+    async fn answer(&self, request: reqwest::RequestBuilder, what: &str) -> Result<Response> {
         let mut request = request;
         let mut refusals = 0;
         loop {
@@ -414,13 +477,13 @@ impl CameoClient {
                 .send()
                 .await
                 .with_context(|| format!("{what} failed: the request could not be sent"))?;
-            if let (Some(again), Some(wait)) = (again, rate_wait(&response, refusals)) {
+            if let (Some(again), Some(wait)) = (again, self.rate_wait(&response, refusals)) {
                 tokio::time::sleep(wait).await;
                 refusals += 1;
                 request = again;
                 continue;
             }
-            return self.checked(response, what).await;
+            return Ok(response);
         }
     }
 
@@ -651,12 +714,8 @@ impl CameoClient {
             }
         }
         let response = self
-            .http
-            .post(url)
-            .json(&body)
-            .send()
-            .await
-            .context("Delete by query failed: the request could not be sent")?;
+            .answer(self.http.post(url).json(&body), "Delete by query")
+            .await?;
         if response.status() == reqwest::StatusCode::CONFLICT {
             return response
                 .json()
@@ -684,6 +743,10 @@ impl CameoClient {
     /// The answer adds up every part: `items_written` and `errors` are the whole body's, and a
     /// reason's `line N` counts from the start of `body`. A node that names no resume line is
     /// sent the body again only if it wrote none of it; otherwise its `429` is returned.
+    ///
+    /// A failure after some of the body may have been written carries how far it got; see
+    /// [`stream_stopped`]. Lines after a [`StreamStop`] are safe to send again: a row replaces
+    /// the one with its id.
     pub async fn stream_index_ndjson(&self, index: &str, body: Vec<u8>) -> Result<JsonValue> {
         const WHAT: &str = "Streaming ingest";
         let url = self
@@ -695,79 +758,101 @@ impl CameoClient {
         let mut settled = StreamTotals::default();
         let mut refusals = 0;
         loop {
-            let response = self
+            let sent = self
                 .http
                 .post(url.clone())
                 .header(header::CONTENT_TYPE, "application/x-ndjson")
                 .body(part.clone())
                 .send()
-                .await
-                .with_context(|| format!("{WHAT} failed: the request could not be sent"))?;
-            if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
-                let wait = rate_wait(&response, refusals);
-                let status = response.status();
-                let text = response.text().await.unwrap_or_default();
-                let summary: JsonValue = serde_json::from_str(&text).unwrap_or(JsonValue::Null);
-                let written = summary["items_written"].as_u64().unwrap_or(0);
-                let listed = summary["errors"].as_array().map_or(0, Vec::len);
-                let resume = match summary["resume_from_line"].as_u64() {
-                    Some(line) if line >= 1 => Some(line),
-                    _ if written == 0 && listed == 0 => Some(1),
-                    _ => None,
-                };
-                if let (Some(wait), Some(resume)) = (wait, resume) {
-                    settled.add(&summary, offset, Some(resume));
-                    let skip = usize::try_from(resume - 1).unwrap_or(usize::MAX);
-                    part = part.split_off(after_lines(&part, skip));
-                    offset += resume - 1;
-                    // A refusal that let nothing through counts towards giving up; one that
-                    // moved the load on does not.
-                    refusals = if resume > 1 { 0 } else { refusals + 1 };
-                    tokio::time::sleep(wait).await;
-                    continue;
+                .await;
+            let response = match sent {
+                Ok(response) => response,
+                Err(err) => {
+                    // Never connected, so none of this part was taken.
+                    let at = if err.is_connect() {
+                        StreamStop::Unwritten(offset + 1)
+                    } else {
+                        StreamStop::Unconfirmed(offset + 1)
+                    };
+                    let err = anyhow::Error::new(err)
+                        .context(format!("{WHAT} failed: the request could not be sent"));
+                    return Err(settled.stopped(err, at));
                 }
-                // Given up on. The node's summary is this part's alone; the caller is told the
-                // whole body's, so what the earlier parts wrote stays counted and the resume line
-                // counts from the start of `body`.
-                let whole = summary.is_object().then(|| {
-                    let last = summary["resume_from_line"]
-                        .as_u64()
-                        .filter(|line| *line >= 1);
-                    settled.add(&summary, offset, last);
-                    let mut whole = summary.clone();
-                    settled.write_into(&mut whole);
-                    if let Some(line) = last {
-                        whole["resume_from_line"] = (offset + line).into();
+            };
+            let status = response.status();
+            if status.is_success() {
+                let mut answer: JsonValue = match response.json().await {
+                    Ok(answer) => answer,
+                    Err(err) => {
+                        let err = anyhow::Error::new(err)
+                            .context(format!("{WHAT}: the answer could not be read"));
+                        return Err(settled.stopped(err, StreamStop::Unconfirmed(offset + 1)));
                     }
-                    whole
-                });
-                let text = match &whole {
-                    Some(whole) if offset > 0 => whole.to_string(),
-                    _ => text,
                 };
-                let mut failure = HttpFailure::new(
-                    status,
-                    format!(
-                        "{WHAT} failed: {status} - {}{}",
-                        refusal_text(&text),
-                        self.refusal_hint(status)
-                    ),
-                );
-                failure.summary = whole;
-                return Err(failure.into());
-            }
-            let mut answer: JsonValue = self
-                .checked(response, WHAT)
-                .await?
-                .json()
-                .await
-                .with_context(|| format!("{WHAT}: the answer could not be read"))?;
-            if offset == 0 && settled.is_empty() {
+                if offset > 0 {
+                    settled.add(&answer, offset, None);
+                    settled.write_into(&mut answer);
+                }
                 return Ok(answer);
             }
-            settled.add(&answer, offset, None);
-            settled.write_into(&mut answer);
-            return Ok(answer);
+
+            let wait = self.rate_wait(&response, refusals);
+            let text = response.text().await.unwrap_or_default();
+            let summary: JsonValue = serde_json::from_str(&text).unwrap_or(JsonValue::Null);
+            let counted = summary["items_written"].is_u64();
+            let resume = match summary["resume_from_line"].as_u64() {
+                Some(line) if line >= 1 => Some(line),
+                // Refused before any of the body was taken: a `4xx`, but for the two that can
+                // come once it is being written, when what was written is not said.
+                _ if !counted
+                    && status.is_client_error()
+                    && status != reqwest::StatusCode::REQUEST_TIMEOUT
+                    && status != reqwest::StatusCode::PAYLOAD_TOO_LARGE =>
+                {
+                    Some(1)
+                }
+                _ if counted
+                    && summary["items_written"] == 0
+                    && summary["errors"].as_array().is_none_or(Vec::is_empty) =>
+                {
+                    Some(1)
+                }
+                _ => None,
+            };
+            if counted {
+                settled.add(
+                    &summary,
+                    offset,
+                    resume.map(|resume| (resume, lines_before(&part, resume))),
+                );
+            }
+            if let (Some(wait), Some(resume)) = (wait, resume) {
+                part = part.split_off(line_start(&part, resume));
+                offset += resume - 1;
+                // A refusal that let nothing through counts towards giving up; one that moved
+                // the load on does not.
+                refusals = if resume > 1 { 0 } else { refusals + 1 };
+                tokio::time::sleep(wait).await;
+                continue;
+            }
+            // The reason alone where the body carries counts: they are this part's, and the
+            // whole body's are said with them.
+            let reason = match summary["error"].as_str() {
+                Some(reason) if counted => reason.to_string(),
+                _ => refusal_text(&text),
+            };
+            let failure = HttpFailure::new(
+                status,
+                format!(
+                    "{WHAT} failed: {status} - {reason}{}",
+                    self.refusal_hint(status)
+                ),
+            );
+            let at = match resume {
+                Some(resume) => StreamStop::Unwritten(offset + resume),
+                None => StreamStop::Unconfirmed(offset + 1),
+            };
+            return Err(settled.stopped(failure.into(), at));
         }
     }
 
@@ -1064,48 +1149,58 @@ fn rate_wait(response: &Response, refusals: u32) -> Option<std::time::Duration> 
     (wait <= MAX_RATE_WAIT).then_some(wait)
 }
 
-/// The byte offset just past the first `lines` newline-terminated lines of `body`, or its end.
-fn after_lines(body: &[u8], lines: usize) -> usize {
-    if lines == 0 {
-        return 0;
-    }
+/// The byte offset at which line `line` of `body` starts, counted from 1, or its end.
+fn line_start(body: &[u8], line: u64) -> usize {
+    let Some(newline) = usize::try_from(line)
+        .ok()
+        .and_then(|line| line.checked_sub(2))
+    else {
+        return if line > 1 { body.len() } else { 0 };
+    };
     body.iter()
         .enumerate()
         .filter(|(_, byte)| **byte == b'\n')
-        .nth(lines - 1)
+        .nth(newline)
         .map_or(body.len(), |(at, _)| at + 1)
+}
+
+/// The documents `body` holds before its line `line`, as the node counts them: blank lines are
+/// none.
+fn lines_before(body: &[u8], line: u64) -> u64 {
+    body[..line_start(body, line)]
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty())
+        .count() as u64
 }
 
 /// What the parts of a resumed stream added up to.
 #[derive(Default)]
 struct StreamTotals {
     written: u64,
+    received: u64,
+    batches: u64,
     errors: Vec<JsonValue>,
     suppressed: u64,
 }
 
 impl StreamTotals {
-    fn is_empty(&self) -> bool {
-        self.written == 0 && self.errors.is_empty() && self.suppressed == 0
-    }
-
     /// Add one part's summary, its reasons' lines moved on by `offset` to count from the start
-    /// of the body. A refused part's reasons from `resume` on are left out: those lines are sent
-    /// again, and the next part reports them.
-    fn add(&mut self, summary: &JsonValue, offset: u64, resume: Option<u64>) {
-        self.written += summary["items_written"].as_u64().unwrap_or(0);
-        self.suppressed += summary["suppressed_errors"].as_u64().unwrap_or(0);
+    /// of the body. A part refused at a line names it in `resume`, with the documents before it:
+    /// those from there on are sent again, and the next part counts and reports them.
+    fn add(&mut self, summary: &JsonValue, offset: u64, resume: Option<(u64, u64)>) {
+        let count = |name: &str| summary[name].as_u64().unwrap_or(0);
+        self.written += count("items_written");
+        self.received += resume.map_or_else(|| count("lines_received"), |(_, before)| before);
+        self.batches += count("batches");
+        self.suppressed += count("suppressed_errors");
         for reason in summary["errors"].as_array().into_iter().flatten() {
-            let Some(text) = reason.as_str() else {
-                self.errors.push(reason.clone());
-                continue;
-            };
-            let line = text
-                .strip_prefix("line ")
+            let line = reason
+                .as_str()
+                .and_then(|text| text.strip_prefix("line "))
                 .and_then(|rest| rest.split_once(':'))
                 .and_then(|(number, tail)| Some((number.parse::<u64>().ok()?, tail)));
             match line {
-                Some((number, _)) if resume.is_some_and(|resume| number >= resume) => {}
+                Some((number, _)) if resume.is_some_and(|(resume, _)| number >= resume) => {}
                 Some((number, tail)) => self.errors.push(JsonValue::String(format!(
                     "line {}:{tail}",
                     number + offset
@@ -1118,10 +1213,25 @@ impl StreamTotals {
     /// Put the totals into the last part's answer.
     fn write_into(self, answer: &mut JsonValue) {
         if let Some(object) = answer.as_object_mut() {
+            let clean = self.errors.is_empty() && self.suppressed == 0;
+            object.insert("status".into(), if clean { "ok" } else { "partial" }.into());
             object.insert("items_written".into(), self.written.into());
+            object.insert("lines_received".into(), self.received.into());
+            object.insert("batches".into(), self.batches.into());
             object.insert("errors".into(), JsonValue::Array(self.errors));
             object.insert("suppressed_errors".into(), self.suppressed.into());
         }
+    }
+
+    /// `err`, with how far the stream got when it stopped it; as it is when that is nowhere.
+    fn stopped(self, err: anyhow::Error, at: StreamStop) -> anyhow::Error {
+        if at == StreamStop::Unwritten(1) {
+            return err;
+        }
+        let mut summary = serde_json::json!({});
+        self.write_into(&mut summary);
+        summary["status"] = "refused".into();
+        err.context(StreamStopped { summary, at })
     }
 }
 
@@ -2052,14 +2162,14 @@ mod http_failure_tests {
 }
 
 #[cfg(test)]
-mod rate_retry_tests {
+pub(crate) mod rate_retry_tests {
     use super::*;
     use std::sync::{Arc, Mutex};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     /// A node that answers each request with the next of `answers` — status, extra headers, body
     /// — and keeps every request body it received.
-    async fn canned(
+    pub(crate) async fn canned(
         answers: Vec<(u16, &'static str, String)>,
     ) -> (String, Arc<Mutex<Vec<Vec<u8>>>>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2100,7 +2210,7 @@ mod rate_retry_tests {
         (url, received)
     }
 
-    fn client(url: &str) -> CameoClient {
+    pub(crate) fn client(url: &str) -> CameoClient {
         let _ = rustls::crypto::ring::default_provider().install_default();
         CameoClient::new(url).unwrap()
     }
@@ -2146,10 +2256,11 @@ mod rate_retry_tests {
     async fn a_stream_refused_part_way_resumes_from_its_line() {
         let refused = serde_json::json!({
             "status": "refused", "items_written": 1, "resume_from_line": 3,
+            "lines_received": 5, "batches": 1,
             "errors": ["line 2: bad json", "line 4: reported again"], "suppressed_errors": 0
         });
         let finished = serde_json::json!({
-            "status": "ok", "items_written": 2,
+            "status": "ok", "items_written": 2, "lines_received": 3, "batches": 2,
             "errors": ["line 2: reported again"], "suppressed_errors": 0
         });
         let (url, received) = canned(vec![
@@ -2166,6 +2277,9 @@ mod rate_retry_tests {
         assert_eq!(received.len(), 2);
         assert_eq!(received[1], b"{\"a\":3}\n{\"a\":4\n{\"a\":5}\n");
         assert_eq!(answer["items_written"], 3);
+        assert_eq!(answer["lines_received"], 5);
+        assert_eq!(answer["batches"], 3);
+        assert_eq!(answer["status"], "partial");
         assert_eq!(
             answer["errors"],
             serde_json::json!(["line 2: bad json", "line 4: reported again"])
@@ -2196,21 +2310,124 @@ mod rate_retry_tests {
             .await
             .unwrap_err();
         assert_eq!(received.lock().unwrap().len(), 2);
-        let failure = err.downcast_ref::<HttpFailure>().unwrap();
-        assert_eq!(failure.status(), 429);
-        let whole = failure.summary().unwrap();
-        assert_eq!(whole["items_written"], 3);
-        assert_eq!(whole["resume_from_line"], 4);
-        assert_eq!(whole["errors"], serde_json::json!(["line 3: bad json"]));
-        assert!(err.to_string().contains("\"resume_from_line\":4"), "{err}");
+        assert_eq!(failure_status(&err), Some(429));
+        let stopped = stream_stopped(&err).unwrap();
+        assert_eq!(stopped.at, StreamStop::Unwritten(4));
+        assert_eq!(stopped.summary["items_written"], 3);
+        assert_eq!(stopped.summary["lines_received"], 3);
+        assert_eq!(
+            stopped.summary["errors"],
+            serde_json::json!(["line 3: bad json"])
+        );
+        assert!(
+            err.to_string()
+                .contains("nothing from line 4 of its body on"),
+            "{err}"
+        );
+    }
+
+    /// Whatever ends a stream after a part of it was written, that part stays counted, and the
+    /// failure says from which line nothing was written, or nothing is known.
+    #[tokio::test]
+    async fn a_stream_that_fails_after_a_resume_keeps_what_was_written() {
+        let refused = serde_json::json!({
+            "status": "refused", "items_written": 2, "resume_from_line": 3, "batches": 1,
+            "errors": [], "suppressed_errors": 0
+        });
+        let over_size = serde_json::json!({
+            "error": "too large", "items_written": 1, "resume_from_line": 2, "batches": 1,
+            "errors": [], "suppressed_errors": 0
+        });
+        for (second, status, at, written) in [
+            (
+                Some((403, r#"{"error":"suspended"}"#.to_string())),
+                Some(403),
+                StreamStop::Unwritten(3),
+                2,
+            ),
+            (
+                Some((413, over_size.to_string())),
+                Some(413),
+                StreamStop::Unwritten(4),
+                3,
+            ),
+            (
+                Some((500, r#"{"error":"Internal server error"}"#.to_string())),
+                Some(500),
+                StreamStop::Unconfirmed(3),
+                2,
+            ),
+            (
+                Some((200, "not json".to_string())),
+                None,
+                StreamStop::Unconfirmed(3),
+                2,
+            ),
+            // The node gone by the second part.
+            (None, None, StreamStop::Unwritten(3), 2),
+        ] {
+            let mut answers = vec![(429, "retry-after: 1\r\n", refused.to_string())];
+            answers.extend(second.map(|(status, body)| (status, "", body)));
+            let (url, _) = canned(answers).await;
+            let body = b"{\"a\":1}\n{\"a\":2}\n{\"a\":3}\n{\"a\":4}\n".to_vec();
+            let err = client(&url)
+                .stream_index_ndjson("docs", body)
+                .await
+                .unwrap_err();
+            assert_eq!(failure_status(&err), status, "{err:#}");
+            let stopped = stream_stopped(&err).unwrap_or_else(|| panic!("{err:#}"));
+            assert_eq!(stopped.at, at, "{err:#}");
+            assert_eq!(stopped.summary["items_written"], written, "{err:#}");
+        }
+    }
+
+    /// Refused before anything was taken, there is nothing to report but the refusal.
+    #[tokio::test]
+    async fn a_stream_refused_whole_says_only_why() {
+        let (url, _) = canned(vec![(403, "", r#"{"error":"suspended"}"#.to_string())]).await;
+        let err = client(&url)
+            .stream_index_ndjson("docs", b"{\"a\":1}\n".to_vec())
+            .await
+            .unwrap_err();
+        assert!(stream_stopped(&err).is_none());
+        assert!(err.to_string().contains("403"), "{err}");
+    }
+
+    /// A delete by query waits out a `429` as every other request does, and still hands back the
+    /// `409` its caller decides on; a client told not to wait gets the `429`.
+    #[tokio::test]
+    async fn a_delete_by_query_waits_out_a_429() {
+        let limited = || (429, "retry-after: 1\r\n", r#"{"error":"slow"}"#.to_string());
+        let too_many = r#"{"code":"delete_limit_exceeded","matched":7}"#.to_string();
+        let options = DeleteByQueryOptions::default();
+        let (url, received) = canned(vec![limited(), (409, "", too_many)]).await;
+        let answer = client(&url)
+            .delete_by_query("docs", "a:1", &options)
+            .await
+            .unwrap();
+        assert_eq!(answer["matched"], 7);
+        assert_eq!(received.lock().unwrap().len(), 2);
+
+        let (url, received) = canned(vec![limited()]).await;
+        let err = client(&url)
+            .without_rate_waits()
+            .delete_by_query("docs", "a:1", &options)
+            .await
+            .unwrap_err();
+        assert_eq!(failure_status(&err), Some(429));
+        assert_eq!(received.lock().unwrap().len(), 1);
     }
 
     #[test]
-    fn lines_are_skipped_whole() {
+    fn a_line_starts_past_the_ones_before_it() {
         let body = b"a\nbb\n\nccc";
-        assert_eq!(after_lines(body, 0), 0);
-        assert_eq!(after_lines(body, 1), 2);
-        assert_eq!(after_lines(body, 3), 6);
-        assert_eq!(after_lines(body, 9), body.len());
+        assert_eq!(line_start(body, 1), 0);
+        assert_eq!(line_start(body, 2), 2);
+        assert_eq!(line_start(body, 4), 6);
+        assert_eq!(line_start(body, 9), body.len());
+        // The third line is blank, and no document.
+        assert_eq!(lines_before(body, 1), 0);
+        assert_eq!(lines_before(body, 4), 2);
+        assert_eq!(lines_before(body, 9), 3);
     }
 }

@@ -169,8 +169,11 @@ landed and it is safe to resend whole. The one exception is `POST /api/{index}/d
 whose total is not known until the body has been read: it stops mid-file and answers `429` with
 the same summary the size limit gives — `items_written`, `lines_received`, `batches` and
 `retry_after_secs` — and `resume_from_line`, the first line not written: every line before it was
-written or is listed in `errors`, so a client resends the body from that line on. A reason listed
-for a line at or past it is given again with the resent part.
+written or is listed in `errors`, so a client resends the body from that line on. Reasons for lines
+from there on are left to the resent part. The `413` of a compressed body that inflates past the
+size limit names `resume_from_line` too. Either way the node reads the rest of the body before it
+answers, up to the size limit again and for at most five seconds, so a client still sending reads
+the answer; past that the answer carries `Connection: close`.
 
 `408` under load is the outcome worth alerting on: a `503` costs the node almost nothing, while
 a `408` means a client waited its whole budget. `/_cluster/health` and `/_admin/*` are exempt

@@ -1930,3 +1930,32 @@ fn a_key_file_is_new_and_owner_only() {
     assert!(super::write_new_key_file(&path, "cameo_v1_y").is_err());
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "cameo_v1_x\n");
 }
+
+/// Several batches failing at once: each one's written part is counted, and each one's place in
+/// the source is said, not the first's alone.
+#[tokio::test]
+async fn a_stopped_load_counts_every_batch_that_failed_part_way() {
+    use crate::sdk::rate_retry_tests::{canned, client};
+    let refused = serde_json::json!({
+        "error": "write rate limit exceeded", "items_written": 1, "lines_received": 3,
+        "batches": 1, "resume_from_line": 2, "errors": [], "suppressed_errors": 0
+    });
+    let answers = (0..2)
+        .map(|_| (429, "retry-after: 86400\r\n", refused.to_string()))
+        .collect();
+    let (url, _) = canned(answers).await;
+    let mut sender = BatchSender::new(&client(&url), "docs", 2);
+    for lines in [vec![2, 3, 4], vec![5, 6, 8]] {
+        let body = || Ok(b"{\"a\":1}\n{\"a\":2}\n{\"a\":3}\n".to_vec());
+        sender
+            .send(SourceLines::File(lines), false, body)
+            .await
+            .unwrap();
+    }
+    let err = format!("{:#}", sender.finish().await.unwrap_err());
+    assert_eq!((sender.total_sent, sender.total_failed), (2, 0), "{err}");
+    assert!(err.contains("2 rows were loaded"), "{err}");
+    assert!(err.contains("not written: "), "{err}");
+    assert!(err.contains("lines 3 to 4"), "{err}");
+    assert!(err.contains("lines 6 to 8"), "{err}");
+}

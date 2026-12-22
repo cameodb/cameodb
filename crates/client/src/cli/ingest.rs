@@ -971,47 +971,52 @@ impl BatchSender {
     }
 
     /// Wait for one batch in flight and count what the node said of it. A batch the node could
-    /// not take at all stops the load, as it did one batch at a time; the batches still in
-    /// flight are dropped with the sender.
+    /// not take whole stops the load, as it did one batch at a time.
     async fn settle_one(&mut self) -> Result<()> {
         let Some(joined) = self.in_flight.join_next().await else {
             return Ok(());
         };
-        let (err, stopped_at) = match joined {
-            Ok((Ok(response), lines)) => {
-                self.record(&response, &lines);
-                return Ok(());
-            }
-            Ok((Err(err), lines)) => {
-                // A stream given up on part-way (R12) wrote what its summary says: counted, so
-                // the totals below are the index's, with where in the source it stopped.
-                let summary = err
-                    .downcast_ref::<crate::HttpFailure>()
-                    .and_then(crate::HttpFailure::summary);
-                let stopped_at = summary.and_then(|summary| {
-                    self.record(summary, &lines);
-                    lines.locate(summary["resume_from_line"].as_u64()?)
-                });
-                (err, stopped_at)
-            }
-            Err(e) => (anyhow!("Sending a batch failed: {e}"), None),
+        let mut gaps = Gaps::default();
+        let Some(err) = self.settle(joined, &mut gaps) else {
+            return Ok(());
         };
-        // The batches still in flight may already be written: let them finish and count them, so
-        // the totals said with the error are the index's, not a guess.
+        // The batches still in flight may already be written, whole or in part: let them finish
+        // and count them, so the totals and the gaps said with the error are the index's.
         while let Some(joined) = self.in_flight.join_next().await {
-            if let Ok((Ok(response), lines)) = joined {
-                self.record(&response, &lines);
-            }
+            self.settle(joined, &mut gaps);
         }
-        let stopped_at = stopped_at
-            .map(|at| {
-                format!("; the batch it stopped in was not written from {at} of the source on")
-            })
-            .unwrap_or_default();
         Err(err.context(format!(
-            "the load stopped after {} rows were loaded and {} refused{stopped_at}",
+            "the load stopped after {} rows were loaded and {} refused{gaps}",
             self.total_sent, self.total_failed
         )))
+    }
+
+    /// Count one finished batch, and note in `gaps` the part of it that did not go in. Returns
+    /// what failed it.
+    fn settle(
+        &mut self,
+        joined: std::result::Result<(Result<JsonValue>, SourceLines), tokio::task::JoinError>,
+        gaps: &mut Gaps,
+    ) -> Option<anyhow::Error> {
+        let (err, lines) = match joined {
+            Ok((Ok(response), lines)) => {
+                self.record(&response, &lines);
+                return None;
+            }
+            Ok((Err(err), lines)) => (err, lines),
+            Err(e) => return Some(anyhow!("Sending a batch failed: {e}")),
+        };
+        // Stopped part-way (R12), it wrote what its summary says; otherwise nothing of it went in.
+        let at = crate::stream_stopped(&err).map(|stopped| {
+            self.record(&stopped.summary, &lines);
+            stopped.at
+        });
+        let (list, from) = match at.unwrap_or(crate::StreamStop::Unwritten(1)) {
+            crate::StreamStop::Unwritten(line) => (&mut gaps.unwritten, line),
+            crate::StreamStop::Unconfirmed(line) => (&mut gaps.unconfirmed, line),
+        };
+        list.extend(lines.from(from));
+        Some(err)
     }
 
     fn record(&mut self, response: &JsonValue, lines: &SourceLines) {
@@ -1027,6 +1032,29 @@ impl BatchSender {
     pub(crate) async fn finish(&mut self) -> Result<()> {
         while !self.in_flight.is_empty() {
             self.settle_one().await?;
+        }
+        Ok(())
+    }
+}
+
+/// The parts of the source a stopped load sent and did not get in, or may not have.
+#[derive(Default)]
+struct Gaps {
+    unwritten: Vec<String>,
+    unconfirmed: Vec<String>,
+}
+
+impl std::fmt::Display for Gaps {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if !self.unwritten.is_empty() {
+            write!(f, "; sent but not written: {}", self.unwritten.join(", "))?;
+        }
+        if !self.unconfirmed.is_empty() {
+            write!(
+                f,
+                "; may have been written or not: {}",
+                self.unconfirmed.join(", ")
+            )?;
         }
         Ok(())
     }
@@ -1891,6 +1919,21 @@ impl SourceLines {
                 .ok()
                 .and_then(|i| documents.get(i))
                 .map(|document| format!("document {document}")),
+        }
+    }
+
+    /// The part of the source from line `body_line` (1-based) of the request to its end, or
+    /// `None` when that is past it.
+    pub(crate) fn from(&self, body_line: u64) -> Option<String> {
+        let (what, positions) = match self {
+            SourceLines::File(lines) => ("line", lines),
+            SourceLines::Documents(documents) => ("document", documents),
+        };
+        let start = usize::try_from(body_line.checked_sub(1)?).ok()?;
+        match positions.get(start..)? {
+            [] => None,
+            [only] => Some(format!("{what} {only}")),
+            [first, .., last] => Some(format!("{what}s {first} to {last}")),
         }
     }
 }

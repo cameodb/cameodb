@@ -4661,6 +4661,12 @@ async fn a_write_stream_refuses_a_body_that_inflates_past_the_limit() {
         body["items_written"].as_u64().is_some(),
         "the refusal reports what was written before it: {body}"
     );
+    // And where the rest starts: every line of this body is a document that was written.
+    assert_eq!(
+        body["resume_from_line"].as_u64(),
+        body["items_written"].as_u64().map(|written| written + 1),
+        "{body}"
+    );
 }
 
 /// A deflate-compressed stream is ingested, so gzip is not the only codec that works.

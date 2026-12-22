@@ -314,8 +314,12 @@ async fn a_tenants_keys_share_its_allowance() {
     // A stream refused part-way: the bucket full at 15, its first batch of ten is written and
     // the second refused, the rest to be sent from line 11 on.
     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    // Line 13 is no document; it is after the resume line, so it is the resent part's to report.
     let body: String = (0..30)
-        .map(|i| format!("{{\"id\":\"s-{i}\",\"doc\":{{\"id\":\"s-{i}\"}}}}\n"))
+        .map(|i| match i {
+            12 => "not json\n".to_string(),
+            _ => format!("{{\"id\":\"s-{i}\",\"doc\":{{\"id\":\"s-{i}\"}}}}\n"),
+        })
         .collect();
     let resp = http()
         .post(format!("{}/api/acme-docs/document/stream", node.url))
@@ -329,6 +333,36 @@ async fn a_tenants_keys_share_its_allowance() {
     let summary: Value = resp.json().await.unwrap();
     assert_eq!(summary["items_written"], 10, "{summary}");
     assert_eq!(summary["resume_from_line"], 11, "{summary}");
+    assert_eq!(summary["errors"], json!([]), "{summary}");
+
+    // A client that sends its whole body before it reads: more than any socket buffer holds, so
+    // the node answering without reading the rest would break the connection under it.
+    let (address, key) = (node.url.replace("http://", ""), ana.clone());
+    let answer = tokio::task::spawn_blocking(move || {
+        use std::io::{Read, Write};
+        let line = format!(
+            "{{\"id\":\"b\",\"doc\":{{\"t\":\"{}\"}}}}\n",
+            "x".repeat(1000)
+        );
+        let body = line.repeat(20_000);
+        let mut socket = std::net::TcpStream::connect(address)?;
+        write!(
+            socket,
+            "POST /api/acme-docs/document/stream HTTP/1.1\r\nhost: node\r\n\
+             authorization: Bearer {key}\r\ncontent-type: application/x-ndjson\r\n\
+             content-length: {}\r\nconnection: close\r\n\r\n",
+            body.len()
+        )?;
+        socket.write_all(body.as_bytes())?;
+        let mut answer = String::new();
+        socket.read_to_string(&mut answer)?;
+        std::io::Result::Ok(answer)
+    })
+    .await
+    .unwrap()
+    .expect("the refusal, not a broken connection");
+    assert!(answer.starts_with("HTTP/1.1 429"), "{answer}");
+    assert!(answer.contains("resume_from_line"), "{answer}");
 
     // A tenant's `0` sets no shared bucket, as leaving the rate out does: its administrator is
     // then held to the node's default, 600 a minute, and not to nothing.

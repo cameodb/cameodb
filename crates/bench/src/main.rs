@@ -74,6 +74,9 @@ async fn main() -> Result<()> {
     print_plan(&args);
 
     workload::prepare_index(&client, &args).await?;
+    // Measured from here on: a `429` is an outcome to count, and a client that waited it out
+    // would report the wait as the node's latency.
+    let client = Arc::new(client.as_ref().clone().without_rate_waits());
 
     // Snapshot around the measured window only. Taken earlier, the counts also include
     // seeding and warmup and cannot be reconciled against the measured request totals. The
