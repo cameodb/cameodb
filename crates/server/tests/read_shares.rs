@@ -316,6 +316,26 @@ async fn a_shared_index_is_read_by_two_tenants_and_changed_by_neither() {
     node.mint(&administrator, "acme", json!({"role": "reader"}))
         .await;
 
+    // A suspended tenant is resumed on the same terms: all its keys come back, and one with no
+    // list reaches the share. The product's service may suspend it, and not resume it.
+    for (caller, disabled, expected) in [
+        (&node.product, true, 200),
+        (&node.product, false, 403),
+        (&node.service, false, 200),
+        // Resumed already, saying so again gives nothing back.
+        (&node.product, false, 200),
+    ] {
+        let (status, body) = node
+            .call(
+                caller,
+                "PUT",
+                "/_tenants/acme",
+                Some(json!({"disabled": disabled})),
+            )
+            .await;
+        assert_eq!(status, expected, "{disabled}: {body}");
+    }
+
     // Removed by an empty list: acme no longer reaches it, beta still does.
     let (status, body) = node
         .call(
@@ -328,6 +348,18 @@ async fn a_shared_index_is_read_by_two_tenants_and_changed_by_neither() {
     assert_eq!(status, 200, "{body}");
     assert!(body.get("read_shares").is_none(), "{body}");
     search_until(&node, &acme, "catalog", 403, 0).await;
+    // Within the service's scope again, the tenant is its to suspend and resume.
+    for disabled in [true, false] {
+        let (status, body) = node
+            .call(
+                &node.product,
+                "PUT",
+                "/_tenants/acme",
+                Some(json!({"disabled": disabled})),
+            )
+            .await;
+        assert_eq!(status, 200, "{disabled}: {body}");
+    }
     search_until(&node, &beta, "catalog", 200, 1).await;
 }
 

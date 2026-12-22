@@ -99,7 +99,9 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
   `[security.tenants.<name>]` and `PUT /_tenants/{tenant}` suspends every key of the tenant,
   its administrator's included, and leaves its keys, scope and quota as they were. A key never
   suspends itself, nor changes or removes its own expiry, and a caller with its own
-  `allowed_indexes` resumes or extends only a key that reaches nothing outside them. Listings show both. The client's `keys update` and
+  `allowed_indexes` resumes or extends only a key, and resumes only a tenant, that reaches nothing
+  outside them. A tenant administrator whose key expires makes no administrator that outlasts it.
+  Listings show both. The client's `keys update` and
   `tenants update-key` (`--suspend`, `--resume`, `--expires-at`, `--no-expiry`, `--indexes`),
   `tenants put --suspend`/`--resume` and `--expires-at` at mint; the SDK's `update_key`,
   `update_tenant_key`, `KeyPatchRequest`, `KeyRequest::expires_at`, `TenantRequest::disabled`,

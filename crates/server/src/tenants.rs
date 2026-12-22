@@ -238,6 +238,22 @@ pub struct KeysView {
     pub keys: Vec<KeyView>,
 }
 
+/// Refuse an expiring tenant administrator, `caller`, one that outlasts it: a mint, or a key
+/// resumed or extended, that would expire at `expires_at`; see [`KeyEntry::outlasted_by`].
+pub fn check_successor(
+    caller: &KeyEntry,
+    expires_at: Option<chrono::DateTime<chrono::Utc>>,
+) -> Result<(), TenantError> {
+    match caller.outlasted_by(expires_at) {
+        Some(own) => Err(TenantError::Forbidden(format!(
+            "this key expires at {}, and makes no administrator that outlasts it: give the other \
+             an expires_at no later, or have the provisioning service do it",
+            crate::auth::format_expiry(own)
+        ))),
+        None => Ok(()),
+    }
+}
+
 /// What a listing says about a key: never its digest, never the key.
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct KeyView {
@@ -457,6 +473,7 @@ impl TenantStore {
         tenant: &str,
         spec: TenantSpec,
         if_match: Option<u64>,
+        caller: Option<&KeyEntry>,
     ) -> Result<TenantView, TenantError> {
         let _guard = self.lock.lock().await;
         let slot = Slot::Tenant(tenant);
@@ -497,6 +514,17 @@ impl TenantStore {
         if let Some(shares) = spec.read_shares {
             quota.read_shares =
                 (!shares.iter().all(|share| share.trim().is_empty())).then_some(shares);
+        }
+        if quota.disabled
+            && spec.disabled == Some(false)
+            && let Some(caller) = caller
+        {
+            let mut reach = quota
+                .allowed_indexes
+                .clone()
+                .unwrap_or_else(|| crate::auth::default_tenant_scope(tenant));
+            reach.extend(quota.read_shares.iter().flatten().cloned());
+            self.check_restores(caller, "a suspended tenant", Some(&reach))?;
         }
         if let Some(disabled) = spec.disabled {
             quota.disabled = disabled;
@@ -726,25 +754,20 @@ impl TenantStore {
 
     // ---- Shared
 
-    /// Refuse `caller` giving use back to a key of `slot` that reaches past the caller's own
-    /// scope: it could not mint that key, and a suspended or expired one is a key the holder does
-    /// not have. `list` is the key's own `allowed_indexes`; with none, it reaches what its tenant
-    /// does, or every index.
+    /// Refuse `caller` giving use back to `what`, a key or a tenant's keys together, when it
+    /// reaches past the caller's own scope: the caller could not mint such a key, and a suspended
+    /// or expired one is a key its holder does not have. `reach` is as in
+    /// [`KeyEntry::grant_outside`].
     fn check_restores(
         &self,
         caller: &KeyEntry,
-        slot: Slot<'_>,
-        list: Option<&[String]>,
+        what: &str,
+        reach: Option<&[String]>,
     ) -> Result<(), TenantError> {
-        let reach = match (list, slot) {
-            (Some(list), _) => Some(list.to_vec()),
-            (None, Slot::Tenant(tenant)) => self.get(tenant)?.reach(),
-            (None, _) => None,
-        };
-        match caller.grant_outside(reach.as_deref(), &self.groups()) {
+        match caller.grant_outside(reach, &self.groups()) {
             Some(outside) => Err(TenantError::Forbidden(format!(
-                "this key resumes a key, or puts off its expiry, only within its own \
-                 allowed_indexes ({}); that key reaches {outside}, outside them",
+                "this key resumes or extends {what} only within its own allowed_indexes ({}); \
+                 this one reaches {outside}, outside them",
                 caller.scope_summary()
             ))),
             None => Ok(()),
@@ -825,7 +848,20 @@ impl TenantStore {
         if (resumes || extends)
             && let Some(caller) = caller
         {
-            self.check_restores(caller, slot, entry.allowed_indexes.as_deref())?;
+            let reach = match (&entry.allowed_indexes, slot) {
+                (Some(list), _) => Some(list.clone()),
+                (None, Slot::Tenant(tenant)) => self.get(tenant)?.reach(),
+                (None, _) => None,
+            };
+            self.check_restores(caller, "a key", reach.as_deref())?;
+            if entry.role == Some(Role::Provisioner) {
+                // One that does not parse is no end.
+                let until = expires_at.as_ref().unwrap_or(&entry.expires_at).as_deref();
+                check_successor(
+                    caller,
+                    until.and_then(|at| crate::auth::parse_expiry(at).ok()),
+                )?;
+            }
         }
         if let Some(disabled) = patch.disabled {
             entry.disabled = disabled;
@@ -1821,7 +1857,7 @@ mod tests {
 
         let err = node
             .store
-            .put_tenant("groups", TenantSpec::default(), None)
+            .put_tenant("groups", TenantSpec::default(), None, None)
             .await
             .unwrap_err();
         assert!(matches!(err, TenantError::ForeignFile(_)), "{err}");
@@ -2046,7 +2082,7 @@ mod tests {
         let node = node("{tenant}.toml", "");
         let err = node
             .store
-            .put_tenant("keys", TenantSpec::default(), None)
+            .put_tenant("keys", TenantSpec::default(), None, None)
             .await
             .unwrap_err();
         assert!(matches!(err, TenantError::ForeignFile(_)), "{err}");
@@ -2066,7 +2102,12 @@ mod tests {
     async fn a_company_tenant_and_individuals_share_a_node() {
         let node = node("{tenant}.toml", "");
         node.store
-            .put_tenant("acme", scoped_tenant(&["acme-docs", "acme-shared"]), None)
+            .put_tenant(
+                "acme",
+                scoped_tenant(&["acme-docs", "acme-shared"]),
+                None,
+                None,
+            )
             .await
             .unwrap();
         let acme_staff = node
@@ -2126,7 +2167,7 @@ mod tests {
     async fn tenant_and_individual_changes_do_not_touch_each_other() {
         let node = node("{tenant}.toml", "");
         node.store
-            .put_tenant("acme", scoped_tenant(&["acme-*"]), None)
+            .put_tenant("acme", scoped_tenant(&["acme-*"]), None, None)
             .await
             .unwrap();
         let ana = node
@@ -2164,6 +2205,7 @@ mod tests {
                     ..Default::default()
                 },
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -2189,7 +2231,7 @@ mod tests {
     async fn tenant_scopes_bound_tenant_keys_and_reserve_nothing_from_individuals() {
         let node = node("{tenant}.toml", "");
         node.store
-            .put_tenant("acme", scoped_tenant(&["acme-*"]), None)
+            .put_tenant("acme", scoped_tenant(&["acme-*"]), None, None)
             .await
             .unwrap();
         let unlisted = node
@@ -2215,7 +2257,7 @@ mod tests {
         );
 
         node.store
-            .put_tenant("beta", scoped_tenant(&["eve-*"]), None)
+            .put_tenant("beta", scoped_tenant(&["eve-*"]), None, None)
             .await
             .unwrap();
         let beta = node
@@ -2254,6 +2296,7 @@ mod tests {
                     max_indexes: Some(5),
                     ..Default::default()
                 },
+                None,
                 None,
             )
             .await
@@ -2319,7 +2362,7 @@ mod tests {
             ..Default::default()
         };
         node.store
-            .put_tenant("acme", suspended, None)
+            .put_tenant("acme", suspended, None, None)
             .await
             .unwrap();
         node.store
@@ -2344,7 +2387,7 @@ mod tests {
 
         // The keys in its own file go with it.
         node.store
-            .put_tenant("beta", TenantSpec::default(), None)
+            .put_tenant("beta", TenantSpec::default(), None, None)
             .await
             .unwrap();
         node.store
@@ -2358,7 +2401,7 @@ mod tests {
     async fn the_configured_name_is_the_file_written() {
         let node = node("tenant-{tenant}.toml", "");
         node.store
-            .put_tenant("acme", TenantSpec::default(), None)
+            .put_tenant("acme", TenantSpec::default(), None, None)
             .await
             .unwrap();
         assert!(node.root.join("keys.d/tenant-acme.toml").exists());
@@ -2368,7 +2411,7 @@ mod tests {
     async fn a_stale_revision_is_refused_and_changes_nothing() {
         let node = node("{tenant}.toml", "");
         node.store
-            .put_tenant("acme", TenantSpec::default(), None)
+            .put_tenant("acme", TenantSpec::default(), None, None)
             .await
             .unwrap();
         let err = node
@@ -2394,7 +2437,7 @@ mod tests {
     async fn the_api_mints_no_key_above_maintainer() {
         let node = node("{tenant}.toml", "");
         node.store
-            .put_tenant("acme", TenantSpec::default(), None)
+            .put_tenant("acme", TenantSpec::default(), None, None)
             .await
             .unwrap();
         let spec = KeySpec {
@@ -2422,7 +2465,7 @@ mod tests {
         assert!(matches!(err, TenantError::Forbidden(_)), "{err}");
 
         node.store
-            .put_tenant("acme", TenantSpec::default(), None)
+            .put_tenant("acme", TenantSpec::default(), None, None)
             .await
             .unwrap();
         let minted = node
@@ -2447,7 +2490,10 @@ mod tests {
             max_keys: Some(2),
             ..Default::default()
         };
-        node.store.put_tenant("acme", spec, None).await.unwrap();
+        node.store
+            .put_tenant("acme", spec, None, None)
+            .await
+            .unwrap();
         assert_eq!(node.store.get("acme").unwrap().max_keys, 2);
         let first = node
             .store
@@ -2483,7 +2529,7 @@ mod tests {
     async fn a_tenant_keys_indexes_are_changed_in_place() {
         let node = node("tenant-{tenant}.toml", "");
         node.store
-            .put_tenant("acme", TenantSpec::default(), None)
+            .put_tenant("acme", TenantSpec::default(), None, None)
             .await
             .unwrap();
         let minted = node
@@ -2560,7 +2606,7 @@ mod tests {
 
         // A tenant's scope bounds a key with no list of its own.
         node.store
-            .put_tenant("acme", TenantSpec::default(), None)
+            .put_tenant("acme", TenantSpec::default(), None, None)
             .await
             .unwrap();
         let minted = node
@@ -2616,7 +2662,7 @@ mod tests {
         };
         let view = node
             .store
-            .put_tenant("acme", spec(&["@catalog"]), None)
+            .put_tenant("acme", spec(&["@catalog"]), None, None)
             .await
             .unwrap();
         assert_eq!(view.read_shares, Some(vec!["@catalog".to_string()]));
@@ -2637,7 +2683,7 @@ mod tests {
 
         let err = node
             .store
-            .put_tenant("acme", spec(&["@missing"]), None)
+            .put_tenant("acme", spec(&["@missing"]), None, None)
             .await
             .unwrap_err();
         assert!(matches!(err, TenantError::Refused(_)), "{err}");
@@ -2648,7 +2694,7 @@ mod tests {
 
         let view = node
             .store
-            .put_tenant("acme", spec(&[]), None)
+            .put_tenant("acme", spec(&[]), None, None)
             .await
             .unwrap();
         assert_eq!(view.read_shares, None);
@@ -2669,7 +2715,7 @@ mod tests {
     async fn a_key_is_suspended_resumed_and_given_an_expiry_in_place() {
         let node = node("tenant-{tenant}.toml", "");
         node.store
-            .put_tenant("acme", TenantSpec::default(), None)
+            .put_tenant("acme", TenantSpec::default(), None, None)
             .await
             .unwrap();
         let spec = KeySpec {
@@ -2786,7 +2832,7 @@ mod tests {
     async fn a_key_is_minted_with_an_expiry_and_never_already_expired() {
         let node = node("tenant-{tenant}.toml", "");
         node.store
-            .put_tenant("acme", TenantSpec::default(), None)
+            .put_tenant("acme", TenantSpec::default(), None, None)
             .await
             .unwrap();
         let expiring = |at: &str| KeySpec {
@@ -2836,11 +2882,12 @@ mod tests {
                     ..Default::default()
                 },
                 None,
+                None,
             )
             .await
             .unwrap();
         node.store
-            .put_tenant("beta", TenantSpec::default(), None)
+            .put_tenant("beta", TenantSpec::default(), None, None)
             .await
             .unwrap();
         let acme = node
@@ -2867,7 +2914,7 @@ mod tests {
 
         let view = node
             .store
-            .put_tenant("acme", disabled(true), None)
+            .put_tenant("acme", disabled(true), None, None)
             .await
             .unwrap();
         assert!(view.disabled);
@@ -2884,7 +2931,7 @@ mod tests {
 
         let view = node
             .store
-            .put_tenant("acme", disabled(false), None)
+            .put_tenant("acme", disabled(false), None, None)
             .await
             .unwrap();
         assert!(!view.disabled);
@@ -2914,6 +2961,7 @@ mod tests {
                     limits: Some(writes(600)),
                     ..Default::default()
                 },
+                None,
                 None,
             )
             .await
@@ -2973,6 +3021,7 @@ mod tests {
                     ..Default::default()
                 },
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -2985,7 +3034,7 @@ mod tests {
     async fn a_change_the_loader_refuses_is_undone() {
         let node = node("{tenant}.toml", "");
         node.store
-            .put_tenant("acme", TenantSpec::default(), None)
+            .put_tenant("acme", TenantSpec::default(), None, None)
             .await
             .unwrap();
 
@@ -2996,7 +3045,7 @@ mod tests {
         };
         let err = node
             .store
-            .put_tenant("beta", overlapping, None)
+            .put_tenant("beta", overlapping, None, None)
             .await
             .unwrap_err();
         assert!(
@@ -3029,7 +3078,7 @@ mod tests {
         let node = node("{tenant}.toml", "[security.tenants.ops]\nmax_indexes = 1\n");
         let err = node
             .store
-            .put_tenant("ops", TenantSpec::default(), None)
+            .put_tenant("ops", TenantSpec::default(), None, None)
             .await
             .unwrap_err();
         assert!(matches!(err, TenantError::NotManaged { .. }), "{err}");
@@ -3042,7 +3091,7 @@ mod tests {
         .unwrap();
         let err = node
             .store
-            .put_tenant("beta", TenantSpec::default(), None)
+            .put_tenant("beta", TenantSpec::default(), None, None)
             .await
             .unwrap_err();
         assert!(matches!(err, TenantError::ForeignFile(_)), "{err}");
@@ -3058,7 +3107,7 @@ mod tests {
         for name in ["../etc", "a/b", ".hidden", "", "a..b", &"x".repeat(65)] {
             let err = node
                 .store
-                .put_tenant(name, TenantSpec::default(), None)
+                .put_tenant(name, TenantSpec::default(), None, None)
                 .await
                 .unwrap_err();
             assert!(matches!(err, TenantError::InvalidName(_)), "{name}: {err}");
@@ -3083,7 +3132,7 @@ mod tests {
             "n".into(),
         );
         let err = store
-            .put_tenant("acme", TenantSpec::default(), None)
+            .put_tenant("acme", TenantSpec::default(), None, None)
             .await
             .unwrap_err();
         assert!(matches!(err, TenantError::NotConfigured("tenant")), "{err}");

@@ -334,6 +334,94 @@ async fn a_tenant_administrator_manages_its_own_keys() {
     );
 }
 
+/// An administrator whose key expires makes no other administrator that outlasts it: not by a
+/// mint, nor by resuming one or putting its expiry off, which two could otherwise do for each
+/// other. The keys of people and services it mints are not held to its expiry.
+#[tokio::test]
+async fn an_expiring_administrator_leaves_no_administrator_that_outlasts_it() {
+    let node = TestNode::start().await;
+    let (status, body) = node
+        .call(&node.service, "PUT", "/_tenants/acme", Some(json!({})))
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let own = "2999-06-01T00:00:00Z";
+    let administrator =
+        |expires_at: Value| json!({"role": "provisioner", "expires_at": expires_at});
+    let (boss, boss_id) = node
+        .mint(&node.service, "acme", administrator(json!(own)))
+        .await;
+    let (_, standing_id) = node
+        .mint(&node.service, "acme", json!({"role": "provisioner"}))
+        .await;
+
+    for spec in [
+        json!({"role": "provisioner"}),
+        administrator(json!("2999-06-01T00:00:01Z")),
+    ] {
+        let (status, body) = node
+            .call(&boss, "POST", "/_tenants/acme/keys", Some(spec))
+            .await;
+        assert_eq!(status, 403, "{body}");
+        assert!(body.to_string().contains(own), "{body}");
+    }
+    node.mint(&boss, "acme", administrator(json!(own))).await;
+    let (deputy, deputy_id) = node
+        .mint(&boss, "acme", administrator(json!("2999-01-01T00:00:00Z")))
+        .await;
+    node.mint(&boss, "acme", json!({"role": "writer"})).await;
+
+    for (caller, key_id, change, expected) in [
+        (&boss, &deputy_id, json!({"expires_at": null}), 403),
+        (
+            &boss,
+            &deputy_id,
+            json!({"expires_at": "2999-07-01T00:00:00Z"}),
+            403,
+        ),
+        (
+            &boss,
+            &deputy_id,
+            json!({"expires_at": "2999-02-01T00:00:00Z"}),
+            200,
+        ),
+        // The deputy, whose key ends sooner, does not lengthen the one that made it.
+        (&deputy, &boss_id, json!({"expires_at": null}), 403),
+        (
+            &deputy,
+            &boss_id,
+            json!({"expires_at": "2999-07-01T00:00:00Z"}),
+            403,
+        ),
+        // One that never expires may be suspended, and is the service's to resume, unless it is
+        // given an end within the administrator's own.
+        (&boss, &standing_id, json!({"disabled": true}), 200),
+        (&boss, &standing_id, json!({"disabled": false}), 403),
+        (&node.service, &standing_id, json!({"disabled": false}), 200),
+        (&boss, &standing_id, json!({"disabled": true}), 200),
+        (
+            &boss,
+            &standing_id,
+            json!({"disabled": false, "expires_at": own}),
+            200,
+        ),
+        (&node.service, &boss_id, json!({"expires_at": null}), 200),
+        (&boss, &deputy_id, json!({"expires_at": null}), 200),
+    ] {
+        let (status, body) = node
+            .call(
+                caller,
+                "PATCH",
+                &format!("/_tenants/acme/keys/{key_id}"),
+                Some(change.clone()),
+            )
+            .await;
+        assert_eq!(status, expected, "{key_id} {change}: {body}");
+    }
+    // Its own expiry gone, it makes one that never ends.
+    node.mint(&boss, "acme", json!({"role": "provisioner"}))
+        .await;
+}
+
 /// Mint a key with the shipped `keygen`, returning the token and the path to its digest.
 fn keygen(dir: &std::path::Path, role: &str, label: &str) -> (String, std::path::PathBuf) {
     let key_path = dir.join(format!("{label}.key"));

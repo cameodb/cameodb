@@ -2161,7 +2161,9 @@ may scope a tenant only to indexes named after it (`{tenant}-…`). These routes
 **A tenant's administrator** is a `provisioner` key that carries `tenant`: the company manages
 its own people through it. It reaches its own tenant and no other: `GET /_tenants/{tenant}`, and
 minting, re-scoping and revoking the tenant's keys — up to `maintainer`, and other
-administrators of the tenant, so it rotates its own. What widens a reach stays the provisioning
+administrators of the tenant, so it rotates its own. One whose key expires makes no administrator
+that outlasts it: another it mints, resumes or extends has an `expires_at` no later than its own
+(`403`). The other keys it mints are not held to that. What widens a reach stays the provisioning
 service's, and the administrator is refused it (`403`): `PUT` and `DELETE /_tenants/{tenant}`,
 adoption and release, `/_keys` and `/_groups`. It reads and writes no data; a person who also
 maintains data holds a `maintainer` key as well. The service mints the first one:
@@ -2243,7 +2245,9 @@ as `If-Match` to have a change refused with `412` if someone changed the tenant 
 - **Suspending a tenant.** `PUT /_tenants/{tenant}` with `{"disabled": true}` refuses every key
   of the tenant, its administrator's included, with `403` naming the tenant, until
   `{"disabled": false}` resumes it. Its keys, scope, quota and indexes stay as they are. The
-  tenant's view shows `"disabled": true` while it is suspended. A tenant's administrator,
+  tenant's view shows `"disabled": true` while it is suspended. A caller with its own
+  `allowed_indexes` resumes a tenant only when its scope and read shares lie within them (`403`).
+  A tenant's administrator,
   suspended with it, cannot resume it: that is the provisioning service's.
 - **Rates.** `limits` takes the rates of `[security.limits]` — `tool_calls_per_minute`,
   `tool_call_burst`, `write_documents_per_minute`, `write_burst` — on a key (mint and `PATCH`,

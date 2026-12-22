@@ -117,7 +117,12 @@ pub(super) async fn put_tenant_handler(
     }
     let view = state
         .tenants
-        .put_tenant(&tenant, spec, if_match(&headers)?)
+        .put_tenant(
+            &tenant,
+            spec,
+            if_match(&headers)?,
+            calling_key(authz.as_deref()),
+        )
         .await
         .map_err(to_app_error)?;
     let audited = format!("revision={}", view.revision.unwrap_or_default());
@@ -245,6 +250,16 @@ pub(super) async fn create_tenant_key_handler(
 ) -> Result<Response, AppError> {
     check_tenant(authz.as_deref(), &tenant)?;
     check_divided_rates(&state, authz.as_deref(), &tenant, spec.limits.as_ref())?;
+    if spec.role == crate::auth::Role::Provisioner
+        && let Some(caller) = calling_key(authz.as_deref())
+    {
+        // A malformed expiry is the store's to refuse, with its own reason.
+        let until = spec.expires_at.as_deref().map(crate::auth::parse_expiry);
+        if !matches!(until, Some(Err(_))) {
+            crate::tenants::check_successor(caller, until.and_then(Result::ok))
+                .map_err(to_app_error)?;
+        }
+    }
     // A key with no list of its own reaches what its tenant does: its scope, and its read shares.
     match &spec.allowed_indexes {
         Some(list) => check_grant(authz.as_deref(), Some(list), &state.tenants.groups())?,

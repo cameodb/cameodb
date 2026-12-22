@@ -880,7 +880,8 @@ allowed_tenants = ["partner-x-*"]
 
 A `provisioner` that carries `tenant` is that **tenant's administrator**: a company manages its
 own people through it. It reads its tenant and mints, re-scopes and revokes the tenant's keys —
-up to `maintainer`, and other administrators — and nothing else: no other tenant, no tenant
+up to `maintainer`, and other administrators, none of which outlasts it when its own key expires —
+and nothing else: no other tenant, no tenant
 setting, no adoption, no group, no key with no tenant. `allowed_tenants` on it is refused at
 startup. The provisioning service mints the first one through `POST /_tenants/{tenant}/keys`;
 the API mints a provisioner into a tenant only.

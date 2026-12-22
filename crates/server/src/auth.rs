@@ -1950,6 +1950,18 @@ impl KeyEntry {
         }
     }
 
+    /// The instant this key expires, when it is a tenant administrator that does and a key
+    /// expiring at `expires_at` (`None` is never) would outlast it. It makes no such
+    /// administrator: with one to carry on as, its own expiry would bound nothing.
+    pub fn outlasted_by(
+        &self,
+        expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> Option<chrono::DateTime<chrono::Utc>> {
+        self.administers()?;
+        self.expires_at
+            .filter(|own| expires_at.is_none_or(|at| at > *own))
+    }
+
     /// What of `grant` lies outside this key's own scope, when this key — a provisioner —
     /// would hand `grant` to another key, a tenant or a group. `None` is no list: every index.
     /// A key with no scope may grant anything; a list that does not parse is the store's to
