@@ -3588,6 +3588,32 @@ fn the_schema_tie_break_is_deterministic_and_symmetric() {
         "the lower thumbprint should have won"
     );
 
+    // Against the record of a drop, a schema at its version loses whichever has the lower
+    // thumbprint: it is a change made to the dropped index while it was being dropped.
+    let mut outcomes = std::collections::HashSet::new();
+    for n in 0..16 {
+        let changed = schema(6, &format!("field_{n}"), TantivyFieldType::Text);
+        let dropped = IndexSchema {
+            state: storage::SchemaState::Dropped,
+            version: 6,
+            ..Default::default()
+        };
+        outcomes.insert(changed.calculate_fingerprint() < dropped.calculate_fingerprint());
+        for kept in [
+            NodeOrchestrator::preferred_schema(changed.clone(), dropped.clone()),
+            NodeOrchestrator::preferred_schema(dropped.clone(), changed.clone()),
+        ] {
+            assert_eq!(kept.state, storage::SchemaState::Dropped, "field_{n}");
+        }
+        // And above it, the index was made again.
+        let again = schema(7, "x", TantivyFieldType::Text);
+        assert_eq!(
+            NodeOrchestrator::preferred_schema(dropped, again).state,
+            storage::SchemaState::Active
+        );
+    }
+    assert_eq!(outcomes.len(), 2, "both orders of thumbprint were tried");
+
     // Identical candidates are a no-op rather than a coin flip.
     let same = schema(3, "x", TantivyFieldType::Text);
     assert_eq!(

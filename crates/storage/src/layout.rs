@@ -130,6 +130,20 @@ pub fn upgrade_shard(shard: &Path, quick_repair: bool) -> Result<bool, StoreErro
     );
 
     if in_place_file.is_file() {
+        // The first step takes this file away, and the registry comes after it: with one, the
+        // shard was upgraded already, and a 0.3 node has run on it since. What that node wrote
+        // cannot be told from what the shard held before, and is not the shard's to discard.
+        if shard.join(crate::registry::REGISTRY_FILE).is_file()
+            && Registry::open(shard, quick_repair)?.is_recorded()?
+        {
+            return Err(upgrade_error(
+                shard,
+                "the shard was upgraded before, and a 0.3 node has started on it since: \
+                 store.redb and indices/ hold only what that node wrote. Nothing was changed. \
+                 Move both out of the shard's directory and start again to go on with the \
+                 upgraded data",
+            ));
+        }
         if old_file.exists() {
             return Err(upgrade_error(
                 shard,
@@ -225,8 +239,14 @@ struct OldShardFile {
 
 /// Read which indexes `db` holds. An index is live when its schema row says so, or when it has
 /// a data or WAL table, or a directory in the shard, and no schema row at all: whatever the
-/// file holds of an index is kept. A schema row recording a drop is a drop marker.
-fn read_old_shard_file(shard: &Path, db: &Database) -> Result<OldShardFile, StoreError> {
+/// file holds of an index is kept. A schema row recording a drop is a drop marker, and so is
+/// each of `recorded` the file has no row for: what is left of such an index is a drop that did
+/// not finish, not an index.
+fn read_old_shard_file(
+    shard: &Path,
+    db: &Database,
+    recorded: &[(String, u64)],
+) -> Result<OldShardFile, StoreError> {
     use std::collections::{BTreeMap, BTreeSet};
 
     let ignores_case = disk_ignores_case(shard, OLD_SHARD_FILE);
@@ -245,6 +265,9 @@ fn read_old_shard_file(shard: &Path, db: &Database) -> Result<OldShardFile, Stor
         }
         Err(redb::TableError::TableDoesNotExist(_)) => {}
         Err(err) => return Err(err.into()),
+    }
+    for (name, version) in recorded {
+        rows.entry(name.clone()).or_insert(Some(*version));
     }
 
     let mut live: BTreeSet<String> = rows
@@ -333,7 +356,14 @@ fn read_old_shard_file(shard: &Path, db: &Database) -> Result<OldShardFile, Stor
 /// [`upgrade_shard`].
 fn split_shard_file(shard: &Path, old: &Path, quick_repair: bool) -> Result<(), StoreError> {
     let db = crate::store::open_redb_file(old, SPLIT_CACHE_BYTES, false)?;
-    let held = read_old_shard_file(shard, &db)?;
+    // The drops an earlier run recorded, before it was stopped. One stopped once it had taken
+    // the drop markers out of the file finds them only here.
+    let recorded = if shard.join(crate::registry::REGISTRY_FILE).is_file() {
+        Registry::open(shard, quick_repair)?.markers()?
+    } else {
+        Vec::new()
+    };
+    let held = read_old_shard_file(shard, &db, &recorded)?;
     if !held.unclaimed.is_empty() {
         tracing::warn!(
             shard = %shard.display(),

@@ -524,7 +524,7 @@ impl TenantStore {
                 .clone()
                 .unwrap_or_else(|| crate::auth::default_tenant_scope(tenant));
             reach.extend(quota.read_shares.iter().flatten().cloned());
-            self.check_restores(caller, "a suspended tenant", Some(&reach))?;
+            self.check_restores(caller, "a suspended tenant", Some(&reach), Some(tenant))?;
         }
         if let Some(disabled) = spec.disabled {
             quota.disabled = disabled;
@@ -564,7 +564,7 @@ impl TenantStore {
         }
 
         let previous = std::fs::read_to_string(&path).map_err(|e| TenantError::Io(e.into()))?;
-        std::fs::remove_file(&path).map_err(|e| TenantError::Io(e.into()))?;
+        remove_durably(&path).map_err(TenantError::Io)?;
         if let Err(err) = self.keys.reload() {
             write_atomically(&path, &previous).map_err(TenantError::Io)?;
             let _ = self.keys.reload();
@@ -756,15 +756,16 @@ impl TenantStore {
 
     /// Refuse `caller` giving use back to `what`, a key or a tenant's keys together, when it
     /// reaches past the caller's own scope: the caller could not mint such a key, and a suspended
-    /// or expired one is a key its holder does not have. `reach` is as in
+    /// or expired one is a key its holder does not have. `reach` and `tenant` are as in
     /// [`KeyEntry::grant_outside`].
     fn check_restores(
         &self,
         caller: &KeyEntry,
         what: &str,
         reach: Option<&[String]>,
+        tenant: Option<&str>,
     ) -> Result<(), TenantError> {
-        match caller.grant_outside(reach, &self.groups()) {
+        match caller.grant_outside(reach, &self.groups(), tenant) {
             Some(outside) => Err(TenantError::Forbidden(format!(
                 "this key resumes or extends {what} only within its own allowed_indexes ({}); \
                  this one reaches {outside}, outside them",
@@ -853,7 +854,11 @@ impl TenantStore {
                 (None, Slot::Tenant(tenant)) => self.get(tenant)?.reach(),
                 (None, _) => None,
             };
-            self.check_restores(caller, "a key", reach.as_deref())?;
+            let tenant = match slot {
+                Slot::Tenant(tenant) => Some(tenant),
+                _ => None,
+            };
+            self.check_restores(caller, "a key", reach.as_deref(), tenant)?;
             if entry.role == Some(Role::Provisioner) {
                 // One that does not parse is no end.
                 let until = expires_at.as_ref().unwrap_or(&entry.expires_at).as_deref();
@@ -1118,7 +1123,7 @@ impl TenantStore {
         if let Err(err) = self.keys.reload() {
             let restored = match &previous {
                 Some(previous) => write_atomically(path, previous),
-                None => std::fs::remove_file(path).map_err(Into::into),
+                None => remove_durably(path),
             };
             if let Err(restore) = restored {
                 tracing::error!(
@@ -1368,11 +1373,33 @@ fn write_atomically(path: &Path, content: &str) -> anyhow::Result<()> {
     drop(file);
     std::fs::rename(&temp, path)
         .with_context(|| format!("cannot move {} into place", temp.display()))?;
-    #[cfg(unix)]
-    if let Ok(dir) = std::fs::File::open(dir) {
-        let _ = dir.sync_all();
+    sync_folder(dir);
+    Ok(())
+}
+
+/// Delete a key file so that it stays deleted: until its folder is synced, a power loss can
+/// bring the file back, and every key in it with it.
+fn remove_durably(path: &Path) -> anyhow::Result<()> {
+    std::fs::remove_file(path)?;
+    if let Some(dir) = path.parent() {
+        sync_folder(dir);
     }
     Ok(())
+}
+
+/// Make the names in `dir` durable, where a folder can be synced. Best effort: the change is
+/// made and in force either way.
+fn sync_folder(dir: &Path) {
+    #[cfg(unix)]
+    if let Err(err) = std::fs::File::open(dir).and_then(|dir| dir.sync_all()) {
+        tracing::warn!(
+            folder = %dir.display(),
+            error = %err,
+            "a key file's folder could not be synced; a power loss could undo the last change"
+        );
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
 }
 
 #[cfg(test)]

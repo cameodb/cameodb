@@ -1114,3 +1114,104 @@ fn reading_closed_indexes_leaves_their_files_untouched() {
     }
     assert!(files(&names) == before, "a read changed an index's file");
 }
+
+/// An index dropped before the upgrade stays dropped when the upgrade is stopped after it has
+/// taken the drop markers out of the file. What the drop had not deleted — the index's Tantivy
+/// directory — is by then the only trace of it in the old layout, and read as one it was an
+/// index: the next start brought it back, and its marker was lost.
+#[test]
+fn an_index_dropped_before_an_interrupted_upgrade_stays_dropped() {
+    let temp = TempDir::new().unwrap();
+    let shard = temp.path();
+    let left_behind = temp.path().join("_left_behind");
+    {
+        let store = open(shard);
+        fill(&store, "gone", 5);
+        fill(&store, "kept", 5);
+        store.close_index("gone");
+        copy_dir(&shard.join("gone"), &left_behind);
+        std::fs::remove_file(left_behind.join("store.redb")).unwrap();
+        store.delete_index_data("gone", true).expect("drop");
+        store.shutdown().expect("shutdown");
+    }
+    fold_into_old_layout(shard);
+
+    // The upgrade, up to the transaction that leaves one index in the file: the directories
+    // moved, the registry written, the markers taken out.
+    std::fs::rename(shard.join("store.redb"), shard.join("_store.redb")).unwrap();
+    std::fs::rename(shard.join("indices/kept"), shard.join("kept")).unwrap();
+    std::fs::remove_dir(shard.join("indices")).unwrap();
+    std::fs::rename(&left_behind, shard.join("gone")).unwrap();
+    let version = {
+        let db = Database::open(shard.join("_store.redb")).unwrap();
+        let txn = db.begin_write().unwrap();
+        let version = {
+            let mut schemas = txn.open_table(SCHEMA).unwrap();
+            let marker: IndexSchema =
+                serde_json::from_slice(schemas.get("gone").unwrap().expect("a marker").value())
+                    .unwrap();
+            schemas.remove("gone").unwrap();
+            marker.version
+        };
+        txn.commit().unwrap();
+        let registry = Database::create(shard.join("_registry.redb")).unwrap();
+        let txn = registry.begin_write().unwrap();
+        txn.open_table(LIVE).unwrap().insert("kept", ()).unwrap();
+        txn.open_table(DROPPED)
+            .unwrap()
+            .insert("gone", version)
+            .unwrap();
+        txn.commit().unwrap();
+        version
+    };
+
+    let store = open(shard);
+    assert_new_layout(shard, &["kept"]);
+    assert!(!shard.join("gone").exists());
+    let marker = store.get_schema("gone").unwrap().expect("its marker");
+    assert_eq!(marker.state, SchemaState::Dropped);
+    assert_eq!(marker.version, version);
+    assert_eq!(hits(&store, "kept", "*"), 5);
+}
+
+/// A 0.3 node started on an upgraded shard finds none of its data and begins an old layout
+/// beside it. The next upgrade takes neither for the other: it refuses, with every index as it
+/// was, and goes on once what the old node wrote is moved away.
+#[test]
+fn a_shard_an_old_node_ran_on_after_its_upgrade_is_refused_untouched() {
+    let temp = TempDir::new().unwrap();
+    let shard = temp.path().join("shard");
+    let other = temp.path().join("other");
+    std::fs::create_dir_all(&shard).unwrap();
+    std::fs::create_dir_all(&other).unwrap();
+    let before = {
+        let store = open(&shard);
+        fill(&store, "docs", 10);
+        let before = snapshot(&store, &["docs"], 10);
+        store.shutdown().expect("shutdown");
+        before
+    };
+    {
+        let store = open(&other);
+        fill(&store, "docs", 3);
+        store.shutdown().expect("shutdown");
+    }
+    fold_into_old_layout(&other);
+    for name in ["store.redb", "indices"] {
+        std::fs::rename(other.join(name), shard.join(name)).unwrap();
+    }
+
+    for _ in 0..2 {
+        let err = HybridStore::new(config(&shard), 1)
+            .err()
+            .expect("not one shard's data, but two");
+        assert!(err.to_string().contains("0.3 node has started"), "{err}");
+        assert!(shard.join("store.redb").is_file() && shard.join("indices/docs").is_dir());
+    }
+
+    for name in ["store.redb", "indices"] {
+        std::fs::rename(shard.join(name), other.join(name)).unwrap();
+    }
+    let store = open(&shard);
+    assert_eq!(snapshot(&store, &["docs"], 10), before);
+}

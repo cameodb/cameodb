@@ -451,16 +451,32 @@ impl Caller {
 struct Bucket {
     tokens: f64,
     last: Instant,
+    /// The rate it was last charged at, by which it has refilled since.
+    rate: Rate,
 }
 
 impl Bucket {
     /// A caller met for the first time starts with a full allowance rather than an empty one —
     /// otherwise turning the limiter on would refuse everyone's first call.
-    fn full(capacity: f64, now: Instant) -> Self {
+    fn full(rate: Rate, now: Instant) -> Self {
         Self {
-            tokens: capacity,
+            tokens: rate.capacity(),
             last: now,
+            rate,
         }
+    }
+
+    /// Bring it up to `now` at `rate`, which may have changed since its last charge.
+    fn refill(&mut self, rate: Rate, now: Instant) {
+        self.tokens = self.refilled(rate.capacity(), rate.refill_per_sec(), now);
+        self.last = now;
+        self.rate = rate;
+    }
+
+    /// Whether it has refilled: an absent bucket admits exactly what this one does.
+    fn is_full(&self, now: Instant) -> bool {
+        let capacity = self.rate.capacity();
+        self.refilled(capacity, self.rate.refill_per_sec(), now) >= capacity
     }
 
     /// What this bucket holds at `now`, capped at capacity — an idle caller gets a full
@@ -485,16 +501,54 @@ const UNIDENTIFIED: &str = "<unidentified>";
 /// buckets at all, so the worst case under an address flood is no worse than the old floor.
 const MAX_ANONYMOUS_BUCKETS: usize = 4_096;
 
+/// How many buckets of keys, or of tenants, a meter holds before it looks for ones to drop.
+///
+/// Every key in force may have one, so this is no bound on them. But a key revoked leaves its
+/// bucket behind, and a service that mints a key per session and revokes it after would add one
+/// for each, for as long as the node runs.
+const KEPT_KEY_BUCKETS: usize = 1_024;
+
+/// Buckets by name, those of names no longer in use dropped as new ones come.
+#[derive(Debug)]
+struct Named {
+    buckets: HashMap<String, Bucket>,
+    /// The size at which full buckets are looked for next: twice what the last look left, so
+    /// its cost is spread over the names added since.
+    prune_at: usize,
+}
+
+impl Default for Named {
+    fn default() -> Self {
+        Self {
+            buckets: HashMap::new(),
+            prune_at: KEPT_KEY_BUCKETS,
+        }
+    }
+}
+
+impl Named {
+    /// The bucket of `name`, created full if there is none.
+    fn bucket(&mut self, name: &str, rate: Rate, now: Instant) -> &mut Bucket {
+        if self.buckets.len() >= self.prune_at && !self.buckets.contains_key(name) {
+            self.buckets.retain(|_, bucket| !bucket.is_full(now));
+            self.prune_at = (self.buckets.len() * 2).max(KEPT_KEY_BUCKETS);
+        }
+        self.buckets
+            .entry(name.to_string())
+            .or_insert_with(|| Bucket::full(rate, now))
+    }
+}
+
 /// Every bucket one meter holds.
 #[derive(Debug, Default)]
 struct Buckets {
-    /// Keyed by `key_id`, plus [`UNIDENTIFIED`]. Bounded by the configured key ring.
-    keyed: HashMap<String, Bucket>,
+    /// Keyed by `key_id`, plus [`UNIDENTIFIED`]. Bounded by the keys in force and those that
+    /// spent lately: see [`KEPT_KEY_BUCKETS`].
+    keyed: Named,
     /// Keyed by address group. Bounded by [`MAX_ANONYMOUS_BUCKETS`].
     anon: HashMap<String, Bucket>,
-    /// One per tenant that sets a rate, shared by its keys (R12). Bounded by the key ring's
-    /// tenants.
-    tenants: HashMap<String, Bucket>,
+    /// One per tenant that sets a rate, shared by its keys (R12). Bounded as the keys' are.
+    tenants: Named,
 }
 
 /// Which map a caller's bucket lives in, once the decision has been made.
@@ -511,7 +565,7 @@ enum Slot {
 impl Buckets {
     /// Where this caller's bucket belongs, making room for it if that is possible and falling
     /// back to the shared bucket if it is not.
-    fn slot_for(&mut self, caller: &Caller, capacity: f64, refill: f64, now: Instant) -> Slot {
+    fn slot_for(&mut self, caller: &Caller, now: Instant) -> Slot {
         match caller {
             Caller::Key(key_id) => Slot::Keyed(key_id.clone()),
             Caller::Unattributed => Slot::Keyed(UNIDENTIFIED.to_string()),
@@ -521,7 +575,7 @@ impl Buckets {
                     return Slot::Anon(group);
                 }
                 if self.anon.len() >= MAX_ANONYMOUS_BUCKETS {
-                    self.drop_full_anonymous(capacity, refill, now);
+                    self.drop_full_anonymous(now);
                 }
                 if self.anon.len() >= MAX_ANONYMOUS_BUCKETS {
                     Slot::Keyed(UNIDENTIFIED.to_string())
@@ -536,22 +590,18 @@ impl Buckets {
     ///
     /// Nothing is given away: the caller this frees space from would have been admitted by its
     /// own full bucket, and is admitted by the fresh one it gets on its next request.
-    fn drop_full_anonymous(&mut self, capacity: f64, refill: f64, now: Instant) {
-        self.anon
-            .retain(|_, bucket| bucket.refilled(capacity, refill, now) < capacity);
+    fn drop_full_anonymous(&mut self, now: Instant) {
+        self.anon.retain(|_, bucket| !bucket.is_full(now));
     }
 
     /// The bucket itself, created full if this is the first time the caller has been seen.
-    fn bucket(&mut self, slot: Slot, capacity: f64, now: Instant) -> &mut Bucket {
+    fn bucket(&mut self, slot: Slot, rate: Rate, now: Instant) -> &mut Bucket {
         match slot {
-            Slot::Keyed(key) => self
-                .keyed
-                .entry(key)
-                .or_insert_with(|| Bucket::full(capacity, now)),
+            Slot::Keyed(key) => self.keyed.bucket(&key, rate, now),
             Slot::Anon(group) => self
                 .anon
                 .entry(group)
-                .or_insert_with(|| Bucket::full(capacity, now)),
+                .or_insert_with(|| Bucket::full(rate, now)),
         }
     }
 }
@@ -641,23 +691,24 @@ impl Meter {
         let mut wait: f64 = 0.0;
         let mut own_slot = None;
         if charge.own.enabled() {
-            let (capacity, refill) = (charge.own.capacity(), charge.own.refill_per_sec());
-            let slot = buckets.slot_for(caller, capacity, refill, now);
-            let bucket = buckets.bucket(slot.clone(), capacity, now);
-            bucket.tokens = bucket.refilled(capacity, refill, now);
-            bucket.last = now;
-            wait = wait.max(shortfall(bucket.tokens, cost_in(charge.own), refill));
+            let slot = buckets.slot_for(caller, now);
+            let bucket = buckets.bucket(slot.clone(), charge.own, now);
+            bucket.refill(charge.own, now);
+            wait = wait.max(shortfall(
+                bucket.tokens,
+                cost_in(charge.own),
+                charge.own.refill_per_sec(),
+            ));
             own_slot = Some(slot);
         }
         if let Some((name, rate)) = tenant {
-            let (capacity, refill) = (rate.capacity(), rate.refill_per_sec());
-            let bucket = buckets
-                .tenants
-                .entry(name.to_string())
-                .or_insert_with(|| Bucket::full(capacity, now));
-            bucket.tokens = bucket.refilled(capacity, refill, now);
-            bucket.last = now;
-            wait = wait.max(shortfall(bucket.tokens, cost_in(rate), refill));
+            let bucket = buckets.tenants.bucket(name, rate, now);
+            bucket.refill(rate, now);
+            wait = wait.max(shortfall(
+                bucket.tokens,
+                cost_in(rate),
+                rate.refill_per_sec(),
+            ));
         }
         if wait > 0.0 {
             return Verdict::Deny {
@@ -665,11 +716,11 @@ impl Meter {
             };
         }
         if let Some(slot) = own_slot {
-            let bucket = buckets.bucket(slot, charge.own.capacity(), now);
+            let bucket = buckets.bucket(slot, charge.own, now);
             bucket.tokens -= cost_in(charge.own);
         }
         if let Some((name, rate)) = tenant
-            && let Some(bucket) = buckets.tenants.get_mut(name)
+            && let Some(bucket) = buckets.tenants.buckets.get_mut(name)
         {
             bucket.tokens -= cost_in(rate);
         }
@@ -708,20 +759,17 @@ impl Meter {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if charge.own.enabled() && unused(charge.own) > 0.0 {
-            let (capacity, refill) = (charge.own.capacity(), charge.own.refill_per_sec());
-            let slot = buckets.slot_for(caller, capacity, refill, now);
-            let bucket = buckets.bucket(slot, capacity, now);
-            bucket.tokens =
-                (bucket.refilled(capacity, refill, now) + unused(charge.own)).min(capacity);
-            bucket.last = now;
+            let slot = buckets.slot_for(caller, now);
+            let bucket = buckets.bucket(slot, charge.own, now);
+            bucket.refill(charge.own, now);
+            bucket.tokens = (bucket.tokens + unused(charge.own)).min(charge.own.capacity());
         }
         if let Some((name, rate)) = tenant
             && unused(rate) > 0.0
-            && let Some(bucket) = buckets.tenants.get_mut(name)
+            && let Some(bucket) = buckets.tenants.buckets.get_mut(name)
         {
-            let (capacity, refill) = (rate.capacity(), rate.refill_per_sec());
-            bucket.tokens = (bucket.refilled(capacity, refill, now) + unused(rate)).min(capacity);
-            bucket.last = now;
+            bucket.refill(rate, now);
+            bucket.tokens = (bucket.tokens + unused(rate)).min(rate.capacity());
         }
     }
 }
@@ -1113,6 +1161,40 @@ mod tests {
         assert!(
             held <= MAX_ANONYMOUS_BUCKETS,
             "the anonymous map held {held} buckets, over its {MAX_ANONYMOUS_BUCKETS} bound"
+        );
+    }
+
+    /// Keys minted and revoked one after another do not add up: the bucket of a key that has
+    /// spent nothing for a while goes, and one still owing stays, so nobody gets an allowance
+    /// back by it.
+    #[test]
+    fn buckets_of_keys_no_longer_used_are_dropped() {
+        let limiter = limiter(60, 2);
+        let start = Instant::now();
+        let owing = Caller::Key("owing".to_string());
+        let mut now = start;
+        for n in 0..(KEPT_KEY_BUCKETS * 5) {
+            // One a second: each refills its two tokens two seconds after it spent them.
+            now = start + Duration::from_secs(n as u64);
+            let session = Caller::Key(format!("session-{n}"));
+            for _ in 0..2 {
+                assert_eq!(tool_check(&limiter, &session, 1, now), Verdict::Allow);
+            }
+            // Never idle long enough to refill.
+            tool_check(&limiter, &owing, 2, now);
+        }
+        let held = limiter
+            .tools
+            .buckets
+            .lock()
+            .expect("the limiter's own lock")
+            .keyed
+            .buckets
+            .len();
+        assert!(held <= KEPT_KEY_BUCKETS + 1, "{held} buckets held");
+        assert!(
+            matches!(tool_check(&limiter, &owing, 2, now), Verdict::Deny { .. }),
+            "a key that spent its allowance did not get it back"
         );
     }
 

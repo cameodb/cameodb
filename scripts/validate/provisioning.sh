@@ -396,10 +396,13 @@ check_eq "and resumes it, the same key"      "200" "$(search "$ANA_KEY" acme-doc
 check_eq "it never suspends itself"          "403" \
     "$(code "$ACME_ADMIN_KEY" -X PATCH "$BASE/_tenants/acme/keys/$ACME_ADMIN_ID" -H "$json" -d '{"disabled":true}')"
 client "$WORK/portal.key" keys create --role reader --label temp@contractor.com --indexes docs-public \
-    --expires-at "$(in_seconds 3)" --key-out "$WORK/temp.key" 2>"$WORK/temp.about"
+    --expires-at "$(in_seconds 3600)" --key-out "$WORK/temp.key" 2>"$WORK/temp.about"
 TEMP_KEY="$(cat "$WORK/temp.key" 2>/dev/null)"
 TEMP_ID="$(grep -o '"key_id": "[0-9a-f]*"' "$WORK/temp.about" | grep -o '[0-9a-f]\{8\}')"
 check_eq "a contractor's key works until its expiry" "200" "$(search "$TEMP_KEY" docs-public)"
+# Brought forward once it has been seen to work: minted seconds from its end, a slow machine
+# could reach the search after it.
+client "$WORK/portal.key" keys update "$TEMP_ID" --expires-at "$(in_seconds 2)" >/dev/null 2>&1
 status=""
 for _ in $(seq 1 60); do
     status="$(search "$TEMP_KEY" docs-public)"

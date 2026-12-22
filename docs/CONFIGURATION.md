@@ -1272,7 +1272,8 @@ limits = { tool_calls_per_minute = 600, write_documents_per_minute = 6000 }
 - **A tenant's rate is one bucket its keys share.** Every request of a tenant key is charged
   against its own bucket and the tenant's, both or neither, so a tenant cannot multiply its
   allowance by minting keys. A refusal names the longer of the two waits. A meter the tenant
-  leaves out, or sets to `0`, has no shared bucket.
+  leaves out, or sets to `0`, has no shared bucket: each of its keys then has the whole default
+  to itself, a key minted a moment ago included. Set a rate on any tenant that mints its own keys.
 - **A key's rate lies within its tenant's**: neither unmetered nor faster, nor spending more at
   once. A key past it is refused at startup and by the API (`400`), and so is a tenant lowered
   below a rate one of its keys holds.

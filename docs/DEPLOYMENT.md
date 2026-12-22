@@ -752,7 +752,10 @@ systemctl start cameodb
 - **Interrupting it is safe.** Stopped at any point, by Ctrl+C, a kill or a crash, the next
   `migrate` or node start carries on where it was.
 - **No way back.** A 0.3 node does not read the new layout. Take a backup of the data directory
-  with the node stopped before the upgrade if you may need to go back.
+  with the node stopped before the upgrade if you may need to go back. Do not start a 0.3 node on
+  upgraded data: it finds none of its indexes, and keeps what it is sent in a `store.redb` and an
+  `indices/` of its own beside them. A 0.4 node then refuses the shard, with every index as it
+  was, until those two are moved out of the shard's directory.
 - **Left-overs.** A `store.redb.old` kept by an earlier `compact --keep` stays at the shard level,
   untouched; delete it once the node is serving.
 

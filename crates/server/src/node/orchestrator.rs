@@ -889,7 +889,8 @@ impl SchemaCache {
         self.map.load().get(index).cloned()
     }
 
-    /// Insert a schema in the cache, unless the cache already holds a newer one.
+    /// Insert a schema in the cache, unless the cache already holds a newer one, or the record
+    /// of a drop at the same version: see [`NodeOrchestrator::preferred_schema`].
     ///
     /// Version decides, not arrival order, so a write that resolved against a schema before
     /// it was dropped cannot put that schema back over the record of the deletion. Ordering
@@ -906,7 +907,10 @@ impl SchemaCache {
 
         self.map.rcu(|old| {
             if let Some(current) = old.get(&index_str)
-                && current.version > schema.version
+                && (current.version > schema.version
+                    || (current.version == schema.version
+                        && current.records_drop()
+                        && !schema.records_drop()))
             {
                 return Arc::clone(old);
             }
@@ -3697,7 +3701,10 @@ impl NodeOrchestrator {
 
     /// Which of two schemas for the same index the cluster should settle on.
     ///
-    /// Newer version wins; a tie goes to the lower thumbprint. The tie-break needs no
+    /// Newer version wins; a tie goes to the record of a drop, if one of the two is one, and
+    /// else to the lower thumbprint. An index made again goes above the record of its drop, so a
+    /// schema at the same version is a change to the dropped one, made while it was being
+    /// dropped: preferred, it would bring the index back. The tie-break needs no
     /// communication and is a pure function of the two candidates, so every node reaches the
     /// same verdict without anyone deciding it — which is what lets schemas converge with no
     /// leader and no consensus round.
@@ -3706,6 +3713,9 @@ impl NodeOrchestrator {
             std::cmp::Ordering::Greater => a,
             std::cmp::Ordering::Less => b,
             std::cmp::Ordering::Equal => {
+                if a.records_drop() != b.records_drop() {
+                    return if a.records_drop() { a } else { b };
+                }
                 if b.calculate_fingerprint() < a.calculate_fingerprint() {
                     b
                 } else {

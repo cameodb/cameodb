@@ -94,7 +94,14 @@ pub(super) async fn put_tenant_handler(
         None => None,
     };
     if let Some(scope) = scope {
-        check_grant(authz.as_deref(), Some(&scope), &state.tenants.groups())?;
+        // The scope is reached with a key's whole role, so the caller's read shares are not its
+        // to give here, its own tenant's or not.
+        check_grant(
+            authz.as_deref(),
+            Some(&scope),
+            &state.tenants.groups(),
+            None,
+        )?;
     }
     // Read shares reach past the tenant's scope, so they are held to the caller's own: a
     // service shares only what it may grant, and a partner bounded by allowed_tenants shares
@@ -113,7 +120,12 @@ pub(super) async fn put_tenant_handler(
                  allowed_indexes, and this key has none",
             ));
         }
-        check_grant(authz.as_deref(), Some(shares), &state.tenants.groups())?;
+        check_grant(
+            authz.as_deref(),
+            Some(shares),
+            &state.tenants.groups(),
+            Some(&tenant),
+        )?;
     }
     let view = state
         .tenants
@@ -262,13 +274,19 @@ pub(super) async fn create_tenant_key_handler(
     }
     // A key with no list of its own reaches what its tenant does: its scope, and its read shares.
     match &spec.allowed_indexes {
-        Some(list) => check_grant(authz.as_deref(), Some(list), &state.tenants.groups())?,
+        Some(list) => check_grant(
+            authz.as_deref(),
+            Some(list),
+            &state.tenants.groups(),
+            Some(&tenant),
+        )?,
         None => {
             let view = state.tenants.get(&tenant).map_err(to_app_error)?;
             check_grant(
                 authz.as_deref(),
                 view.reach().as_deref(),
                 &state.tenants.groups(),
+                Some(&tenant),
             )?;
         }
     }
@@ -317,7 +335,13 @@ pub(super) async fn update_tenant_key_handler(
     Json(patch): Json<KeyPatch>,
 ) -> Result<Response, AppError> {
     check_tenant(authz.as_deref(), &tenant)?;
-    check_patch(authz.as_deref(), &key_id, &patch, &state.tenants.groups())?;
+    check_patch(
+        authz.as_deref(),
+        &key_id,
+        &patch,
+        &state.tenants.groups(),
+        Some(&tenant),
+    )?;
     check_divided_rates(
         &state,
         authz.as_deref(),
@@ -367,6 +391,7 @@ pub(super) async fn create_key_handler(
         authz.as_deref(),
         spec.allowed_indexes.as_deref(),
         &state.tenants.groups(),
+        None,
     )?;
     let minted = state
         .tenants
@@ -393,7 +418,13 @@ pub(super) async fn update_key_handler(
     Json(patch): Json<KeyPatch>,
 ) -> Result<Response, AppError> {
     check_unbounded(authz.as_deref())?;
-    check_patch(authz.as_deref(), &key_id, &patch, &state.tenants.groups())?;
+    check_patch(
+        authz.as_deref(),
+        &key_id,
+        &patch,
+        &state.tenants.groups(),
+        None,
+    )?;
     let view = state
         .tenants
         .update_key(
@@ -474,7 +505,7 @@ pub(super) async fn put_group_handler(
     if state.tenants.get_group(&group).is_ok() {
         check_group_reach(authz.as_deref(), &group, &groups)?;
     }
-    check_grant(authz.as_deref(), Some(&spec.indexes), &groups)?;
+    check_grant(authz.as_deref(), Some(&spec.indexes), &groups, None)?;
     let view = state
         .tenants
         .put_group(&group, spec, if_match(&headers)?)
@@ -518,7 +549,7 @@ fn check_group_reach(
     group: &str,
     groups: &IndexGroups,
 ) -> Result<(), AppError> {
-    check_grant(authz, Some(&[format!("@{group}")]), groups)
+    check_grant(authz, Some(&[format!("@{group}")]), groups, None)
 }
 
 /// A key bounded by `allowed_tenants` manages those tenants and nothing else: a key with no
@@ -579,9 +610,10 @@ fn check_patch(
     key_id: &str,
     patch: &KeyPatch,
     groups: &IndexGroups,
+    tenant: Option<&str>,
 ) -> Result<(), AppError> {
     if let Some(list) = &patch.allowed_indexes {
-        check_grant(authz, Some(list), groups)?;
+        check_grant(authz, Some(list), groups, tenant)?;
     }
     if let Some(Authz::Key(entry)) = authz
         && entry.key_id() == key_id
@@ -637,16 +669,18 @@ fn check_divided_rates(
 }
 
 /// A caller with its own `allowed_indexes` grants only indexes within them: a portal scoped
-/// to its product's indexes cannot hand out keys to every other index on the node.
+/// to its product's indexes cannot hand out keys to every other index on the node. `tenant` is
+/// the one the grant stays in; see [`crate::auth::KeyEntry::grant_outside`].
 fn check_grant(
     authz: Option<&Authz>,
     grant: Option<&[String]>,
     groups: &IndexGroups,
+    tenant: Option<&str>,
 ) -> Result<(), AppError> {
     let Some(Authz::Key(entry)) = authz else {
         return Ok(());
     };
-    match entry.grant_outside(grant, groups) {
+    match entry.grant_outside(grant, groups, tenant) {
         Some(outside) => Err(AppError::forbidden(format!(
             "this key grants only indexes within its own allowed_indexes ({}); {outside} is \
              outside them",
@@ -905,10 +939,10 @@ mod tests {
             r#"{"expires_at": "2999-01-01T00:00:00Z"}"#,
             r#"{"expires_at": null}"#,
         ] {
-            let err = check_patch(Some(&authz), &own, &patch(ending), &groups).unwrap_err();
+            let err = check_patch(Some(&authz), &own, &patch(ending), &groups, None).unwrap_err();
             assert_eq!(err.status, Some(StatusCode::FORBIDDEN), "{ending}");
             assert!(
-                check_patch(Some(&authz), "0badf00d", &patch(ending), &groups).is_ok(),
+                check_patch(Some(&authz), "0badf00d", &patch(ending), &groups, None).is_ok(),
                 "{ending}"
             );
         }
@@ -917,11 +951,11 @@ mod tests {
             r#"{"allowed_indexes": ["acme-docs"]}"#,
         ] {
             assert!(
-                check_patch(Some(&authz), &own, &patch(harmless), &groups).is_ok(),
+                check_patch(Some(&authz), &own, &patch(harmless), &groups, None).is_ok(),
                 "{harmless}"
             );
         }
-        assert!(check_patch(None, &own, &patch(r#"{"disabled": true}"#), &groups).is_ok());
+        assert!(check_patch(None, &own, &patch(r#"{"disabled": true}"#), &groups, None).is_ok());
     }
 
     /// A provisioner scoped `docs-*` sees and changes a group only when all it reaches is
@@ -976,8 +1010,8 @@ mod tests {
             err.error
         );
         let named = |group: &str| vec![format!("@{group}")];
-        assert!(check_grant(Some(&portal), Some(&named("inside")), &groups).is_ok());
-        assert!(check_grant(Some(&portal), Some(&named("outside")), &groups).is_err());
+        assert!(check_grant(Some(&portal), Some(&named("inside")), &groups, None).is_ok());
+        assert!(check_grant(Some(&portal), Some(&named("outside")), &groups, None).is_err());
 
         let (unscoped, groups) = provisioner(None, None);
         assert!(check_group_reach(Some(&unscoped), "outside", &groups).is_ok());
@@ -1020,13 +1054,13 @@ mod tests {
         let portal = key(Some(list(&["docs-*", "wiki"])));
         for inside in [&["docs-*"][..], &["docs-2026", "wiki"], &["docs-a-*"]] {
             assert!(
-                check_grant(Some(&portal), Some(&list(inside)), &none).is_ok(),
+                check_grant(Some(&portal), Some(&list(inside)), &none, None).is_ok(),
                 "{inside:?}"
             );
         }
         for outside in [&["wiki", "audit"][..], &["d*"], &["wiki-*"]] {
             assert_eq!(
-                check_grant(Some(&portal), Some(&list(outside)), &none)
+                check_grant(Some(&portal), Some(&list(outside)), &none, None)
                     .unwrap_err()
                     .status,
                 Some(StatusCode::FORBIDDEN),
@@ -1034,12 +1068,55 @@ mod tests {
             );
         }
         // No list is every index, which a scoped caller does not have to give.
-        assert!(check_grant(Some(&portal), None, &none).is_err());
+        assert!(check_grant(Some(&portal), None, &none, None).is_err());
+
+        // Read shares are given within the tenant they were given to, where a key reaches them
+        // to read and no more. Any other key would reach them with its whole role: an admin key
+        // that carries the tenant could mint a writer over an index it only reads.
+        let ring = crate::auth::SecurityConfig {
+            enabled: true,
+            api_keys: vec![crate::auth::ApiKeyConfig {
+                key_hash: Some(
+                    crate::auth::ApiKey::generate()
+                        .unwrap()
+                        .digest()
+                        .to_config_value(),
+                ),
+                role: Some(crate::auth::Role::Admin),
+                tenant: Some("acme".to_string()),
+                ..Default::default()
+            }],
+            tenants: [(
+                "acme".to_string(),
+                crate::auth::TenantQuota {
+                    read_shares: Some(list(&["catalog"])),
+                    ..Default::default()
+                },
+            )]
+            .into(),
+            ..Default::default()
+        }
+        .load_keyring()
+        .unwrap();
+        let member = Authz::Key(std::sync::Arc::clone(&ring.entries()[0]));
+        for (grant, tenant, allowed) in [
+            ("acme-docs", None, true),
+            ("acme-docs", Some("acme"), true),
+            ("catalog", Some("acme"), true),
+            ("catalog", Some("beta"), false),
+            ("catalog", None, false),
+        ] {
+            assert_eq!(
+                check_grant(Some(&member), Some(&list(&[grant])), &none, tenant).is_ok(),
+                allowed,
+                "{grant} to {tenant:?}"
+            );
+        }
 
         // Unscoped, or with authentication off, anything goes.
         let unscoped = key(None);
-        assert!(check_grant(Some(&unscoped), None, &none).is_ok());
-        assert!(check_grant(Some(&unscoped), Some(&list(&["audit"])), &none).is_ok());
-        assert!(check_grant(None, None, &none).is_ok());
+        assert!(check_grant(Some(&unscoped), None, &none, None).is_ok());
+        assert!(check_grant(Some(&unscoped), Some(&list(&["audit"])), &none, None).is_ok());
+        assert!(check_grant(None, None, &none, None).is_ok());
     }
 }

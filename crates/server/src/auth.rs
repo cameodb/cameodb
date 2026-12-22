@@ -1967,7 +1967,17 @@ impl KeyEntry {
     /// A key with no scope may grant anything; a list that does not parse is the store's to
     /// refuse, with its own reason. The groups `grant` names are expanded with `groups`, so a
     /// group reaching past this key's scope is outside it.
-    pub fn grant_outside(&self, grant: Option<&[String]>, groups: &IndexGroups) -> Option<String> {
+    ///
+    /// `tenant` is the one whose keys receive the grant, `None` when others may. This key's
+    /// tenant reaches its read shares only to read them, and so do the tenant's keys, whatever
+    /// their role; any other key would hold what it is given with its whole role. So the shares
+    /// count as this key's to give within its own tenant alone.
+    pub fn grant_outside(
+        &self,
+        grant: Option<&[String]>,
+        groups: &IndexGroups,
+        tenant: Option<&str>,
+    ) -> Option<String> {
         if !self.is_index_scoped() {
             return None;
         }
@@ -1975,7 +1985,12 @@ impl KeyEntry {
             return Some("every index".to_string());
         };
         let grant = IndexScope::parse(list, groups).ok()?;
-        [self.allowed_indexes.clone(), self.tenant_reach()]
+        let of_tenant = if tenant.is_some() && tenant == self.tenant.as_deref() {
+            self.tenant_reach()
+        } else {
+            self.tenant_scope.clone()
+        };
+        [self.allowed_indexes.clone(), of_tenant]
             .into_iter()
             .flatten()
             .find_map(|own| own.first_outside(&grant))

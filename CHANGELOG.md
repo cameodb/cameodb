@@ -14,7 +14,9 @@ start, shard by shard, or ahead of it with the node stopped, by `cameodb migrate
 file becomes the file of its largest index by a rename; the other indexes are copied into files
 of their own, so the upgrade needs free disk for those copies only. Stopped at any point, the
 upgrade carries on at the next start. Take a backup with the node stopped if you may need to go
-back. The layout is each node's own, so a cluster can be upgraded one node at a time. See
+back; a 0.3 node started on upgraded data finds none of it, and the shard is then refused until
+what that node wrote is moved away. The layout is each node's own, so a cluster can be upgraded
+one node at a time. See
 DEPLOYMENT, "Upgrading data from 0.3: one file per index".
 
 ### Added
@@ -209,6 +211,13 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
 
 ### Fixed
 
+- **An index dropped while its schema was being changed stays dropped.** The change and the
+  record of the drop could end at the same version, and the change could win: the index came back,
+  empty on the nodes that had dropped it. The drop wins.
+- **A deleted tenant stays deleted after a power loss.** Its file's deletion was not made durable,
+  so the file, and the tenant's keys with it, could be back at the next start.
+- **The rate limiter forgets keys no longer in use.** It kept an entry for every key that ever
+  made a request, so a service minting a key per session grew the node's memory with each.
 - **Overlapping key reloads end with the newest keys.** The key watcher, SIGHUP,
   `/_admin/keys/reload` and every key change through the node reload on their own, and one that
   had read the files before a change could finish after the reload that picked it up: a key just
