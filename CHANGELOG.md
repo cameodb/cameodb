@@ -177,8 +177,13 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
   - **An index's `data_size_bytes` is the size of its redb files**, read from the file system,
     where it was an estimate sampled from its tables and scaled to the shard's file. The size
     quotas count the same bytes.
-  - **redb's cache is sized per open index:** the share of memory redb's caches had, divided by
-    the open-index cap, from 1 MB to 256 MB per file. Each shard used to take at least 32 MB.
+  - **redb's cache follows each index's size:** the node's caches together have the memory they had,
+    a share of `limits.total_memory_limit_mb`, divided equally among its shards. In each, an index's
+    file gets a cache that grows with the square root of its size, up to half the shard's part and
+    256 MB, with a minimum kept for every index the shard can still open. An index that grows is
+    given more as it is loaded, and one that is only read when another closes. Each shard used to
+    take at least 32 MB, and the caches of a node with many shards could add up to more than its
+    share.
   - **`cameodb compact`** works on each index's file and on the registry, and `--index <NAME>`
     limits it to one index's files, in every shard.
   - **The storage engine refuses an index name the HTTP API refuses**, so a name from a peer or

@@ -1,6 +1,7 @@
 //! `HybridStore` state and the write side: index and writer lifecycle, batch
 //! and single writes, commits and checkpoints, WAL persistence and recovery,
 //! warmup, and schema storage.
+use crate::cache_pool::CachePool;
 use crate::doc_codec::{DocDict, TABLE_DOC_DICT};
 use crate::index_state::{IndexLock, IndexLockGuard, IndexStates, WriterArc};
 use crate::layout::CLEAR_MARKER;
@@ -558,8 +559,8 @@ pub struct HybridStore {
     /// Held while an index is made on such a disk, so two names that differ only in case are not
     /// both found free.
     creating: Mutex<()>,
-    /// The cache an index's redb file is opened with; see [`Self::index_cache_bytes`].
-    pub(crate) index_cache_bytes: usize,
+    /// This shard's part of the node's redb cache, shared out among the files it holds open.
+    pub(crate) cache_pool: Arc<CachePool>,
     /// Everything this shard holds in memory for each index — writer, reader, counters,
     /// caches and locks — one entry per index name; see [`crate::index_state`].
     pub(crate) indexes: IndexStates,
@@ -580,21 +581,10 @@ pub struct HybridStore {
 }
 
 impl HybridStore {
-    /// The cache each index's redb file is opened with: an equal share of one pool for the
-    /// node, so that the files open at once never hold more than the pool between them.
-    ///
-    /// The pool is a quarter of what the node may use before memory pressure, the share redb's
-    /// caches had when each shard kept one file; the share is the pool divided by the most
-    /// indexes the node holds open. A cache is a limit, not an allocation: it fills as pages are
-    /// read, so a file that holds less never takes its share. Provisional (ROADMAP F13, *The redb
-    /// cache budget*): the share does not yet follow each file's size.
-    pub(crate) fn index_cache_bytes(config: &StorageConfig) -> usize {
+    /// The node's redb cache, all its shards' together: a quarter of what the node may use before
+    /// memory pressure, which is a share of its one memory limit (`limits.total_memory_limit_mb`).
+    fn node_cache_bytes(config: &StorageConfig) -> u64 {
         use sysinfo::{MemoryRefreshKind, System};
-
-        const MIN_CACHE_BYTES: u64 = 1024 * 1024;
-        const MAX_CACHE_BYTES: u64 = 256 * 1024 * 1024;
-        /// The share's divisor when no cap is set.
-        const UNCAPPED_OPEN_INDEXES: u64 = 32;
 
         let available = if config.total_memory_limit_bytes > 0 {
             let pressure = config.memory_pressure_threshold_percent.clamp(1, 100) as u64;
@@ -608,12 +598,7 @@ impl HybridStore {
                 system.total_memory() / 4
             }
         };
-        let pool = available / 4;
-        let open = match config.max_open_indexes {
-            0 => UNCAPPED_OPEN_INDEXES,
-            cap => cap as u64,
-        };
-        (pool / open).clamp(MIN_CACHE_BYTES, MAX_CACHE_BYTES) as usize
+        available / 4
     }
 
     /// Opens a shard's storage: upgrades a shard kept in the single-file layout first, then
@@ -624,8 +609,12 @@ impl HybridStore {
     ///
     /// # Arguments
     /// * `config` - Storage configuration
-    /// * `total_shards` - Total number of shards on this node (for the per-shard open cap)
+    /// * `total_shards` - Total number of shards on this node, among which its open-index cap
+    ///   and its redb cache are divided
     pub fn new(config: StorageConfig, total_shards: usize) -> Result<Self, StoreError> {
+        /// The indexes a node is taken to hold open when no cap is set.
+        const UNCAPPED_OPEN_INDEXES: usize = 32;
+
         let init_start = Instant::now();
         fs::create_dir_all(&config.shard_path)?;
 
@@ -634,10 +623,20 @@ impl HybridStore {
         let registry = Registry::open(&config.shard_path, config.quick_repair)?;
         crate::layout::settle_shard(&config.shard_path, &registry)?;
 
-        let index_cache_bytes = Self::index_cache_bytes(&config);
+        let max_open_indexes =
+            Self::per_shard_open_index_cap(config.max_open_indexes, total_shards);
+        let cache_pool = CachePool::new(
+            Self::node_cache_bytes(&config) / total_shards.max(1) as u64,
+            match max_open_indexes {
+                0 => Self::per_shard_open_index_cap(UNCAPPED_OPEN_INDEXES, total_shards),
+                cap => cap,
+            },
+        );
+        let (pool_bytes, share_bytes) = cache_pool.describe();
         tracing::info!(
             shard_path = %config.shard_path.display(),
-            index_cache_mb = index_cache_bytes / (1024 * 1024),
+            cache_pool_mb = pool_bytes / (1024 * 1024),
+            equal_share_mb = share_bytes / (1024 * 1024),
             elapsed_ms = init_start.elapsed().as_millis(),
             "HybridStore: shard opened"
         );
@@ -649,11 +648,11 @@ impl HybridStore {
             ),
             creating: Mutex::new(()),
             registry,
-            index_cache_bytes,
+            cache_pool,
             indexes: IndexStates::new(),
             commit_clock_epoch: std::time::Instant::now(),
             doc_dict_epoch: Arc::new(AtomicU64::new(0)),
-            max_open_indexes: Self::per_shard_open_index_cap(config.max_open_indexes, total_shards),
+            max_open_indexes,
             index_cache_expiry: Duration::from_secs(3600), // 1 hour
             config: config.clone(),
         })
@@ -768,8 +767,13 @@ impl HybridStore {
         if let Some(db) = self.indexes.db(index) {
             return Ok(Some(db));
         }
+        // A share by the file's size: a new index starts with an equal one, if the pool has it, and
+        // is given more by the commits that make it larger.
+        let returns = self.cache_pool.returns();
+        let size = fs::metadata(&path).map_or(0, |m| m.len());
+        let grant = self.cache_pool.grant(size);
         let Some((db, new)) =
-            self.open_index_file(index, &path, create, self.index_cache_bytes, &file)?
+            self.open_index_file(index, &path, create, grant.bytes() as usize, &file)?
         else {
             return Ok(None);
         };
@@ -778,17 +782,100 @@ impl HybridStore {
         }
         drop(new);
         let db = Arc::new(db);
-        self.indexes.install_db(index, Arc::clone(&db));
+        self.indexes
+            .install_db(index, Arc::clone(&db), grant, returns);
         Ok(Some(db))
     }
 
+    /// Reopen `index`'s file with a larger cache, if its size has come to deserve at least twice
+    /// what it has and the pool can spare it.
+    ///
+    /// Asked after a commit, when the file may have grown, and by a fetch once another file has
+    /// given its share back ([`Self::regrow_index_cache`]). redb fixes a cache's size when a file
+    /// opens, so the file is closed and opened again: a few milliseconds, and an empty cache.
+    /// Nothing waits for this but callers that need the file meanwhile, which find its lock held.
+    /// It is put off, to the next commit, while anyone is using the file: redb refuses to open a
+    /// file this process still has open.
+    pub(crate) fn grow_index_cache(&self, index: &str) {
+        let Some((current, _)) = self.indexes.cache(index) else {
+            return;
+        };
+        let returns = self.cache_pool.returns();
+        let Ok(path) = self.index_store_path(index) else {
+            return;
+        };
+        let Ok(size) = fs::metadata(&path).map(|m| m.len()) else {
+            return;
+        };
+        if !self.cache_pool.worth_growing(current, size) {
+            self.indexes.cache_weighed(index, returns);
+            return;
+        }
+        let Some(_file) = self.indexes.try_lock(index, IndexLock::File) else {
+            return;
+        };
+        let Some((db, grant)) = self.indexes.take_db_unshared(index) else {
+            return;
+        };
+        // With `wal_sync` off, rows a write was answered for may be in redb's buffer alone. redb
+        // writes them out as it closes, but can only log a failure to: so they are flushed here,
+        // and a file that cannot be flushed is put back as it was.
+        if !self.config.wal_sync
+            && let Err(e) = flush_db(&db, self.config.quick_repair)
+        {
+            tracing::warn!(index = %index, error = %e, "Cache not resized: the flush before it failed");
+            self.indexes.install_db(index, db, grant, returns);
+            return;
+        }
+        drop(db);
+        drop(grant);
+
+        let returns = self.cache_pool.returns();
+        let grant = self.cache_pool.grant(size);
+        match open_redb_file(&path, grant.bytes() as usize, false) {
+            Ok(db) => {
+                tracing::debug!(
+                    index = %index,
+                    from_mb = current / (1024 * 1024),
+                    to_mb = grant.bytes() / (1024 * 1024),
+                    file_mb = size / (1024 * 1024),
+                    "Index file reopened with a larger cache"
+                );
+                self.indexes.install_db(index, Arc::new(db), grant, returns);
+            }
+            // The index is open without its file: whoever needs it next opens it again, and
+            // answers for it if it still cannot be opened.
+            Err(e) => {
+                tracing::warn!(index = %index, error = %e, "Could not reopen an index's file after resizing its cache");
+            }
+        }
+    }
+
+    /// [`Self::grow_index_cache`] for an index that is read and not written, which no commit asks
+    /// for: only when a share has been given back since its own was last weighed, so an ordinary
+    /// fetch pays a lookup.
+    pub(crate) fn regrow_index_cache(&self, index: &str) {
+        if let Some((_, weighed_at)) = self.indexes.cache(index)
+            && weighed_at != self.cache_pool.returns()
+        {
+            self.grow_index_cache(index);
+        }
+    }
+
     /// The held file of an index whose writer the caller holds. A writer is closed together with
-    /// its file, so no file means the index was dropped while the caller waited for the writer:
-    /// retried, the write finds out.
+    /// its file, so neither means the index was dropped while the caller waited for the writer:
+    /// retried, the write finds out. A writer without a file is one whose file is being reopened
+    /// with another cache ([`Self::grow_index_cache`]): waited for, or opened here if that failed.
     fn writer_db(&self, index: &str) -> Result<Arc<Database>, StoreError> {
-        self.indexes
-            .db(index)
-            .ok_or_else(|| StoreError::WriterClosed(index.to_string()))
+        if let Some(db) = self.indexes.db(index) {
+            return Ok(db);
+        }
+        if self.indexes.writer(index).is_some()
+            && let Some(db) = self.open_index_db(index, true, false)?
+        {
+            return Ok(db);
+        }
+        Err(StoreError::WriterClosed(index.to_string()))
     }
 
     /// Run `f` on `index`'s redb file: the held one when the index is open, otherwise one opened
@@ -2610,7 +2697,11 @@ impl HybridStore {
         // CRITICAL: Smart refresh reader cache after commit to ensure search sees latest data
         self.smart_refresh_reader(index)?;
 
-        self.checkpoint_after_commit(index, committed_seq)
+        self.checkpoint_after_commit(index, committed_seq)?;
+
+        // What the commit wrote may have made the file large enough for a larger cache.
+        self.grow_index_cache(index);
+        Ok(())
     }
 
     /// Commit a writer its caller has locked, stamping the sequence it covers into the commit.

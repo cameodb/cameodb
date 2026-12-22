@@ -36,8 +36,8 @@ What 0.3.10 carried is set under [The 0.3.10 scope](#the-0310-scope-2026-11-09);
 engine fit source code and other structured text: Y1 (the `code` analyzers), Y2 (`trigram`, `default_fold`), Y3 (ghost functions), Y4 (leading wildcards), Y5 (term regex), Y6 (grep), Y7 (the code index loader), Y8, and Y9 and Y10 (MCP answers shaped for an agent, several searches per call) are done — the whole group, built 2026-11-28 to 30 — and with
 [P5](docs/ROADMAP-ARCHIVE.md#p5--native-json-fields-paths-typed-values-ranges) were the target of 0.3.11, set under
 [The 0.3.11 scope](#the-0311-scope-2026-11-28) and released on 2026-11-30.
-No scope is set for the next release yet; what is agreed since 0.3.11 is under
-[After 0.3.11](#after-0311-2026-12-07).
+What 0.4.0 carries was set on 2026-12-22, under
+[After 0.3.11](#after-0311-2026-12-07): F13 and R4–R12, without the mirror, which follows in 0.4.x.
 
 ## How to read this file
 
@@ -439,14 +439,20 @@ engine.
 
 ## After 0.3.11, 2026-12-07
 
-No release scope is set yet. 0.4.0 carries V's phase 1, the mirror
+**The 0.4.0 scope, set 2026-12-22.** 0.4.0 carries what is built since 0.3.11 and what finishes
+it, and not the mirror:
+
+- [F13](docs/ROADMAP-ARCHIVE.md#f13--one-redb-file-per-index-in-the-indexs-directory), one redb file per index in each
+  shard, with its cache budget measured and built: done 2026-12-22. Its upgrade is one-way, so it
+  is released and used before replication is built on it.
+- [R4–R12](#r-key-and-tenant-provisioning--partial), the access model: done 2026-12-20.
+
+**Moved out of 0.4.0:** V's phase 1, the mirror
 ([V2](#v2--document-versions-and-delete-markers)–[V5](#v5--the-mirror-two-nodes-every-document-on-both)),
-and the storage format change that comes with V2; CH13 is planned for the 0.4.x cycle;
-F12 is deferred, and times stay in milliseconds for now.
-[F13](#f13--one-redb-file-per-index-in-the-indexs-directory), filed 2026-12-08, comes first
-(decided 2026-12-14, with its open questions): one redb file per index in each shard, so that
-0.4.0's storage change is one migration, and V2's delete markers and V4's copies are written
-into the new layout.
+planned for it until 2026-12-22, is for a later 0.4.x, probably 0.4.1. V2 needs no migration on a
+single node, so 0.4.0's stays the one storage migration; a cluster upgrades once more, by a full
+restart, when it comes. CH13 is planned for the 0.4.x cycle; F12 is deferred, and times stay in
+milliseconds for now.
 
 Agreed 2026-12-07, ahead of that work: a code-health sweep of the shard, storage and config code
 that V2–V5 will change, so they are made in code that says each thing once. No change to the wire
@@ -551,7 +557,7 @@ first written down here, so the chronology stays visible under the cost ordering
 | [F10](#f10--fast-field-projection-the-pages-fields-answered-from-the-columns) | Fast-field projection — the page's fields answered from the columns, and the fetch phase skipped when they can be; the last layer of the search-economics work opened by the TS5 outage — deferred: the gain over the two-phase search is small for today's workloads, and the design is filed so it can be picked up | — | 2026-10-09 | 💭 |
 | [F11](docs/ROADMAP-ARCHIVE.md#f11--the-disk-a-delete-frees-was-never-returned) | The disk a delete frees was never returned — `cameodb compact` and `--rewrite` (redb, offline), `POST /_admin/index/{index}/merge` (Tantivy, online), and `[search] reclaim_deleted_ratio` rewriting a segment past a deleted share without asking, done 2026-11-09 | — | 2026-10-16 | ✅ |
 | [F12](#f12--times-reported-to-the-microsecond) | Times reported to the microsecond — a decimal `took_ms` and stage timings — deferred 2026-12-07: milliseconds stay the resolution for now, and the design is filed | — | 2026-11-30 | 💭 |
-| [F13](#f13--one-redb-file-per-index-in-the-indexs-directory) | One redb file per index, in the index's directory — a per-shard `_registry.redb` for names and drop markers, a drop as a file deletion, the old layout split in place (the largest index keeps the shard file, by rename), index directories in the shard's directory with no `indices/` level; in 0.4.0 ahead of V2, decided 2026-12-14 | — | 2026-12-08 | ◐ |
+| [F13](docs/ROADMAP-ARCHIVE.md#f13--one-redb-file-per-index-in-the-indexs-directory) | One redb file per index, in the index's directory — a per-shard `_registry.redb` for names and drop markers, a drop as a file deletion, the old layout split in place (the largest index keeps the shard file, by rename), index directories in the shard's directory with no `indices/` level; with a cache per file by the square root of its size; done 2026-12-22, for 0.4.0 | — | 2026-12-08 | ✅ |
 | [P1](docs/ROADMAP-ARCHIVE.md#p1--a-hits-arrays-are-capped-the-way-its-hits-are) | A hit's arrays are capped the way its hits are — `[search] default_array_limit`, `[security.limits] max_array_limit`, `array N` per request; found validating 0.3.7 on the threat-intel dataset, where one field carries a few hundred thousand addresses | — | 2026-10-19 | ✅ |
 | [P2](docs/ROADMAP-ARCHIVE.md#p2--one-declaration-of-an-indexs-default-fields) | One declaration of an index's default fields — `default_fields` is the only list, each field's `default_search` the effective set; `searched_by_default` dropped, and `data load --id` keeps a declared list | — | 2026-10-20 | ✅ |
 | [P3](docs/ROADMAP-ARCHIVE.md#p3--a-schema-read-is-a-schema-write) | A schema read is a schema write — `PUT /_config` takes a `GET /_config` as it is, and the read reports the record option, `learned` and the routing field it lacked, so a saved read restores its index and the thumbprint proves it | — | 2026-10-21 | ✅ |
@@ -1661,292 +1667,7 @@ three decimals; a stage of several sub-millisecond steps reports their sum; a re
 microsecond fields, as an older node sends it, merges on its milliseconds; the router's slowest
 node read from decimals.
 
-### F13 — One redb file per index, in the index's directory
-
-◐ **Partial** — planned 2026-12-08; in 0.4.0, ahead of [V2](#v2--document-versions-and-delete-markers),
-decided 2026-12-14 with the five questions below.
-
-**Built 2026-12-14:** the layout (no `indices/` level, shard-level names starting with `_`, the
-name rule in the storage crate), `_registry.redb` with its drop markers, a drop as a marker then
-the directory deleted (finished at the next start if stopped between), the index's file owned by
-its `IndexState`, opened with the index and closed on eviction, boot's partition step opening
-every file read-only in parallel under the replay semaphore and closing those with no tail
-(reads over closed indexes — schemas, counts, listings — open them read-only too: a read-write
-open writes and flushes the header on open and close, which the cluster suite showed as
-timeouts at about 4,000 indexes a shard), the in-place
-upgrade of a 0.3 shard on start and as `cameodb migrate`, `cameodb compact` enumerating the
-per-index files and the registry, the index size read from the file, and the docs (ARCHITECTURE,
-DEPLOYMENT, the upgrade note). Tests: `crates/storage/tests/shard_layout_test.rs`, all of the list
-below up to the cache budget. Built the same day after it: `cameodb compact --index <NAME>`;
-the upgrade moving the largest index's file instead of copying every index (question 3, decided
-on its measurement); the node's schema records and every row of a shard 0.3.9 wrote compared
-across the upgrade (`compat_fixture_test.rs`). **Still to do:** the cache budget below — redb's
-cache is provisionally B ÷ N per open file, clamped to 1–256 MB, with no pool, no √ target and no
-resizing — with its tests and measurements.
-
-Feasibility measured 2026-10-16 on redb 4.4; the figures below are from that run.
-
-**Before F13** (0.3). A shard is `shard-<uuid>/` holding one `store.redb` for every index, plus
-`indices/<index>/` with that index's Tantivy files. `store.redb` holds `data_<index>` and
-`wal_<index>` for each index, and three shared tables keyed by index name: `schema`,
-`_recovery_meta` and `_doc_dict` (X1). `HybridStore` opens it as one `kv: Database`
-(`store.rs:385`), and everything that sizes, repairs, compacts or drops data works on the whole
-file:
-
-- **Dropping an index** deletes its tables (`delete_index_data`, `store.rs:2878`), but the pages
-  stay in the file until an offline `cameodb compact`, which covers every index in the shard (F11).
-- **An index's size** comes from its tables scaled by a correction factor taken from the size of
-  the whole file (`search.rs:2559`).
-- **A repair after a crash** (E6) walks every index's pages before any of them opens.
-- **A durable commit**, with `wal_sync = false`, also flushes the commits of neighbouring indexes,
-  which share the file.
-
-**The change.** Each index's redb data lives in its own file, under the index's directory, in
-each shard, and the index's directory sits in the shard's directory itself, with no `indices/`
-level between them (question 5):
-
-```
-<data>/                   metadata.redb, node_identity.json, cameodb.lock — unchanged
-  shard-<uuid>/
-    _registry.redb        index names, and the drop markers
-    <index>/
-      store.redb          data, wal, schema, recovery checkpoint, document dictionary
-      <Tantivy files>
-```
-
-- **A shard-level name starts with `_`**: the registry, and any temporary or migration
-  directory the shard keeps. An index name must start with a letter or a digit, so the two can
-  never meet, while `registry.redb`, `store.redb.old` or `indices` are all valid index names.
-- **The storage crate checks the index-name rule itself**, not only a single path component as
-  `resolve_index_dir` does today: the whole rule `validate_index_name` applies at the HTTP
-  boundary (a letter or digit first; letters, digits, `_`, `-`, `.`; no `..`; at most 255
-  bytes). Inside `indices/`, a name that reached storage without that check could only make a
-  directory; beside the registry, `_registry.redb` would replace it. Names arrive from peers and
-  from the command-line tools too, so the storage crate is where the rule has to hold.
-
-- **Within one index's file**, `data` and `wal` keep their roles. The schema row, the recovery
-  checkpoint and the dictionary move into the same file, so all of an index's state commits
-  together, as it does today. No CameoDB transaction spans two indexes, so nothing that is
-  atomic now stops being atomic. **The file keeps today's table names and keys**: `data_<index>`,
-  `wal_<index>`, and `schema`, `_recovery_meta` and `_doc_dict` keyed by the index name. So
-  today's shard file that holds a single index is already a valid per-index file and can be
-  moved, not copied (see the upgrade below), and the code that names tables stays as it is.
-- **`_registry.redb`, one per shard,** lists the indexes the shard holds, and records a dropped
-  index's marker: the role the `Dropped` schema row has today.
-- **Dropping an index takes two steps:** the drop marker is written durably to the registry, then
-  the directory is deleted. A start that finds a marker for a directory still on disk finishes
-  the delete. Measured: 0.4 ms for the delete, against a table drop plus a `compact` of the whole
-  shard today.
-- **Tantivy shares the directory safely:** its garbage collection deletes only files it listed in
-  `.managed.json` itself, so a `store.redb` beside the segments is left alone. **Decided
-  2026-12-14:** the file sits beside the segments, and Tantivy does not move into a
-  subdirectory; the upgrade renames each index's directory, and moves no file inside it.
-
-**What it costs**, measured 2026-10-16 with CameoDB's commit pattern on 16 indexes:
-
-- **Memory and disk:** about 0.07 MB per open file, and 1 MB minimum on disk per index per shard.
-- **Opening:** 3.5 ms per file.
-- **Writes:** with `wal_sync = true`, 1% slower; with `wal_sync = false`, 12% faster, because a
-  durable commit no longer flushes the neighbouring indexes.
-
-**Needed with it.**
-
-- **The redb cache budget.** `calculate_cache_size` gives every file at least 32 MB
-  (`store.rs:478`). Kept per index file, 50 indexes on 4 shards would need 6.4 GB of minimum
-  cache. Replaced by one budget for the node, divided across the open index files: see
-  *The redb cache budget* below.
-- **Lazy opening.** An index's file opens with its writer or reader and closes when M1's LRU
-  evicts the index. Boot's partition step (ARCHITECTURE "Recovery") reads every index's WAL tail
-  in one read transaction per shard today. One file per index makes that a file opened per
-  index, about 14 s at 1,000 indexes on 4 shards one at a time; boot opens them in parallel
-  (question 1), and closes those with no tail to replay.
-- **Upgrading a node in place.** A node with the old layout moves each shard's index
-  directories up and splits its `store.redb` into per-index files once, offline, before the
-  shard opens. The directories go first: `indices/` is renamed to `_migrating/`, then each
-  `_migrating/<index>` to `<index>`, each one atomic rename in the shard's directory, and
-  `_migrating/` is removed once empty. Renaming `indices/` first is what lets an index named
-  `indices` move up without meeting the directory it came from. Then the split, by what the file
-  holds:
-  - **The index with the most rows keeps the file:** it is renamed to `<index>/store.redb`.
-    Both paths are in the shard's directory, so it is one atomic rename on the same file
-    system, whatever the file's size. The `Dropped` schema rows of earlier indexes move to the
-    registry first. A rename that would cross file systems (`<index>` mounted elsewhere) falls
-    back to a copy.
-  - **Every other index is copied** into a new file of its own, each table's row count checked,
-    the copy renamed into place once complete. Then one transaction deletes from the original
-    everything not the kept index's — the copied indexes' tables and rows, the drop markers,
-    tables of no index — before the rename. A shard of one index is the rename alone.
-  - **No live index:** the drop markers move to the registry, and the file is removed.
-
-  The migration can run again after a crash: `indices/` or `_migrating/` still in the shard's
-  directory means the moves did not finish, an old-layout `store.redb` there means the split did
-  not, and an index already moved, or whose new file is complete, is skipped.
-  This replaces V2's "a single node upgrades in place with no migration": the layout is the
-  0.4.0 storage change, and V2's rows stay compatible inside it.
-- **The tools follow the layout:** `cameodb compact` (one index or all), its `--rewrite`, F11's
-  reclaim, the open-time check, `quick_repair` (E6), the data-directory lock (OB30, unchanged),
-  and the index size read from the file itself, with no correction factor.
-- **The docs:** ARCHITECTURE's directory tree and boot sequence, DEPLOYMENT's compact and
-  repair sections, and the release's upgrade note.
-
-**The redb cache budget** (designed 2026-12-08; the
-constants are set by the measurements below).
-
-What redb does with its cache shapes the design (redb 4.6, `cached_file.rs`):
-
-- **The cache is a limit, not an allocation.** It fills as pages are read, and its size is
-  fixed when the file opens. A file's grant is therefore the most its cache can grow to, not
-  memory spent when it opens.
-- **Up to half of it is the write buffer.** With `wal_sync = false`, commits not yet flushed
-  keep their pages there. A small cache on an index taking a bulk load pushes pages to disk in
-  the middle of a transaction, so an index being written needs room even while it is small.
-- **A page not in the cache is read with `pread`**, not through mmap, and is usually in the OS
-  page cache, a few µs away. A large redb cache mostly holds the same pages twice, taking room
-  from the page cache that Tantivy's mmap depends on. That is the case for sizes that grow more
-  slowly than the file.
-- **The number of open index files is bounded.** `max_open_indexes = 0` does not mean no cap:
-  `effective_max_open_indexes` derives one for the whole node, the memory limit ÷
-  `indexer_memory_min_mb`, clamped to 8–256 (`config.rs:913`). M1's LRU keeps the open set to
-  the recently used indexes.
-
-The design:
-
-- **Pool.** B = `total_memory_limit_mb` × `memory_pressure_threshold_percent` ÷ 4: the share
-  redb's caches get today, held as one pool for the node instead of a share per shard.
-- **Base.** base = B ÷ N, where N is `effective_max_open_indexes`. It is a share that always
-  fits. With the derived cap, base is the same at any memory limit: 12.8 MB at the defaults.
-- **Target for one index's file**, from its size s: t = clamp(√(s × base), floor, 256 MB), where
-  floor = max(1 MB, base ÷ 4), and 256 MB is today's largest tier.
-- **A new index** is granted `base`, smaller than today's 32 MB. It is created by a write, so
-  its write buffer needs that room from the first batch.
-- **Opening a file** takes min(t, what the pool has free). If less than the floor is free, M1's
-  eviction closes the least recently used idle index first. Closing a file returns its grant to
-  the pool.
-- **Resizing** a file means closing and reopening it: 3.5 ms, and its cache starts empty. So it
-  happens only when the target and the grant differ by 2× or more, on two events: a commit that
-  changes the file's size enough, and a grant returned to the pool while another file holds less
-  than its target. Nothing runs on a timer.
-
-| | 2048 MB node (default) | 4096 MB node (example config) |
-|---|---|---|
-| Pool B | 409 MB | 819 MB |
-| Open index files N (derived) | 32 | 64 |
-| base = B ÷ N | 12.8 MB | 12.8 MB |
-| Target, 1 MB file | 3.6 MB | 3.6 MB |
-| Target, 100 MB file | 36 MB | 36 MB |
-| Target, 1 GB file | 114 MB | 114 MB |
-| Target, 10 GB file | 256 MB (capped) | 256 MB (capped) |
-
-Considered and not taken:
-
-- **Shares proportional to file size.** One large index that nobody queries would take most of
-  the pool, and small busy indexes would get almost none. The total also changes whenever any
-  index opens, so every file would have to resize.
-- **An equal B ÷ N for every file.** Simple, and the only waste is cache headroom that small
-  files never fill. It is the fallback if √ does not measure better, but it starves the large
-  file.
-- **Weighting by access frequency.** M1's LRU already keeps the open set to the active set. It
-  is added only if measurement shows size alone misallocates. Partitioning by hit rate would
-  need redb's `cache_metrics` feature.
-- **One cache shared by every file.** redb has none, and it would be a large change to redb.
-
-Later improvements:
-
-- **Resizing an open file's cache, upstream in redb.** `max_cache_size` is a plain `usize`, and
-  the read and write paths already check the limit on every insert. Making it atomic with a
-  setter is a small PR, and would remove the close and reopen.
-- **Charging the pool min(grant, file size)**, since a cache never holds more than its file. The
-  pool would then be debited at commit as files grow. This gives small files generous limits at
-  no cost, at the price of more bookkeeping.
-
-**Measurements** that set the constants, on per-index files with the existing bench:
-
-1. **Bulk-load throughput at caches of 1, 2, 4, 8, 16 and 32 MB**, with `wal_sync` on and off.
-   This sets `base` for a new index, and the floor. On the Mac, durable writes are limited by
-   flushes, so the `wal_sync = false` runs are the ones that inform this.
-2. **The latency of reading documents back for search results** at 10 MB, 1 GB and 10 GB
-   indexes, with the OS page cache warm and cold. This decides between √ and equal shares.
-3. **Resident memory with N indexes open on 4 shards**, against B.
-
-**Where it sits in the order.**
-
-- **[N15](#n15--per-index-state-and-node-state-each-with-one-owner)'s storage half goes
-  first, or with it** — done 2026-12-13. The one `IndexState` that replaced `HybridStore`'s
-  maps becomes the owner of the index's `Database`, so per-index state is reworked once.
-- **[V2](#v2--document-versions-and-delete-markers) follows,** and creates `tomb_<index>` in
-  the index's file. This way 0.4.0 has one storage migration, not two.
-- **[V3](#v3--the-wal-kept-until-replicas-confirm-it-and-the-change-stream):** a WAL kept for
-  replicas grows only its own index's file.
-- **[V4](#v4--the-copy-operation-one-index-from-one-node-to-another-with-catch-up),
-  [V10](#v10--move-drain-and-rebalance), [V11](#v11--online-reindex-and-index-aliases),
-  [V12](#v12--splitting-a-shard):** a copy, shadow index or split target is written into a file
-  of its own, and the old copy is dropped as a directory.
-- **Replication stays logical** (V's decision 1), for the reasons that do not depend on the
-  layout: redb cannot copy a live file, Tantivy deletes the files a merge retires, and both
-  formats are tied to the build.
-
-**Questions, decided 2026-12-14:**
-
-1. **Boot opens every file, in parallel.** Each shard's partition step opens every index's file,
-   bounded by the replay semaphore, reads its WAL tail, and keeps open only those it replays.
-   Considered and not taken: a "has a WAL tail" flag per index in the registry, set durably
-   before the first WAL entry after a checkpoint, so that boot opens only flagged files. It
-   would put a durable registry write on the write path once per index per commit cycle, and a
-   second file whose state must agree with the index's own; boot time is the cheaper cost.
-   Revisited only if a measured boot at a site's index count says otherwise.
-2. **The split runs automatically** on the first start of the new build, one shard at a time,
-   logged and on the console as E6's repair is, and as `cameodb migrate` for an operator who
-   wants it done before the upgrade.
-3. **Several indexes, one of them large: the largest is moved, the others copied.** Decided
-   first as every index copied, then changed on its measurement (2026-12-14, one large index
-   and four small in one shard, page cache warm): copying took 6.1 s at 1.4 GB, 106 s at 5.6 GB
-   and 126 s at 11 GB, with twice the disk at its peak; moving the largest took 0.26 s at
-   5.6 GB with no disk beyond the small copies. 84 of the 106 s were the compaction of the
-   copy, which gave back 14 MB: what it trimmed was the tail redb leaves when it doubles a file,
-   sparse on Linux and macOS. Copies are no longer compacted, and copy at about 280 MB/s. The
-   cost taken: the space the copied indexes held stays in the moved file as free pages, reused
-   by its index's writes, until `cameodb compact --index`. On Windows a copy's doubled tail is
-   real disk until then, as in any file the node grows.
-4. **Where the file sits:** beside the Tantivy segments, as above.
-5. **No `indices/` level:** an index's directory sits in the shard's directory, with
-   shard-level names starting with `_` and the name rule checked in the storage crate, as above.
-   Decided now because F13's migration already rewrites every shard's layout; done later, it
-   would be a second migration. What it gains is a flatter tree — `du -sh shard-*/<index>` —
-   and eight characters of every path; Rust's file calls on Windows already take paths past 260
-   characters, so the length matters for outside tools only. Considered and not taken: index
-   directories directly under `<data>`, a shard inside each (`<data>/<index>/shard-<uuid>/`).
-   The shard is the unit placed on one of several data paths, owned by a node, moved by V10,
-   split by V12, and holding the registry; index-first would scatter it over every index's
-   directory, and index names would meet `metadata.redb`, `node_identity.json` and
-   `cameodb.lock` in the data root.
-
-**Tests.**
-
-- A drop interrupted between the registry marker and the directory delete is finished at the
-  next start.
-- A split of an old-layout shard keeps every index's rows, schema, checkpoint and dictionary, and
-  the node's schema records are unchanged; on a shard 0.3.9 wrote, every row of every table.
-- Of several indexes, the one with the most rows keeps the shard's file (its inode), the others
-  are copied, and no file holds another index's tables or rows.
-- A shard holding one live index is split by a rename (the file's inode is unchanged), and its
-  drop markers are in the registry.
-- An old-layout shard holding indexes named `indices`, `store.redb` and `registry.redb` comes
-  up with each in its own directory and the shard's registry intact.
-- The storage crate refuses an index name the HTTP rule refuses, `_registry.redb` among them.
-- A split interrupted at each step completes on the next start, after the copies and after the
-  original's cleanup included.
-- An evicted index closes its file, and reopens it on the next search.
-- A crash with a WAL tail in one index replays that index alone, and boot leaves no other
-  index's file open.
-- Boot's scan, a listing, schema reads and counts of closed indexes leave their files byte for
-  byte as they were (read-only opens).
-- The grants of the open files never add up to more than B, with N indexes open and more being
-  opened.
-- A new index is granted `base`. A file whose size moves past 2× of its target is reopened at
-  the new size on its next commit or freed grant, not on a timer.
-- When less than the floor is free, opening a file closes the least recently used idle index
-  first, and the grant it returns covers the new file.
-- `cameodb compact` works on one index's file without touching the others.
+- ✅ [**F13 — One redb file per index, in the index's directory**](docs/ROADMAP-ARCHIVE.md#f13--one-redb-file-per-index-in-the-indexs-directory)
 
 ---
 
@@ -2467,7 +2188,7 @@ moved off their items. What is left is the storage crate's test-only surface.
   confirmed to have no sender; `existing_shard_ids` went with the DHT metadata handler, and
   `CachedOrchestratorRef.cached_at` and the unused `ClusterState::is_healthy` with them). Kept:
   `decide_route`'s `operation_type`, unused today and threaded from every handler — replicated
-  reads in 0.4.0 route a read and a write differently, and that is where it is decided.
+  reads (V5, in 0.4.x) route a read and a write differently, and that is where it is decided.
 - **Storage.** ✅ No callers: `commit_writer`, `apply_batch_and_maybe_commit` (one test, moved to
   `apply_batch`), `reset_operations_counter_to`, `get_index_field_names`, `IndexStats`
   (**deleted 2026-12-07**). ✅ `SchemaFields` was public only because `get_or_create_index`
@@ -2586,7 +2307,7 @@ smaller-owner halves are left.
   Pinned by `index_state_tests`: no entry left by a name that only took a lock, none after a
   close or a shutdown, a schema change waiting on a lock held through a close still waits, a
   drop waits for a reader being opened and takes the reader it cached, and a close skips it.
-  [F13](#f13--one-redb-file-per-index-in-the-indexs-directory) puts the index's own redb
+  [F13](docs/ROADMAP-ARCHIVE.md#f13--one-redb-file-per-index-in-the-indexs-directory) puts the index's own redb
   `Database` in `IndexState`.
 - **Node.** The actor owns `shards` and `routing_ring` and republishes clones into the engine's
   `ArcSwap`s (`publish_engine_state`, `orchestrator.rs:4468`); the engine duplicates eight fields,
@@ -3188,7 +2909,7 @@ reopen a settled one without saying why.
    Files are not copied because one `store.redb` per shard holds every index's `data_`, `wal_`
    and schema tables together; redb has no copy of a live file; Tantivy deletes files a merge
    retires while a copy would still be reading them; and both formats belong to the build, which
-   a rolling upgrade mixes. [F13](#f13--one-redb-file-per-index-in-the-indexs-directory)
+   a rolling upgrade mixes. [F13](docs/ROADMAP-ARCHIVE.md#f13--one-redb-file-per-index-in-the-indexs-directory)
    (filed 2026-12-08) gives each index its own file, which removes the first of these reasons;
    the others still hold, so the decision stands.
 2. **One copy operation serves four purposes**: filling a replica, moving a shard, reindexing
@@ -3457,12 +3178,12 @@ upgrading one needs no migration and costs no bytes per document. This is possib
 version is an optional field, a row without one reads as version 0, and an older build reading a
 newer row ignores it; delete markers live in `tomb_<index>`, which an older build never opens.
 When a cluster becomes replicated, its existing rows are version 0 — older than any write after
-the change, which is the order they should have. 0.4.0's incompatibility is therefore confined
+the change, which is the order they should have. This item's incompatibility is therefore confined
 to clusters — the peer protocol, the cluster records in `metadata.redb` and shard ownership —
 which upgrade by a full restart rather than node by node; a single node upgrades in place.
-[F13](#f13--one-redb-file-per-index-in-the-indexs-directory) goes into 0.4.0 too (decided
-2026-12-14), so that upgrade includes F13's one-time split of each shard's file, and the rows
-inside the split files stay as this item describes.
+[F13](docs/ROADMAP-ARCHIVE.md#f13--one-redb-file-per-index-in-the-indexs-directory)'s one-time split of each shard's file
+comes before it, in 0.4.0, and the rows inside the split files stay as this item describes. Since
+2026-12-22 this item is for a later 0.4.x with V3–V5, probably 0.4.1.
 
 ### V3 — The WAL kept until replicas confirm it, and the change stream
 
@@ -3477,7 +3198,7 @@ V10's move, V11's reindex and V12's split.
 
 ### V5 — The mirror: two nodes, every document on both
 
-📋 **Planned — phase 1 of HA.** Needs V2–V4, and OB26's bootstrap and the schema round made to
+📋 **Planned — phase 1 of HA**, for a later 0.4.x, probably 0.4.1 (2026-12-22). Needs V2–V4, and OB26's bootstrap and the schema round made to
 work with a peer down; not V1, not V6–V8. `replication_factor` in `[network.cluster]`, with the
 mirror as the first value above 1 that is accepted (a factor equal to the node count); the write
 sent to the peer with `write_ack` (open question 8 for the transport); local reads; catch-up on

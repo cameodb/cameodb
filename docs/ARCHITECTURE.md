@@ -272,10 +272,15 @@ async fn bad_example(&self, request: SearchRequest) -> Result<Vec<(f32, JsonValu
 * **IndexWriter:** Protected by `Arc<Mutex<IndexWriter>>` for concurrent access
 * **Sequence Counter:** Lock-free `AtomicU64` for WAL sequence generation
 * **Per-index state:** One `DashMap` entry per index name holds everything the shard keeps in
-  memory for it (writer, reader, counters, caches) and its three locks (open, schema, reader
-  reload). An eviction takes the contents out whole; the entry goes once no lock is held or
+  memory for it (its redb file, writer, reader, counters, caches) and its four locks (open,
+  schema, reader reload, file). An eviction takes the contents out whole; the entry goes once no lock is held or
   waited on. No guard on that map is held across a call, so no thread waits on one index, or
   on a writer, while holding another's entry
+* **redb cache:** Each shard shares out its part of the node's cache among the index files it
+  holds open, by the square root of their sizes (`cache_pool.rs`). redb fixes a cache when a file
+  opens, so a file that has come to deserve twice its share is closed and reopened, under its
+  file lock and only while nobody is using it: after a commit, or at a fetch once another file
+  has given its share back
 * **Pattern:** Clone `Arc<HybridStore>` into blocking tasks
 
 ### 7.3. Actor Communication Patterns

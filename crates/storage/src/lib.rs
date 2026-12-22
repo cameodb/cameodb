@@ -34,6 +34,7 @@ use tantivy::query::QueryParserError;
 use thiserror::Error;
 
 mod analysis;
+mod cache_pool;
 mod deadline;
 mod delete_query;
 mod directory;

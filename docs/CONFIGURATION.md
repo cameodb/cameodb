@@ -187,6 +187,18 @@ Startup and `check-config` print what a given cap implies in both currencies:
 There is no setting for "unbounded" — `0` derives rather than disables. A deployment that
 genuinely wants every index resident sets a number past its index count.
 
+**The document store's cache is a share of `total_memory_limit_mb`, and follows each index's
+size.** All of the node's document caches together may hold a quarter of what the node uses before
+memory pressure — `total_memory_limit_mb × search.memory_pressure_threshold_percent ÷ 4`, 409 MB at
+the defaults — divided equally among its shards. In each shard an open index's cache grows with the
+square root of its file, so four times the data gets twice the cache: at the defaults
+13 MB, an equal share, for a file of up to 13 MB, 26 MB for one of 51 MB, and from 205 MB up half the
+shard's part, 51 MB, which is the most one file is given. A quarter of an equal share is kept for every index the shard can still open, so
+each finds at least that and the caches never add up to more than the share. The cache follows an index as it is loaded: once it could be twice as
+large, its file is closed and reopened after a commit, in a few milliseconds. There is no setting of
+its own: raise `total_memory_limit_mb`, or lower `max_open_indexes` where fewer indexes are in use,
+to give each more.
+
 **`max_body_size_mb × network.http.max_concurrent_requests` has to fit inside
 `total_memory_limit_mb`.** In-flight request bodies are held in memory, so a large body ceiling
 and a high concurrency limit multiply into a way to run the node out of memory from outside.

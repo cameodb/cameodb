@@ -483,6 +483,7 @@ impl HybridStore {
         let data_table_name = format!("data_{}", index);
         let data_table_def = TableDefinition::<&str, &[u8]>::new(&data_table_name);
 
+        self.regrow_index_cache(index);
         // The index's file, opened and held as a search's reader is: this is the fetch of the
         // search's page.
         let Some(db) = self.open_index_db(index, false, false)? else {

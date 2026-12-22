@@ -194,3 +194,200 @@ fn a_read_from_before_a_clear_decodes_its_rows_with_their_own_dictionary() {
     assert_ne!(after, before);
     assert!(String::from_utf8_lossy(&after).contains("something else entirely"));
 }
+
+/// A shard with 16 MB of cache for four files at most: an equal share of 4 MB, and a floor of 1.
+fn small_cache(dir: &TempDir, wal_sync: bool) -> HybridStore {
+    HybridStore::new(
+        StorageConfig {
+            shard_path: dir.path().to_path_buf(),
+            default_batch_size: 100_000,
+            max_open_indexes: 4,
+            total_memory_limit_bytes: 4 * 16 * MIB,
+            memory_pressure_threshold_percent: 100,
+            wal_sync,
+            ..StorageConfig::default()
+        },
+        1,
+    )
+    .expect("open the shard")
+}
+
+const MIB: u64 = 1024 * 1024;
+
+/// `count` documents of about 16 KB that do not compress, from `from` on.
+fn load(store: &HybridStore, index: &str, from: u64, count: u64) {
+    let ops = (from..from + count)
+        .map(|i| {
+            let mut state = i + 1;
+            let body: String = std::iter::repeat_with(|| {
+                state = state.wrapping_mul(0x5851_F42D_4C95_7F2D).wrapping_add(1);
+                format!("{state:016x}")
+            })
+            .take(1024)
+            .collect();
+            WalOp::Put {
+                id: format!("doc-{i:06}"),
+                json_blob: Some(json!({ "n": i, "body": body })),
+            }
+        })
+        .collect();
+    store.apply_batch(index, ops).expect("batch");
+}
+
+fn cache_of(store: &HybridStore, index: &str) -> u64 {
+    store.indexes.cache(index).expect("the file is open").0
+}
+
+fn read(store: &HybridStore, index: &str, i: u64) -> usize {
+    store
+        .get_batch_by_keys(index, &[format!("doc-{i:06}")])
+        .expect("fetch")
+        .len()
+}
+
+/// An index loaded from nothing gets a larger cache as it grows, with every document kept, those
+/// a write had only in redb's buffer when the file was closed included.
+#[test]
+fn a_growing_index_is_given_a_larger_cache() {
+    for wal_sync in [true, false] {
+        let dir = TempDir::new().unwrap();
+        let store = small_cache(&dir, wal_sync);
+        store
+            .store_schema_and_cache("docs", &IndexSchema::default())
+            .expect("schema");
+        load(&store, "docs", 0, 10);
+        store.commit_index("docs").expect("commit");
+        assert!(cache_of(&store, "docs") == 4 * MIB, "an equal share");
+
+        for batch in 0..6 {
+            load(&store, "docs", 10 + batch * 150, 150);
+            store.commit_index("docs").expect("commit");
+        }
+        assert!(cache_of(&store, "docs") >= 8 * MIB, "grown with the file");
+        assert!(store.cache_pool.granted_bytes() <= 16 * MIB);
+
+        // Resized with nothing committed since the last write: rows only redb's buffer holds.
+        load(&store, "docs", 910, 10);
+        let (db, grant) = store.indexes.take_db_unshared("docs").expect("not in use");
+        drop(grant);
+        store
+            .indexes
+            .install_db("docs", db, store.cache_pool.grant(0), 0);
+        store.grow_index_cache("docs");
+        assert!(
+            cache_of(&store, "docs") >= 8 * MIB,
+            "reopened from an equal share"
+        );
+
+        assert_eq!(store.document_count("docs").expect("count"), 920);
+        load(&store, "docs", 920, 1);
+        store.commit_index("docs").expect("commit");
+        drop(store);
+        let store = small_cache(&dir, wal_sync);
+        assert_eq!(store.document_count("docs").expect("count"), 921);
+        assert_eq!(read(&store, "docs", 915), 1);
+    }
+}
+
+/// While a read holds the file its cache is left alone, and grown at a later commit.
+#[test]
+fn a_file_in_use_is_not_reopened() {
+    let dir = TempDir::new().unwrap();
+    let store = small_cache(&dir, true);
+    store
+        .store_schema_and_cache("docs", &IndexSchema::default())
+        .expect("schema");
+    load(&store, "docs", 0, 10);
+    let before = cache_of(&store, "docs");
+    let reading = store.indexes.db("docs").expect("open");
+    for batch in 0..6 {
+        load(&store, "docs", 10 + batch * 150, 150);
+    }
+    store.commit_index("docs").expect("commit");
+    assert_eq!(cache_of(&store, "docs"), before);
+    drop(reading);
+
+    load(&store, "docs", 5000, 1);
+    store.commit_index("docs").expect("commit");
+    assert!(cache_of(&store, "docs") >= 8 * MIB);
+}
+
+/// An index that is only read has no commit to grow at: it grows at a fetch, once an index that
+/// had the pool is closed.
+#[test]
+fn a_share_given_back_is_taken_up_by_an_index_that_is_only_read() {
+    let dir = TempDir::new().unwrap();
+    let store = small_cache(&dir, true);
+    for index in ["first", "second", "third"] {
+        store
+            .store_schema_and_cache(index, &IndexSchema::default())
+            .expect("schema");
+        for batch in 0..6 {
+            load(&store, index, batch * 150, 150);
+        }
+        store.commit_index(index).expect("commit");
+        assert!(store.close_index(index));
+    }
+    for index in ["first", "second", "third"] {
+        assert_eq!(read(&store, index, 1), 1);
+    }
+    let before = cache_of(&store, "third");
+    assert!(before < cache_of(&store, "first"), "the pool ran short");
+    assert_eq!(read(&store, "third", 2), 1);
+    assert_eq!(cache_of(&store, "third"), before, "nothing came back");
+
+    assert!(store.close_index("first"));
+    assert_eq!(read(&store, "third", 3), 1);
+    assert!(cache_of(&store, "third") >= 2 * before);
+}
+
+/// Fetches and writes go on while the file is reopened under them: none fails, none is lost.
+#[test]
+fn reads_and_writes_go_on_across_resizes() {
+    let dir = TempDir::new().unwrap();
+    let store = small_cache(&dir, false);
+    store
+        .store_schema_and_cache("docs", &IndexSchema::default())
+        .expect("schema");
+    load(&store, "docs", 0, 20);
+    store.commit_index("docs").expect("commit");
+
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        for _ in 0..2 {
+            scope.spawn(|| {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    assert_eq!(read(&store, "docs", 7), 1);
+                }
+            });
+        }
+        // Shrinks the share and grows it again, as fast as the file comes free.
+        scope.spawn(|| {
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                {
+                    let _file = store
+                        .indexes
+                        .lock("docs", crate::index_state::IndexLock::File);
+                    if let Some((db, grant)) = store.indexes.take_db_unshared("docs") {
+                        drop(grant);
+                        let floor = store.cache_pool.grant(0);
+                        store.indexes.install_db("docs", db, floor, 0);
+                    }
+                }
+                store.grow_index_cache("docs");
+            }
+        });
+        for batch in 0..40 {
+            load(&store, "docs", 20 + batch * 50, 50);
+            if batch % 10 == 9 {
+                store.commit_index("docs").expect("commit");
+            }
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    });
+    store.commit_index("docs").expect("commit");
+    assert_eq!(store.document_count("docs").expect("count"), 2020);
+    drop(store);
+    let store = small_cache(&dir, false);
+    assert_eq!(store.document_count("docs").expect("count"), 2020);
+}

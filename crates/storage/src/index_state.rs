@@ -24,6 +24,7 @@ use parking_lot::ArcMutexGuard;
 use redb::Database;
 use tantivy::{IndexReader, IndexWriter};
 
+use crate::cache_pool::CacheGrant;
 use crate::doc_codec::DocDict;
 use crate::search::{IndexSizeCache, MetaProbe, MetaStamp};
 use crate::store::NOTHING_PENDING;
@@ -125,6 +126,9 @@ pub(crate) struct Held {
     /// The index's redb file, held while the index is open, and only then: closing the index
     /// closes it.
     db: Option<Arc<Database>>,
+    /// The file's share of the shard's cache, given back when the file is let go. After `db`, so
+    /// that it is dropped after it.
+    cache: Option<HeldCache>,
     writer: Option<WriterArc>,
     reader: Option<IndexReader>,
     /// What the reader last saw of the index's `meta.json`; see
@@ -153,6 +157,13 @@ pub(crate) struct Held {
     warmup_state: Option<IndexWarmupState>,
     /// The cached sizes, `[fast, full]`: without and with the redb data size.
     sizes: [Option<IndexSizeCache>; 2],
+}
+
+/// A held file's share of the cache, and when it was last weighed against its size.
+struct HeldCache {
+    grant: CacheGrant,
+    /// The pool's `returns` when the share was last weighed.
+    weighed_at: AtomicU64,
 }
 
 impl Held {
@@ -318,6 +329,7 @@ impl IndexStates {
                     state.held = Some(Held {
                         last_used: held.last_used.take(),
                         db: db.clone(),
+                        cache: held.cache.take(),
                         ..Held::default()
                     });
                 } else if held.last_used.is_some() {
@@ -434,7 +446,13 @@ impl IndexStates {
     /// Hold `db` as the index's file, and mark the index open if it is not: a held file is
     /// what closing the index closes, so it is never held by an index outside the open set.
     /// The caller holds the index's file lock, so no other file can be installed meanwhile.
-    pub(crate) fn install_db(&self, index: &str, db: Arc<Database>) {
+    pub(crate) fn install_db(
+        &self,
+        index: &str,
+        db: Arc<Database>,
+        grant: CacheGrant,
+        returns: u64,
+    ) {
         let tick = self.tick.fetch_add(1, Ordering::Relaxed);
         let replaced = self.write(index, |held| {
             match &held.last_used {
@@ -444,9 +462,46 @@ impl IndexStates {
                     self.open.fetch_add(1, Ordering::Relaxed);
                 }
             }
-            held.db.replace(db)
+            let cache = HeldCache {
+                grant,
+                weighed_at: AtomicU64::new(returns),
+            };
+            (held.db.replace(db), held.cache.replace(cache))
         });
         drop(replaced);
+    }
+
+    /// The held file's share of the cache in bytes, and the pool's `returns` when it was last
+    /// weighed; `None` when the file is not open.
+    pub(crate) fn cache(&self, index: &str) -> Option<(u64, u64)> {
+        self.read(index, |held| {
+            let cache = held.cache.as_ref()?;
+            Some((
+                cache.grant.bytes(),
+                cache.weighed_at.load(Ordering::Relaxed),
+            ))
+        })
+    }
+
+    /// Record that the held file's share was weighed when the pool's `returns` was this.
+    pub(crate) fn cache_weighed(&self, index: &str, returns: u64) {
+        self.read(index, |held| {
+            held.cache
+                .as_ref()
+                .map(|cache| cache.weighed_at.store(returns, Ordering::Relaxed))
+        });
+    }
+
+    /// Take the index's file out, to be reopened with another cache, unless someone is using it.
+    /// The index stays open: the caller holds its file lock until a file is back.
+    pub(crate) fn take_db_unshared(&self, index: &str) -> Option<(Arc<Database>, CacheGrant)> {
+        self.modify(index, |held| {
+            if Arc::strong_count(held.db.as_ref()?) > 1 {
+                return None;
+            }
+            Some((held.db.take()?, held.cache.take()?.grant))
+        })
+        .flatten()
     }
 
     // ---- The writer --------------------------------------------------------------------------
