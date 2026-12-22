@@ -415,7 +415,33 @@ pub(crate) fn unrecognized_keys(content: &str) -> Vec<String> {
     let mut unknown = Vec::new();
     collect_unrecognized(&parsed, &schema, "", &mut unknown);
     unknown.retain(|key| !NEVER_SERIALIZED_SETTINGS.contains(&key.as_str()));
+    unknown.extend(unrecognized_key_fields(&parsed));
     unknown
+}
+
+/// The fields of `[[security.api_keys]]` entries that no key has, each entry named by its place
+/// in the file: `security.api_keys[2].disable`.
+///
+/// A field nobody reads matters most here. `disable = true`, for `disabled`, leaves a key working
+/// that its operator believes is suspended.
+fn unrecognized_key_fields(parsed: &toml::Value) -> Vec<String> {
+    let entries = parsed
+        .get("security")
+        .and_then(|security| security.get("api_keys"))
+        .and_then(toml::Value::as_array);
+    let known = super::include::api_key_fields();
+    entries
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .filter_map(|(at, entry)| Some((at + 1, entry.as_table()?)))
+        .flat_map(|(at, entry)| {
+            entry
+                .keys()
+                .filter(|field| !known.contains(*field))
+                .map(move |field| format!("security.api_keys[{at}].{field}"))
+        })
+        .collect()
 }
 
 /// Report where a setting moved to, and whether the value there was taken from it.
@@ -468,9 +494,8 @@ const NAMED_TABLES: &[&str] = &["security.tenants", "security.groups"];
 
 /// Walk `parsed` against `schema`, recording paths absent from the schema.
 ///
-/// Only tables are recursed into. Arrays of tables — `[[security.api_keys]]` — are checked
-/// for existence but not for the keys inside them, which is why every field of an entry is
-/// optional and validated by name in [`crate::auth::SecurityConfig::load_keyring`].
+/// Only tables are recursed into. The one array of tables, `[[security.api_keys]]`, is checked
+/// here for existence, and its entries' fields by [`unrecognized_key_fields`].
 fn collect_unrecognized(
     parsed: &toml::Value,
     schema: &serde_json::Value,

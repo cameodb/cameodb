@@ -2180,7 +2180,7 @@ adoption or a release is the exception: a schema change, stored on every node.
 | `GET` | `/_tenants` | Every tenant the caller may manage |
 | `PUT` | `/_tenants/{tenant}` | Create, or change `max_indexes`, `max_bytes`, `max_keys`, `allowed_indexes`, `read_shares`, `disabled`, `limits` |
 | `GET` | `/_tenants/{tenant}` | Settings, keys, the indexes it owns, and its `usage` on this node |
-| `DELETE` | `/_tenants/{tenant}` | The tenant and its keys; `409` while it owns an index |
+| `DELETE` | `/_tenants/{tenant}` | The tenant and its keys; `409` while it owns an index, or a key outside its file names it |
 | `POST` | `/_tenants/{tenant}/keys` | Mint a key: `role` (`provisioner`, `maintainer`, `writer` or `reader`), `label`, `allowed_indexes`, `index_overrides`, `expires_at`, `limits` |
 | `PATCH` | `/_tenants/{tenant}/keys/{key_id}` | Change a key in place — `allowed_indexes`, `disabled`, `expires_at`, `limits`; the holder keeps the key |
 | `DELETE` | `/_tenants/{tenant}/keys/{key_id}` | Revoke a key, from its next request on |
@@ -2234,9 +2234,12 @@ as `If-Match` to have a change refused with `412` if someone changed the tenant 
   `401`; `null` removes it, and one already past ends the key at once, leaving it listed until
   revoked. A mint takes `expires_at` too, refused `400` when already past. Both are checked as the
   key authenticates, against the clock of the node it reaches, with no sweep; an OAuth token
-  minted from the key is refused with it, and none is issued for it. A key never suspends or
-  expires itself (`403`): that would leave its holder no key to undo it. Listings show
-  `"disabled": true` and `expires_at` (UTC) on the keys that have them.
+  minted from the key is refused with it, and none is issued for it. A key never suspends itself,
+  nor sets, changes or removes its own expiry (`403`): another key that manages it does. A caller
+  with its own `allowed_indexes` resumes a key, or puts off or removes its expiry, only when that
+  key reaches nothing outside them (`403`), as when it mints one; suspending it or bringing its
+  expiry forward is not bounded so. Listings show `"disabled": true` and `expires_at` (UTC) on the
+  keys that have them.
 - **Suspending a tenant.** `PUT /_tenants/{tenant}` with `{"disabled": true}` refuses every key
   of the tenant, its administrator's included, with `403` naming the tenant, until
   `{"disabled": false}` resumes it. Its keys, scope, quota and indexes stay as they are. The

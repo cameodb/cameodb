@@ -329,6 +329,34 @@ async fn a_tenants_keys_share_its_allowance() {
     let summary: Value = resp.json().await.unwrap();
     assert_eq!(summary["items_written"], 10, "{summary}");
     assert_eq!(summary["resume_from_line"], 11, "{summary}");
+
+    // A tenant's `0` sets no shared bucket, as leaving the rate out does: its administrator is
+    // then held to the node's default, 600 a minute, and not to nothing.
+    for (limits, rate, expected) in [
+        (json!({}), 0, 403),
+        (json!({"write_documents_per_minute": 0}), 0, 403),
+        (json!({"write_documents_per_minute": 0}), 6000, 403),
+        (json!({"write_documents_per_minute": 0}), 60, 201),
+    ] {
+        let (status, body) = node
+            .call(
+                &node.service,
+                "PUT",
+                "/_tenants/acme",
+                Some(json!({ "limits": limits })),
+            )
+            .await;
+        assert_eq!(status, 200, "{body}");
+        let (status, body) = node
+            .call(
+                &boss,
+                "POST",
+                "/_tenants/acme/keys",
+                Some(json!({"role": "reader", "limits": {"write_documents_per_minute": rate}})),
+            )
+            .await;
+        assert_eq!(status, expected, "tenant {limits}, key {rate}: {body}");
+    }
     let _ = (&node.operator, &bo);
 }
 

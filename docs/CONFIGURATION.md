@@ -1769,7 +1769,9 @@ Rotating is therefore:
 A reload runs the same validation a boot does, so a file the node would refuse to start on
 is refused, and the ring already in place keeps deciding requests — the reload reports the
 error rather than adopting it. One state is refused outright: a reload that leaves no key
-holding `node-admin`, which would make `/_admin/*` unreachable until a restart. A request
+holding `node-admin`, or suspends or expires the last one still usable, which would make
+`/_admin/*` unreachable until a restart. An admin key that ran out earlier does not hold up a
+reload that changes something else. A request
 already past the gate finishes on the entry it authenticated as; a revoked key fails its
 next request.
 

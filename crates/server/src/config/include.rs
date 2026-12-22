@@ -297,7 +297,7 @@ impl CameoDbConfig {
 
 /// The field names an `[[security.api_keys]]` entry has, from the struct itself: the serialized
 /// default carries every field, `None` as `null`, so the list cannot drift from the type.
-fn api_key_fields() -> std::collections::HashSet<String> {
+pub(super) fn api_key_fields() -> std::collections::HashSet<String> {
     let mut fields: std::collections::HashSet<String> =
         match serde_json::to_value(ApiKeyConfig::default()) {
             Ok(serde_json::Value::Object(fields)) => {

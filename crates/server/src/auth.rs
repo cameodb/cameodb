@@ -2035,6 +2035,14 @@ impl KeyRing {
         self.entries.iter().any(|entry| entry.has(capability))
     }
 
+    /// True when a key that holds `capability` would be accepted at `now`: neither expired nor
+    /// suspended, itself or by its tenant.
+    fn usable(&self, capability: Capability, now: chrono::DateTime<chrono::Utc>) -> bool {
+        self.entries
+            .iter()
+            .any(|entry| entry.has(capability) && entry.standing(now) == KeyStanding::Live)
+    }
+
     /// `3 keys (1 admin, 2 reader)` — for the posture matrix and the startup banner.
     pub fn summary(&self) -> String {
         let counts: Vec<String> = Role::ALL
@@ -2159,7 +2167,9 @@ impl KeyReloader {
     /// refusal startup cannot know about: a new ring that is `enabled` but grants
     /// `node-admin` to nobody. This endpoint and SIGHUP are the only ways back, and both
     /// need that capability — a reload that removed the last admin key could never be undone
-    /// short of a restart.
+    /// short of a restart. One that suspends or expires the last admin key still usable is the
+    /// same removal, and refused too; an admin key that had already run out is not held
+    /// against a reload that changes something else.
     pub fn reload(&self) -> Result<KeyReloadReport> {
         let security = crate::config::CameoDbConfig::reload(&self.cli, self.source.as_deref())
             .context("key reload refused — the previous key ring is still in effect")?
@@ -2173,6 +2183,18 @@ impl KeyReloader {
                 "key reload refused: the new configuration grants node-admin to no key, which \
                  would leave /_admin/* unreachable until a restart. Add an admin key and \
                  reload again; the previous key ring is still in effect"
+            );
+        }
+        let now = chrono::Utc::now();
+        let current = self.current();
+        if ring.enabled()
+            && !ring.usable(Capability::NodeAdmin, now)
+            && (!current.enabled() || current.usable(Capability::NodeAdmin, now))
+        {
+            bail!(
+                "key reload refused: every key that holds node-admin would be suspended or \
+                 expired, which would leave /_admin/* unreachable until a restart. Keep one \
+                 admin key usable and reload again; the previous key ring is still in effect"
             );
         }
 
@@ -3269,6 +3291,60 @@ mod tests {
         assert!(err.contains("node-admin"), "{err}");
         assert!(keys.current().authenticate(key_a.expose()).is_some());
         assert!(keys.current().authenticate(key_b.expose()).is_none());
+    }
+
+    /// An admin key that is refused reaches `/_admin/*` no more than a missing one: a reload
+    /// that suspends or expires the last usable one is refused the same.
+    #[test]
+    fn a_reload_that_ends_the_last_usable_admin_key_is_refused() {
+        let admin = ApiKey::generate().unwrap();
+        let spare = ApiKey::generate().unwrap();
+        let (dir, cli) = config_file(&security_toml(true, &[(&admin, "admin")]));
+        let keys = reloader_for(&cli);
+
+        for line in [
+            "disabled = true",
+            "expires_at = \"2020-01-01T00:00:00Z\"",
+            "tenant = \"acme\"\n[security.tenants.acme]\ndisabled = true",
+        ] {
+            let ended = format!("{}{line}\n", security_toml(true, &[(&admin, "admin")]));
+            rewrite_config(&dir, &ended);
+            let err = keys.reload().expect_err(line).to_string();
+            assert!(err.contains("node-admin"), "{line}: {err}");
+            assert_eq!(
+                keys.current().entries()[0].standing(chrono::Utc::now()),
+                KeyStanding::Live
+            );
+        }
+
+        // With another admin key usable, one may be suspended.
+        let pair = security_toml(true, &[(&spare, "admin"), (&admin, "admin")]);
+        rewrite_config(&dir, &format!("{pair}disabled = true\n"));
+        keys.reload().expect("the spare still reaches /_admin/*");
+    }
+
+    /// The guard is on what a reload takes away. Where the only admin key ran out by itself, a
+    /// reload that changes something else is not refused for it: a provisioning service would
+    /// otherwise lose every key change the day an operator's key expired.
+    #[test]
+    fn a_reload_is_not_refused_for_an_admin_key_already_expired() {
+        let admin = ApiKey::generate().unwrap();
+        let reader = ApiKey::generate().unwrap();
+        let base = format!(
+            "{}expires_at = \"2020-01-01T00:00:00Z\"\n",
+            security_toml(true, &[(&admin, "admin")])
+        );
+        let (dir, cli) = config_file(&base);
+        let keys = reloader_for(&cli);
+        rewrite_config(
+            &dir,
+            &format!(
+                "{base}\n[[security.api_keys]]\nkey_hash = \"{}\"\nrole = \"reader\"\n",
+                reader.digest().to_config_value()
+            ),
+        );
+        keys.reload().expect("nothing was taken away");
+        assert!(keys.current().authenticate(reader.expose()).is_some());
     }
 
     /// `--api-key-hash`/`CAMEODB_API_KEY_HASH` did not come from the file, so re-reading the

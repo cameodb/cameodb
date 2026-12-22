@@ -98,7 +98,8 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
   with no sweep; an OAuth token of either is refused, and none is issued. `disabled` on
   `[security.tenants.<name>]` and `PUT /_tenants/{tenant}` suspends every key of the tenant,
   its administrator's included, and leaves its keys, scope and quota as they were. A key never
-  suspends or expires itself. Listings show both. The client's `keys update` and
+  suspends itself, nor changes or removes its own expiry, and a caller with its own
+  `allowed_indexes` resumes or extends only a key that reaches nothing outside them. Listings show both. The client's `keys update` and
   `tenants update-key` (`--suspend`, `--resume`, `--expires-at`, `--no-expiry`, `--indexes`),
   `tenants put --suspend`/`--resume` and `--expires-at` at mint; the SDK's `update_key`,
   `update_tenant_key`, `KeyPatchRequest`, `KeyRequest::expires_at`, `TenantRequest::disabled`,
@@ -222,6 +223,13 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
 - **Crash recovery fails on data it cannot read, rather than treating it as absent.** An index
   whose documents could not be read while its last writes were replayed had those documents
   removed from search; the open is now an error, and the documents stay.
+- **A misspelt field of a key in the main config file is reported.** `disable = true` for
+  `disabled`, or `expire_at` for `expires_at`, left the key working with nothing said; it is now
+  the "Ignoring unknown setting" warning any other setting gets, naming the entry
+  (`security.api_keys[2].disable`).
+- **Deleting a tenant is refused while a key outside its file names it** (`409`, naming the keys).
+  Only the tenant's file was removed, so a key of it in the main config file kept working with
+  none of the tenant's settings.
 - **A tenant or a group in the main config file is no longer reported as an ignored setting.**
   Every `[security.tenants.<name>]` written in `cameodb.toml`, and every
   `[security.groups.<name>]`, logged "Ignoring unknown setting" at startup while it was applied.

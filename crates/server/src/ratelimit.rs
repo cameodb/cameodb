@@ -275,7 +275,8 @@ pub struct Rate {
 }
 
 impl Rate {
-    fn enabled(self) -> bool {
+    /// Whether it meters anything.
+    pub fn enabled(&self) -> bool {
         self.per_minute > 0
     }
 

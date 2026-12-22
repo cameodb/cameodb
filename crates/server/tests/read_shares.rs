@@ -201,7 +201,7 @@ async fn a_shared_index_is_read_by_two_tenants_and_changed_by_neither() {
         assert_eq!(status, 200, "{tenant}: {body}");
         assert_eq!(body["read_shares"], json!(["catalog"]), "{body}");
     }
-    let (acme, _) = node
+    let (acme, acme_id) = node
         .mint(&node.service, "acme", json!({"role": "maintainer"}))
         .await;
     let (beta, _) = node
@@ -260,6 +260,61 @@ async fn a_shared_index_is_read_by_two_tenants_and_changed_by_neither() {
         )
         .await;
     assert_eq!(status, 403, "{body}");
+
+    // A key minted with no list reaches what its tenant does, the shares too: the caller must
+    // reach them, as when it names them. The product's service reaches `acme-*` alone.
+    for spec in [
+        json!({"role": "reader", "allowed_indexes": ["catalog"]}),
+        json!({"role": "reader"}),
+    ] {
+        let (status, body) = node
+            .call(&node.product, "POST", "/_tenants/acme/keys", Some(spec))
+            .await;
+        assert_eq!(status, 403, "{body}");
+        assert!(body.to_string().contains("catalog"), "{body}");
+    }
+    let (_, within_id) = node
+        .mint(
+            &node.product,
+            "acme",
+            json!({"role": "reader", "allowed_indexes": ["acme-*"]}),
+        )
+        .await;
+
+    // Nor does it give use back to a key it could not mint: it may end that key's use, or bring
+    // its expiry forward, and not resume it or put its expiry off. One within its scope, it may.
+    let patch = async |caller: &str, key_id: &str, change: Value| {
+        node.call(
+            caller,
+            "PATCH",
+            &format!("/_tenants/acme/keys/{key_id}"),
+            Some(change),
+        )
+        .await
+    };
+    for (key_id, restored) in [(&acme_id, 403), (&within_id, 200)] {
+        for (change, expected) in [
+            (json!({"disabled": true}), 200),
+            (json!({"disabled": false}), restored),
+            (json!({"expires_at": "2999-06-01T00:00:00Z"}), 200),
+            (json!({"expires_at": "2999-01-01T00:00:00Z"}), 200),
+            (json!({"expires_at": "2999-03-01T00:00:00Z"}), restored),
+            (json!({"expires_at": null}), restored),
+        ] {
+            let (status, body) = patch(&node.product, key_id, change.clone()).await;
+            assert_eq!(status, expected, "{key_id} {change}: {body}");
+        }
+    }
+    let (status, body) = patch(
+        &node.service,
+        &acme_id,
+        json!({"disabled": false, "expires_at": null}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    // Its administrator reaches all of it, and still mints without a list.
+    node.mint(&administrator, "acme", json!({"role": "reader"}))
+        .await;
 
     // Removed by an empty list: acme no longer reaches it, beta still does.
     let (status, body) = node

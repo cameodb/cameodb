@@ -429,6 +429,33 @@ max_response_bytes = 16777216
         assert_eq!(unknown, vec!["security.enabeld"]);
     }
 
+    /// A key's own fields are settings too: `disable` for `disabled` left the key working, and
+    /// nothing said so.
+    #[test]
+    fn a_misspelt_field_of_a_key_is_reported() {
+        let unknown = unrecognized_keys(
+            "[security]\n\
+             enabled = true\n\n\
+             [[security.api_keys]]\n\
+             key_hash = \"sha256:00\"\n\
+             role = \"reader\"\n\
+             disabled = true\n\
+             expires_at = \"2027-01-01T00:00:00Z\"\n\
+             limits = { write_documents_per_minute = 5 }\n\n\
+             [[security.api_keys]]\n\
+             key_hash = \"sha256:11\"\n\
+             disable = true\n\
+             expire_at = \"2027-01-01T00:00:00Z\"\n",
+        );
+        assert_eq!(
+            unknown,
+            vec![
+                "security.api_keys[2].disable",
+                "security.api_keys[2].expire_at"
+            ]
+        );
+    }
+
     /// A named config file that cannot be read must fail the boot, not fall back to defaults.
     #[test]
     fn explicitly_named_config_file_must_exist() {

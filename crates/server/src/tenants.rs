@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 use crate::ratelimit::RateLimits;
 
 use crate::auth::{
-    ApiKey, ApiKeyConfig, GroupConfig, IndexGroups, IndexScope, KeyDigest, KeyReloader,
+    ApiKey, ApiKeyConfig, GroupConfig, IndexGroups, IndexScope, KeyDigest, KeyEntry, KeyReloader,
     ProvisioningStamp, Role, SecurityConfig, TenantQuota, valid_group_name, valid_tenant_name,
 };
 
@@ -125,9 +125,10 @@ impl KeyPatch {
             && self.limits.is_none()
     }
 
-    /// Whether the patch stops a key working: suspends it, or gives it an expiry.
-    pub fn ends_use(&self) -> bool {
-        self.disabled == Some(true) || matches!(self.expires_at, Some(Some(_)))
+    /// Whether the patch is one no key makes to itself: a suspension, or any change to when it
+    /// expires. An expiry its holder could lift would bound nothing.
+    pub fn bars_itself(&self) -> bool {
+        self.disabled == Some(true) || self.expires_at.is_some()
     }
 }
 
@@ -217,6 +218,16 @@ pub struct TenantView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub limits: Option<RateLimits>,
     pub keys: Vec<KeyView>,
+}
+
+impl TenantView {
+    /// What a key of the tenant with no list of its own reaches: the tenant's scope and its read
+    /// shares, or, with no scope, every index (`None`).
+    pub fn reach(&self) -> Option<Vec<String>> {
+        let mut reach = self.allowed_indexes.clone()?;
+        reach.extend(self.read_shares.iter().flatten().cloned());
+        Some(reach)
+    }
 }
 
 /// The keys file: every key the node manages with no tenant.
@@ -359,14 +370,18 @@ impl TenantStore {
     }
 
     /// Rewrite the `allowed_indexes` of a key the keys file holds. The key, its id, role and
-    /// label stay; the new scope holds from its next request on.
+    /// label stay; the new scope holds from its next request on. `caller` is the key asking,
+    /// which gives use back only to a key within its own scope; `None` is bounded by nothing.
     pub async fn update_key(
         &self,
         key_id: &str,
         patch: KeyPatch,
         if_match: Option<u64>,
+        caller: Option<&KeyEntry>,
     ) -> Result<KeysView, TenantError> {
-        let revision = self.patch_key(Slot::Keys, key_id, patch, if_match).await?;
+        let revision = self
+            .patch_key(Slot::Keys, key_id, patch, if_match, caller)
+            .await?;
         let (_, file) = self.open(Slot::Keys)?;
         let mut view = self.keys_view(file.as_ref());
         view.revision = revision;
@@ -496,6 +511,9 @@ impl TenantStore {
 
     /// Remove a tenant and every key it has. Whether it still owns indexes is the caller's
     /// question to ask first: the store knows files, not indexes.
+    ///
+    /// Refused while a key outside its file names it. Only the file goes, so that key would be
+    /// left in a tenant with no settings: unsuspended, with no ceilings, and the default scope.
     pub async fn delete_tenant(
         &self,
         tenant: &str,
@@ -508,6 +526,14 @@ impl TenantStore {
             return Err(TenantError::NotFound(tenant.to_string()));
         }
         check_revision(slot, existing.as_ref(), if_match)?;
+        let elsewhere = keys_outside(&self.keys.security(), tenant, existing.as_ref());
+        if !elsewhere.is_empty() {
+            return Err(TenantError::InUse(format!(
+                "tenant '{tenant}' has keys outside the file this node manages: {}; remove them \
+                 there first, or they would keep working with none of the tenant's settings",
+                elsewhere.join(", ")
+            )));
+        }
 
         let previous = std::fs::read_to_string(&path).map_err(|e| TenantError::Io(e.into()))?;
         std::fs::remove_file(&path).map_err(|e| TenantError::Io(e.into()))?;
@@ -549,15 +575,17 @@ impl TenantStore {
     }
 
     /// Rewrite the `allowed_indexes` of one of a tenant's keys in place (R9). The loader holds
-    /// the new list within the tenant's scope, as it holds every tenant key's.
+    /// the new list within the tenant's scope, as it holds every tenant key's. `caller` is as in
+    /// [`Self::update_key`].
     pub async fn update_tenant_key(
         &self,
         tenant: &str,
         key_id: &str,
         patch: KeyPatch,
         if_match: Option<u64>,
+        caller: Option<&KeyEntry>,
     ) -> Result<TenantView, TenantError> {
-        self.patch_key(Slot::Tenant(tenant), key_id, patch, if_match)
+        self.patch_key(Slot::Tenant(tenant), key_id, patch, if_match, caller)
             .await?;
         self.get(tenant)
     }
@@ -698,6 +726,31 @@ impl TenantStore {
 
     // ---- Shared
 
+    /// Refuse `caller` giving use back to a key of `slot` that reaches past the caller's own
+    /// scope: it could not mint that key, and a suspended or expired one is a key the holder does
+    /// not have. `list` is the key's own `allowed_indexes`; with none, it reaches what its tenant
+    /// does, or every index.
+    fn check_restores(
+        &self,
+        caller: &KeyEntry,
+        slot: Slot<'_>,
+        list: Option<&[String]>,
+    ) -> Result<(), TenantError> {
+        let reach = match (list, slot) {
+            (Some(list), _) => Some(list.to_vec()),
+            (None, Slot::Tenant(tenant)) => self.get(tenant)?.reach(),
+            (None, _) => None,
+        };
+        match caller.grant_outside(reach.as_deref(), &self.groups()) {
+            Some(outside) => Err(TenantError::Forbidden(format!(
+                "this key resumes a key, or puts off its expiry, only within its own \
+                 allowed_indexes ({}); that key reaches {outside}, outside them",
+                caller.scope_summary()
+            ))),
+            None => Ok(()),
+        }
+    }
+
     /// Rewrite one key in `slot`'s file — its `allowed_indexes`, `disabled` and `expires_at`,
     /// whichever the patch names — returning the file's new revision. The key, its id, role and
     /// label stay; the change holds from its next request on.
@@ -707,6 +760,7 @@ impl TenantStore {
         key_id: &str,
         patch: KeyPatch,
         if_match: Option<u64>,
+        caller: Option<&KeyEntry>,
     ) -> Result<u64, TenantError> {
         if patch.is_empty() {
             return Err(TenantError::Refused(
@@ -754,6 +808,24 @@ impl TenantStore {
             .ok_or_else(not_found)?;
         if let Some(list) = patch.allowed_indexes {
             entry.allowed_indexes = Some(list);
+        }
+        let resumes = entry.disabled && patch.disabled == Some(false);
+        let extends = match (&entry.expires_at, &expires_at) {
+            (Some(_), Some(None)) => true,
+            // One in the file that does not parse is no bound to compare with.
+            (Some(held), Some(Some(new))) => match (
+                crate::auth::parse_expiry(held),
+                crate::auth::parse_expiry(new),
+            ) {
+                (Ok(held), Ok(new)) => new > held,
+                _ => true,
+            },
+            _ => false,
+        };
+        if (resumes || extends)
+            && let Some(caller) = caller
+        {
+            self.check_restores(caller, slot, entry.allowed_indexes.as_deref())?;
         }
         if let Some(disabled) = patch.disabled {
             entry.disabled = disabled;
@@ -1116,17 +1188,7 @@ fn group_users(security: &SecurityConfig, group: &str) -> Vec<String> {
             .flatten()
             .any(|(index, _)| index.trim() == reference);
         if in_scope || in_overrides {
-            let label = key.label.as_deref().map(str::trim).unwrap_or_default();
-            let id = key
-                .key_hash
-                .as_deref()
-                .and_then(|hash| KeyDigest::parse(hash).ok())
-                .map(|digest| digest.key_id())
-                .unwrap_or_default();
-            users.push(match label {
-                "" => format!("key {id}"),
-                label => format!("key '{label}'"),
-            });
+            users.push(key_name(key));
         }
     }
     let mut tenants: Vec<&String> = security
@@ -1153,6 +1215,49 @@ fn group_users(security: &SecurityConfig, group: &str) -> Vec<String> {
     groups.sort();
     users.extend(groups.into_iter().map(|other| format!("group '@{other}'")));
     users
+}
+
+/// A configured key as a refusal names it: its label, or else its id, or the file its hash is in.
+fn key_name(key: &ApiKeyConfig) -> String {
+    let label = key.label.as_deref().map(str::trim).unwrap_or_default();
+    if !label.is_empty() {
+        return format!("key '{label}'");
+    }
+    let digest = key
+        .key_hash
+        .as_deref()
+        .and_then(|hash| KeyDigest::parse(hash).ok());
+    match (digest, &key.key_hash_file) {
+        (Some(digest), _) => format!("key {}", digest.key_id()),
+        (None, Some(path)) => format!("the key of {}", path.display()),
+        (None, None) => "a key with no label".to_string(),
+    }
+}
+
+/// The keys that name `tenant` and are not in `file`, the tenant's own. Told by what the file
+/// holds, not by its path, as [`TenantStore::check_group_is_ours`] tells a group's.
+fn keys_outside(
+    security: &SecurityConfig,
+    tenant: &str,
+    file: Option<&ManagedFile>,
+) -> Vec<String> {
+    let own: Vec<&str> = file
+        .into_iter()
+        .flat_map(|file| &file.security.api_keys)
+        .filter_map(|key| key.key_hash.as_deref())
+        .collect();
+    security
+        .api_keys
+        .iter()
+        .chain(&security.override_key)
+        .filter(|key| key.tenant.as_deref().map(str::trim) == Some(tenant))
+        .filter(|key| {
+            !key.key_hash
+                .as_deref()
+                .is_some_and(|hash| own.contains(&hash))
+        })
+        .map(key_name)
+        .collect()
 }
 
 /// Drop the key with `key_id` from `file`, or say it was not there.
@@ -1807,7 +1912,7 @@ mod tests {
 
         let view = node
             .store
-            .update_key(&jane.key_id, patch(&["wiki", "reports-*"]), Some(2))
+            .update_key(&jane.key_id, patch(&["wiki", "reports-*"]), Some(2), None)
             .await
             .unwrap();
         assert_eq!(view.revision, 3);
@@ -1833,7 +1938,7 @@ mod tests {
         ] {
             let err = node
                 .store
-                .update_key(&jane.key_id, patch(list), if_match)
+                .update_key(&jane.key_id, patch(list), if_match, None)
                 .await
                 .unwrap_err();
             assert!(
@@ -1846,7 +1951,7 @@ mod tests {
         }
         let err = node
             .store
-            .update_key("nope", patch(&["docs"]), None)
+            .update_key("nope", patch(&["docs"]), None, None)
             .await
             .unwrap_err();
         assert!(matches!(err, TenantError::KeyNotFound { .. }), "{err}");
@@ -2197,6 +2302,58 @@ mod tests {
         assert!(node.store.get("acme").is_err());
     }
 
+    /// Deleting a tenant removes its file. A key of it written elsewhere would live on, in a
+    /// tenant with no settings: the default scope, no ceilings and, had the tenant been
+    /// suspended, working again. The delete says which keys those are instead.
+    #[tokio::test]
+    async fn a_tenant_with_a_key_outside_its_file_is_not_deleted() {
+        let outside = ApiKey::generate().unwrap();
+        let extra = format!(
+            "[[security.api_keys]]\nkey_hash = \"{}\"\nrole = \"writer\"\n\
+             label = \"importer\"\ntenant = \"acme\"\n",
+            outside.digest().to_config_value()
+        );
+        let node = node("{tenant}.toml", &extra);
+        let suspended = TenantSpec {
+            disabled: Some(true),
+            ..Default::default()
+        };
+        node.store
+            .put_tenant("acme", suspended, None)
+            .await
+            .unwrap();
+        node.store
+            .create_tenant_key("acme", writer(), None)
+            .await
+            .unwrap();
+        let standing = || {
+            let ring = node.keys.current();
+            let entry = ring
+                .authenticate(outside.expose())
+                .expect("the outside key");
+            entry.standing(chrono::Utc::now())
+        };
+        assert_eq!(standing(), KeyStanding::TenantSuspended("acme".into()));
+
+        let err = node.store.delete_tenant("acme", None).await.unwrap_err();
+        let TenantError::InUse(reason) = &err else {
+            panic!("{err}");
+        };
+        assert!(reason.contains("importer"), "{reason}");
+        assert_eq!(standing(), KeyStanding::TenantSuspended("acme".into()));
+
+        // The keys in its own file go with it.
+        node.store
+            .put_tenant("beta", TenantSpec::default(), None)
+            .await
+            .unwrap();
+        node.store
+            .create_tenant_key("beta", writer(), None)
+            .await
+            .unwrap();
+        node.store.delete_tenant("beta", None).await.unwrap();
+    }
+
     #[tokio::test]
     async fn the_configured_name_is_the_file_written() {
         let node = node("tenant-{tenant}.toml", "");
@@ -2340,7 +2497,7 @@ mod tests {
         };
         let view = node
             .store
-            .update_tenant_key("acme", &minted.key_id, patch(&["acme-wiki"]), Some(2))
+            .update_tenant_key("acme", &minted.key_id, patch(&["acme-wiki"]), Some(2), None)
             .await
             .unwrap();
         assert_eq!(view.revision, Some(3));
@@ -2351,7 +2508,7 @@ mod tests {
 
         let err = node
             .store
-            .update_tenant_key("acme", &minted.key_id, patch(&["beta-docs"]), None)
+            .update_tenant_key("acme", &minted.key_id, patch(&["beta-docs"]), None, None)
             .await
             .unwrap_err();
         assert!(matches!(err, TenantError::Refused(_)), "{err}");
@@ -2364,13 +2521,13 @@ mod tests {
         );
         let err = node
             .store
-            .update_tenant_key("acme", "00000000", patch(&["acme-wiki"]), None)
+            .update_tenant_key("acme", "00000000", patch(&["acme-wiki"]), None, None)
             .await
             .unwrap_err();
         assert!(matches!(err, TenantError::KeyNotFound { .. }), "{err}");
         let err = node
             .store
-            .update_tenant_key("beta", &minted.key_id, patch(&["acme-wiki"]), None)
+            .update_tenant_key("beta", &minted.key_id, patch(&["acme-wiki"]), None, None)
             .await
             .unwrap_err();
         assert!(matches!(err, TenantError::NotFound(_)), "{err}");
@@ -2538,7 +2695,7 @@ mod tests {
 
         let view = node
             .store
-            .update_tenant_key("acme", &minted.key_id, suspend(true), None)
+            .update_tenant_key("acme", &minted.key_id, suspend(true), None, None)
             .await
             .unwrap();
         assert!(view.keys[0].disabled);
@@ -2555,7 +2712,7 @@ mod tests {
 
         let view = node
             .store
-            .update_tenant_key("acme", &minted.key_id, suspend(false), None)
+            .update_tenant_key("acme", &minted.key_id, suspend(false), None, None)
             .await
             .unwrap();
         assert!(!view.keys[0].disabled);
@@ -2574,6 +2731,7 @@ mod tests {
                 &minted.key_id,
                 expiry(Some("2999-01-01T02:00:00+02:00")),
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -2589,13 +2747,14 @@ mod tests {
                 &minted.key_id,
                 expiry(Some("2020-01-01T00:00:00Z")),
                 None,
+                None,
             )
             .await
             .unwrap();
         assert!(matches!(standing(), KeyStanding::Expired(_)));
         let view = node
             .store
-            .update_tenant_key("acme", &minted.key_id, expiry(None), None)
+            .update_tenant_key("acme", &minted.key_id, expiry(None), None, None)
             .await
             .unwrap();
         assert_eq!(view.keys[0].expires_at, None);
@@ -2607,7 +2766,7 @@ mod tests {
         ] {
             let err = node
                 .store
-                .update_tenant_key("acme", &minted.key_id, patch, None)
+                .update_tenant_key("acme", &minted.key_id, patch, None, None)
                 .await
                 .unwrap_err();
             assert!(
@@ -2789,7 +2948,7 @@ mod tests {
         };
         let err = node
             .store
-            .update_tenant_key("acme", &minted.key_id, patch(Some(writes(900))), None)
+            .update_tenant_key("acme", &minted.key_id, patch(Some(writes(900))), None, None)
             .await
             .unwrap_err();
         assert!(
@@ -2799,7 +2958,7 @@ mod tests {
         assert_eq!(rates().key.writes.unwrap().per_minute, 100);
         let view = node
             .store
-            .update_tenant_key("acme", &minted.key_id, patch(None), None)
+            .update_tenant_key("acme", &minted.key_id, patch(None), None, None)
             .await
             .unwrap();
         assert_eq!(view.keys[0].limits, None);

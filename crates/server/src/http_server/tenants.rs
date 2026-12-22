@@ -23,6 +23,7 @@ use crate::authz::{AuditedQuery, Authz};
 use crate::cluster_coordinator::{OperationType, OwnerChange};
 use crate::http_server::error::AppError;
 use crate::node::ClientOp;
+use crate::ratelimit::Rate;
 use crate::state::AppState;
 use crate::tenants::{GroupSpec, KeyPatch, KeySpec, TenantError, TenantSpec, TenantView};
 use storage::IndexSchema;
@@ -244,18 +245,14 @@ pub(super) async fn create_tenant_key_handler(
 ) -> Result<Response, AppError> {
     check_tenant(authz.as_deref(), &tenant)?;
     check_divided_rates(&state, authz.as_deref(), &tenant, spec.limits.as_ref())?;
-    // A key with no list of its own reaches what its tenant does.
+    // A key with no list of its own reaches what its tenant does: its scope, and its read shares.
     match &spec.allowed_indexes {
         Some(list) => check_grant(authz.as_deref(), Some(list), &state.tenants.groups())?,
         None => {
-            let tenant_scope = state
-                .tenants
-                .get(&tenant)
-                .map_err(to_app_error)?
-                .allowed_indexes;
+            let view = state.tenants.get(&tenant).map_err(to_app_error)?;
             check_grant(
                 authz.as_deref(),
-                tenant_scope.as_deref(),
+                view.reach().as_deref(),
                 &state.tenants.groups(),
             )?;
         }
@@ -314,7 +311,13 @@ pub(super) async fn update_tenant_key_handler(
     )?;
     let view = state
         .tenants
-        .update_tenant_key(&tenant, &key_id, patch, if_match(&headers)?)
+        .update_tenant_key(
+            &tenant,
+            &key_id,
+            patch,
+            if_match(&headers)?,
+            calling_key(authz.as_deref()),
+        )
         .await
         .map_err(to_app_error)?;
     let audited = format!(
@@ -378,7 +381,12 @@ pub(super) async fn update_key_handler(
     check_patch(authz.as_deref(), &key_id, &patch, &state.tenants.groups())?;
     let view = state
         .tenants
-        .update_key(&key_id, patch, if_match(&headers)?)
+        .update_key(
+            &key_id,
+            patch,
+            if_match(&headers)?,
+            calling_key(authz.as_deref()),
+        )
         .await
         .map_err(to_app_error)?;
     let audited = format!("key_id={key_id} revision={}", view.revision);
@@ -539,9 +547,18 @@ fn check_not_administrator(authz: Option<&Authz>, what: &str) -> Result<(), AppE
     }
 }
 
-/// What a key patch is held to: a new list within the caller's own scope, and no suspension or
-/// expiry of the calling key itself (R11), which would lock its holder out with no key left to
-/// undo it.
+/// The key a request came with, if it came with one.
+fn calling_key(authz: Option<&Authz>) -> Option<&crate::auth::KeyEntry> {
+    match authz {
+        Some(Authz::Key(entry)) => Some(entry),
+        _ => None,
+    }
+}
+
+/// What a key patch is held to before the key it names is read: a new list within the caller's
+/// own scope, and no suspension of the calling key itself nor any change to its expiry (R11).
+/// The first two would lock its holder out with no key left to undo it, and an expiry its holder
+/// may put off or remove bounds nothing.
 fn check_patch(
     authz: Option<&Authz>,
     key_id: &str,
@@ -553,19 +570,19 @@ fn check_patch(
     }
     if let Some(Authz::Key(entry)) = authz
         && entry.key_id() == key_id
-        && patch.ends_use()
+        && patch.bars_itself()
     {
         return Err(AppError::forbidden(
-            "a key does not suspend or expire itself: it would be refused from its next request, \
-             with no key left to undo it. Use another key that manages this one",
+            "a key does not suspend itself, nor set, change or remove its own expiry. Use \
+             another key that manages this one",
         ));
     }
     Ok(())
 }
 
 /// A tenant's administrator divides its tenant's allowance among its keys (R12, decision 19): a
-/// key's rate lies within the tenant's, or, for a meter the tenant leaves out, within the
-/// node's default. Raising a key past either is the provisioning service's.
+/// key's rate lies within the tenant's, or, for a meter the tenant leaves out or sets to `0`,
+/// within the node's default. Raising a key past either is the provisioning service's.
 fn check_divided_rates(
     state: &AppState,
     authz: Option<&Authz>,
@@ -591,8 +608,8 @@ fn check_divided_rates(
         .unwrap_or_default();
     let defaults = state.rate_limiter.defaults();
     let ceiling = crate::ratelimit::MeterRates {
-        tools: shared.tools.or(defaults.tools),
-        writes: shared.writes.or(defaults.writes),
+        tools: shared.tools.filter(Rate::enabled).or(defaults.tools),
+        writes: shared.writes.filter(Rate::enabled).or(defaults.writes),
     };
     match own.first_past(&ceiling) {
         Some(past) => Err(AppError::forbidden(format!(
@@ -832,7 +849,8 @@ mod tests {
     }
 
     /// R11: a key suspends and expires other keys, never itself — that would lock its holder
-    /// out with no key left to undo it — and may still change its own indexes or resume itself.
+    /// out with no key left to undo it — and does not lift an expiry it was given, which would
+    /// then bound nothing. It may still change its own indexes.
     #[test]
     fn a_key_never_suspends_or_expires_itself() {
         let ring = crate::auth::SecurityConfig {
@@ -860,6 +878,7 @@ mod tests {
         for ending in [
             r#"{"disabled": true}"#,
             r#"{"expires_at": "2999-01-01T00:00:00Z"}"#,
+            r#"{"expires_at": null}"#,
         ] {
             let err = check_patch(Some(&authz), &own, &patch(ending), &groups).unwrap_err();
             assert_eq!(err.status, Some(StatusCode::FORBIDDEN), "{ending}");
@@ -870,7 +889,6 @@ mod tests {
         }
         for harmless in [
             r#"{"disabled": false}"#,
-            r#"{"expires_at": null}"#,
             r#"{"allowed_indexes": ["acme-docs"]}"#,
         ] {
             assert!(
