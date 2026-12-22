@@ -10,6 +10,7 @@
 //! write had superseded. `get_by_key` reads redb and is right by construction.
 use crate::index_state::{IndexLock, IndexLockGuard};
 use crate::matched::ElementMatcher;
+use crate::store::RowDict;
 use crate::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
@@ -433,13 +434,18 @@ impl HybridStore {
         let data_table_name = format!("data_{}", index);
         let data_table_def = TableDefinition::<&str, &[u8]>::new(&data_table_name);
 
+        let dict_epoch = self.dict_epoch();
         let read_txn = db.begin_read()?;
 
         match read_txn.open_table(data_table_def) {
             Ok(data_table) => match data_table.get(key)? {
                 Some(value) => Ok(Some(
-                    self.decode_row(index, value.value(), &mut None)?
-                        .into_owned(),
+                    self.decode_row(
+                        index,
+                        value.value(),
+                        &mut RowDict::new(&read_txn, dict_epoch),
+                    )?
+                    .into_owned(),
                 )),
                 None => Ok(None),
             },
@@ -483,6 +489,7 @@ impl HybridStore {
             return Ok(Vec::new());
         };
         // Single read transaction for all keys.
+        let dict_epoch = self.dict_epoch();
         let read_txn = db.begin_read()?;
         let data_table = match read_txn.open_table(data_table_def) {
             Ok(table) => table,
@@ -494,7 +501,7 @@ impl HybridStore {
 
         let mut results = Vec::with_capacity(keys.len());
         // One copy of the dictionary for the page, taken on the first row that needs it.
-        let mut doc_dict = None;
+        let mut doc_dict = RowDict::new(&read_txn, dict_epoch);
 
         for (i, key) in keys.iter().enumerate() {
             if i.is_multiple_of(256)
@@ -1769,13 +1776,14 @@ impl HybridStore {
         let data_table_name = format!("data_{index}");
         let data_table_def = TableDefinition::<&str, &[u8]>::new(&data_table_name);
         let db = self.open_index_db(index, false, false)?;
+        let dict_epoch = self.dict_epoch();
         let read_txn = db.as_ref().map(|db| db.begin_read()).transpose()?;
         let data_table = match read_txn.as_ref().map(|txn| txn.open_table(data_table_def)) {
             Some(Ok(table)) => Some(table),
             None | Some(Err(redb::TableError::TableDoesNotExist(_))) => None,
             Some(Err(err)) => return Err(err.into()),
         };
-        let mut doc_dict = None;
+        let mut doc_dict = read_txn.as_ref().map(|txn| RowDict::new(txn, dict_epoch));
         let mut verified: HashMap<tantivy::index::SegmentId, Vec<tantivy::DocId>> = HashMap::new();
         let segments = searcher.segment_readers();
         for (position, address) in addresses.iter().enumerate() {
@@ -1784,7 +1792,7 @@ impl HybridStore {
             {
                 deadline.check()?;
             }
-            let Some(table) = data_table.as_ref() else {
+            let (Some(table), Some(doc_dict)) = (data_table.as_ref(), doc_dict.as_mut()) else {
                 break;
             };
             report.verified += 1;
@@ -1795,7 +1803,7 @@ impl HybridStore {
             let Some(row) = table.get(id)? else {
                 continue;
             };
-            let bytes = self.decode_row(index, row.value(), &mut doc_dict)?;
+            let bytes = self.decode_row(index, row.value(), doc_dict)?;
             let stored: StoredDocOwned = serde_json::from_slice(&bytes)
                 .map_err(|e| StoreError::Serialization(e.to_string()))?;
             if stored

@@ -593,7 +593,7 @@ async fn run_change(
         };
         if readiness
             .iter()
-            .all(|(_, ready)| ready.current.as_ref().is_some_and(holds_view))
+            .all(|(_, ready)| !ready.uneven && ready.current.as_ref().is_some_and(holds_view))
         {
             reach.release(&index, change).await;
             return Ok(Step::Unchanged {
@@ -615,6 +615,7 @@ async fn run_change(
     } else if let Some(held) = held.as_ref()
         && readiness.iter().all(|(_, ready)| {
             ready.unchanged
+                && !ready.uneven
                 && ready
                     .current
                     .as_ref()

@@ -1945,7 +1945,8 @@ async fn a_stopped_load_counts_every_batch_that_failed_part_way() {
         .collect();
     let (url, _) = canned(answers).await;
     let mut sender = BatchSender::new(&client(&url), "docs", 2);
-    for lines in [vec![2, 3, 4], vec![5, 6, 8]] {
+    // Sent out of the source's order; reported in it.
+    for lines in [vec![5, 6, 8], vec![2, 3, 4]] {
         let body = || Ok(b"{\"a\":1}\n{\"a\":2}\n{\"a\":3}\n".to_vec());
         sender
             .send(SourceLines::File(lines), false, body)
@@ -1954,8 +1955,9 @@ async fn a_stopped_load_counts_every_batch_that_failed_part_way() {
     }
     let err = format!("{:#}", sender.finish().await.unwrap_err());
     assert_eq!((sender.total_sent, sender.total_failed), (2, 0), "{err}");
-    assert!(err.contains("2 rows were loaded"), "{err}");
-    assert!(err.contains("not written: "), "{err}");
-    assert!(err.contains("lines 3 to 4"), "{err}");
-    assert!(err.contains("lines 6 to 8"), "{err}");
+    assert!(err.contains("2 rows confirmed as loaded"), "{err}");
+    assert!(
+        err.contains("not written: lines 3 to 4, lines 6 to 8"),
+        "{err}"
+    );
 }

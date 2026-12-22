@@ -986,7 +986,7 @@ impl BatchSender {
             self.settle(joined, &mut gaps);
         }
         Err(err.context(format!(
-            "the load stopped after {} rows were loaded and {} refused{gaps}",
+            "the load stopped with {} rows confirmed as loaded and {} refused{gaps}",
             self.total_sent, self.total_failed
         )))
     }
@@ -1040,21 +1040,22 @@ impl BatchSender {
 /// The parts of the source a stopped load sent and did not get in, or may not have.
 #[derive(Default)]
 struct Gaps {
-    unwritten: Vec<String>,
-    unconfirmed: Vec<String>,
+    /// Each by the position it starts at: batches finish in any order, and are listed in the
+    /// source's.
+    unwritten: BTreeMap<u64, String>,
+    unconfirmed: BTreeMap<u64, String>,
 }
 
 impl std::fmt::Display for Gaps {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if !self.unwritten.is_empty() {
-            write!(f, "; sent but not written: {}", self.unwritten.join(", "))?;
-        }
-        if !self.unconfirmed.is_empty() {
-            write!(
-                f,
-                "; may have been written or not: {}",
-                self.unconfirmed.join(", ")
-            )?;
+        for (what, parts) in [
+            ("sent but not written", &self.unwritten),
+            ("may have been written or not", &self.unconfirmed),
+        ] {
+            if !parts.is_empty() {
+                let parts: Vec<&str> = parts.values().map(String::as_str).collect();
+                write!(f, "; {what}: {}", parts.join(", "))?;
+            }
         }
         Ok(())
     }
@@ -1922,9 +1923,9 @@ impl SourceLines {
         }
     }
 
-    /// The part of the source from line `body_line` (1-based) of the request to its end, or
-    /// `None` when that is past it.
-    pub(crate) fn from(&self, body_line: u64) -> Option<String> {
+    /// The part of the source from line `body_line` (1-based) of the request to its end, with the
+    /// position it starts at, or `None` when that is past it.
+    pub(crate) fn from(&self, body_line: u64) -> Option<(u64, String)> {
         let (what, positions) = match self {
             SourceLines::File(lines) => ("line", lines),
             SourceLines::Documents(documents) => ("document", documents),
@@ -1932,8 +1933,8 @@ impl SourceLines {
         let start = usize::try_from(body_line.checked_sub(1)?).ok()?;
         match positions.get(start..)? {
             [] => None,
-            [only] => Some(format!("{what} {only}")),
-            [first, .., last] => Some(format!("{what}s {first} to {last}")),
+            [only] => Some((*only, format!("{what} {only}"))),
+            [first, .., last] => Some((*first, format!("{what}s {first} to {last}"))),
         }
     }
 }

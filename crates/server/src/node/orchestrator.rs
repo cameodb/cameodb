@@ -6319,7 +6319,9 @@ impl NodeOrchestrator {
     /// node cannot build, or a ghost it cannot feed. Each node checks with its own tokenizers, so
     /// a node on an older build refuses in phase one rather than failing every commit after phase
     /// two.
-    fn checked_declaration(mut schema: IndexSchema) -> Result<IndexSchema, OrchestratorError> {
+    pub(super) fn checked_declaration(
+        mut schema: IndexSchema,
+    ) -> Result<IndexSchema, OrchestratorError> {
         // Read as written, before normalization resolves them: `paths` where it means nothing is
         // refused, and a json field that says nothing indexes its paths.
         schema
@@ -6420,8 +6422,13 @@ impl NodeOrchestrator {
             crate::cluster_coordinator::merge_learned(&mut applied, held);
             applied.calculate_fingerprint() == held.calculate_fingerprint()
         });
+        let uneven = match held {
+            Some(held) => !self.every_shard_holds(index, held.version).await?,
+            None => false,
+        };
         let readiness = SchemaReadiness {
             unchanged,
+            uneven,
             current: current.map(|current| (*current).clone()),
             documents,
             conflicts: changes
@@ -6438,6 +6445,34 @@ impl NodeOrchestrator {
                 .collect(),
         };
         serde_json::to_value(readiness).map_err(|e| OrchestratorError::Io(std::io::Error::other(e)))
+    }
+
+    /// Whether every shard here holds `index` at `version` or above.
+    ///
+    /// [`Self::durable_schema`] is one shard's answer. A schema is stored on each shard in a
+    /// transaction of its own, and one that fails there, its disk full, leaves the others with
+    /// the new one.
+    async fn every_shard_holds(
+        &self,
+        index: &str,
+        version: u64,
+    ) -> Result<bool, OrchestratorError> {
+        let stores: Vec<Arc<HybridStore>> = self
+            .shards
+            .values()
+            .filter_map(|shard| shard.store.as_ref().map(Arc::clone))
+            .collect();
+        let index = index.to_string();
+        blocking(move || {
+            for store in stores {
+                let held = store.get_schema(&index)?;
+                if !held.is_some_and(|held| !held.records_drop() && held.version >= version) {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        })
+        .await
     }
 
     /// The fields `next` marks indexed that `held` does not, and that some shard's built index
@@ -6515,7 +6550,7 @@ impl NodeOrchestrator {
         if let Some(current) = current.as_deref() {
             let same = current.version == schema.version
                 && current.calculate_fingerprint() == schema.calculate_fingerprint();
-            if same {
+            if same && self.every_shard_holds(index, schema.version).await? {
                 // A retry of a change already applied here.
                 return answer(SchemaApplied {
                     applied: true,
@@ -6524,7 +6559,8 @@ impl NodeOrchestrator {
                 });
             }
             let preferred = Self::preferred_schema(current.clone(), schema.clone());
-            if preferred.calculate_fingerprint() == current.calculate_fingerprint()
+            if !same
+                && preferred.calculate_fingerprint() == current.calculate_fingerprint()
                 && preferred.version == current.version
             {
                 return answer(SchemaApplied {

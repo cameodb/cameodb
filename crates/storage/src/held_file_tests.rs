@@ -3,9 +3,11 @@
 
 use std::sync::Arc;
 
+use redb::ReadableDatabase;
 use serde_json::json;
 use tempfile::TempDir;
 
+use crate::store::RowDict;
 use crate::{HybridStore, IndexSchema, SchemaState, StorageConfig, StoreError, WalOp};
 
 fn open(dir: &TempDir, cap: usize) -> HybridStore {
@@ -130,4 +132,65 @@ fn a_creation_that_fails_keeps_the_drop_marker() {
         .expect("read")
         .expect("a schema");
     assert!(schema.state == SchemaState::Active);
+}
+
+/// Rows read from before a clear are the documents that were written, whatever has been written
+/// since. They were decoded with the index's current dictionary: none right after the clear, an
+/// error, and once new documents had started another one, the wrong bytes.
+#[test]
+fn a_read_from_before_a_clear_decodes_its_rows_with_their_own_dictionary() {
+    let dir = TempDir::new().unwrap();
+    let store = open(&dir, 0);
+    store
+        .store_schema_and_cache("docs", &IndexSchema::default())
+        .expect("store the schema");
+    let fill = |word: &str| {
+        for n in 0..60 {
+            let text = format!("{word} {n} ").repeat(8);
+            store
+                .apply_write(
+                    "docs",
+                    WalOp::Put {
+                        id: format!("doc-{n}"),
+                        json_blob: Some(json!({ "title": text, "of": word })),
+                    },
+                )
+                .expect("write");
+        }
+        store.commit_index("docs").expect("commit");
+    };
+    fill("the first text of this index");
+    let before = store
+        .get_by_key("docs", "doc-59")
+        .expect("read")
+        .expect("a document");
+
+    let db = store.indexes.db("docs").expect("open");
+    let epoch = store.dict_epoch();
+    let txn = db.begin_read().expect("begin");
+    let table = txn
+        .open_table(redb::TableDefinition::<&str, &[u8]>::new("data_docs"))
+        .expect("the documents");
+    let row = table.get("doc-59").expect("get").expect("a row");
+    assert!(
+        crate::doc_codec::dictionary_needed(row.value()) > 0,
+        "compressed against the dictionary, or this proves nothing"
+    );
+    let decoded = || {
+        store
+            .decode_row("docs", row.value(), &mut RowDict::new(&txn, epoch))
+            .expect("decode")
+            .into_owned()
+    };
+
+    store.delete_index_data("docs", false).expect("clear");
+    assert_eq!(decoded(), before, "after the clear");
+    fill("something else entirely, written over it");
+    assert_eq!(decoded(), before, "after new documents");
+    let after = store
+        .get_by_key("docs", "doc-59")
+        .expect("read")
+        .expect("a document");
+    assert_ne!(after, before);
+    assert!(String::from_utf8_lossy(&after).contains("something else entirely"));
 }

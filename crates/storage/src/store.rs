@@ -508,6 +508,40 @@ pub(crate) fn warm_segment(index: &str, segment_reader: &tantivy::SegmentReader)
     }
 }
 
+/// The dictionary for the rows of one read transaction; see [`HybridStore::decode_row`].
+///
+/// An index cleared while it is read starts a dictionary of its own over again, and the rows the
+/// read still sees were compressed against the one before: decoded with the new one they are an
+/// error, or another document.
+pub(crate) struct RowDict<'t> {
+    txn: &'t redb::ReadTransaction,
+    epoch: u64,
+    held: Option<Arc<DocDict>>,
+}
+
+impl<'t> RowDict<'t> {
+    /// `epoch` is [`HybridStore::dict_epoch`] from before `txn` began.
+    pub(crate) fn new(txn: &'t redb::ReadTransaction, epoch: u64) -> Self {
+        Self {
+            txn,
+            epoch,
+            held: None,
+        }
+    }
+}
+
+/// `index`'s document dictionary as `txn` sees it; empty when it has none.
+fn read_doc_dict(txn: &redb::ReadTransaction, index: &str) -> Result<DocDict, StoreError> {
+    let bytes = match txn.open_table(TABLE_DOC_DICT) {
+        Ok(table) => table
+            .get(index)?
+            .map_or_else(Vec::new, |bytes| bytes.value().to_vec()),
+        Err(redb::TableError::TableDoesNotExist(_)) => Vec::new(),
+        Err(err) => return Err(err.into()),
+    };
+    Ok(DocDict::new(bytes))
+}
+
 /// An index whose file has just been made and that the registry does not list yet: what it
 /// holds keeps a name that differs only in case from being made meanwhile.
 struct Unregistered<'a> {
@@ -635,19 +669,11 @@ impl HybridStore {
 
     /// Read this index's dictionary from the table, and cache it if it is news.
     pub(crate) fn reload_doc_dict(&self, index: &str) -> Result<Arc<DocDict>, StoreError> {
-        let epoch = self.doc_dict_epoch.load(Ordering::SeqCst);
-        let bytes = self
-            .read_index(index, |read_txn| {
-                Ok(match read_txn.open_table(TABLE_DOC_DICT) {
-                    Ok(table) => table
-                        .get(index)?
-                        .map_or_else(Vec::new, |bytes| bytes.value().to_vec()),
-                    Err(redb::TableError::TableDoesNotExist(_)) => Vec::new(),
-                    Err(err) => return Err(err.into()),
-                })
-            })?
-            .unwrap_or_default();
-        let dict = Arc::new(DocDict::new(bytes));
+        let epoch = self.dict_epoch();
+        let dict = Arc::new(
+            self.read_index(index, |read_txn| read_doc_dict(read_txn, index))?
+                .unwrap_or_else(|| DocDict::new(Vec::new())),
+        );
         self.publish_doc_dict(index, &dict, epoch);
         Ok(dict)
     }
@@ -664,6 +690,11 @@ impl HybridStore {
         });
     }
 
+    /// What a dictionary read now belongs to: it moves when an index's dictionary is deleted.
+    pub(crate) fn dict_epoch(&self) -> u64 {
+        self.doc_dict_epoch.load(Ordering::SeqCst)
+    }
+
     /// The index's dictionary has just stopped existing: no copy of it may outlive that.
     fn forget_doc_dict(&self, index: &str) {
         self.doc_dict_epoch.fetch_add(1, Ordering::SeqCst);
@@ -672,23 +703,29 @@ impl HybridStore {
 
     /// The document a stored row of `index` holds.
     ///
-    /// `dict` is the caller's copy of the dictionary across a batch of rows, fetched on the
-    /// first row that needs one. A row that needs more than the copy holds was written after
-    /// the copy was taken, so the table is read again, once.
+    /// `dict` is the dictionary as the read transaction the rows come from sees it, kept across
+    /// a batch of them: the cached one if it is that one, fetched on the first row that needs
+    /// it, and otherwise the transaction's own, which holds all its rows need.
     pub(crate) fn decode_row<'a>(
         &self,
         index: &str,
         stored: &'a [u8],
-        dict: &mut Option<Arc<DocDict>>,
+        dict: &mut RowDict<'_>,
     ) -> Result<std::borrow::Cow<'a, [u8]>, StoreError> {
         let needed = doc_codec::dictionary_needed(stored);
-        if needed > 0 && dict.is_none() {
-            *dict = Some(self.doc_dict(index)?);
+        if needed > 0 && dict.held.is_none() {
+            // The epoch after the copy: unmoved, no delete came between the rows and it.
+            dict.held = self
+                .indexes
+                .doc_dict(index)
+                .filter(|_| self.dict_epoch() == dict.epoch);
         }
-        if dict.as_ref().is_some_and(|held| held.len() < needed) {
-            *dict = Some(self.reload_doc_dict(index)?);
+        if needed > dict.held.as_ref().map_or(0, |held| held.len()) {
+            let own = Arc::new(read_doc_dict(dict.txn, index)?);
+            self.publish_doc_dict(index, &own, dict.epoch);
+            dict.held = Some(own);
         }
-        let held = dict.as_deref().map_or(&[][..], DocDict::as_bytes);
+        let held = dict.held.as_deref().map_or(&[][..], DocDict::as_bytes);
         doc_codec::decode(stored, held).map_err(|e| {
             StoreError::CorruptIndex(format!("a document row of index '{index}': {e}"))
         })
@@ -1533,6 +1570,7 @@ impl HybridStore {
 
         // A read transaction on the index's file, opened with its writer.
         let db = self.writer_db(index)?;
+        let dict_epoch = self.dict_epoch();
         let read_txn = db.begin_read()?;
         let wal_table_name = format!("wal_{}", index);
         let wal_table_def = TableDefinition::<u64, &[u8]>::new(&wal_table_name);
@@ -1586,7 +1624,7 @@ impl HybridStore {
         let mut replayed_deletes_since_commit = 0u64;
         let mut skipped_duplicates = 0usize;
         let mut applied_ids: HashSet<String> = HashSet::new();
-        let mut doc_dict = None;
+        let mut doc_dict = RowDict::new(&read_txn, dict_epoch);
 
         for result in wal_table.range(range_start..=max_wal_seq)? {
             let (seq_guard, wal_data_guard) = result?;

@@ -1456,6 +1456,11 @@ pub struct SchemaReadiness {
     /// fields this node learned from writes are merged in, as phase two merges them.
     #[serde(default)]
     pub unchanged: bool,
+    /// A shard of this node holds the index at an older schema than `current`, or not at all: a
+    /// change that reached some of the node's shards and failed on another. Sent again, it is
+    /// applied, not answered as one already made.
+    #[serde(default)]
+    pub uneven: bool,
     /// Another change to this index was prepared here and has not been applied or released.
     ///
     /// Two changes prepared at once would each pick the same next version, and both be told

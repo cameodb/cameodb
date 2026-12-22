@@ -211,6 +211,12 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
 
 ### Fixed
 
+- **A search that overlaps a clear returns the documents it found.** Rows read from before the
+  clear were decoded with the index's current compression dictionary, not their own: the search
+  failed naming a corrupt index, or read the wrong bytes once new documents were written.
+- **A schema change that failed on one shard is finished by sending it again.** A node answered for
+  its schema from one of its shards, so with the change stored there the retry was reported as
+  already made, and the shard that had failed, its disk full, never got it.
 - **An index dropped while its schema was being changed stays dropped.** The change and the
   record of the drop could end at the same version, and the change could win: the index came back,
   empty on the nodes that had dropped it. The drop wins.

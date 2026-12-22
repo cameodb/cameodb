@@ -4173,6 +4173,81 @@ async fn node_on(dir: &std::path::Path) -> Result<NodeOrchestrator, Orchestrator
     .await
 }
 
+/// A schema stored on one of a node's shards and not on the rest, as a change that met a full
+/// disk leaves it, is finished by sending the change again. The shard asked for the node's schema
+/// held it already, so the retry was answered as made, and the others stayed without it.
+#[tokio::test]
+async fn a_schema_change_that_reached_some_shards_is_finished_by_a_retry() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let mut node = node_on(dir.path()).await.expect("a first start");
+    assert_eq!(node.create_initial_shards(3).await, 3);
+    let declared = |version: u64, fields: &[&str]| {
+        let mut schema = IndexSchema {
+            version,
+            ..Default::default()
+        };
+        for name in fields {
+            let field = FieldDef::new(name.to_string(), TantivyFieldType::Text);
+            schema.fields.insert(name.to_string(), field);
+        }
+        schema.normalize_after_deserialization();
+        schema
+    };
+    let versions = |node: &NodeOrchestrator, index: &str| -> Vec<Option<u64>> {
+        node.shards
+            .values()
+            .map(|shard| {
+                let store = shard.store.as_ref().expect("a store");
+                store
+                    .get_schema(index)
+                    .expect("read")
+                    .map(|held| held.version)
+            })
+            .collect()
+    };
+    node.orch_apply_schema("changed", declared(1, &["title"]), false)
+        .await
+        .expect("applied");
+    assert_eq!(versions(&node, "changed"), vec![Some(1); 3]);
+
+    // A change to an index there is, and an index just being made.
+    for (index, version, fields) in [
+        ("changed", 2, &["title", "body"][..]),
+        ("made", 1, &["title"]),
+    ] {
+        let next = NodeOrchestrator::checked_declaration(declared(version, fields)).expect("valid");
+        let first = node.shards.values().next().expect("a shard");
+        let store = first.store.as_ref().expect("a store");
+        store.store_schema_and_cache(index, &next).expect("store");
+        node.schema_cache.remove(index);
+
+        let ready: SchemaReadiness = serde_json::from_value(
+            node.orch_prepare_schema(index, next.clone(), false)
+                .await
+                .expect("prepare"),
+        )
+        .expect("a readiness");
+        assert!(ready.uneven, "{index}: not on every shard");
+        let applied: SchemaApplied = serde_json::from_value(
+            node.orch_apply_schema(index, next.clone(), false)
+                .await
+                .expect("apply"),
+        )
+        .expect("an outcome");
+        assert!(applied.applied && !applied.superseded, "{index}");
+        assert_eq!(versions(&node, index), vec![Some(version); 3], "{index}");
+
+        let ready: SchemaReadiness = serde_json::from_value(
+            node.orch_prepare_schema(index, next, false)
+                .await
+                .expect("prepare"),
+        )
+        .expect("a readiness");
+        assert!(ready.unchanged && !ready.uneven, "{index}: settled");
+    }
+    node.shutdown_all_shards().await.expect("shutdown");
+}
+
 /// The shard directories under `dir`, sorted, of a node started there with `count` new shards
 /// and stopped.
 async fn stopped_node_with_shards(dir: &std::path::Path, count: usize) -> Vec<PathBuf> {
