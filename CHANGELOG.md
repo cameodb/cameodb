@@ -209,6 +209,14 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
 
 ### Fixed
 
+- **Overlapping key reloads end with the newest keys.** The key watcher, SIGHUP,
+  `/_admin/keys/reload` and every key change through the node reload on their own, and one that
+  had read the files before a change could finish after the reload that picked it up: a key just
+  revoked worked again until the next reload. They now run one at a time.
+- **A tenant is not deleted while another node holds an index of its.** `DELETE
+  /_tenants/{tenant}` asked only the node that received it, and an index a write made is held by
+  the nodes its documents went to. Every node is asked now, and with one of them down the
+  deletion is refused (`503`).
 - **A write stream stopped part-way is answered, not cut off.** The node answered the `429` or
   `413` of `POST /api/{index}/document/stream` without reading the rest of the body, so a client
   still sending a large one could find the connection broken in place of the answer that says what

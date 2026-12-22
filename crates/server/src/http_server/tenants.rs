@@ -142,7 +142,7 @@ pub(super) async fn delete_tenant_handler(
 ) -> Result<StatusCode, AppError> {
     check_tenant(authz.as_deref(), &tenant)?;
     check_not_administrator(authz.as_deref(), "removing a tenant")?;
-    let indexes = owned_indexes(&state, &tenant).await?;
+    let indexes = owned_indexes_in_cluster(&state, &tenant).await?;
     if !indexes.is_empty() {
         return Err(AppError::with_status(
             StatusCode::CONFLICT,
@@ -690,16 +690,26 @@ fn if_match(headers: &HeaderMap) -> Result<Option<u64>, AppError> {
         })
 }
 
-/// The indexes on this node whose schema names `tenant` as owner.
-async fn owned_indexes(state: &AppState, tenant: &str) -> Result<Vec<String>, AppError> {
-    let listing = list_indexes(state, false).await?;
-    Ok(owned_in(&listing, tenant)
-        .filter_map(|index| index["name"].as_str().map(str::to_string))
-        .collect())
+/// The indexes whose schema names `tenant` as owner on any node of the cluster: what removing
+/// the tenant would leave without one.
+async fn owned_indexes_in_cluster(state: &AppState, tenant: &str) -> Result<Vec<String>, AppError> {
+    let targets = state
+        .coordinator
+        .ask(crate::cluster_coordinator::GetDeleteTargets)
+        .await
+        .map_err(|e| AppError::from(anyhow::anyhow!("Failed to reach the cluster: {}", e)))?;
+    let status = state
+        .coordinator
+        .ask(crate::cluster_coordinator::GetStatus)
+        .await
+        .ok();
+    crate::cluster_coordinator::tenant_indexes_cluster(targets, status, tenant)
+        .await
+        .map_err(AppError::from_route)
 }
 
-/// [`owned_indexes`] with each one's bytes on this node — Tantivy and redb, what the byte
-/// quota counts.
+/// The indexes on this node whose schema names `tenant` as owner, each with its bytes here —
+/// Tantivy and redb, what the byte quota counts.
 async fn owned_index_sizes(state: &AppState, tenant: &str) -> Result<Vec<(String, u64)>, AppError> {
     let listing = list_indexes(state, true).await?;
     Ok(owned_in(&listing, tenant)

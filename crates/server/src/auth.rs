@@ -2129,6 +2129,11 @@ pub struct KeyReloader {
     /// `[security]` as of the last successful load: the tenant files layout and where each
     /// tenant was defined, which the tenant store decides by.
     loaded: arc_swap::ArcSwap<SecurityConfig>,
+    /// Held by a reload from before it reads the files until it has swapped in what it read.
+    /// The watcher, a signal, `/_admin/keys/reload` and every key written through the node
+    /// reload on their own: overlapping, the one that read first could swap last, and leave a
+    /// key just revoked in force until something else changed.
+    reloading: std::sync::Mutex<()>,
 }
 
 impl KeyReloader {
@@ -2147,6 +2152,7 @@ impl KeyReloader {
             tenant_limits: TenantLimits::new(security.tenants.clone()),
             include_folders: arc_swap::ArcSwap::from_pointee(security.include_folders.clone()),
             loaded: arc_swap::ArcSwap::from_pointee(security.clone()),
+            reloading: std::sync::Mutex::new(()),
             startup: security,
         })
     }
@@ -2182,7 +2188,15 @@ impl KeyReloader {
     /// short of a restart. One that suspends or expires the last admin key still usable is the
     /// same removal, and refused too; an admin key that had already run out is not held
     /// against a reload that changes something else.
+    ///
+    /// One at a time: when this returns, what is in force is what the files held after it was
+    /// called, or later.
     pub fn reload(&self) -> Result<KeyReloadReport> {
+        // Nothing is left half done by a panic here: each value is swapped in whole.
+        let _reloading = self
+            .reloading
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let security = crate::config::CameoDbConfig::reload(&self.cli, self.source.as_deref())
             .context("key reload refused — the previous key ring is still in effect")?
             .security;
@@ -2299,6 +2313,7 @@ impl KeyReloader {
             tenant_limits: TenantLimits::default(),
             include_folders: arc_swap::ArcSwap::from_pointee(Vec::new()),
             loaded: arc_swap::ArcSwap::from_pointee(SecurityConfig::default()),
+            reloading: std::sync::Mutex::new(()),
         })
     }
 
@@ -3333,6 +3348,34 @@ mod tests {
         let pair = security_toml(true, &[(&spare, "admin"), (&admin, "admin")]);
         rewrite_config(&dir, &format!("{pair}disabled = true\n"));
         keys.reload().expect("the spare still reaches /_admin/*");
+    }
+
+    /// A reload reads the files only once no other is under way, so overlapping ones end with the
+    /// newest configuration in force. One that had read them before a change used to be able to
+    /// swap its older ring in after the reload that picked the change up, and a revoked key
+    /// worked again.
+    #[test]
+    fn a_reload_waits_for_the_one_under_way_before_it_reads_the_files() {
+        let admin = ApiKey::generate().unwrap();
+        let [before, between, after] = [(); 3].map(|()| ApiKey::generate().unwrap());
+        let config = |key: &ApiKey| security_toml(true, &[(&admin, "admin"), (key, "reader")]);
+        let (dir, cli) = config_file(&config(&before));
+        let keys = reloader_for(&cli);
+        let knows = |key: &ApiKey| keys.current().authenticate(key.expose()).is_some();
+
+        rewrite_config(&dir, &config(&between));
+        std::thread::scope(|scope| {
+            let under_way = keys.reloading.lock().unwrap();
+            let waiting = scope.spawn(|| keys.reload().unwrap());
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            assert!(!waiting.is_finished(), "it waits");
+            assert!(knows(&before), "and has changed nothing");
+            // Changed while it waits: what it reads is this, not what was there when it was asked.
+            rewrite_config(&dir, &config(&after));
+            drop(under_way);
+            waiting.join().unwrap();
+        });
+        assert!(knows(&after) && !knows(&between) && !knows(&before));
     }
 
     /// The guard is on what a reload takes away. Where the only admin key ran out by itself, a

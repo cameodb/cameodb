@@ -13,5 +13,5 @@ pub use coordinator::*;
 pub use messages::*;
 pub(crate) use schema_change::{
     FieldEdit, OwnerChange, SchemaReconciler, change_owner_cluster, change_schema_cluster,
-    merge_learned, patch_schema_cluster, sweep_schemas,
+    merge_learned, patch_schema_cluster, sweep_schemas, tenant_indexes_cluster,
 };

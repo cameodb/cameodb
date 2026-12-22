@@ -622,10 +622,9 @@ Run it as the user that owns the data directory (`sudo -u cameodb …`). It refu
 while a node holds its data directories — a node in a container included, see "One process per
 data directory" — rewrites each file in place so it needs no free disk of its
 own, and took about 1.5 s per GB in testing (1,028 MB → 310 MB per shard after deleting 75%).
-It works on every file at once, with a 256 MB cache for each: four 1.4 GB shards took 18 s
-and peaked at 1.5 GB of memory, against 29 s one at a time. The work is bound by the disk, not
-the CPU, so on a spinning disk or a server busy with other work, `--jobs N` limits how many
-files it does at once. A shard the node did not close cleanly is repaired first, which takes
+It works on up to eight files at once, with a 256 MB cache for each: four 1.4 GB shards took
+18 s and peaked at 1.5 GB of memory, against 29 s one at a time. The work is bound by the disk,
+not the CPU, so on a spinning disk or a server busy with other work, give a lower `--jobs N`. A shard the node did not close cleanly is repaired first, which takes
 longer.
 
 **One index at a time.** `--index <NAME>` limits the run to that index's `store.redb` in each

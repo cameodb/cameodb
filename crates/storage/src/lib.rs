@@ -56,6 +56,8 @@ mod store;
 mod term_regex;
 
 #[cfg(test)]
+mod held_file_tests;
+#[cfg(test)]
 mod tests;
 
 // The crate's public API, named. Before these lists, `lib.rs` re-exported `query`, `schema` and

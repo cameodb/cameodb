@@ -508,6 +508,12 @@ pub(crate) fn warm_segment(index: &str, segment_reader: &tantivy::SegmentReader)
     }
 }
 
+/// An index whose file has just been made and that the registry does not list yet: what it
+/// holds keeps a name that differs only in case from being made meanwhile.
+struct Unregistered<'a> {
+    _creating: Option<std::sync::MutexGuard<'a, ()>>,
+}
+
 /// Multi-tenant hybrid storage engine combining redb and tantivy.
 pub struct HybridStore {
     /// The shard's `_registry.redb`: which indexes it holds, and the drop markers.
@@ -725,10 +731,15 @@ impl HybridStore {
         if let Some(db) = self.indexes.db(index) {
             return Ok(Some(db));
         }
-        let Some(db) = self.open_index_file(index, &path, create, self.index_cache_bytes, &file)?
+        let Some((db, new)) =
+            self.open_index_file(index, &path, create, self.index_cache_bytes, &file)?
         else {
             return Ok(None);
         };
+        if new.is_some() {
+            self.registry.register(index)?;
+        }
+        drop(new);
         let db = Arc::new(db);
         self.indexes.install_db(index, Arc::clone(&db));
         Ok(Some(db))
@@ -750,7 +761,8 @@ impl HybridStore {
     /// What writes about an index use when it may be closed — its schema row, its checkpoint,
     /// the durability barrier — so that they do not evict the indexes in use. Reads go through
     /// [`Self::read_index`], which writes nothing to the file. A file created here holds what `f`
-    /// wrote before it is registered.
+    /// wrote before it is registered: if `f` fails, or the node stops before that, the index was
+    /// never made, and a drop marker for its name is still there.
     pub(crate) fn with_index_db<R>(
         &self,
         index: &str,
@@ -780,9 +792,37 @@ impl HybridStore {
             return f(&db).map(Some);
         }
         let path = self.index_store_path(index)?;
-        match self.open_index_file(index, &path, create, TRANSIENT_CACHE_BYTES, file)? {
-            Some(db) => f(&db).map(Some),
-            None => Ok(None),
+        let Some((db, new)) =
+            self.open_index_file(index, &path, create, TRANSIENT_CACHE_BYTES, file)?
+        else {
+            return Ok(None);
+        };
+        let done = f(&db);
+        if new.is_some() {
+            match &done {
+                Ok(_) => self.registry.register(index)?,
+                Err(_) => {
+                    drop(db);
+                    self.discard_unregistered(index, &path);
+                }
+            }
+        }
+        done.map(Some)
+    }
+
+    /// Delete the file at `path` of an index whose creation failed before it was registered,
+    /// and its directory if that leaves it empty. Best effort: what stays is nobody's, and the
+    /// next creation of the name or the next start deletes it.
+    fn discard_unregistered(&self, index: &str, path: &Path) {
+        if let Err(e) = fs::remove_file(path) {
+            tracing::warn!(
+                index = %index,
+                error = %e,
+                "Could not delete the file of an index whose creation failed"
+            );
+        }
+        if let Some(dir) = path.parent() {
+            let _ = fs::remove_dir(dir);
         }
     }
 
@@ -840,8 +880,9 @@ impl HybridStore {
     }
 
     /// Open `index`'s file at `path`, or create it when `create`; `None` when it does not exist
-    /// and `create` is false. A file created is registered before this returns, so the index
-    /// exists from then on, and a start that finds it unregistered deletes it: it was not done.
+    /// and `create` is false. With an [`Unregistered`], the index is new: the caller registers
+    /// it, and it exists from then on. A start that finds it unregistered deletes it, since it
+    /// was not done.
     fn open_index_file(
         &self,
         index: &str,
@@ -849,16 +890,17 @@ impl HybridStore {
         create: bool,
         cache_bytes: usize,
         _file: &IndexLockGuard<'_>,
-    ) -> Result<Option<Database>, StoreError> {
-        let new = create && !self.registry.is_live(index)?;
+    ) -> Result<Option<(Database, Option<Unregistered<'_>>)>, StoreError> {
         // Until it is registered, and asked again under the lock: a name that differs only in
         // case may have been made since `path` was resolved, and the directory is then its own.
-        let _creating = (new && self.ignores_case).then(|| {
-            self.creating
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
+        let new = (create && !self.registry.is_live(index)?).then(|| Unregistered {
+            _creating: self.ignores_case.then(|| {
+                self.creating
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+            }),
         });
-        if new {
+        if new.is_some() {
             self.index_dir(index)?;
             if let Some(dir) = path.parent()
                 && dir.exists()
@@ -868,10 +910,7 @@ impl HybridStore {
         }
         if path.exists() {
             let db = open_redb_file(path, cache_bytes, false)?;
-            if create {
-                self.registry.register(index)?;
-            }
-            return Ok(Some(db));
+            return Ok(Some((db, new)));
         }
         if !create {
             return Ok(None);
@@ -880,8 +919,7 @@ impl HybridStore {
             fs::create_dir_all(dir)?;
         }
         let db = open_redb_file(path, cache_bytes, true)?;
-        self.registry.register(index)?;
-        Ok(Some(db))
+        Ok(Some((db, new)))
     }
 
     /// Make every redb commit so far on `index`'s file durable, ahead of a Tantivy commit that
@@ -1041,6 +1079,19 @@ impl HybridStore {
         drop(self.indexes.take(index));
     }
 
+    /// [`Self::drop_index_caches`] for an index that goes on under the same name: everything
+    /// but its file, returned if it was open, which stays open.
+    fn drop_caches_but_db(
+        &self,
+        index: &str,
+        _reload: &IndexLockGuard<'_>,
+        _file: &IndexLockGuard<'_>,
+    ) -> Option<Arc<Database>> {
+        let (caches, db) = self.indexes.take_all_but_db(index);
+        drop(caches);
+        db
+    }
+
     /// [`Self::drop_index_caches`] for an eviction: nothing is taken, and `false` returned, while
     /// a read still holds the index's file, which would otherwise stay open past the close.
     fn close_index_caches(
@@ -1107,25 +1158,33 @@ impl HybridStore {
         }
 
         if self.max_open_indexes > 0 {
-            // A victim can be taken by a write between being chosen and being closed, and is
-            // then skipped; bounded so a shard whose every index keeps getting written cannot
-            // hold this caller in the loop.
-            let mut skips_left = self.indexes.open_count();
+            // A victim can be taken by a write or a read between being chosen and being closed.
+            // It is not chosen again by this call, which goes on to the next coldest: one index
+            // that stays in use would otherwise keep every other from being closed. Each round
+            // closes an index or rules one out, so the loop ends.
+            let mut busy: Vec<String> = Vec::new();
             // `>=` because this call is about to add one.
             while self.indexes.open_count() >= self.max_open_indexes {
-                match self.indexes.coldest_closable(index, may_close_writers) {
-                    Some(victim) if self.close_index(&victim) => {}
-                    Some(_) if skips_left > 0 => skips_left -= 1,
+                match self
+                    .indexes
+                    .coldest_closable(index, &busy, may_close_writers)
+                {
+                    Some(victim) => {
+                        if !self.close_index(&victim) {
+                            busy.push(victim);
+                        }
+                    }
                     None if !may_close_writers => {
                         tracing::debug!(
                             index = %index,
                             open = self.indexes.open_count(),
                             cap = self.max_open_indexes,
-                            "Open-index cap: every colder index holds a writer; reader admitted past it"
+                            "Open-index cap: every colder index holds a writer or is being \
+                             read; reader admitted past it"
                         );
                         break;
                     }
-                    _ => {
+                    None => {
                         tracing::warn!(
                             index = %index,
                             open = self.indexes.open_count(),
@@ -2972,10 +3031,10 @@ impl HybridStore {
         reload: &IndexLockGuard<'_>,
         file: &IndexLockGuard<'_>,
     ) -> Result<(), StoreError> {
-        // The file is cleared through the handle the index holds, kept past the caches it is
-        // dropped with, or opened for this alone if it holds none.
-        let held = self.indexes.db(index);
-        self.drop_index_caches(index, reload, file);
+        // The file is cleared through the handle the index holds, which stays open: a read may
+        // hold it too, and closed under that read it could not be opened again until the read
+        // ended. An index that is not open has it opened for this alone.
+        let held = self.drop_caches_but_db(index, reload, file);
         let committing = std::cell::Cell::new(false);
         let clear = |db: &Database| -> Result<(), StoreError> {
             let mut write_txn = self.begin_write(db)?;

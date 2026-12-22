@@ -199,7 +199,7 @@ pub(crate) async fn change_schema_cluster(
     index: String,
     schema: IndexSchema,
 ) -> Result<JsonValue, OrchestratorError> {
-    let reach = reach_whole_cluster(&targets, status.as_ref(), &index)?;
+    let reach = reach_to_change(&targets, status.as_ref(), &index)?;
     match run_change(&reach, &index, schema, None).await? {
         Step::Applied(done) => {
             let mut response = serde_json::json!({
@@ -235,11 +235,65 @@ pub(crate) async fn change_schema_cluster(
     }
 }
 
-/// Every node, this one first, when every configured member is connected; `503` otherwise.
-fn reach_whole_cluster(
+/// The indexes `tenant` owns on any node of the cluster, in name order.
+///
+/// An index a write made is held by the nodes its documents went to, so the node asked may hold
+/// none of what the tenant owns. Every node answers, or this is an error (`503`): a node that
+/// could not be asked may be the one that holds one.
+pub(crate) async fn tenant_indexes_cluster(
+    targets: DeleteTargets,
+    status: Option<ClusterStatus>,
+    tenant: &str,
+) -> Result<Vec<String>, OrchestratorError> {
+    let refusal = format!(
+        "tenant '{tenant}' was not deleted: every node has to say which indexes it holds of the \
+         tenant's"
+    );
+    let reach = reach_whole_cluster(&targets, status.as_ref(), &refusal)?;
+    let mut owned = std::collections::BTreeSet::new();
+    let listing = ClientOp::ListIndexes {
+        include_data_size: false,
+    };
+    for (node, answer) in reach.ask_all(&listing).await {
+        let listing = answer.map_err(|err| match node {
+            Node::Local(_) => err,
+            Node::Peer(_) => OrchestratorError::PeerUnreachable {
+                message: format!("{refusal}, and {} did not: {err}", node.name()),
+            },
+        })?;
+        owned.extend(names_owned_by(&listing, tenant));
+    }
+    Ok(owned.into_iter().collect())
+}
+
+/// The indexes one node's listing gives `tenant` as the owner of.
+fn names_owned_by(listing: &JsonValue, tenant: &str) -> Vec<String> {
+    listing["indexes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|index| index["tenant"].as_str() == Some(tenant))
+        .filter_map(|index| index["name"].as_str().map(str::to_string))
+        .collect()
+}
+
+/// [`reach_whole_cluster`], to change the schema of `index`.
+fn reach_to_change(
     targets: &DeleteTargets,
     status: Option<&ClusterStatus>,
     index: &str,
+) -> Result<Reach, OrchestratorError> {
+    let refusal =
+        format!("index '{index}' was not changed: a schema change has to reach every node");
+    reach_whole_cluster(targets, status, &refusal)
+}
+
+/// Every node, this one first, when every configured member is connected; otherwise a `503`
+/// that starts with `refusal`: what was not done, and why it takes every node.
+fn reach_whole_cluster(
+    targets: &DeleteTargets,
+    status: Option<&ClusterStatus>,
+    refusal: &str,
 ) -> Result<Reach, OrchestratorError> {
     let Some(local) = targets.local_orchestrator.clone() else {
         return Err(OrchestratorError::NotReady(
@@ -260,9 +314,8 @@ fn reach_whole_cluster(
         if status.connected_nodes < status.total_nodes || !lost.is_empty() {
             return Err(OrchestratorError::PeerUnreachable {
                 message: format!(
-                    "index '{index}' was not changed: a schema change has to reach every node, \
-                     and only {} of {} cluster nodes are connected{}. Retry once the cluster \
-                     is whole",
+                    "{refusal}, and only {} of {} cluster nodes are connected{}. Retry once the \
+                     cluster is whole",
                     status.connected_nodes,
                     status.total_nodes,
                     if lost.is_empty() {
@@ -1078,7 +1131,7 @@ pub(crate) async fn patch_schema_cluster(
     base: IndexSchema,
     edit: FieldEdit,
 ) -> Result<JsonValue, OrchestratorError> {
-    let reach = reach_whole_cluster(&targets, status.as_ref(), &index)?;
+    let reach = reach_to_change(&targets, status.as_ref(), &index)?;
     match run_edit(&reach, &index, base, Edit::Fields(&edit)).await? {
         EditOutcome::Refused(body) => Ok(body),
         EditOutcome::Done {
@@ -1116,7 +1169,7 @@ pub(crate) async fn change_owner_cluster(
     base: IndexSchema,
     change: OwnerChange,
 ) -> Result<JsonValue, OrchestratorError> {
-    let reach = reach_whole_cluster(&targets, status.as_ref(), &index)?;
+    let reach = reach_to_change(&targets, status.as_ref(), &index)?;
     match run_edit(&reach, &index, base, Edit::Owner(&change)).await? {
         EditOutcome::Refused(body) => Ok(body),
         EditOutcome::Done {
@@ -1237,7 +1290,7 @@ async fn reconcile_once(
         .await
         .map_err(|e| format!("the cluster coordinator did not answer: {e}"))?;
     let status = coordinator.ask(super::GetStatus).await.ok();
-    let reach = reach_whole_cluster(&targets, status.as_ref(), index).map_err(|e| e.to_string())?;
+    let reach = reach_to_change(&targets, status.as_ref(), index).map_err(|e| e.to_string())?;
     // Read every node's schema first, holding nothing. When they all agree — the round another
     // node started already ran, or nothing was missing — there is nothing to do. Otherwise the
     // edit starts from the schema they would merge to, so the first round normally finishes.

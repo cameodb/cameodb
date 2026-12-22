@@ -302,6 +302,33 @@ impl IndexStates {
         taken
     }
 
+    /// [`Self::take`], except the index's file: open, it stays open, and the index with it.
+    ///
+    /// For what goes on to use the file. A read may hold it for as long as it likes, and redb
+    /// refuses to open a file this process still has open: closed here, the file could not be
+    /// opened again until that read ended.
+    pub(crate) fn take_all_but_db(&self, index: &str) -> (Option<Held>, Option<Arc<Database>>) {
+        let mut taken = None;
+        let mut db = None;
+        self.map.remove_if_mut(index, |_, state| {
+            taken = state.held.take();
+            if let Some(held) = taken.as_mut() {
+                db = held.db.take();
+                if db.is_some() {
+                    state.held = Some(Held {
+                        last_used: held.last_used.take(),
+                        db: db.clone(),
+                        ..Held::default()
+                    });
+                } else if held.last_used.is_some() {
+                    self.open.fetch_sub(1, Ordering::Relaxed);
+                }
+            }
+            state.held.is_none() && state.locks_unused()
+        });
+        (taken, db)
+    }
+
     /// Take out everything held for every index, as [`Self::take`] does for one.
     pub(crate) fn take_all(&self) -> Vec<Held> {
         let mut taken = Vec::new();
@@ -354,9 +381,15 @@ impl IndexStates {
     }
 
     /// The least recently used open index that can be closed without waiting on anyone, other
-    /// than `exclude`: not one whose writer a write holds, and not one being opened (its init
-    /// lock held). With `writers_too` false, not one that holds a writer at all.
-    pub(crate) fn coldest_closable(&self, exclude: &str, writers_too: bool) -> Option<String> {
+    /// than `exclude` and those in `busy`, which the caller has tried and could not close: not
+    /// one whose writer a write holds, not one whose file a read holds, and not one being opened
+    /// (its init lock held). With `writers_too` false, not one that holds a writer at all.
+    pub(crate) fn coldest_closable(
+        &self,
+        exclude: &str,
+        busy: &[String],
+        writers_too: bool,
+    ) -> Option<String> {
         let mut coldest: Option<(u64, String)> = None;
         for entry in self.map.iter() {
             let (name, state) = (entry.key(), entry.value());
@@ -364,7 +397,12 @@ impl IndexStates {
             let Some(last_used) = &held.last_used else {
                 continue;
             };
-            if name == exclude {
+            if name == exclude || busy.contains(name) {
+                continue;
+            }
+            // A long read keeps its index coldest for as long as it runs: it would be chosen,
+            // and refused, by every admission until then.
+            if held.db.as_ref().is_some_and(|db| Arc::strong_count(db) > 1) {
                 continue;
             }
             if let Some(writer) = &held.writer

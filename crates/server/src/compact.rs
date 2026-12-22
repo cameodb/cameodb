@@ -50,6 +50,12 @@ use crate::config::{self, CameoDbConfig};
 /// cache only helped because those files nearly fit in it; production shards do not.
 const CACHE_PER_FILE: usize = 256 * 1024 * 1024;
 
+/// Files compacted in place at once by default. There is one per index in each shard, so all of
+/// them at once would be as many open files, threads and caches as the node has indexes: past the
+/// process's file limit the rest fail, and [`CACHE_PER_FILE`] each adds up. A handful keeps the
+/// disk busy.
+const IN_PLACE_JOBS: usize = 8;
+
 /// How much a rewrite copies into the new file per transaction. Each commit is durable, and the
 /// rows of an uncommitted transaction are held in memory, so this bounds memory per file.
 const REWRITE_BATCH_BYTES: usize = 256 * 1024 * 1024;
@@ -70,6 +76,17 @@ pub(crate) enum Mode {
         keep_old: bool,
         compression: DocCompression,
     },
+}
+
+impl Mode {
+    /// How many files are worked on at once unless `--jobs` says otherwise.
+    fn default_jobs(self) -> usize {
+        match self {
+            Mode::InPlace => IN_PLACE_JOBS,
+            // Each file in progress needs free disk for its copy.
+            Mode::Rewrite { .. } => 1,
+        }
+    }
 }
 
 /// What compacting one file did, or under `--dry-run` would do.
@@ -112,11 +129,10 @@ pub(crate) enum RewriteError {
 
 /// Run the subcommand. `args` is everything after `compact`.
 ///
-/// Every file is compacted at once unless `--jobs N` says otherwise. Compaction is bound by the
-/// disk, not the CPU — four 1.4 GB shards at once kept under two cores busy — and memory is
-/// bounded per file by [`CACHE_PER_FILE`], so the disk is the only reason to hold back: `--jobs`
-/// is for a spinning disk, or a server busy with other work. `--rewrite` does one file at a
-/// time unless told otherwise, since each file in progress needs free disk for its copy.
+/// [`IN_PLACE_JOBS`] files are compacted at once unless `--jobs N` says otherwise. Compaction is
+/// bound by the disk, not the CPU — four 1.4 GB shards at once kept under two cores busy — so a
+/// lower `--jobs` is for a spinning disk, or a server busy with other work. `--rewrite` does one
+/// file at a time unless told otherwise, since each file in progress needs free disk for its copy.
 ///
 /// Ctrl+C stops it cleanly: no file is started after it, the ones in progress finish, and the
 /// summary names what was left. redb cannot stop between the rounds inside one file, so a file
@@ -143,7 +159,7 @@ Options:
                         again for more indexes. Data a 0.3 node left must be upgraded
                         first (cameodb migrate): there every index shares one file.
   --dry-run             Report the size each file would come down to, and change nothing
-  --jobs <N>            Files worked on at once (default: every file; with --rewrite, 1)
+  --jobs <N>            Files worked on at once (default: 8; with --rewrite, 1)
   --rewrite             Copy each file into a new one beside it, then switch to the copy.
                         Every document is compressed on the way, by the configured
                         [storage] document_compression (lz4 unless set).
@@ -260,11 +276,7 @@ originals are as they were. Running the command again continues either way.";
             config.storage.data_paths
         );
     }
-    let default_jobs = match mode {
-        Mode::InPlace => files.len(),
-        Mode::Rewrite { .. } => 1,
-    };
-    let jobs = jobs.unwrap_or(default_jobs).min(files.len());
+    let jobs = jobs.unwrap_or(mode.default_jobs()).min(files.len());
 
     println!(
         "{} {} redb file(s), {} at a time{}{}",
