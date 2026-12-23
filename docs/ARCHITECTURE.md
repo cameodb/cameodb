@@ -137,6 +137,16 @@ key that names it reaches it. A shard kept in the
 0.3 layout (one `store.redb` for every index, the Tantivy indexes under `indices/`) is upgraded
 in place on the first start of a 0.4 node, or ahead of it by `cameodb migrate`.
 
+**The node's own store.** `{first data path}/_system/store.redb` holds what was changed through the
+API about the node rather than about an index: today the edited MCP texts, one table for each kind
+of setting. The defaults are compiled in and only changes are stored, so the file appears with the
+first edit, and an upgrade brings its new defaults. Each edit has a revision, the digest of the
+default it was written over, and the ten texts before it. It is not an index, because an index is
+spread over shards and a node that is down would take part of it away: every node holds every
+edit. The node an edit is made on sends it to the peers; a node that connects asks for the edits
+newer than its own; and the higher revision stands, then the higher node id. The store is read
+whole at start and answered from memory.
+
 ### 4.1. The Atomic Write Transaction
 Writes are durable only if committed to Redb. Tantivy is treated as a "View."
 1.  **Begin Redb Write Transaction.**

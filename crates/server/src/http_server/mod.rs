@@ -16,6 +16,7 @@ mod routes;
 mod search;
 mod shed;
 mod tenants;
+mod texts;
 mod write;
 
 use crate::ratelimit::Caller;

@@ -178,7 +178,8 @@ one is refused while the cluster holds an index; see above).
    on two machines from both running, and two copies accept different writes for the same keys.
    Take the old disks out, or keep the old machine off the network until it is wiped.
 2. **Bring every directory in `storage.data_paths` over whole**, at the paths the new machine's
-   configuration names: the shard directories, `metadata.redb` and `node_identity.json` together.
+   configuration names: the shard directories, `_system`, `metadata.redb` and `node_identity.json`
+   together.
    A partial copy is not this node.
 3. **Configure the new machine as the old one was**, except for its own addresses: `bind_address`
    under `[network.http]` and `[network.cluster]`, and the same `cluster_name` and PSK. `seed_nodes`
@@ -774,6 +775,11 @@ integrity check every time it starts, before reading it.
   assignments and ring are what its peers agree on, so it does not rebuild them alone. Restore
   the file from a backup taken while the node was stopped, or rebuild the node: move its data
   directory aside and start it empty.
+
+`_system/store.redb`, beside it, holds the node's edited MCP texts and no documents. Damaged, it is
+set aside the same way, as `store.redb.damaged-<UTC timestamp>`, on a cluster member too: the node
+starts with the default texts, and takes the edits back from its peers when it connects. On a single node,
+make them again.
 
 Two processes writing one data directory damage it this way; the node now refuses a second
 process on its directories — see "One process per data directory".

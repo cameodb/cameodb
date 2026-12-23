@@ -34,6 +34,7 @@ mod remote_peer_pool;
 mod service;
 mod state;
 mod swarm;
+mod system_store;
 mod tenants;
 
 use cluster_coordinator::{
@@ -152,7 +153,15 @@ async fn run(args: Vec<String>) -> Result<()> {
         || matches!(
             subcommand,
             // The client's own top-level commands, so each also runs without `client`.
-            "client" | "health" | "list" | "search" | "schema" | "data" | "delete" | "admin"
+            "client"
+                | "health"
+                | "list"
+                | "search"
+                | "schema"
+                | "data"
+                | "delete"
+                | "admin"
+                | "mcp"
         )
     {
         return client::run_cli().await;
@@ -614,6 +623,10 @@ async fn run(args: Vec<String>) -> Result<()> {
         };
     let state_store = Arc::new(state_store);
 
+    // What was changed through the API about the node itself: the MCP texts.
+    let texts = Arc::new(system_store::SystemStore::open(&primary_path, node_id)?);
+    orchestrator.set_texts(Arc::clone(&texts));
+
     // Initialize distributed cluster with derived remote messaging limits
     let distributed_cluster = DistributedCluster::new(
         cameodb_config.network.cluster.clone(),
@@ -717,6 +730,7 @@ async fn run(args: Vec<String>) -> Result<()> {
         .ask(crate::cluster_coordinator::SetLocalOrchestrator {
             orchestrator: orchestrator_ref.clone(),
             stores: shard_stores,
+            texts: Arc::clone(&texts),
         })
         .await;
 
@@ -872,6 +886,7 @@ async fn run(args: Vec<String>) -> Result<()> {
             Arc::clone(&keyring),
             node_id.to_string(),
         )),
+        texts,
         writer_liveness,
         read_pool_health,
         queue_load,

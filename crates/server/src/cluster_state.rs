@@ -527,10 +527,10 @@ impl ClusterStateStore {
 // Opening at startup
 // ============================================================================
 
-/// Why `metadata.redb` could not be opened at startup.
-enum Opening {
+/// Why `metadata.redb`, or the node's settings store, could not be opened at startup.
+pub(crate) enum Opening {
     /// The file's content is damaged: what [`ClusterStateStore::open_for_startup`] sets aside
-    /// or refuses on.
+    /// or refuses on, and [`crate::system_store::SystemStore::open`] sets aside.
     Damaged(String),
     /// Anything else — an I/O error, the file held by another process, a format that needs an
     /// upgrade. Not a reason to touch the file.
@@ -538,10 +538,20 @@ enum Opening {
 }
 
 impl Opening {
-    fn from_db(path: &Path, e: redb::DatabaseError) -> Self {
+    pub(crate) fn from_db(path: &Path, e: redb::DatabaseError) -> Self {
         match e {
             redb::DatabaseError::Storage(redb::StorageError::Corrupted(detail)) => {
                 Opening::Damaged(detail)
+            }
+            // How redb says the file is no database of its own: its header overwritten, or the
+            // file cut short of one. The disk read it; what it read is damage.
+            redb::DatabaseError::Storage(redb::StorageError::Io(io))
+                if matches!(
+                    io.kind(),
+                    std::io::ErrorKind::InvalidData | std::io::ErrorKind::UnexpectedEof
+                ) =>
+            {
+                Opening::Damaged(io.to_string())
             }
             redb::DatabaseError::Storage(redb::StorageError::Io(io)) => Opening::Failed(
                 anyhow::Error::new(io).context(format!("Failed to open {}", path.display())),
@@ -555,7 +565,7 @@ impl Opening {
     /// An error while loading a file that passed its integrity check: an I/O error is the
     /// disk's, anything else — a corrupted page redb reports, a record that does not
     /// deserialize — is the file's.
-    fn from_load(e: anyhow::Error) -> Self {
+    pub(crate) fn from_load(e: anyhow::Error) -> Self {
         let io = e.chain().any(|cause| {
             cause.is::<std::io::Error>()
                 || matches!(
@@ -582,7 +592,9 @@ thread_local! {
 /// first print `thread 'main' panicked at …redb…` on the terminal, which reads as the node
 /// crashing. The hook is process-wide and other threads are running by now, so it is wrapped
 /// rather than replaced: a panic on any other thread is reported exactly as before.
-fn quiet_catch_unwind<R>(f: impl FnOnce() -> R + std::panic::UnwindSafe) -> std::thread::Result<R> {
+pub(crate) fn quiet_catch_unwind<R>(
+    f: impl FnOnce() -> R + std::panic::UnwindSafe,
+) -> std::thread::Result<R> {
     static WRAPPED: std::sync::Once = std::sync::Once::new();
     WRAPPED.call_once(|| {
         let previous = std::panic::take_hook();
@@ -599,7 +611,7 @@ fn quiet_catch_unwind<R>(f: impl FnOnce() -> R + std::panic::UnwindSafe) -> std:
 }
 
 /// The text of a caught panic's payload.
-fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+pub(crate) fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
     payload
         .downcast_ref::<&str>()
         .map(|s| (*s).to_string())
@@ -832,6 +844,22 @@ mod tests {
         assert!(set_aside(dir.path()).is_empty());
         let (_, topology) = ClusterStateStore::open_for_startup(dir.path(), false).unwrap();
         assert!(topology.is_none());
+        assert_eq!(set_aside(dir.path()).len(), 1);
+    }
+
+    /// With its header gone the file is not a database to redb, which says so as an I/O error.
+    #[test]
+    fn a_file_that_is_no_database_is_damage() {
+        let dir = tempfile::tempdir().unwrap();
+        write_metadata(dir.path(), 4);
+        let path = dir.path().join("metadata.redb");
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[..4096].fill(0);
+        std::fs::write(&path, bytes).unwrap();
+
+        let refusal = ClusterStateStore::open_for_startup(dir.path(), true).err();
+        assert!(refusal.unwrap().to_string().contains("is damaged"));
+        assert!(ClusterStateStore::open_for_startup(dir.path(), false).is_ok());
         assert_eq!(set_aside(dir.path()).len(), 1);
     }
 

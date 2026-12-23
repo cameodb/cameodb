@@ -604,6 +604,14 @@ pub enum ClientCommand {
         subcommand: AdminCommand,
     },
 
+    /// The texts an agent reads from the node over MCP: its instructions, its prompt, and the
+    /// descriptions of its tools and their arguments. Edited here, sent by every node from the
+    /// next request on, with no build and no restart. Needs an admin key.
+    Mcp {
+        #[command(subcommand)]
+        subcommand: McpCommand,
+    },
+
     /// Keys with no tenant, managed through the node: users and agents, each scoped by its own
     /// --indexes. Needs a key holding key-manage (role provisioner or admin).
     Keys {
@@ -877,6 +885,53 @@ pub enum TenantsCommand {
     Adopt { tenant: String, index: String },
     /// Take an index from the tenant; the index and its documents stay, owned by nobody
     Release { tenant: String, index: String },
+}
+
+#[derive(Subcommand)]
+pub enum McpCommand {
+    /// Every text by name, which are edited, and the placeholders one may use
+    List {
+        /// Only the edited ones
+        #[arg(long, default_value_t = false)]
+        edited: bool,
+    },
+    /// One text: what is sent now, the default it replaces, and its earlier revisions
+    Show {
+        name: String,
+        /// Print the text alone, as `set --file` takes it back
+        #[arg(long, default_value_t = false)]
+        raw: bool,
+        /// With --raw: the compiled-in default rather than what is sent now
+        #[arg(long, default_value_t = false, requires = "raw")]
+        default: bool,
+    },
+    /// Replace a text on every node
+    Set {
+        name: String,
+        /// The new text
+        #[arg(required_unless_present = "file", conflicts_with = "file")]
+        text: Option<String>,
+        /// Read the new text from this file, or from standard input with `-`
+        #[arg(long, value_name = "PATH")]
+        file: Option<PathBuf>,
+        /// Refuse the change unless the text is at this revision
+        #[arg(long)]
+        if_match: Option<u64>,
+    },
+    /// Put back what a text was at an earlier revision
+    Restore {
+        name: String,
+        #[arg(long)]
+        revision: u64,
+        #[arg(long)]
+        if_match: Option<u64>,
+    },
+    /// Send the compiled-in default again; the edit stays in the history
+    Reset {
+        name: String,
+        #[arg(long)]
+        if_match: Option<u64>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1494,6 +1549,50 @@ pub async fn run_cli() -> Result<()> {
             }
             TenantsCommand::Release { tenant, index } => {
                 print_json(&client.release_index(&tenant, &index).await?)?
+            }
+        },
+        ClientCommand::Mcp { subcommand } => match subcommand {
+            McpCommand::List { edited } => {
+                let mut listing = client.list_mcp_texts().await?;
+                if edited && let Some(texts) = listing["texts"].as_array_mut() {
+                    texts.retain(|text| text["edited"] == json!(true));
+                }
+                print_json(&listing)?
+            }
+            McpCommand::Show { name, raw, default } => {
+                let text = client.get_mcp_text(&name).await?;
+                match (raw, default) {
+                    (false, _) => print_json(&text)?,
+                    (true, false) => println!("{}", text.text),
+                    // No `default` in the answer means the text sent now is the default.
+                    (true, true) => println!("{}", text.default.unwrap_or(text.text)),
+                }
+            }
+            McpCommand::Set {
+                name,
+                text,
+                file,
+                if_match,
+            } => {
+                let text = match (text, file) {
+                    (Some(text), _) => text,
+                    (None, Some(path)) if path.as_os_str() == "-" => {
+                        std::io::read_to_string(std::io::stdin())
+                            .context("Failed to read the text from standard input")?
+                    }
+                    (None, Some(path)) => fs::read_to_string(&path)
+                        .with_context(|| format!("Failed to read {}", path.display()))?,
+                    (None, None) => return Err(anyhow!("Usage: mcp set <name> <text>")),
+                };
+                print_json(&client.set_mcp_text(&name, &text, if_match).await?)?
+            }
+            McpCommand::Restore {
+                name,
+                revision,
+                if_match,
+            } => print_json(&client.restore_mcp_text(&name, revision, if_match).await?)?,
+            McpCommand::Reset { name, if_match } => {
+                print_json(&client.reset_mcp_text(&name, if_match).await?)?
             }
         },
         ClientCommand::Groups { subcommand } => match subcommand {

@@ -13,8 +13,8 @@ use tracing::debug;
 use crate::{
     authz::McpAuthzRef,
     backend::{McpBackend, RateLimitVerdict, ToolCall, ToolError},
-    guidance::{INSTRUCTIONS, ORCHESTRATOR_SKILL},
     protocol::negotiate_protocol_version,
+    texts::{INSTRUCTIONS_TEXT, ORCHESTRATOR_TEXT},
     tools::{
         ToolCallParams, call_tool, schema::ToolLimits, tool_cost, tool_subject, visible_tools,
     },
@@ -125,7 +125,9 @@ where
                         "version": env!("CARGO_PKG_VERSION")
                     },
                     // The only channel that reaches every client without being asked for.
-                    "instructions": INSTRUCTIONS,
+                    "instructions": backend
+                        .texts()
+                        .rendered(INSTRUCTIONS_TEXT, ToolLimits::of(&backend)),
                 }),
             ))
         }
@@ -188,7 +190,9 @@ where
                             "role": "user",
                             "content": {
                                 "type": "text",
-                                "text": ORCHESTRATOR_SKILL
+                                "text": backend
+                                    .texts()
+                                    .rendered(ORCHESTRATOR_TEXT, ToolLimits::of(&backend))
                             }
                         }]
                     }),
@@ -205,7 +209,7 @@ where
         // --- Tools ---
         "tools/list" => Some(success_response(
             request.id,
-            json!({ "tools": visible_tools(authz, ToolLimits::of(&backend)) }),
+            json!({ "tools": visible_tools(authz, ToolLimits::of(&backend), &backend.texts()) }),
         )),
         "tools/call" => Some(handle_tool_call(&backend, request.id, request.params, authz).await),
 

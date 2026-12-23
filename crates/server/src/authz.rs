@@ -141,6 +141,12 @@ const ROUTES: &[RouteRule] = &[
     rule("POST",   "/_admin/index/{index}/merge",       Access::Needs(Capability::NodeAdmin)),
     rule("POST",   "/_admin/index/{index}/evict-writer",Access::Needs(Capability::NodeAdmin)),
 
+    // What an MCP client is told: the node's guidance, whatever index a caller may read.
+    rule("GET",    "/_mcp/texts",                       Access::Needs(Capability::NodeAdmin)),
+    rule("GET",    "/_mcp/texts/{name}",                Access::Needs(Capability::NodeAdmin)),
+    rule("PUT",    "/_mcp/texts/{name}",                Access::Needs(Capability::NodeAdmin)),
+    rule("DELETE", "/_mcp/texts/{name}",                Access::Needs(Capability::NodeAdmin)),
+
     // Keys, with no tenant or in one. Outside `/_admin`, which the `external` profile
     // unmounts: a provisioning service manages keys on exactly the nodes that face the
     // internet. Which tenants a key may manage is `allowed_tenants`, checked by the handler.

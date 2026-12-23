@@ -538,7 +538,7 @@ pub(crate) fn compact_all(
 
 /// Every redb file a node keeps under its data paths: in each shard, its registry and each
 /// index's `store.redb` — or, in a shard a 0.3 node left, the one `store.redb` it keeps for all
-/// of them — and the cluster metadata the primary path holds. Sorted, so a run reads the same
+/// of them — and the cluster metadata and the node's settings, which the primary path holds. Sorted, so a run reads the same
 /// way twice.
 pub(crate) fn redb_files(config: &CameoDbConfig) -> Vec<PathBuf> {
     let mut files = Vec::new();
@@ -549,6 +549,10 @@ pub(crate) fn redb_files(config: &CameoDbConfig) -> Vec<PathBuf> {
         let metadata = primary.join("metadata.redb");
         if metadata.is_file() {
             files.push(metadata);
+        }
+        let settings = crate::system_store::store_file(primary);
+        if settings.is_file() {
+            files.push(settings);
         }
     }
     files

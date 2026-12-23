@@ -46,13 +46,13 @@ const MOVED_ATTEMPTS: u32 = 5;
 
 /// A node a schema change reaches: this one, or a peer.
 #[derive(Clone)]
-enum Node {
+pub(super) enum Node {
     Local(kameo::actor::ActorRef<NodeOrchestrator>),
     Peer(Uuid),
 }
 
 impl Node {
-    fn name(&self) -> String {
+    pub(super) fn name(&self) -> String {
         match self {
             Node::Local(_) => "this node".to_string(),
             Node::Peer(id) => format!("node {id}"),
@@ -61,9 +61,9 @@ impl Node {
 }
 
 /// Every node, this one first, and how to reach the peers.
-struct Reach {
-    nodes: Vec<Node>,
-    pool: Option<std::sync::Arc<crate::remote_peer_pool::RemotePeerPool>>,
+pub(super) struct Reach {
+    pub(super) nodes: Vec<Node>,
+    pub(super) pool: Option<std::sync::Arc<crate::remote_peer_pool::RemotePeerPool>>,
 }
 
 impl Reach {
@@ -140,7 +140,10 @@ impl Reach {
     }
 
     /// Ask every node at once; each answer beside the node it came from.
-    async fn ask_all(&self, op: &ClientOp) -> Vec<(Node, Result<JsonValue, OrchestratorError>)> {
+    pub(super) async fn ask_all(
+        &self,
+        op: &ClientOp,
+    ) -> Vec<(Node, Result<JsonValue, OrchestratorError>)> {
         futures::future::join_all(
             self.nodes
                 .iter()
@@ -150,7 +153,7 @@ impl Reach {
     }
 }
 
-fn decode<T: serde::de::DeserializeOwned>(
+pub(super) fn decode<T: serde::de::DeserializeOwned>(
     node: &Node,
     value: JsonValue,
 ) -> Result<T, OrchestratorError> {

@@ -56,6 +56,9 @@ use crate::http_server::tenants::{
     release_index_handler, revoke_key_handler, revoke_tenant_key_handler, update_key_handler,
     update_tenant_key_handler,
 };
+use crate::http_server::texts::{
+    get_text_handler, list_texts_handler, put_text_handler, reset_text_handler,
+};
 use crate::http_server::write::{
     bulk_delete_handler, bulk_write_handler, delete_by_query_handler, delete_document_handler,
     write_handler, write_stream_handler,
@@ -232,7 +235,17 @@ pub fn create_router(state: AppState, config: &RouterConfig<'_>) -> (Router, Mcp
     // returned so shutdown has one code path either way; it drains an empty registry.
     let router = Router::new();
     let router = if mcp.enabled {
-        router.nest("/mcp", mcp_routes)
+        router
+            .nest("/mcp", mcp_routes)
+            // What those routes tell an agent, edited. Outside `/_admin`, which the `external`
+            // profile withholds: a production node's texts are edited too.
+            .route("/_mcp/texts", get(list_texts_handler))
+            .route(
+                "/_mcp/texts/{name}",
+                get(get_text_handler)
+                    .put(put_text_handler)
+                    .delete(reset_text_handler),
+            )
     } else {
         info!("MCP disabled: /mcp routes are not mounted");
         router

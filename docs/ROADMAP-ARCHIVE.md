@@ -10351,3 +10351,55 @@ request, since a key reload can change that:
 gate, and a node behind a public name would otherwise need its names listed for nothing. **The cost:**
 a node without keys reached by a public-style DNS name has to list it after the upgrade.
 
+### Z2 — The `_system` store and its indexes
+
+✅ **Done 2026-12-23, for 0.4.0.** Two parts, by who has to read them.
+
+**System indexes, in the shards there are.** `shard-<uuid>/_system/<name>/`, an index directory in the
+F13 layout, named `_<name>` outside the shard, which no user's index can be. Its documents are placed,
+searched and compacted as any index's, so it answers from every node and needs no routing of its own.
+Declared, never created by a write. A key reaches it only by naming it: neither `*` nor a key with no
+`allowed_indexes`, which reaches every other index, does. `["*", "_notes"]` is how one key reaches
+both. With security off it is open, as every index is.
+
+**The node's own settings** (`system_store.rs`): `<first data path>/_system/store.redb`, a table per
+kind, only what was changed. Not an index: spread over shards, a node that is down would take some of
+the texts with it, and every node needs all of them. Read whole at start and answered from memory;
+the file is created by the first edit and opened per write. A damaged one is set aside.
+
+**Changed from the plan:** edits reach every node now. The plan left distribution to
+[R3](../ROADMAP.md#r3--changes-reach-every-node) and had health report nodes that differ; but the texts are edited
+as an index's descriptions are, and those are the cluster's, not a node's. Smaller than R3 because no
+edit is a revocation: a node behind for a moment sends an older sentence. `ClientOp::ApplyTexts`
+carries an edit to the peers; `TextsNewerThan` takes what a node missed, asked when a peer connects
+and on the schema sweep's timer. The higher revision stands, then the higher node id.
+
+**Rejected:** one private shard per node for both. In a cluster its indexes would answer on one node
+only, and the mirror would not cover them.
+
+### Z3 — MCP texts edited without a build
+
+✅ **Done 2026-12-23, for 0.4.0.** An agent's guidance was compiled in, so tuning a sentence took a
+build and a restart. Every text now has a name — `instructions`, `prompt.cameodb-orchestrator`,
+`tool.<tool>`, `tool.<tool>.<argument>` — and `cameodb mcp list|show|set|restore|reset`, or
+`/_mcp/texts` with `node-admin`, changes it on every node from the next request on.
+
+- *The catalogue names itself* (`crates/mcp/src/texts.rs`): the names come from a walk over the tool
+  schemas, so an argument added later is editable without a line here.
+- *Templates.* The compiled-in texts use the same placeholders an edit may, `{{syntax}}` and the
+  node's bounds, so a copied default goes on following both.
+- *Checked on save.* Refused: empty, past the kind's size, an unknown placeholder. A query form that
+  does not work, a placeholder left out and long instructions are warnings: a sentence saying a
+  form does *not* work names it too. The plan had the first of those refused.
+- *Asked again when read*, since another version may have saved the edit: one this build cannot send
+  falls back to the default, and `list` says why. One of a text this build lacks is kept.
+
+**Decided:** no file the node reads. A release is one binary, so a text is changed through the API
+or the client; the client's `--file` only carries a long text to the command.
+
+**Checked:** a node with no edits sends `initialize`, `tools/list` and both prompt answers byte for
+byte as the build before; an edit through either of two nodes is sent by both; a node that was down
+for an edit and a reset has both after it starts.
+
+**The cost:** a client reads its texts when it connects and is not told of a change
+(`tools/list_changed` is not advertised), so an edit reaches it at its next session.

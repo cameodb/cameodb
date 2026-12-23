@@ -1961,3 +1961,29 @@ async fn a_stopped_load_counts_every_batch_that_failed_part_way() {
         "{err}"
     );
 }
+
+/// A new text comes from the command line or from a file, never both and never neither.
+#[test]
+fn an_mcp_text_is_given_once() {
+    let parse = |args: &[&str]| {
+        ClientCli::try_parse_from([&["cameodb-client", "mcp"], args].concat())
+            .map(|cli| cli.command.expect("a command"))
+    };
+    let Ok(ClientCommand::Mcp {
+        subcommand:
+            McpCommand::Set {
+                name,
+                text: None,
+                file: Some(file),
+                if_match: Some(3),
+            },
+    }) = parse(&["set", "instructions", "--file", "-", "--if-match", "3"])
+    else {
+        panic!("mcp set parsed as something else");
+    };
+    assert_eq!((name.as_str(), file.to_str()), ("instructions", Some("-")));
+    assert!(parse(&["set", "instructions", "Search."]).is_ok());
+    assert!(parse(&["set", "instructions"]).is_err());
+    assert!(parse(&["set", "instructions", "Search.", "--file", "a.txt"]).is_err());
+    assert!(parse(&["show", "instructions", "--default"]).is_err());
+}

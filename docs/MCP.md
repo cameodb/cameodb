@@ -50,6 +50,44 @@ maintained in [crates/mcp/README.md](../crates/mcp/README.md#client-configuratio
 short version: `http://<node>:9480/mcp` for a current client, `http://<node>:9480/mcp/sse`
 for one still on the legacy transport, and `9480` being the default port.
 
+## Editing what an agent is told
+
+The texts an agent reads from the node are compiled in, and any of them can be replaced while the
+node runs: the instructions every client receives, the prompt, and the descriptions of the tools
+and their arguments. Edit one when agents misread your data or your habits in the same way each
+time — which index to start from, how your identifiers are written, what an answer must cite.
+
+```bash
+cameodb mcp list                                       # every text by name, which are edited
+cameodb mcp show instructions --raw > instructions.txt # the text as it is sent now
+cameodb mcp set instructions --file instructions.txt   # edited in your editor, sent back
+cameodb mcp set tool.search_index.limit "At most {{max_search_limit}} hits; start with 5."
+cameodb mcp show instructions                          # the edit, the default, the history
+cameodb mcp restore instructions --revision 1          # an earlier edit
+cameodb mcp reset instructions                         # the default again
+```
+
+The commands need an `admin` key and use the same options as every client command (`--connect`,
+`--api-key-file`); the HTTP API behind them is
+[MCP texts](API_REFERENCE.md#-mcp-texts). The file above is only how a long text reaches the
+command: the node reads no text from a file, and keeps the edits itself.
+
+- **Names.** `instructions`, `prompt.cameodb-orchestrator`, `tool.<tool>`, and
+  `tool.<tool>.<argument>`, a nested argument under its parent (`tool.search_index.sort.field`).
+- **When it takes effect.** On the next `initialize`, `tools/list` or `prompts/get`, on every node
+  of the cluster. A client reads these when it connects and keeps them, so reconnect it.
+- **Placeholders** are filled in when a text is sent: `{{syntax}}`, the query syntax reference, and
+  the node's own bounds, `{{max_search_limit}}`, `{{max_array_limit}}`,
+  `{{max_federated_indexes}}` and `{{max_queries}}`. Keep the ones the default has: the answer to
+  an edit warns when one is gone, as it does when a text names a query form that does not work.
+- **What stays.** Tool names, arguments, their types and bounds are what the node enforces, and no
+  text changes them.
+- **Upgrades.** A text nobody edited follows the new version. An edited one stays as you wrote it,
+  and `list` marks it `default_changed` once the default under it has moved on: compare the two
+  with `show`.
+
+What the data is belongs elsewhere: in the `description` of the index and its fields, next.
+
 ## Shaping an index for agent use
 
 An agent arrives knowing nothing about the deployment; what it can do is bounded by what

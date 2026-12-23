@@ -55,6 +55,7 @@ for a `Host` it does not answer to, and `403` for a change carrying another site
 | `POST` | `/_admin/index/{index}/commit` | `node-admin` |
 | `POST` | `/_admin/index/{index}/merge` | `node-admin` |
 | `POST` | `/_admin/index/{index}/evict-writer` | `node-admin` |
+| `GET` `PUT` `DELETE` | `/_mcp/texts`, `/_mcp/texts/{name}` | `node-admin` |
 | `GET` `POST` `PATCH` `DELETE` | `/_keys`, `/_keys/{key_id}` | `key-manage` |
 | `GET` `PUT` `DELETE` | `/_tenants`, `/_tenants/{tenant}` | `key-manage` |
 | `POST` `PATCH` `DELETE` | `/_tenants/{tenant}/keys`, `/_tenants/{tenant}/keys/{key_id}` | `key-manage` |
@@ -2360,6 +2361,59 @@ empty list, an entry no index can match, an undefined `@group` and a group namin
 
 A group is a name in a scope only: a search, a write or an admin route takes an index's own name,
 never `@group`.
+
+#### 💬 MCP Texts
+
+What an MCP client is told by the node — the instructions, the prompt, the descriptions of tools and
+their arguments — listed, replaced and put back while the node runs. The defaults are compiled in;
+the node stores only the changes. See
+[Editing what an agent is told](MCP.md#editing-what-an-agent-is-told) for the names, the placeholders
+and the commands. Every route needs `node-admin`, and is absent while `[mcp] enabled = false`.
+
+| Method | Path | |
+|--------|------|---|
+| `GET` | `/_mcp/texts` | Every text: `name`, `kind`, `edited`, `revision`, `bytes`, `default_changed`; and the `placeholders` one may use |
+| `GET` | `/_mcp/texts/{name}` | One in full: the `text` sent now, the `default` it replaces, the last ten revisions as `history` |
+| `PUT` | `/_mcp/texts/{name}` | Replace it, `{"text": "..."}`, or put an earlier revision back, `{"restore": 3}` |
+| `DELETE` | `/_mcp/texts/{name}` | Send the default again; the edit stays in the history |
+
+**Example:**
+```bash
+curl -s -X PUT http://localhost:9480/_mcp/texts/tool.search_index.limit \
+  -H "Authorization: Bearer $ADMIN_KEY" -H "Content-Type: application/json" \
+  -d '{"text": "At most {{max_search_limit}} hits; start with 5."}'
+```
+
+**Response:**
+```json
+{
+  "name": "tool.search_index.limit",
+  "kind": "argument",
+  "edited": true,
+  "revision": 1,
+  "bytes": 48,
+  "default_changed": false,
+  "edited_at": "2026-12-23T10:12:44Z",
+  "edited_by": "6eb82d35",
+  "warnings": [],
+  "nodes": 2
+}
+```
+
+- **Every node.** The change is applied where it is made and sent to every peer; `nodes` counts
+  those that hold it. A node that could not be reached is named in `missed`, with the reason, and
+  takes what it missed when it connects again. Two edits of one text made on two nodes at the
+  same moment settle on one, the same on every node.
+- **Checked.** An empty text, one past its bound (16 KB for the instructions or an argument, 32 KB
+  for a tool, 128 KB for a prompt) and an unknown `{{placeholder}}` are `400`, and a name no text
+  has `404` with `"code": "text_not_found"`. `warnings` lists what is allowed and worth a second look: a
+  placeholder of the default left out, a query form that does not work, instructions past 400
+  words.
+- **Revisions.** Each change adds one; a text never edited is at `0`. Send it as `If-Match` to have
+  the change refused with `412` if the text changed in between. Setting a text to what it already
+  is changes nothing.
+- **Rolling upgrade.** A 0.3 node does not take an edit and is reported in `missed`; it has the
+  edits once it runs 0.4.
 
 #### Key Ring Reload
 Re-resolve `[[security.api_keys]]` — and any `key_hash_file` they name — from the

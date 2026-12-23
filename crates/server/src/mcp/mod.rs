@@ -114,6 +114,11 @@ impl McpBackend for AppState {
         self.default_array_limit
     }
 
+    /// The texts edited through `/_mcp/texts`.
+    fn texts(&self) -> std::sync::Arc<cameodb_mcp::texts::McpTexts> {
+        self.texts.texts()
+    }
+
     fn check_tool_rate(&self, authz: McpAuthzRef, tool: &str, cost: u32) -> RateLimitVerdict {
         governance::check_tool_rate(self, authz, tool, cost)
     }

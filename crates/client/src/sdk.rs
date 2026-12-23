@@ -1081,6 +1081,57 @@ impl CameoClient {
             .await
     }
 
+    /// Every MCP text the node sends, which are edited, and the placeholders one may use.
+    pub async fn list_mcp_texts(&self) -> Result<JsonValue> {
+        let url = self.base_url.join("_mcp/texts")?;
+        self.send_json(self.http.get(url), "Listing the MCP texts")
+            .await
+    }
+
+    /// One MCP text: the template sent now, the default it replaces, and what it was before.
+    pub async fn get_mcp_text(&self, name: &str) -> Result<McpTextResponse> {
+        let url = self.mcp_text_url(name)?;
+        self.send_json(self.http.get(url), "Reading an MCP text")
+            .await
+    }
+
+    /// Replace an MCP text on every node.
+    pub async fn set_mcp_text(
+        &self,
+        name: &str,
+        text: &str,
+        if_match: Option<u64>,
+    ) -> Result<JsonValue> {
+        let body = serde_json::json!({ "text": text });
+        let builder = self.http.put(self.mcp_text_url(name)?).json(&body);
+        self.send_json(with_if_match(builder, if_match), "Setting an MCP text")
+            .await
+    }
+
+    /// Put back what an MCP text was at `revision`, on every node.
+    pub async fn restore_mcp_text(
+        &self,
+        name: &str,
+        revision: u64,
+        if_match: Option<u64>,
+    ) -> Result<JsonValue> {
+        let body = serde_json::json!({ "restore": revision });
+        let builder = self.http.put(self.mcp_text_url(name)?).json(&body);
+        self.send_json(with_if_match(builder, if_match), "Restoring an MCP text")
+            .await
+    }
+
+    /// Send the compiled-in default of an MCP text again, on every node.
+    pub async fn reset_mcp_text(&self, name: &str, if_match: Option<u64>) -> Result<JsonValue> {
+        let builder = self.http.delete(self.mcp_text_url(name)?);
+        self.send_json(with_if_match(builder, if_match), "Resetting an MCP text")
+            .await
+    }
+
+    fn mcp_text_url(&self, name: &str) -> Result<Url> {
+        Ok(self.base_url.join(&format!("_mcp/texts/{name}"))?)
+    }
+
     /// Every group the caller's scope covers, and the groups file's revision.
     pub async fn list_groups(&self) -> Result<GroupsResponse> {
         let url = self.base_url.join("_groups")?;
@@ -1434,6 +1485,18 @@ pub struct IndexOwnerResponse {
     /// The index already had this owner; nothing was written.
     #[serde(default)]
     pub unchanged: bool,
+}
+
+/// One MCP text in full. What it carries beyond the templates is shown as the node sent it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpTextResponse {
+    /// The template sent now.
+    pub text: String,
+    /// The compiled-in template, when `text` is an edit of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<String>,
+    #[serde(flatten)]
+    pub about: serde_json::Map<String, JsonValue>,
 }
 
 /// A group of indexes, which a scope names `@group`.

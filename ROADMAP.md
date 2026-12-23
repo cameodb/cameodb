@@ -90,7 +90,7 @@ on one.
 | T — OAuth for MCP clients | ✅ Done, released in 0.3.9 on 2026-11-05 | T1, the node as the OAuth 2.1 authorization server for `/mcp` — discovery, dynamic client registration, an approval page taking the key the user holds, PKCE, refresh; stateless, tokens read-only and ended by revoking the key — done 2026-11-03 |
 | V — Cluster HA | ◐ Partial | V1–V13, opened 2026-11-08; V1 (a node bringing new shards refused) and V13 (a node moved to another machine) done 2026-11-09, with OB26, O4 and N17's cluster items, in 0.3.10. A cluster is partitioned (`replication_factor = 1`, today's behaviour, for systems that are not critical or whose HA is in the hardware) or replicated; two nodes are partitioned or a mirror. Phase 1, HA: the mirror — document versions, the change stream, the copy operation (V2–V5), with the schema round working with a peer down (OB26's bootstrap is done); no shard placement needed. Phase 2, a robust partitioned cluster: N11, then cluster metadata on a quorum of voters with a single-key compare-and-set, no Raft log, and shards owned by the cluster (V6–V8). Phase 3: move, drain, rebalance (V10) and replication with fewer copies than nodes (V9). Phase 4: online reindex and splitting (V11, V12) |
 | U — Post-0.3.9 features | ✅ Done, released in 0.3.10 on 2026-11-15 | U3, `raw_fold` — a whole value matched in any case, diacritics folded — done 2026-11-09, in 0.3.10. U1, CJK analyzers — `cjk` (characters and character pairs, so Chinese, Japanese and Korean are searchable by word) and `cjk_fold` (traditional Chinese folded to simplified first, so a query in either script finds both) — done 2026-11-06. U2, Japanese and Korean folds — `cjk_ja_fold` (old-style kanji to new) and `cjk_ko_fold` (Hanja to Hangul, with the initial-sound rule) — done 2026-11-06 |
-| Z — The system store, and what it serves | ◐ Partial | Z1–Z7, opened 2026-12-23. Z1 (a web page kept off a node without keys) done the same day, and the system indexes of Z2. For 0.4.0 still: the rest of Z2 (the node's own settings), Z3 (editable MCP texts), Z4 (declared answer shapes) and Z5 (Studio served by the node). Z6 (saved queries as MCP tools) is later; Z7 (a notebook) is an experiment in its own repository first |
+| Z — The system store, and what it serves | ◐ Partial | Z1–Z7, opened 2026-12-23. Done the same day: Z1 (a web page kept off a node without keys), Z2 (the system indexes and the node's own settings store) and Z3 (MCP texts edited with `cameodb mcp`). For 0.4.0 still: Z4 (declared answer shapes) and Z5 (Studio served by the node). Z6 (saved queries as MCP tools) is later; Z7 (a notebook) is an experiment in its own repository first |
 | X — Stored documents, compressed | ✅ Done, released in 0.3.10 on 2026-11-15 | X1 done 2026-11-13: a document row in a shard's `store.redb` is LZ4-compressed against a 64 KB dictionary of the index's first documents, append-only so every row stays readable as it fills. Text rows take 29–61% of their bytes, bulk ingest +20%, search and single writes unchanged; `cameodb compact --rewrite` compresses what a node wrote before. 0.3.9 cannot read what 0.3.10 then writes. X2 done 2026-11-14: `[storage] document_compression = "lz4"` (default) or `"zstd"` (level 1), per node, for writes only — rows of both kinds are always read; prose rows 45% of their bytes against LZ4's 61%; dictionary size, level, frame and trained dictionaries measured |
 | Y — Indexing posture: code, substrings, regex and JSON | ✅ Done, released in 0.3.11 on 2026-11-30 | Y1, the `code`, `code_ident` and `code_stem` analyzers, done 2026-11-28. Y2, the `trigram` and `default_fold` analyzers, done 2026-11-28. Y3, ghost functions — `reverse`, `basename`, `dirname`, `extension`, `host` — done 2026-11-28. Y4, leading wildcards answered from ghosts, done 2026-11-28. Y5, term regex, and Y6, grep over stored text, done 2026-11-29. Y8, a wide json field listed a part at a time, done 2026-11-28. Y7, the code index loader with C and C++, done 2026-11-29. Y9, MCP search answers shaped for the agent, and Y10, several searches per call and `chars`, done 2026-11-29; the group archived 2026-11-30. |
 | W — Mixed-workload review | ✅ Done, released in 0.3.10 on 2026-11-15 | W1–W7 done 2026-11-13: a review of one node taking searches, bulk and single writes and deletes by query together. One bug (an index lost its idle commit when its shard's writer thread was replaced), one cadence regression (the operation backstop committed ahead of the interval under bulk), a delete by query that paid a store lookup per match on any index under ingestion, unserialized reader reloads, admission at the door that let one kind of request take every permit, and a worker that stopped serving reads behind its limit of set-aside writes |
@@ -623,8 +623,8 @@ first written down here, so the chronology stays visible under the cost ordering
 | [Y9](docs/ROADMAP-ARCHIVE.md#y9--mcp-search-answers-shaped-for-the-agent-reading-them) | MCP search answers shaped for the agent — `columns` + `rows`, flag defaults stated once; found navigating the code index; done 2026-11-29 | — | 2026-11-29 | ✅ |
 | [Y10](docs/ROADMAP-ARCHIVE.md#y10--several-searches-in-one-call-and-the-head-of-each-long-string) | Several searches in one call, and the head of each long string — `queries`, `chars`; done 2026-11-29 | — | 2026-11-29 | ✅ |
 | [Z1](docs/ROADMAP-ARCHIVE.md#z1--a-web-page-cannot-use-a-node-without-keys) | A web page cannot use a node without keys — another site's `Host` or `Origin` refused while authentication is off; done 2026-12-23 | — | 2026-12-23 | ✅ |
-| [Z2](#z2--the-_system-store-and-its-indexes) | The `_system` store and its indexes — system indexes built 2026-12-23, the node's settings next | — | 2026-12-23 | ◐ |
-| [Z3](#z3--mcp-texts-edited-without-a-build) | MCP texts edited without a build | — | 2026-12-23 | 📋 |
+| [Z2](docs/ROADMAP-ARCHIVE.md#z2--the-_system-store-and-its-indexes) | The `_system` store and its indexes — `_<name>` indexes reached only by name, and the node's own settings, changes only; done 2026-12-23 | — | 2026-12-23 | ✅ |
+| [Z3](docs/ROADMAP-ARCHIVE.md#z3--mcp-texts-edited-without-a-build) | MCP texts edited without a build — `cameodb mcp` and `/_mcp/texts`, applied on every node; done 2026-12-23 | — | 2026-12-23 | ✅ |
 | [Z4](#z4--answer-shapes-declared-not-compiled) | Answer shapes declared, not compiled | — | 2026-12-23 | 📋 |
 | [Z5](#z5--studio-served-by-the-node) | Studio served by the node | — | 2026-12-23 | 📋 |
 | [Z6](#z6--saved-queries-as-mcp-tools) | Saved queries as MCP tools — not in 0.4.0 | — | 2026-12-23 | 📋 |
@@ -3327,49 +3327,24 @@ its own. Both want a small store the node keeps for itself.
 
 Two rules hold for everything here. **The store keeps only what was changed**: defaults stay in the
 binary, and each edit records which default it was made from, so an upgrade brings the new defaults
-and names the edits made on old ones. **What the node enforces stays in code**: arguments, limits,
+and names the edits made on old ones. Edits are made through the node's interfaces, the API and the
+client, never in a file the node reads. **What the node enforces stays in code**: arguments, limits,
 capabilities and the marks of an incomplete answer are not editable.
 
 - ✅ [**Z1 — A web page cannot use a node without keys**](docs/ROADMAP-ARCHIVE.md#z1--a-web-page-cannot-use-a-node-without-keys)
-
-### Z2 — The `_system` store and its indexes
-
-◐ **Partial, 0.4.0.** Two parts, by who has to read them; the first is built.
-
-- ✅ **System indexes, in the shards there are** (2026-12-23): `shard-<uuid>/_system/<name>/`, an index directory in
-  the F13 layout. Its documents are placed, searched, replicated and compacted as any index's, so it
-  answers from every node and needs no routing of its own. Outside the shard it is named `_<name>`,
-  which no user's index can be. Declared, never created by a write.
-- 📋 **The node's own settings,** built with Z3, the first to use it: `<data>/_system/store.redb`, the edits of Z3–Z5, read whole at start
-  and kept in memory. Not an index: spread over shards, a node that is down would take some of the
-  tool texts with it, and every node needs all of them before its shards are open. Changes carry a
-  revision, `If-Match` and rollback, as the managed files do. Health reports nodes that differ;
-  distribution waits for the mechanism of [R3](#r3--changes-reach-every-node).
-
-A key reaches a system index only by naming it: neither `*` nor a key with no `allowed_indexes`,
-which reaches every other index, does. `["*", "_notes"]` is how one key reaches both. With
-security off it is open, as every index is.
-
-Rejected: one private shard per node for both. In a cluster its indexes would answer on one node
-only, and the mirror would not cover them.
-
-### Z3 — MCP texts edited without a build
-
-📋 **Planned, 0.4.0.** Needs Z2. Instructions, prompts, tool and argument descriptions, with
-placeholders for what the node renders (the syntax reference, its limits). A text is checked when it
-is saved: known placeholders, no unsupported query form, a size bound. One that cannot be read falls
-back to the default, with a warning.
+- ✅ [**Z2 — The `_system` store and its indexes**](docs/ROADMAP-ARCHIVE.md#z2--the-_system-store-and-its-indexes)
+- ✅ [**Z3 — MCP texts edited without a build**](docs/ROADMAP-ARCHIVE.md#z3--mcp-texts-edited-without-a-build)
 
 ### Z4 — Answer shapes declared, not compiled
 
-📋 **Planned, 0.4.0.** Needs Z2. Rules per tool: keys dropped, renamed or ordered, table or documents,
+📋 **Planned, 0.4.0.** Kept in Z2's store and edited as Z3's texts are, with `cameodb mcp`. Rules per tool: keys dropped, renamed or ordered, table or documents,
 default `fields`, `limit` and `chars`, a fixed note. No template or script language. `errors`,
 `total_hits`, warnings and truncation marks cannot be removed.
 
 ### Z5 — Studio served by the node
 
 📋 **Planned, 0.4.0.** Needs Z2. Compiled in, served from the node's own port, so no proxy and
-no CORS; editable through Z2 by an admin key. The page holds no data and is public; the key is
+no CORS; editable by an admin key through the API and the client, the changes kept in Z2's store. The page holds no data and is public; the key is
 pasted and kept for the tab. Scripts only from the node. On under `local`, off under `external`.
 
 ### Z6 — Saved queries as MCP tools

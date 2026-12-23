@@ -1284,6 +1284,10 @@ pub(super) fn describe_pending_reindex(outcome: &SchemaFieldUpdate) -> String {
     )
 }
 
+fn texts_not_ready() -> OrchestratorError {
+    OrchestratorError::NotReady("this node's settings store is not open yet".to_string())
+}
+
 /// A peer's orchestrator from the pool, for use inside [`RemotePeerPool::converse`].
 pub(crate) async fn lookup_peer_orchestrator(
     pool: &RemotePeerPool,
@@ -3575,6 +3579,8 @@ pub(crate) struct NodeOrchestrator {
     pub(super) read_budget: Option<Duration>,
     /// Shared pool of cached RemoteActorRef handles for avoiding repeated lookups.
     pub(super) remote_peer_pool: Option<Arc<RemotePeerPool>>,
+    /// This node's MCP text edits, which peers send to and ask of.
+    pub(super) texts: Option<Arc<crate::system_store::SystemStore>>,
 }
 
 impl NodeOrchestrator {
@@ -4617,6 +4623,7 @@ impl NodeOrchestrator {
             read_pool_health: Arc::new(ReadPoolHealth::new(read_threads)),
             read_budget,
             remote_peer_pool: None,
+            texts: None,
         };
 
         // Discover and hydrate existing shards
@@ -4628,6 +4635,11 @@ impl NodeOrchestrator {
     /// Set the coordinator ActorRef after it is spawned (used for shard registration).
     pub(crate) fn set_coordinator(&mut self, coordinator: ActorRef<ClusterCoordinator>) {
         self.coordinator = Some(coordinator);
+    }
+
+    /// Set the store of MCP text edits a peer's are kept in.
+    pub(crate) fn set_texts(&mut self, texts: Arc<crate::system_store::SystemStore>) {
+        self.texts = Some(texts);
     }
 
     /// Set the shared remote peer pool for cached actor ref lookups.
@@ -5643,6 +5655,25 @@ impl NodeOrchestrator {
                 self.orch_finish_drop(&index, dropped_at).await
             }
             ClientOp::SchemaRecords => self.orch_schema_records().await,
+            ClientOp::ApplyTexts { edits } => {
+                let texts = self.texts.clone();
+                // Off the mailbox: a new edit is a commit to disk.
+                return Answer::Later(Box::pin(async move {
+                    let texts = texts.ok_or_else(texts_not_ready)?;
+                    tokio::task::spawn_blocking(move || texts.merge(edits))
+                        .await
+                        .map_err(|err| OrchestratorError::Io(std::io::Error::other(err)))?
+                        .map(JsonValue::from)
+                        .map_err(|err| {
+                            OrchestratorError::Io(std::io::Error::other(format!("{err:#}")))
+                        })
+                }));
+            }
+            ClientOp::TextsNewerThan { held } => match &self.texts {
+                Some(texts) => serde_json::to_value(texts.newer_than(&held))
+                    .map_err(|err| OrchestratorError::Io(std::io::Error::other(err))),
+                None => Err(texts_not_ready()),
+            },
             ClientOp::GetConfig { index, paths_under } => {
                 self.orch_get_config(&index, paths_under.as_deref()).await
             }

@@ -46,6 +46,22 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
   and still refused where no system index is named beside it. A provisioner grants one only when
   its own list names it. Before, a name starting with `_` was refused.
 
+- **What an agent is told, edited without a build.** The instructions an MCP client receives, the
+  prompt, and the description of every tool and argument have names, and any of them can be
+  replaced while the node runs, with **`cameodb mcp list|show|set|restore|reset`** or
+  **`/_mcp/texts`** (`GET`, and `GET`/`PUT`/`DELETE /_mcp/texts/{name}`; an `admin` key). The
+  defaults stay compiled in and the node stores only what was changed, in `_system/store.redb`
+  under its first data path, with the last ten revisions of each text to go back to. An edit is
+  applied on every node of a cluster, and a node that was down takes it when it connects.
+  - A text may use `{{syntax}}` for the query syntax reference and `{{max_search_limit}}`,
+    `{{max_array_limit}}`, `{{max_federated_indexes}}` and `{{max_queries}}` for the bounds of the
+    node that sends it. An unknown placeholder, an empty text and one past its size bound are
+    refused.
+  - Tool names, arguments, types and bounds are not texts and cannot be edited. A node with no
+    edits sends what it sent before, byte for byte.
+  - The SDK's `list_mcp_texts`, `get_mcp_text`, `set_mcp_text`, `restore_mcp_text` and
+    `reset_mcp_text`.
+
 - **An index adopted by a tenant.** `PUT /_tenants/{tenant}/indexes/{index}` gives an index no
   tenant owns, one loaded by the operator or before its tenant existed, to the tenant, which then
   lists it and counts it against its `max_indexes` and `max_bytes`; `DELETE` releases it, and the
@@ -241,6 +257,10 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
   two that dial each other at once use the same pair of addresses. When the dials collided, macOS
   refused every redial over that pair with "address already in use", and the nodes stayed apart
   for over a minute. A redial now leaves from a port of its own.
+- **A `metadata.redb` that is no longer a database is damage.** With its header overwritten, or the
+  file cut short, the node stopped at start with "Not a redb database" as if the disk had failed.
+  A single node now sets it aside and rebuilds it, and a cluster member names the remedy, as for
+  damage inside the file.
 - **`generate-config` no longer writes the core count of the machine it ran on** as
   `search_threads`, which held a larger server to that many concurrent searches.
 - **The templates of `config-manager.sh` start.** `performance` and `multi-disk`, and the

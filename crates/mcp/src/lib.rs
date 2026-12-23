@@ -11,10 +11,11 @@
 //! - `tools` owns the catalogue: what each tool accepts, and running one against the backend.
 //! - `backend` and `authz` are the host's side of the boundary.
 //! - [`syntax`] and `guidance` are the description: query syntax rendered from one table, and
-//!   the prose an agent is given.
+//!   the prose an agent is given. [`texts`] names each piece of it and takes the host's own in its
+//!   place.
 //!
-//! [`syntax`] is public because the server crate renders the same tables into its own responses.
-//! Nothing else needs to be.
+//! [`syntax`] is public because the server crate renders the same tables into its own responses,
+//! and [`texts`] because it is where an edited text is checked. Nothing else needs to be.
 
 pub mod syntax;
 
@@ -24,6 +25,7 @@ mod guidance;
 mod protocol;
 mod rpc;
 mod session;
+pub mod texts;
 mod tools;
 mod transport;
 

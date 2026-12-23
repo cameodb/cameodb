@@ -1,10 +1,12 @@
 //! The operations MCP exposes, and the records it hands back to the host.
 
+use std::sync::Arc;
+
 use futures::future::BoxFuture;
 use serde::Deserialize;
 use serde_json::Value as JsonValue;
 
-use crate::authz::McpAuthzRef;
+use crate::{authz::McpAuthzRef, texts::McpTexts};
 
 /// Sort specification for search results
 #[derive(Debug, Clone, Deserialize)]
@@ -333,6 +335,14 @@ pub trait McpBackend: Clone + Send + Sync + 'static {
     /// does for `limit`. The default matches the schema descriptions.
     fn default_array_limit(&self) -> usize {
         crate::tools::schema::DEFAULT_ARRAY_LIMIT
+    }
+
+    /// The guidance this host sends in place of the compiled-in texts — see [`crate::texts`].
+    ///
+    /// Asked on every `initialize`, `tools/list` and `prompts/get`, so an edited text reaches
+    /// the next client to ask. The default edits none.
+    fn texts(&self) -> Arc<McpTexts> {
+        Arc::default()
     }
 
     /// May this caller invoke another tool right now, at this cost?

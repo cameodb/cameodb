@@ -443,9 +443,7 @@ fn array_schema(max_array_limit: usize) -> JsonValue {
         "type": "integer",
         "minimum": 0,
         "maximum": max_array_limit,
-        "description": format!(
-            "Most elements kept of each array in a hit, up to {max_array_limit}; the first ones, in stored order, at any depth, unless `matches` leads a cut array with the elements the query matched. A hit that lost elements carries `_truncated_arrays`, naming each shortened array by its path with the length it had. Pass 0 for the lengths without the elements. If omitted, the node's configured default applies, which is 1000 unless an operator changed it."
-        )
+        "description": "Most elements kept of each array in a hit, up to {{max_array_limit}}; the first ones, in stored order, at any depth, unless `matches` leads a cut array with the elements the query matched. A hit that lost elements carries `_truncated_arrays`, naming each shortened array by its path with the length it had. Pass 0 for the lengths without the elements. If omitted, the node's configured default applies, which is 1000 unless an operator changed it."
     })
 }
 
@@ -482,9 +480,7 @@ fn queries_schema(max_search_limit: usize, max_array_limit: usize) -> JsonValue 
         "type": "array",
         "minItems": 1,
         "maxItems": MAX_QUERIES,
-        "description": format!(
-            "Several searches in one call, at most {MAX_QUERIES}, run concurrently and answered as `results`, one answer per search in the order given, each as a single search answers with its `query` first; a search that fails has an `error` in its place and the others still answer. An entry is a query string, or an object with its own `query` and any of `index`, `limit`, `offset`, `fields`, `sort`, `array`, `chars`, `matches`, `metrics`, `grep`; what an entry leaves out is taken from this call's arguments, so shared `fields` are written once. The searches share the bytes of one answer. Give `query` or `queries`, not both."
-        ),
+        "description": "Several searches in one call, at most {{max_queries}}, run concurrently and answered as `results`, one answer per search in the order given, each as a single search answers with its `query` first; a search that fails has an `error` in its place and the others still answer. An entry is a query string, or an object with its own `query` and any of `index`, `limit`, `offset`, `fields`, `sort`, `array`, `chars`, `matches`, `metrics`, `grep`; what an entry leaves out is taken from this call's arguments, so shared `fields` are written once. The searches share the bytes of one answer. Give `query` or `queries`, not both.",
         "items": {
             "oneOf": [
                 { "type": "string", "description": "A query, with this call's other arguments." },
@@ -542,16 +538,12 @@ pub(crate) fn search_index_input_schema(limits: ToolLimits) -> JsonValue {
                 "type": "integer",
                 "minimum": 0,
                 "maximum": max_search_limit,
-                "description": format!(
-                    "Maximum number of results to return, up to {max_search_limit}. Pass 0 for count-only mode (returns total_hits without document data). If omitted, the node's configured default applies, which is 10 unless an operator changed it."
-                )
+                "description": "Maximum number of results to return, up to {{max_search_limit}}. Pass 0 for count-only mode (returns total_hits without document data). If omitted, the node's configured default applies, which is 10 unless an operator changed it."
             },
             "offset": {
                 "type": "integer",
                 "minimum": 0,
-                "description": format!(
-                    "How many hits to skip before the first one returned. With `limit` as the page size, page N is `offset = N * limit`. There are more results when `offset` plus the hits returned is below `total_hits`, and an offset at or past `total_hits` returns an empty page with a `_warning` saying so rather than an error. The engine fetches offset + limit hits, so `offset + limit` must not exceed {max_search_limit} — a deep page costs what a large limit costs. Sorting is what makes a page mean anything: without a `sort` the order is by relevance, which is stable for one query against unchanged data but not across writes. Defaults to 0."
-                )
+                "description": "How many hits to skip before the first one returned. With `limit` as the page size, page N is `offset = N * limit`. There are more results when `offset` plus the hits returned is below `total_hits`, and an offset at or past `total_hits` returns an empty page with a `_warning` saying so rather than an error. The engine fetches offset + limit hits, so `offset + limit` must not exceed {{max_search_limit}} — a deep page costs what a large limit costs. Sorting is what makes a page mean anything: without a `sort` the order is by relevance, which is stable for one query against unchanged data but not across writes. Defaults to 0."
             },
             "fields": {
                 "type": "array",
@@ -582,9 +574,7 @@ pub(crate) fn search_across_indexes_input_schema(limits: ToolLimits) -> JsonValu
                 "type": "array",
                 "minItems": 1,
                 "maxItems": max_federated_indexes,
-                "description": format!(
-                    "The indexes to search, at least one and at most {max_federated_indexes}. An entry is either a bare index name, or an object naming one with a field projection and a sort of its own. Naming the same index twice is refused rather than searched twice."
-                ),
+                "description": "The indexes to search, at least one and at most {{max_federated_indexes}}. An entry is either a bare index name, or an object naming one with a field projection and a sort of its own. Naming the same index twice is refused rather than searched twice.",
                 "items": {
                     "oneOf": [
                         {
@@ -619,16 +609,12 @@ pub(crate) fn search_across_indexes_input_schema(limits: ToolLimits) -> JsonValu
                 "type": "integer",
                 "minimum": 0,
                 "maximum": max_search_limit,
-                "description": format!(
-                    "Maximum total results across all indexes, up to {max_search_limit}. Pass 0 for count-only mode (returns total_hits without document data). If omitted, the node's configured default applies, which is 10 unless an operator changed it."
-                )
+                "description": "Maximum total results across all indexes, up to {{max_search_limit}}. Pass 0 for count-only mode (returns total_hits without document data). If omitted, the node's configured default applies, which is 10 unless an operator changed it."
             },
             "offset": {
                 "type": "integer",
                 "minimum": 0,
-                "description": format!(
-                    "How many hits to skip before the first one returned, applied once after merging across every index — so page N of a federated search is page N of the combined order, not of each index separately. With `limit` as the page size, page N is `offset = N * limit`. Each index is asked for offset + limit hits, so `offset + limit` must not exceed {max_search_limit}. Defaults to 0."
-                )
+                "description": "How many hits to skip before the first one returned, applied once after merging across every index — so page N of a federated search is page N of the combined order, not of each index separately. With `limit` as the page size, page N is `offset = N * limit`. Each index is asked for offset + limit hits, so `offset + limit` must not exceed {{max_search_limit}}. Defaults to 0."
             },
             "array": array_schema(max_array_limit),
             "chars": chars_schema(),
@@ -885,7 +871,8 @@ mod tests {
             assert!(
                 schema["properties"]["limit"]["description"]
                     .as_str()
-                    .is_some_and(|text| text.contains(&hosts_own.max_search_limit.to_string())),
+                    .is_some_and(|text| crate::texts::fill(text, hosts_own)
+                        .contains(&hosts_own.max_search_limit.to_string())),
                 "{label} describes a limit bound that is not the host's: {schema}"
             );
             assert_eq!(
@@ -909,7 +896,8 @@ mod tests {
         assert!(
             indexes["description"]
                 .as_str()
-                .is_some_and(|text| text.contains(&hosts_own.max_federated_indexes.to_string())),
+                .is_some_and(|text| crate::texts::fill(text, hosts_own)
+                    .contains(&hosts_own.max_federated_indexes.to_string())),
             "the described fan-out bound is not the host's: {indexes}"
         );
     }

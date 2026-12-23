@@ -9,6 +9,7 @@ use serde_json::{Value as JsonValue, json};
 use crate::{
     authz::{McpAuthzRef, McpCapability, tool_capability},
     backend::{McpBackend, McpIndexSearchRequest, McpSearchBounds, ToolError},
+    texts::McpTexts,
     tools::limits::{checked_array_limit, checked_search_window},
     tools::schema::{
         DescribeIndexArgs, GetCatalogStatsArgs, ListIndexesArgs, MAX_QUERIES, ResolvedSearch,
@@ -273,8 +274,12 @@ async fn search_many<S: McpBackend>(backend: &S, searches: Vec<ResolvedSearch>) 
 /// Advertising a tool that [`call_tool`] will refuse invites an agent to plan around it and
 /// then fail mid-task. A tool with no row in the capability table is not advertised either —
 /// the deny default applies to the catalogue as much as to the call.
-pub(crate) fn visible_tools(authz: &McpAuthzRef, limits: ToolLimits) -> Vec<JsonValue> {
-    mcp_tools(limits)
+pub(crate) fn visible_tools(
+    authz: &McpAuthzRef,
+    limits: ToolLimits,
+    texts: &McpTexts,
+) -> Vec<JsonValue> {
+    mcp_tools(limits, texts)
         .into_iter()
         .filter(|tool| {
             tool.get("name")
@@ -361,31 +366,27 @@ fn check_index(authz: &McpAuthzRef, index: &str, required: McpCapability) -> Res
     Ok(())
 }
 
-/// What `search_index` does, plus the query reference rendered from [`crate::syntax`].
+/// What `search_index` does, plus the query reference: `{{syntax}}`, filled in from
+/// [`crate::syntax`].
 ///
-/// Rendered rather than written out so this cannot drift from the reference `validate_query`
+/// Filled in rather than written out so this cannot drift from the reference `validate_query`
 /// returns or from the per-field hints on a schema. Kept to the shortest form that is still
 /// actionable, because a tool description sits in the caller's context for the whole session.
-fn search_index_description() -> String {
-    format!(
-        "Full-text search over one CameoDB index.\n\n\
-         `total_hits` counts every match. With `fields`, the hits come as a table: `columns` names \
-         the fields in the order given, then any metadata a hit carries, and `rows` holds one array \
-         per hit in that order, `null` where a hit lacks one. Without `fields`, `hits` holds whole \
-         documents. Hits are in rank order; `_score` comes back only when named in `fields`, to \
-         three significant digits. Each array in a hit keeps at most `array` elements; a hit that \
-         lost elements names them in `_truncated_arrays` with their original lengths, and a cut \
-         array leads with the elements the query matched, their stored positions in \
-         `_matched_elements`. `chars` keeps the head of each long string, and a hit that lost \
-         characters names them in `_truncated_strings`. A query the engine cannot fully interpret \
-         fails rather than returning partial results, and the error names the clause it could not \
-         use.\n\n\
-         Several searches go in one call as `queries`, answered as `results`.\n\n\
-         Call `describe_index` for an index's fields and their types before constructing a query \
-         against unfamiliar data.\n\n{}",
-        crate::syntax::compact_reference()
-    )
-}
+const SEARCH_INDEX_DESCRIPTION: &str = "Full-text search over one CameoDB index.\n\n\
+     `total_hits` counts every match. With `fields`, the hits come as a table: `columns` names \
+     the fields in the order given, then any metadata a hit carries, and `rows` holds one array \
+     per hit in that order, `null` where a hit lacks one. Without `fields`, `hits` holds whole \
+     documents. Hits are in rank order; `_score` comes back only when named in `fields`, to \
+     three significant digits. Each array in a hit keeps at most `array` elements; a hit that \
+     lost elements names them in `_truncated_arrays` with their original lengths, and a cut \
+     array leads with the elements the query matched, their stored positions in \
+     `_matched_elements`. `chars` keeps the head of each long string, and a hit that lost \
+     characters names them in `_truncated_strings`. A query the engine cannot fully interpret \
+     fails rather than returning partial results, and the error names the clause it could not \
+     use.\n\n\
+     Several searches go in one call as `queries`, answered as `results`.\n\n\
+     Call `describe_index` for an index's fields and their types before constructing a query \
+     against unfamiliar data.\n\n{{syntax}}";
 
 /// What `search_across_indexes` adds over `search_index`. The syntax is identical, so it is not repeated.
 fn search_across_indexes_description() -> String {
@@ -451,12 +452,22 @@ fn read_only_tool(
     })
 }
 
-pub(crate) fn mcp_tools(limits: ToolLimits) -> Vec<JsonValue> {
+/// The catalogue as this host sends it: its bounds, and its texts filled in.
+pub(crate) fn mcp_tools(limits: ToolLimits, texts: &McpTexts) -> Vec<JsonValue> {
+    let mut tools = tool_templates(limits);
+    for tool in &mut tools {
+        texts.render_tool(tool, limits);
+    }
+    tools
+}
+
+/// The catalogue with each description a template, as [`crate::texts`] names and fills them.
+pub(crate) fn tool_templates(limits: ToolLimits) -> Vec<JsonValue> {
     vec![
         read_only_tool(
             "search_index",
             "Search Index",
-            search_index_description().into(),
+            SEARCH_INDEX_DESCRIPTION.into(),
             search_index_input_schema(limits),
         ),
         read_only_tool(
@@ -506,7 +517,7 @@ mod tests {
     use crate::tools::schema::{DEFAULT_MAX_FEDERATED_INDEXES, DEFAULT_MAX_SEARCH_LIMIT};
 
     fn advertised_tool_names() -> Vec<String> {
-        mcp_tools(ToolLimits::default())
+        mcp_tools(ToolLimits::default(), &McpTexts::default())
             .iter()
             .filter_map(|tool| tool.get("name").and_then(|name| name.as_str()))
             .map(str::to_string)
@@ -545,7 +556,7 @@ mod tests {
     /// `title` came later. A client on either finds a name, and neither finds a different one.
     #[test]
     fn a_tool_names_itself_the_same_way_twice() {
-        for tool in mcp_tools(ToolLimits::default()) {
+        for tool in mcp_tools(ToolLimits::default(), &McpTexts::default()) {
             let name = tool["name"].as_str().unwrap_or("?");
             let title = tool["title"].as_str().unwrap_or_default();
             assert!(!title.is_empty(), "{name} has no display name");
@@ -571,7 +582,7 @@ mod tests {
     /// the table indents.
     #[test]
     fn no_description_leaks_the_indentation_of_its_source() {
-        for tool in mcp_tools(ToolLimits::default()) {
+        for tool in mcp_tools(ToolLimits::default(), &McpTexts::default()) {
             let name = tool["name"].as_str().unwrap_or("?").to_string();
             let description = tool["description"].as_str().unwrap_or_default();
 
@@ -601,7 +612,7 @@ mod tests {
     /// it. This is the other half of the deny default in the capability table.
     #[test]
     fn a_tool_that_is_not_a_read_must_say_what_it_does() {
-        for tool in mcp_tools(ToolLimits::default()) {
+        for tool in mcp_tools(ToolLimits::default(), &McpTexts::default()) {
             let name = tool["name"].as_str().unwrap_or("?");
             let annotations = &tool["annotations"];
             // The domain is this node's own indexes, whatever is ingested into them.
@@ -789,7 +800,7 @@ mod tests {
         let authz: McpAuthzRef = Arc::new(Scoped("docs"));
         let backend = StubBackend::array_capped(50);
 
-        for tool in visible_tools(&authz, ToolLimits::of(&backend)) {
+        for tool in visible_tools(&authz, ToolLimits::of(&backend), &McpTexts::default()) {
             let name = tool["name"].as_str().unwrap_or("?");
             if !name.starts_with("search") {
                 continue;
@@ -897,7 +908,7 @@ mod tests {
         let authz: McpAuthzRef = Arc::new(Scoped("docs"));
         let backend = StubBackend::capped(25);
 
-        for tool in visible_tools(&authz, ToolLimits::of(&backend)) {
+        for tool in visible_tools(&authz, ToolLimits::of(&backend), &McpTexts::default()) {
             let name = tool["name"].as_str().unwrap_or("?");
             if !name.starts_with("search") {
                 continue;
@@ -1061,7 +1072,7 @@ mod tests {
         let authz: McpAuthzRef = Arc::new(Scoped("docs"));
         let backend = StubBackend::narrowed(3);
 
-        let federated = visible_tools(&authz, ToolLimits::of(&backend))
+        let federated = visible_tools(&authz, ToolLimits::of(&backend), &McpTexts::default())
             .into_iter()
             .find(|tool| tool["name"] == json!("search_across_indexes"))
             .expect("the federated tool is not advertised");
@@ -1102,13 +1113,13 @@ mod tests {
     fn the_catalogue_only_advertises_tools_the_caller_could_call() {
         let reader: McpAuthzRef = Arc::new(Scoped("docs"));
         assert_eq!(
-            visible_tools(&reader, ToolLimits::default()).len(),
-            mcp_tools(ToolLimits::default()).len()
+            visible_tools(&reader, ToolLimits::default(), &McpTexts::default()).len(),
+            mcp_tools(ToolLimits::default(), &McpTexts::default()).len()
         );
 
         // Nothing held, nothing offered. Advertising a tool that the dispatcher will refuse
         // invites an agent to plan around it and fail mid-task.
         let nobody: McpAuthzRef = Arc::new(NoCapabilities);
-        assert!(visible_tools(&nobody, ToolLimits::default()).is_empty());
+        assert!(visible_tools(&nobody, ToolLimits::default(), &McpTexts::default()).is_empty());
     }
 }

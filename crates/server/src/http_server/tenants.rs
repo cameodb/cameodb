@@ -709,7 +709,7 @@ fn check_tenant(authz: Option<&Authz>, tenant: &str) -> Result<(), AppError> {
 }
 
 /// `If-Match: 3` or `If-Match: "3"` — the revision the caller last saw.
-fn if_match(headers: &HeaderMap) -> Result<Option<u64>, AppError> {
+pub(super) fn if_match(headers: &HeaderMap) -> Result<Option<u64>, AppError> {
     let Some(value) = headers.get(axum::http::header::IF_MATCH) else {
         return Ok(None);
     };
@@ -719,9 +719,7 @@ fn if_match(headers: &HeaderMap) -> Result<Option<u64>, AppError> {
         .map(|v| v.trim().trim_matches('"'))
         .and_then(|v| v.parse().ok())
         .map(Some)
-        .ok_or_else(|| {
-            AppError::bad_request("If-Match must be a tenant revision, e.g. If-Match: 3")
-        })
+        .ok_or_else(|| AppError::bad_request("If-Match must be a revision, e.g. If-Match: 3"))
 }
 
 /// The indexes whose schema names `tenant` as owner on any node of the cluster: what removing
@@ -782,7 +780,7 @@ fn with_indexes(view: TenantView, indexes: Vec<String>) -> JsonValue {
 
 /// The response, carrying for the audit trail what the path does not say — the key minted,
 /// the revision written. Never the key.
-fn audited_json(body: Json<JsonValue>, audited: String) -> Response {
+pub(super) fn audited_json(body: Json<JsonValue>, audited: String) -> Response {
     let mut response = body.into_response();
     response.extensions_mut().insert(AuditedQuery(audited));
     response
