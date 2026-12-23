@@ -111,7 +111,34 @@ bind_address = "127.0.0.1"
 # `["*"]` is permitted only on a `local` profile, and warned about there.
 # CORS governs browsers only: no API or MCP client is affected by an empty list.
 cors_allowed_origins = []
+
+# Host names this node answers to while authentication is off, beside addresses, localhost and
+# private names (default: []). See Web pages and a node without keys.
+# allowed_hosts = ["db.example.com"]
 ```
+
+### Web pages and a node without keys
+
+A node with `[security]` off answers whoever reaches it, and on loopback that includes every page
+open in a browser on the machine. Two checks keep such pages out. They apply only while
+authentication is off: with it on, a page holds no key and is refused for that.
+
+- **The name in `Host`.** A page can point a name of its own at `127.0.0.1` (DNS rebinding) and
+  read the node as if it were its own site. The node therefore answers only to names no page can
+  have, and refuses the rest with `421`:
+  - an IP address, `localhost`, and any name of one label, such as a container's (`cameodb-node1`);
+  - a name ending in `.localhost`, `.local` (so a Kubernetes service's full name,
+    `….svc.cluster.local`), `.internal` or `.home.arpa`;
+  - `bind_address`, when it is a name;
+  - the names in `allowed_hosts`: host names alone, no scheme or port. `["*"]` is any name, and
+    `check-config` warns about it.
+- **The page in `Origin`.** A browser lets any page send a `POST` it cannot read the answer to. A
+  request that changes something and carries an `Origin` is refused with `403`, unless the origin is
+  the node's own or is in `cors_allowed_origins`. Programs send no `Origin` and are not affected.
+
+A node without keys that clients reach by a public-style DNS name (`db.example.com`,
+`cameodb.prod.svc`), directly or through a proxy that passes the client's `Host` on, needs that name
+in `allowed_hosts`. `check-config` reports what applies as the `hosts` rule.
 
 ### Size and memory limits
 

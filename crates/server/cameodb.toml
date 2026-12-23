@@ -22,6 +22,9 @@ port = 9480
 # Browser origins allowed to call this node. Empty means no cross-origin access, which
 # is what API and MCP clients want; "*" is rejected outside the local profile.
 cors_allowed_origins = []
+# Host names this node answers to while authentication is off, beside addresses, localhost and
+# private names. Clients that reach it as, say, db.example.com get a 421 until it is listed.
+# allowed_hosts = ["db.example.com"]
 # In-flight bodies are held in memory, so this multiplied by the body ceiling has to fit inside
 # limits.total_memory_limit_mb below. 32 x 128 MB = 4096 MB, which is exactly the budget; at the
 # 128 this file used to carry, the same arithmetic came to 16 GB against a 4 GB limit and

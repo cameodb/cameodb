@@ -311,6 +311,19 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
 
 ### Security
 
+- **A web page can no longer use a node without keys.** With authentication off, which is the
+  default on loopback, any page open in a browser on the machine could reach the node: read
+  everything through DNS rebinding, a name of its own pointed at `127.0.0.1`; and, with no
+  rebinding, write to `POST /api/{index}/document/stream` or call the `/_admin` routes that take
+  no body, since a browser sends such a cross-site `POST` unasked. Now a request whose `Host` is a
+  name a page could have is refused (`421`), and so is a change carrying another site's `Origin`
+  (`403`). Nodes with `[security]` on are unchanged. **Check before upgrading:** a node without
+  keys that clients reach by a DNS name, `db.example.com`, must list it in the new `[network.http]
+  allowed_hosts`. Addresses, `localhost`, one-label names such as a container's, and names under
+  `.localhost`, `.local`, `.internal` and `.home.arpa` need nothing. A browser page of yours that
+  writes to such a node belongs in `cors_allowed_origins`, as it already does to read the answer.
+  `check-config` reports it as the `hosts` rule.
+
 - **serde_json 1.0.154 → 1.0.157**, for three advisories of 2026-12-06. RUSTSEC-2026-0650 is the
   one that reaches the node: parsing a `Value` from untrusted input could overflow the stack, and
   every request body, document and peer message is parsed that way. RUSTSEC-2026-0649

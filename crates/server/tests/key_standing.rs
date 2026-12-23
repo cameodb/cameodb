@@ -380,6 +380,37 @@ async fn a_tenant_is_suspended_and_resumed_whole() {
     assert_eq!(node.search(&agent, "catalog").await.0, 200);
 }
 
+/// With authentication on, neither the host's name nor the page's origin is asked about: a web page
+/// holds no key, and a node behind a public name needs no list of its names.
+#[tokio::test]
+async fn a_node_with_keys_answers_to_any_name() {
+    let node = TestNode::start().await;
+    let get = |key: Option<&str>| {
+        let mut request = http()
+            .get(format!("{}/_indexes", node.url))
+            .header("host", "db.example.com");
+        if let Some(key) = key {
+            request = request.bearer_auth(key);
+        }
+        request.send()
+    };
+    assert_eq!(
+        get(Some(&node.operator)).await.expect("request").status(),
+        200
+    );
+    assert_eq!(get(None).await.expect("request").status(), 401);
+
+    let write = http()
+        .post(format!("{}/api/docs/document/stream", node.url))
+        .header("origin", "https://app.example.com")
+        .bearer_auth(&node.operator)
+        .body("{\"id\": \"a\", \"doc\": {\"t\": \"x\"}}\n")
+        .send()
+        .await
+        .expect("request");
+    assert_eq!(write.status(), 200);
+}
+
 fn keygen(dir: &std::path::Path, role: &str, label: &str) -> (String, std::path::PathBuf) {
     let key_path = dir.join(format!("{label}.key"));
     let hash_path = dir.join(format!("{label}.hash"));

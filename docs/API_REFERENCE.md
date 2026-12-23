@@ -24,6 +24,10 @@ refused. Refusals are:
 Both return `{"error": …, "message": …}`. An unknown path answers `401` without a key and
 `404` with one, so path probing tells an unauthenticated caller nothing.
 
+With authentication off, a node refuses what only a web page would send: `421 Misdirected Request`
+for a `Host` it does not answer to, and `403` for a change carrying another site's `Origin`. See
+[Web pages and a node without keys](CONFIGURATION.md#web-pages-and-a-node-without-keys).
+
 #### Capability required per endpoint
 
 | Method | Path | Capability |

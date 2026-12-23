@@ -332,6 +332,30 @@ pub fn evaluate(config: &CameoDbConfig) -> Result<Posture, String> {
         .is_ok_and(|ring| ring.enabled() && ring.holds(Capability::NodeAdmin));
     let auth_enabled = keyring.as_ref().is_ok_and(|ring| ring.enabled());
 
+    // --- Hosts --------------------------------------------------------------------
+    // What stands between a web page and a node that asks for no key: see `browser_guard`.
+    push(
+        "hosts",
+        if auth_enabled {
+            Outcome::Pass("any host name: a web page holds no key".to_string())
+        } else if http.allowed_hosts.iter().any(|host| host == "*") {
+            Outcome::Warn(
+                "allowed_hosts = [\"*\"] with authentication off: a web page using DNS rebinding \
+                 can read and change everything on this node"
+                    .to_string(),
+            )
+        } else {
+            Outcome::Pass(format!(
+                "addresses, localhost and private names{}; others are refused while \
+                 authentication is off",
+                match http.allowed_hosts.len() {
+                    0 => String::new(),
+                    n => format!(", and {n} listed"),
+                }
+            ))
+        },
+    );
+
     // --- Admin endpoints --------------------------------------------------------
     push(
         "admin_api",
@@ -720,6 +744,14 @@ mod tests {
         let mut internal = config_for(Some(Profile::Internal), "0.0.0.0");
         internal.network.http.cors_allowed_origins = vec!["*".to_string()];
         assert!(cors(&internal).is_fail());
+    }
+
+    #[test]
+    fn any_host_is_warned_about_only_without_keys() {
+        let mut c = config_for(Some(Profile::Local), "127.0.0.1");
+        assert!(matches!(outcome_for(&c, "hosts"), Outcome::Pass(_)));
+        c.network.http.allowed_hosts = vec!["*".to_string()];
+        assert!(matches!(outcome_for(&c, "hosts"), Outcome::Warn(_)));
     }
 
     #[test]

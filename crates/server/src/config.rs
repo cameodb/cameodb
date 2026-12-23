@@ -374,9 +374,18 @@ pub struct HttpConfig {
     #[serde(default)]
     pub request_timeout_secs: Option<u64>,
 
-    /// CORS allowed origins (default: ["*"])
+    /// CORS allowed origins (default: none)
     #[serde(default = "default_cors_allowed_origins")]
     pub cors_allowed_origins: Vec<String>,
+
+    /// Host names this node answers to while authentication is off, beside addresses,
+    /// `localhost`, names of one label and the private suffixes, which it always answers to
+    /// (default: none). `["*"]` is any name.
+    ///
+    /// A page using DNS rebinding reaches a node under a public name of its own, and a node that
+    /// asks for no key has nothing else to tell it by. Not read when `[security]` is on.
+    #[serde(default)]
+    pub allowed_hosts: Vec<String>,
 
     /// Maximum concurrent in-flight HTTP requests (default: 128).
     ///
@@ -1572,6 +1581,25 @@ impl CameoDbConfig {
             }
         }
 
+        // A host with a scheme or a port in it would match nothing, and the node would refuse the
+        // very name the operator listed.
+        for host in &self.network.http.allowed_hosts {
+            let is_name = !host.is_empty()
+                && host
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+            if host != "*" && !is_name {
+                return Err(ConfigError::NetworkConfig {
+                    message: format!(
+                        "invalid allowed_hosts entry '{host}': write the host name alone, such as \
+                         \"db.example.com\", with no scheme, port or wildcard (\"*\" alone is \
+                         any name)"
+                    ),
+                }
+                .into());
+            }
+        }
+
         // Validate the cluster PSK by loading it through exactly the same path the swarm
         // will use at startup. Re-implementing the format check here is what previously
         // left three copies of the same rules free to drift apart.
@@ -1854,6 +1882,7 @@ impl Default for HttpConfig {
             request_timeout_secs: None,
             max_concurrent_requests: default_http_max_concurrent_requests(),
             cors_allowed_origins: default_cors_allowed_origins(),
+            allowed_hosts: Vec::new(),
             admin_enabled: default_admin_enabled(),
             tls: TlsConfig::default(),
             max_body_size_mb: None,

@@ -6,6 +6,7 @@
 //! and live in `crate::mcp`.
 
 mod admin;
+mod browser_guard;
 mod catalogue;
 mod door;
 mod error;

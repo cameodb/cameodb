@@ -36,6 +36,7 @@ use crate::http_server::admin::{
     admin_index_merge_handler, admin_keys_reload_handler, admin_memory_handler,
     admin_memory_purge_handler, admin_workers_handler,
 };
+use crate::http_server::browser_guard::{self, BrowserGuard};
 use crate::http_server::catalogue::{
     create_config_handler, delete_index_handler, get_config_handler, list_cluster_indexes_handler,
     list_indexes_handler, update_schema_handler,
@@ -74,6 +75,11 @@ pub struct RouterConfig<'a> {
     pub max_body_size_mb: usize,
     /// Allowed CORS origins, from `[network.http]`.
     pub cors_allowed_origins: &'a [String],
+    /// Names this node answers to with authentication off, from `[network.http]`, beside the
+    /// ones no web page can hold and `bind_address`. See `browser_guard`.
+    pub allowed_hosts: &'a [String],
+    /// What the HTTP listener is bound to: when it is a name, one the node answers to.
+    pub bind_address: &'a str,
     /// Maximum concurrent in-flight HTTP requests.
     pub max_concurrent_requests: usize,
     /// How long one request may take before it is answered `408`. Also derived.
@@ -94,6 +100,8 @@ pub fn create_router(state: AppState, config: &RouterConfig<'_>) -> (Router, Mcp
     let &RouterConfig {
         max_body_size_mb,
         cors_allowed_origins,
+        allowed_hosts,
+        bind_address,
         max_concurrent_requests,
         request_timeout_secs,
         admin_enabled,
@@ -108,6 +116,12 @@ pub fn create_router(state: AppState, config: &RouterConfig<'_>) -> (Router, Mcp
     let audit = Arc::clone(&state.audit);
     let keyring = Arc::clone(&state.keyring);
     let oauth = state.oauth.clone();
+    let browser_guard = BrowserGuard::new(
+        Arc::clone(&keyring),
+        allowed_hosts,
+        bind_address,
+        cors_allowed_origins,
+    );
 
     // Concurrency limiter: rejects with 503 when too many requests are in flight.
     //
@@ -394,6 +408,13 @@ pub fn create_router(state: AppState, config: &RouterConfig<'_>) -> (Router, Mcp
             crate::authz::authorize,
         ))
         .layer(cors_layer)
+        // With authentication off, refuse what only a web page would send: another site's name in
+        // `Host`, or another site's page changing something. Outside CORS, whose answer to a
+        // preflight is not one to give a request for somebody else's host.
+        .layer(axum::middleware::from_fn_with_state(
+            browser_guard,
+            browser_guard::guard,
+        ))
         // Convert a panic in a handler or any inner layer into a 500 rather than a dropped
         // connection. Placed just inside the trace layer, so a caught panic is logged as a
         // normal 500 response and outside every other layer, so a panic in auth, the

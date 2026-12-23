@@ -884,6 +884,8 @@ async fn run(args: Vec<String>) -> Result<()> {
         &http_server::RouterConfig {
             max_body_size_mb: cameodb_config.effective_max_body_size_mb(),
             cors_allowed_origins: &cameodb_config.network.http.cors_allowed_origins,
+            allowed_hosts: &cameodb_config.network.http.allowed_hosts,
+            bind_address: &cameodb_config.network.http.bind_address,
             max_concurrent_requests: cameodb_config.network.http.max_concurrent_requests,
             request_timeout_secs: cameodb_config.effective_request_timeout_secs(),
             admin_enabled: cameodb_config.network.http.admin_enabled,

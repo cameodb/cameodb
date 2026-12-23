@@ -1396,6 +1396,27 @@ max_response_bytes = 16777216
         assert!(err.to_string().contains("cors"), "{}", err);
     }
 
+    #[test]
+    fn an_allowed_host_is_a_name_alone() {
+        let with = |host: &str| {
+            let mut config = CameoDbConfig::default();
+            config.network.http.allowed_hosts = vec![host.to_string()];
+            config.validate()
+        };
+        for good in ["db.example.com", "DB_1.example.com", "*"] {
+            assert!(with(good).is_ok(), "{good}");
+        }
+        for bad in [
+            "https://db.example.com",
+            "db.example.com:9480",
+            "*.example.com",
+            "",
+        ] {
+            let err = with(bad).expect_err(bad).to_string();
+            assert!(err.contains("allowed_hosts"), "{err}");
+        }
+    }
+
     /// An empty origin list used to be a config error, which pushed operators towards
     /// "*". It is now the default and must validate.
     #[test]

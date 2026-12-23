@@ -6187,3 +6187,79 @@ async fn a_memory_purge_reaches_jemalloc_with_and_without_force() {
         }
     }
 }
+
+/// A page open in a browser on the node's own machine cannot use a node that asks for no key
+/// (ROADMAP Z1): not under a name of its own pointed at loopback, and not by posting to it
+/// cross-site, which needs no preflight on a route that reads a raw body or none. The same
+/// requests with no browser behind them, or from the node's own page, are served.
+#[tokio::test]
+async fn a_web_page_cannot_use_a_node_without_keys() {
+    let node = TestNode::start("").await;
+    with_tls_provider();
+    let http = reqwest::Client::new();
+    let own = node.url.trim_start_matches("http://").to_string();
+
+    // DNS rebinding: the page's own name, on the node's address.
+    for path in [
+        "/_indexes",
+        "/_cluster/health",
+        "/_admin/memory",
+        "/nowhere",
+    ] {
+        let get = |host: &str| {
+            http.get(format!("{}{path}", node.url))
+                .header("host", host)
+                .send()
+        };
+        let refused = get("evil.example:9480").await.expect("request");
+        assert_eq!(refused.status(), 421, "{path}");
+        let body: serde_json::Value = refused.json().await.expect("json");
+        assert!(
+            body["error"].as_str().unwrap().contains("allowed_hosts"),
+            "the refusal names the setting: {body}"
+        );
+        let answered = get("localhost:9480").await.expect("request");
+        assert_ne!(answered.status(), 421, "{path}");
+    }
+
+    // A cross-site POST, sent as a form would send it.
+    let write = |id: &str, origin: Option<&str>| {
+        let mut request = http
+            .post(format!("{}/api/victim/document/stream", node.url))
+            .header("content-type", "text/plain")
+            .body(format!("{{\"id\": \"{id}\", \"doc\": {{\"t\": \"x\"}}}}\n"));
+        if let Some(origin) = origin {
+            request = request.header("origin", origin);
+        }
+        request.send()
+    };
+    for origin in ["https://evil.example", "null"] {
+        let refused = write("planted", Some(origin)).await.expect("request");
+        assert_eq!(refused.status(), 403, "{origin}");
+    }
+    let purge = http
+        .post(format!("{}/_admin/memory/purge", node.url))
+        .header("origin", "https://evil.example")
+        .send()
+        .await
+        .expect("request");
+    assert_eq!(purge.status(), 403);
+
+    let same_page = format!("http://{own}");
+    for (id, origin) in [("plain", None), ("page", Some(same_page.as_str()))] {
+        let served = write(id, origin).await.expect("request");
+        assert_eq!(served.status(), 200, "{id}");
+    }
+    let found = |id: &str| {
+        let query = json!({"query": format!("id:{id}")});
+        let node = &node;
+        async move { post_json(node, "/api/victim/search", query).await.1["total_hits"].clone() }
+    };
+    assert_eq!(found("plain").await, 1);
+    assert_eq!(found("page").await, 1);
+    assert_eq!(
+        found("planted").await,
+        0,
+        "nothing the other site sent was written"
+    );
+}

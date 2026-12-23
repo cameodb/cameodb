@@ -45,6 +45,9 @@ max_concurrent_requests = 32
 # Empty = no cross-origin browser access (does not affect API/MCP clients).
 # "*" is accepted only under the local profile.
 cors_allowed_origins = []
+# Host names this node answers to while authentication is off, beside addresses, localhost and
+# private names. Clients that reach it as, say, db.example.com get a 421 until it is listed.
+# allowed_hosts = ["db.example.com"]
 
 # Mount the /_admin/* routes (memory purge, writer eviction). Off removes them entirely
 # rather than refusing them. When [security] is enabled they require a node-admin key.

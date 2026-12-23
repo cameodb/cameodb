@@ -26,6 +26,9 @@ max_concurrent_requests = 32
 # The "internal" and "external" profiles both reject "*". Name the origins that need it:
 #   cors_allowed_origins = ["https://app.example.com"]
 cors_allowed_origins = []
+# Host names this node answers to while authentication is off, beside addresses, localhost and
+# private names. Clients that reach it as, say, db.example.com get a 421 until it is listed.
+# allowed_hosts = ["db.example.com"]
 
 # Authentication. Off by default; every route except /_cluster/health requires
 # `Authorization: Bearer <key>` once enabled. Required by the "external" profile.
