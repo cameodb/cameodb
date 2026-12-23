@@ -1279,14 +1279,16 @@ pub enum ClientOp {
     /// What this node holds for every index, dropped indexes' records included — see
     /// [`storage::SchemaRecord`]. Nodes compare them when they connect.
     SchemaRecords,
-    /// Keep these MCP text edits, each where it is newer than the one this node holds: sent by
-    /// the node an edit was made on. See [`crate::system_store`].
-    ApplyTexts {
-        edits: Vec<crate::system_store::TextEdit>,
+    /// Keep these edits of one kind, each where it is newer than the one this node holds: sent
+    /// by the node an edit was made on. See [`crate::system_store`].
+    ApplyEdits {
+        kind: crate::system_store::Kind,
+        edits: Vec<crate::system_store::Edit>,
     },
-    /// The MCP text edits this node holds that the sender, holding `held`, does not.
-    TextsNewerThan {
-        held: Vec<crate::system_store::TextStamp>,
+    /// The edits of one kind this node holds that the sender, holding `held`, does not.
+    EditsNewerThan {
+        kind: crate::system_store::Kind,
+        held: Vec<crate::system_store::Stamp>,
     },
     /// Get index configuration/schema
     GetConfig {

@@ -68,6 +68,20 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
   - The SDK's `list_mcp_texts`, `get_mcp_text`, `set_mcp_text`, `restore_mcp_text` and
     `reset_mcp_text`.
 
+- **What an index answers an agent that does not say.** An answer shape sets the `fields`, `limit`
+  and `chars` an MCP search uses where its call names none, a `note` returned with the index's
+  answers, and whether `describe_index` carries its `hints`. One is set for all indexes, and one
+  for any index where it differs, each setting looked up apart; with **`cameodb mcp shape
+  list|show|set|restore|reset`** or **`/_mcp/shapes`** (an `admin` key), kept and applied on every
+  node as the texts are, from the next call on. An index with nothing set answers as before.
+  - The call wins, and `fields: ["*"]` asks for whole documents. An answer names what was filled in
+    as `defaults_applied`, and `describe_index` gives the values as `answer_defaults`.
+  - `search_across_indexes` takes each index's own `fields`, `chars` and note, and the `limit` set
+    for all.
+  - The HTTP search routes are not affected.
+  - The SDK's `list_answer_shapes`, `get_answer_shape`, `set_answer_shape`, `restore_answer_shape`
+    and `reset_answer_shape`.
+
 - **An index adopted by a tenant.** `PUT /_tenants/{tenant}/indexes/{index}` gives an index no
   tenant owns, one loaded by the operator or before its tenant existed, to the tenant, which then
   lists it and counts it against its `max_indexes` and `max_bytes`; `DELETE` releases it, and the

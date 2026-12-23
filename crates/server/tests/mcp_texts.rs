@@ -119,6 +119,16 @@ label = "agent"
         search.unwrap()["inputSchema"]["properties"]["limit"].clone()
     }
 
+    /// What a tool answers, as the agent reads it.
+    async fn tool(&self, key: &str, name: &str, arguments: Value) -> Value {
+        let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                          "params": {"name": name, "arguments": arguments}});
+        let (_, mut answer) = self.call(key, "POST", "/mcp", Some(body)).await;
+        let result = answer["result"].take();
+        assert_eq!(result["isError"], json!(false), "{name}: {result}{answer}");
+        serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap()
+    }
+
     /// `cameodb mcp …` against this node, as an operator types it.
     fn cli(&self, key: &str, args: &[&str]) -> (bool, String) {
         let output = Command::new(env!("CARGO_BIN_EXE_cameodb"))
@@ -285,4 +295,214 @@ async fn an_edited_text_is_what_every_node_sends() {
     let (done, said) = second.cli(&admin, &["restore", "instructions", "--revision", "1"]);
     assert!(done, "{said}");
     assert_eq!(first.instructions(&agent).await, "Search, then answer.");
+}
+
+/// What the operator sets for all indexes and for one is what a call that does not say is
+/// answered with, on every node, and never what a call that says is.
+#[tokio::test]
+async fn an_answer_shape_fills_in_what_a_call_leaves_out() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (admin, agent) = (keygen(dir.path(), "admin"), keygen(dir.path(), "reader"));
+    let ports = [common::reserve_port(), common::reserve_port()];
+    let (first, second) = tokio::join!(
+        Node::start(dir.path(), "first", ports[0], ports),
+        Node::start(dir.path(), "second", ports[1], ports),
+    );
+    tokio::join!(
+        first.meets_the_other(&admin),
+        second.meets_the_other(&admin)
+    );
+    let text = "word ".repeat(40);
+    for index in ["books", "news"] {
+        let docs: Vec<Value> = (0..12)
+            .map(|n| {
+                json!({"id": format!("{index}-{n}"),
+                       "doc": {"title": format!("Title {n}"), "body": text}})
+            })
+            .collect();
+        let path = format!("/api/{index}/_bulk");
+        let (status, body) = first.call(&admin, "POST", &path, Some(json!(docs))).await;
+        assert_eq!(status, 200, "{body}");
+    }
+    let all = json!({"index": "books", "query": "word"});
+    for node in [&first, &second] {
+        eventually("the documents are searched", async || {
+            let both = json!({"indexes": ["books", "news"], "query": "word", "limit": 0});
+            node.tool(&agent, "search_across_indexes", both).await["total_hits"] == json!(24)
+        })
+        .await;
+    }
+
+    // Nothing set: whole documents, ten of them, and no word of defaults.
+    let plain = first.tool(&agent, "search_index", all.clone()).await;
+    assert_eq!(plain["hits"].as_array().unwrap().len(), 10, "{plain}");
+    assert_eq!(plain["hits"][0]["body"], json!(text));
+    let described = json!({"index": "books"});
+    let plain_description = first
+        .tool(&agent, "describe_index", described.clone())
+        .await;
+    for (answer, keys) in [
+        (&plain, ["defaults_applied", "note"]),
+        (&plain_description, ["answer_defaults", "note"]),
+    ] {
+        assert!(keys.iter().all(|key| answer.get(key).is_none()), "{answer}");
+    }
+
+    // For all indexes, through the API; for one of them, from the command line, through the
+    // other node, one setting at a time.
+    let shape = json!({"shape": {"limit": 3, "chars": 20, "hints": false}});
+    let (status, body) = first
+        .call(&admin, "PUT", "/_mcp/shapes/*", Some(shape))
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        (&body["revision"], &body["nodes"], &body["warnings"]),
+        (&json!(1), &json!(2), &json!([])),
+        "{body}"
+    );
+    let (done, said) = second.cli(
+        &admin,
+        &["shape", "set", "books", "--fields", "title,colour"],
+    );
+    assert!(done && said.contains("no field 'colour'"), "{said}");
+    let (done, said) = second.cli(&admin, &["shape", "set", "books", "--note", "By edition."]);
+    assert!(done, "{said}");
+
+    for node in [&first, &second] {
+        let answer = node.tool(&agent, "search_index", all.clone()).await;
+        assert_eq!(answer["columns"], json!(["title"]), "{answer}");
+        assert_eq!(answer["rows"].as_array().unwrap().len(), 3);
+        assert_eq!(answer["total_hits"], json!(12));
+        assert_eq!(
+            answer["defaults_applied"],
+            json!(["fields", "chars", "limit"])
+        );
+        assert_eq!(answer["note"], "By edition.");
+
+        // The index without a record of its own takes the one for all.
+        let news = json!({"index": "news", "query": "word"});
+        let news = node.tool(&agent, "search_index", news).await;
+        assert_eq!(news["defaults_applied"], json!(["chars", "limit"]));
+        assert_eq!(news["hits"][0]["body"], json!(&text[..20]), "{news}");
+        assert!(news.get("note").is_none());
+
+        let mut description = node.tool(&agent, "describe_index", described.clone()).await;
+        assert_eq!(
+            description["answer_defaults"],
+            json!({"fields": ["title", "colour"], "limit": 3, "chars": 20, "hints": false})
+        );
+        assert_eq!(description["note"], "By edition.");
+        assert!(description.get("query_hints").is_none());
+        assert!(description.get("tokenizer_hints").is_none());
+        assert_eq!(description["fields"].take(), plain_description["fields"]);
+    }
+
+    // The call wins, setting by setting, inline or as an argument.
+    let said = json!({"index": "books", "query": "word limit 1", "fields": ["id"], "chars": 9000});
+    let answer = first.tool(&agent, "search_index", said).await;
+    assert_eq!(answer["columns"], json!(["id"]));
+    assert_eq!(answer["rows"].as_array().unwrap().len(), 1);
+    assert!(answer.get("defaults_applied").is_none(), "{answer}");
+    let whole = json!({"index": "books", "query": "word", "fields": ["*"], "chars": 9000});
+    let answer = first.tool(&agent, "search_index", whole).await;
+    assert_eq!(answer["hits"][0]["body"], json!(text), "{answer}");
+    let count = json!({"index": "books", "query": "word", "limit": 0});
+    let answer = first.tool(&agent, "search_index", count).await;
+    assert!(answer.get("defaults_applied").is_none(), "{answer}");
+
+    // Several searches say the note once; several indexes say whose is what.
+    let several = json!({"index": "books", "queries": ["word", "title"]});
+    let answer = second.tool(&agent, "search_index", several).await;
+    assert_eq!(answer.to_string().matches("By edition.").count(), 1);
+    let both = json!({"indexes": ["books", "news"], "query": "word"});
+    let answer = second.tool(&agent, "search_across_indexes", both).await;
+    assert_eq!(answer["hits"].as_array().unwrap().len(), 3, "{answer}");
+    assert_eq!(
+        answer["defaults_applied"],
+        json!({"*": ["limit"], "books": ["fields", "chars"], "news": ["chars"]})
+    );
+    assert_eq!(answer["notes"], json!({"books": "By edition."}));
+    for hit in answer["hits"].as_array().unwrap() {
+        assert_eq!(
+            hit.get("body").is_none(),
+            hit["_index_source"] == "books",
+            "{hit}"
+        );
+    }
+    // Fields on both, whoever chose them, make one table.
+    let table = json!({"indexes": ["books", {"index": "news", "fields": ["id"]}],
+                       "query": "word", "limit": 24});
+    let answer = first.tool(&agent, "search_across_indexes", table).await;
+    // After the source, in the order the first hits carry them.
+    let mut columns: Vec<&str> = answer["columns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(columns[0], "_index_source");
+    columns.sort_unstable();
+    assert_eq!(columns, ["_index_source", "id", "title"]);
+    assert_eq!(answer["rows"].as_array().unwrap().len(), 24);
+
+    // Fields the index no longer has are given up rather than answered with empty rows.
+    let gone = json!({"shape": {"fields": ["colour"]}});
+    let (_, body) = first
+        .call(&admin, "PUT", "/_mcp/shapes/books", Some(gone))
+        .await;
+    assert_eq!(body["revision"], json!(3), "{body}");
+    let answer = second.tool(&agent, "search_index", all.clone()).await;
+    assert_eq!(
+        answer["hits"][0]["title"].as_str().map(|t| &t[..5]),
+        Some("Title")
+    );
+    assert_eq!(answer["defaults_applied"], json!(["chars", "limit"]));
+
+    let (_, shown) = first.cli(&admin, &["shape", "show", "books"]);
+    assert!(shown.contains("no field 'colour'"), "{shown}");
+
+    // Over HTTP nothing changed.
+    let search = json!({"query": "word"});
+    let (_, answer) = first
+        .call(&agent, "POST", "/api/books/search", Some(search))
+        .await;
+    assert_eq!(answer["hits"].as_array().unwrap().len(), 10);
+    assert_eq!(answer["hits"][0]["body"], json!(text));
+
+    // Refused, by name, and only an administrator's to change.
+    for (index, shape, reason) in [
+        ("*", json!({"fields": ["title"]}), "named index"),
+        ("books", json!({"colour": 1}), "colour"),
+        ("books", json!({"limit": 78}), "at most 77"),
+        ("no%20such", json!({"limit": 1}), "index name"),
+    ] {
+        let path = format!("/_mcp/shapes/{index}");
+        let (status, body) = first
+            .call(&admin, "PUT", &path, Some(json!({ "shape": shape })))
+            .await;
+        assert_eq!(status, 400, "{body}");
+        assert!(body.to_string().contains(reason), "{body}");
+    }
+    for path in ["/_mcp/shapes", "/_mcp/shapes/books"] {
+        assert_eq!(first.call(&agent, "GET", path, None).await.0, 403);
+    }
+
+    // Reset, both, and the answers are as they were; what was set can be put back.
+    for args in [vec!["shape", "reset"], vec!["shape", "reset", "books"]] {
+        let (done, said) = first.cli(&admin, &args);
+        assert!(done, "{said}");
+    }
+    let mut again = second.tool(&agent, "search_index", all.clone()).await;
+    assert_eq!(again["hits"].as_array().unwrap().len(), 10);
+    again["hits"] = plain["hits"].clone();
+    assert_eq!(again, plain);
+    assert_eq!(
+        second.tool(&agent, "describe_index", described).await["query_hints"],
+        plain_description["query_hints"]
+    );
+    let restore = ["shape", "restore", "books", "--revision", "2"];
+    let (done, said) = second.cli(&admin, &restore);
+    assert!(done, "{said}");
+    let answer = first.tool(&agent, "search_index", all).await;
+    assert_eq!(answer["defaults_applied"], json!(["fields"]), "{answer}");
 }

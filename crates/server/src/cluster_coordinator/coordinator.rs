@@ -61,8 +61,8 @@ pub struct ClusterCoordinator {
     /// because shutdown releases a store's files only when the orchestrator's handle is the
     /// last; a strong one here kept every store open past the shutdown that reported it closed.
     pub(crate) local_stores: Vec<std::sync::Weak<storage::HybridStore>>,
-    /// This node's MCP text edits — see [`super::sweep_texts`].
-    pub(crate) texts: Option<Arc<crate::system_store::SystemStore>>,
+    /// What this node holds of the edited texts and answer shapes — see [`super::sweep_edits`].
+    pub(crate) system_store: Option<Arc<crate::system_store::SystemStore>>,
     /// Nodes whose shards this node refused to take into its ring (V1). Kept out of the node
     /// registry, and told once.
     pub(crate) refused_nodes: std::collections::HashSet<Uuid>,
@@ -126,7 +126,7 @@ impl ClusterCoordinator {
             snapshot_writer: None,
             remote_peer_pool: None,
             local_stores: Vec::new(),
-            texts: None,
+            system_store: None,
             refused_nodes: std::collections::HashSet::new(),
         }
     }
@@ -263,7 +263,7 @@ impl ClusterCoordinator {
             snapshot_writer: None,
             remote_peer_pool: None,
             local_stores: Vec::new(),
-            texts: None,
+            system_store: None,
             refused_nodes: std::collections::HashSet::new(),
         }
     }
@@ -1269,14 +1269,14 @@ impl Message<PeerDiscovered> for ClusterCoordinator {
         self.evaluate_and_transition_state();
 
         // A peer back from being down may hold an index dropped meanwhile, or this node may:
-        // compare schema records once its orchestrator is reachable, and take the MCP text edits
-        // this node missed. The timer catches a peer that is not by then.
+        // compare schema records once its orchestrator is reachable, and take the edits of
+        // MCP texts and answer shapes this node missed. The timer catches a peer that is not by then.
         let weak = ctx.actor_ref().downgrade();
         self.spawn_peer_task(async move {
             tokio::time::sleep(SCHEMA_SWEEP_AFTER_CONNECT).await;
             if let Some(coordinator) = weak.upgrade() {
                 super::sweep_schemas(&coordinator).await;
-                super::sweep_texts(&coordinator).await;
+                super::sweep_edits(&coordinator).await;
             }
         });
 
@@ -1390,7 +1390,7 @@ impl Message<SetLocalOrchestrator> for ClusterCoordinator {
         info!("ClusterCoordinator: received local orchestrator reference");
         self.local_orchestrator = Some(msg.orchestrator);
         self.local_stores = msg.stores.iter().map(Arc::downgrade).collect();
-        self.texts = Some(msg.texts);
+        self.system_store = Some(msg.system_store);
     }
 }
 
@@ -1449,7 +1449,7 @@ impl Message<GetDeleteTargets> for ClusterCoordinator {
                 })
                 .collect(),
             pool: self.remote_peer_pool.clone(),
-            texts: self.texts.clone(),
+            system_store: self.system_store.clone(),
         }
     }
 }
@@ -2071,8 +2071,9 @@ where
 
 /// How long after a peer connects its schema records are compared with this node's.
 const SCHEMA_SWEEP_AFTER_CONNECT: std::time::Duration = std::time::Duration::from_secs(2);
-/// How often each node compares its schema records and MCP texts with its peers' — see
-/// `sweep_schemas` and `sweep_texts`.
+/// How often each node compares its schema records, MCP texts and answer shapes with
+/// its peers' — see
+/// `sweep_schemas` and `sweep_edits`.
 const SCHEMA_SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 
 impl Message<StartPeriodicSync> for ClusterCoordinator {
@@ -2110,7 +2111,7 @@ async fn sweep_schemas_every(weak: WeakActorRef<ClusterCoordinator>, phase: std:
             break;
         };
         super::sweep_schemas(&coordinator).await;
-        super::sweep_texts(&coordinator).await;
+        super::sweep_edits(&coordinator).await;
     }
 }
 

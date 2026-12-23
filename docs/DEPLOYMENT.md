@@ -776,10 +776,10 @@ integrity check every time it starts, before reading it.
   the file from a backup taken while the node was stopped, or rebuild the node: move its data
   directory aside and start it empty.
 
-`_system/store.redb`, beside it, holds the node's edited MCP texts and no documents. Damaged, it is
-set aside the same way, as `store.redb.damaged-<UTC timestamp>`, on a cluster member too: the node
-starts with the default texts, and takes the edits back from its peers when it connects. On a single node,
-make them again.
+`_system/store.redb`, beside it, holds the node's edited MCP texts and answer shapes, and no documents.
+Damaged, it is set aside the same way, as `store.redb.damaged-<UTC timestamp>`, on a cluster member
+too: the node starts with the defaults, and takes the edits back from its peers when it connects. On
+a single node, make them again.
 
 Two processes writing one data directory damage it this way; the node now refuses a second
 process on its directories — see "One process per data directory".

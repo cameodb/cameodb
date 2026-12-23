@@ -146,6 +146,11 @@ const ROUTES: &[RouteRule] = &[
     rule("GET",    "/_mcp/texts/{name}",                Access::Needs(Capability::NodeAdmin)),
     rule("PUT",    "/_mcp/texts/{name}",                Access::Needs(Capability::NodeAdmin)),
     rule("DELETE", "/_mcp/texts/{name}",                Access::Needs(Capability::NodeAdmin)),
+    // And what it is answered with when its call does not say, for all indexes or one.
+    rule("GET",    "/_mcp/shapes",                      Access::Needs(Capability::NodeAdmin)),
+    rule("GET",    "/_mcp/shapes/{name}",               Access::Needs(Capability::NodeAdmin)),
+    rule("PUT",    "/_mcp/shapes/{name}",               Access::Needs(Capability::NodeAdmin)),
+    rule("DELETE", "/_mcp/shapes/{name}",               Access::Needs(Capability::NodeAdmin)),
 
     // Keys, with no tenant or in one. Outside `/_admin`, which the `external` profile
     // unmounts: a provisioning service manages keys on exactly the nodes that face the

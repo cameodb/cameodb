@@ -10444,8 +10444,8 @@ the file is created by the first edit and opened per write. A damaged one is set
 **Changed from the plan:** edits reach every node now. The plan left distribution to
 [R3](../ROADMAP.md#r3--changes-reach-every-node) and had health report nodes that differ; but the texts are edited
 as an index's descriptions are, and those are the cluster's, not a node's. Smaller than R3 because no
-edit is a revocation: a node behind for a moment sends an older sentence. `ClientOp::ApplyTexts`
-carries an edit to the peers; `TextsNewerThan` takes what a node missed, asked when a peer connects
+edit is a revocation: a node behind for a moment sends an older sentence. `ClientOp::ApplyEdits`
+carries an edit to the peers; `EditsNewerThan` takes what a node missed, asked when a peer connects
 and on the schema sweep's timer. The higher revision stands, then the higher node id.
 
 **Rejected:** one private shard per node for both. In a cluster its indexes would answer on one node
@@ -10477,3 +10477,50 @@ for an edit and a reset has both after it starts.
 
 **The cost:** a client reads its texts when it connects and is not told of a change
 (`tools/list_changed` is not advertised), so an edit reaches it at its next session.
+
+### Z4 — Answer shapes declared, not compiled
+
+✅ **Done 2026-12-23, for 0.4.0.** What an index returns to an agent whose call does not say, set by
+the operator with `cameodb mcp shape` or `/_mcp/shapes` (`node-admin`): `fields`, `limit`, `chars`, a
+`note`, and whether `describe_index` carries its `hints`. The record `*` holds for every index; an
+index's own holds only what differs; each setting is looked up apart, then the default stands.
+
+```json
+{ "limit": 10, "chars": 300, "hints": false }                                  // *
+{ "fields": ["title", "author", "year"], "note": "One document per edition." } // books
+```
+
+- *Z3's store, for a second kind* (`Kind` in `crates/server/src/system_store.rs`): a shape is an edit
+  whose text is JSON, in a table of its own, so revisions, history, `If-Match` and the way to the
+  other nodes are the same code. `ApplyTexts` and `TextsNewerThan`, never released, became
+  `ApplyEdits` and `EditsNewerThan`, which name the kind.
+- *The call wins*, and the answer names what was filled in as `defaults_applied`; the values are in
+  `describe_index`, once, as `answer_defaults`. Not access control.
+- *Not removable:* `errors`, `total_hits`, warnings and truncation marks. The node's bounds hold. The
+  HTTP API is unchanged.
+- *In a call of several searches* an index says its note once.
+
+**Settled when built:**
+
+- **Whole documents need a way to be asked for** once an index has fields of its own, since naming
+  none now means those. `fields: ["*"]`, over MCP.
+- **`search_across_indexes`:** `fields`, `chars` and the note are each index's own; one answer has
+  one window, so `limit` is that of `*`. The answer is a table when every index has fields, whoever
+  chose them.
+- **A field the index does not have** is a warning when the shape is set and when it is shown, not a
+  refusal: a shape may be written before its index is. It adds nothing to an answer. Where no hit has
+  any of the fields set, the search runs again for whole documents, since rows of nothing would read
+  as a result.
+- **An index's `note` may be empty**, which is none where `*` has one.
+
+**Left out:** renaming and reordering keys, which saves nothing (the envelope is about 45 characters)
+and parts the answer from what the tool descriptions say of it; and any template or script language.
+
+**Checked:** with nothing set, an answer has no key it did not have, and is the same again after a
+reset; a shape set through either of two nodes is applied by both; each setting gives way to the
+call's own, inline or as an argument.
+
+Measured before it was built, on this repository's code index (11,339 rows, 52 fields), four searches
+of ten hits: 20,300 characters on average with no `fields`, 11,700 with texts cut at 300, 1,200 with
+five fields as a table. `describe_index` returned 18,200, about 40% of it hints. The gain is for calls
+that name no fields, on indexes of wide or long documents.

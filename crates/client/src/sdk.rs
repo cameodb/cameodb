@@ -1135,6 +1135,68 @@ impl CameoClient {
             .await
     }
 
+    /// Every answer shape that is set: what an index answers over MCP to a call that does not
+    /// say, for one index or, as `*`, for all.
+    pub async fn list_answer_shapes(&self) -> Result<JsonValue> {
+        let url = self.base_url.join("_mcp/shapes")?;
+        self.send_json(self.http.get(url), "Listing the answer shapes")
+            .await
+    }
+
+    /// The answer shape of one index, or of `*`: what is set, what is in effect, and what it was.
+    pub async fn get_answer_shape(&self, index: &str) -> Result<AnswerShapeResponse> {
+        let url = self.answer_shape_url(index)?;
+        self.send_json(self.http.get(url), "Reading an answer shape")
+            .await
+    }
+
+    /// Replace the answer shape of one index, or of `*`, on every node.
+    pub async fn set_answer_shape(
+        &self,
+        index: &str,
+        shape: &AnswerShape,
+        if_match: Option<u64>,
+    ) -> Result<AnswerShapeResponse> {
+        let body = serde_json::json!({ "shape": shape });
+        let builder = self.http.put(self.answer_shape_url(index)?).json(&body);
+        self.send_json(with_if_match(builder, if_match), "Setting an answer shape")
+            .await
+    }
+
+    /// Put back what an answer shape was at `revision`, on every node.
+    pub async fn restore_answer_shape(
+        &self,
+        index: &str,
+        revision: u64,
+        if_match: Option<u64>,
+    ) -> Result<AnswerShapeResponse> {
+        let body = serde_json::json!({ "restore": revision });
+        let builder = self.http.put(self.answer_shape_url(index)?).json(&body);
+        self.send_json(
+            with_if_match(builder, if_match),
+            "Restoring an answer shape",
+        )
+        .await
+    }
+
+    /// Set nothing for an index, or for `*`, on every node.
+    pub async fn reset_answer_shape(
+        &self,
+        index: &str,
+        if_match: Option<u64>,
+    ) -> Result<AnswerShapeResponse> {
+        let builder = self.http.delete(self.answer_shape_url(index)?);
+        self.send_json(
+            with_if_match(builder, if_match),
+            "Resetting an answer shape",
+        )
+        .await
+    }
+
+    fn answer_shape_url(&self, index: &str) -> Result<Url> {
+        Ok(self.base_url.join(&format!("_mcp/shapes/{index}"))?)
+    }
+
     fn mcp_text_url(&self, name: &str) -> Result<Url> {
         Ok(self.base_url.join(&format!("_mcp/texts/{name}"))?)
     }
@@ -1506,6 +1568,39 @@ pub struct McpTextResponse {
     /// The compiled-in template, when `text` is an edit of it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default: Option<String>,
+    #[serde(flatten)]
+    pub about: serde_json::Map<String, JsonValue>,
+}
+
+/// What an index answers over MCP to a call that does not say. `None` is not set.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnswerShape {
+    /// The fields a hit carries. On a named index only, never on `*`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fields: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+    /// Characters kept of each string in a hit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chars: Option<usize>,
+    /// A line returned with the index's answers; empty for none where `*` has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// Whether `describe_index` returns its operator and tokenizer hints.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hints: Option<bool>,
+}
+
+/// One answer shape. What it carries beyond the settings is shown as the node sent it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AnswerShapeResponse {
+    /// The index, or `*`.
+    pub index: String,
+    /// 0 for one never set.
+    pub revision: u64,
+    pub shape: AnswerShape,
+    /// The settings a call on the index gets, those of `*` included.
+    pub in_effect: AnswerShape,
     #[serde(flatten)]
     pub about: serde_json::Map<String, JsonValue>,
 }

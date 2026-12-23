@@ -682,8 +682,8 @@ impl RouterActor {
                 | ClientOp::ReconcileSchema { .. }
                 | ClientOp::FinishDrop { .. }
                 | ClientOp::SchemaRecords
-                | ClientOp::ApplyTexts { .. }
-                | ClientOp::TextsNewerThan { .. }
+                | ClientOp::ApplyEdits { .. }
+                | ClientOp::EditsNewerThan { .. }
         ) {
             return self.handle_client_op(op).await;
         }

@@ -3,17 +3,17 @@
 //! and its handlers.
 
 mod coordinator;
+mod edits;
 mod messages;
 mod schema_change;
-mod texts;
 
 #[cfg(test)]
 mod tests;
 
 pub use coordinator::*;
+pub(crate) use edits::{MissedNode, send_edit, sweep_edits};
 pub use messages::*;
 pub(crate) use schema_change::{
     FieldEdit, OwnerChange, SchemaReconciler, change_owner_cluster, change_schema_cluster,
     merge_learned, patch_schema_cluster, sweep_schemas, tenant_indexes_cluster,
 };
-pub(crate) use texts::{send_text, sweep_texts};

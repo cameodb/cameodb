@@ -11,6 +11,7 @@ mod governance;
 mod resources;
 mod schema;
 mod search;
+mod shapes;
 
 use cameodb_mcp::{
     McpAuthzRef, McpBackend, McpIndexSearchRequest, McpSearchBounds, RateLimitVerdict, ToolCall,
@@ -20,6 +21,8 @@ use futures::future::BoxFuture;
 use serde_json::Value as JsonValue;
 
 use crate::state::AppState;
+
+pub(crate) use shapes::shape_warnings;
 
 /// Every MCP tool, implemented against the same router the HTTP API uses.
 ///
@@ -116,7 +119,7 @@ impl McpBackend for AppState {
 
     /// The texts edited through `/_mcp/texts`.
     fn texts(&self) -> std::sync::Arc<cameodb_mcp::texts::McpTexts> {
-        self.texts.texts()
+        self.system_store.texts()
     }
 
     fn check_tool_rate(&self, authz: McpAuthzRef, tool: &str, cost: u32) -> RateLimitVerdict {

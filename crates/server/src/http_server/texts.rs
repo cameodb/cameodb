@@ -17,10 +17,11 @@ use serde::Deserialize;
 use serde_json::{Value as JsonValue, json};
 
 use crate::authz::Authz;
+use crate::cluster_coordinator::MissedNode;
 use crate::http_server::error::AppError;
 use crate::http_server::tenants::{audited_json, if_match};
 use crate::state::AppState;
-use crate::system_store::{TextChange, TextError};
+use crate::system_store::{Change, ChangeError, Kind};
 
 /// `PUT /_mcp/texts/{name}`: the new text, or the revision to put back.
 #[derive(Debug, Deserialize)]
@@ -36,7 +37,7 @@ pub(super) async fn list_texts_handler(State(state): State<AppState>) -> Json<Js
         .iter()
         .map(|(name, becomes)| (format!("{{{{{name}}}}}"), json!(becomes)))
         .collect();
-    Json(json!({ "texts": state.texts.list(), "placeholders": placeholders }))
+    Json(json!({ "texts": state.system_store.list_texts(), "placeholders": placeholders }))
 }
 
 /// `GET /_mcp/texts/{name}` — the text sent now, the default it replaces, and what it was.
@@ -44,7 +45,7 @@ pub(super) async fn get_text_handler(
     Path(name): Path<String>,
     State(state): State<AppState>,
 ) -> Result<Json<JsonValue>, AppError> {
-    let detail = state.texts.get(&name).map_err(to_app_error)?;
+    let detail = state.system_store.text(&name).map_err(to_app_error)?;
     Ok(Json(serde_json::to_value(detail).unwrap_or_default()))
 }
 
@@ -57,8 +58,8 @@ pub(super) async fn put_text_handler(
     Json(body): Json<TextBody>,
 ) -> Result<Response, AppError> {
     let change = match (body.text, body.restore) {
-        (Some(text), None) => TextChange::Set(text),
-        (None, Some(revision)) => TextChange::Restore(revision),
+        (Some(text), None) => Change::Set(text),
+        (None, Some(revision)) => Change::Restore(revision),
         _ => {
             return Err(AppError::bad_request(
                 "send either `text`, the new text, or `restore`, the revision to put back",
@@ -76,72 +77,104 @@ pub(super) async fn reset_text_handler(
     authz: Option<Extension<Authz>>,
     headers: HeaderMap,
 ) -> Result<Response, AppError> {
-    change_text(state, name, TextChange::Reset, if_match(&headers)?, authz).await
+    change_text(state, name, Change::Reset, if_match(&headers)?, authz).await
 }
 
 async fn change_text(
     state: AppState,
     name: String,
-    change: TextChange,
+    change: Change,
     if_match: Option<u64>,
     authz: Option<Extension<Authz>>,
 ) -> Result<Response, AppError> {
+    let changed = change_everywhere(&state, Kind::McpTexts, &name, change, if_match, authz).await?;
+    let view = state.system_store.text(&name).map_err(to_app_error)?.view;
+    let audited = format!("revision={}", view.revision);
+    let answer = serde_json::to_value(view).unwrap_or_default();
+    Ok(audited_json(Json(changed.told(answer)), audited))
+}
+
+/// What a change came to, beside the record it left.
+pub(super) struct Changed {
+    pub(super) warnings: Vec<String>,
+    /// How many nodes hold it; `None` when there was nothing to send.
+    nodes: Option<usize>,
+    missed: Vec<MissedNode>,
+}
+
+impl Changed {
+    /// `answer`, the record as it is now, with how the change went.
+    pub(super) fn told(self, mut answer: JsonValue) -> JsonValue {
+        answer["warnings"] = json!(self.warnings);
+        if let Some(nodes) = self.nodes {
+            answer["nodes"] = json!(nodes);
+        }
+        if !self.missed.is_empty() {
+            answer["missed"] = json!(self.missed);
+        }
+        answer
+    }
+}
+
+/// Make `change` here and on every peer.
+pub(super) async fn change_everywhere(
+    state: &AppState,
+    kind: Kind,
+    name: &str,
+    change: Change,
+    if_match: Option<u64>,
+    authz: Option<Extension<Authz>>,
+) -> Result<Changed, AppError> {
     let by = authz.and_then(|Extension(authz)| authz.key_id());
-    let store = Arc::clone(&state.texts);
-    let changed = name.clone();
+    let store = Arc::clone(&state.system_store);
+    let changed = name.to_string();
     let (edit, warnings) =
-        tokio::task::spawn_blocking(move || store.change(&changed, change, if_match, by))
+        tokio::task::spawn_blocking(move || store.change(kind, &changed, change, if_match, by))
             .await
             .map_err(|err| AppError::from(anyhow::anyhow!("the edit did not finish: {err}")))?
             .map_err(to_app_error)?;
 
     // Sent to the peers even when it changed nothing here: the same request again is how an
     // edit that missed a node is finished.
-    let (nodes, missed) = match edit {
-        None => (None, Vec::new()),
-        Some(edit) => {
-            let unasked = |err: String| {
-                AppError::service_unavailable(format!(
-                    "'{name}' is changed on this node, and the cluster could not be asked: {err}; \
-                     send the same request again"
-                ))
-            };
-            let targets = state
-                .coordinator
-                .ask(crate::cluster_coordinator::GetDeleteTargets)
-                .await
-                .map_err(|err| unasked(err.to_string()))?;
-            let peers = state
-                .coordinator
-                .ask(crate::cluster_coordinator::GetBroadcastPeers)
-                .await
-                .map_err(|err| unasked(err.to_string()))?;
-            let (nodes, missed) = crate::cluster_coordinator::send_text(targets, peers, edit).await;
-            (Some(nodes), missed)
-        }
+    let Some(edit) = edit else {
+        return Ok(Changed {
+            warnings,
+            nodes: None,
+            missed: Vec::new(),
+        });
     };
-
-    let detail = state.texts.get(&name).map_err(to_app_error)?;
-    let audited = format!("revision={}", detail.view.revision);
-    let mut answer = serde_json::to_value(detail.view).unwrap_or_default();
-    answer["warnings"] = json!(warnings);
-    if let Some(nodes) = nodes {
-        answer["nodes"] = json!(nodes);
-    }
-    if !missed.is_empty() {
-        answer["missed"] = json!(missed);
-    }
-    Ok(audited_json(Json(answer), audited))
+    let unasked = |err: String| {
+        AppError::service_unavailable(format!(
+            "'{name}' is changed on this node, and the cluster could not be asked: {err}; send \
+             the same request again"
+        ))
+    };
+    let targets = state
+        .coordinator
+        .ask(crate::cluster_coordinator::GetDeleteTargets)
+        .await
+        .map_err(|err| unasked(err.to_string()))?;
+    let peers = state
+        .coordinator
+        .ask(crate::cluster_coordinator::GetBroadcastPeers)
+        .await
+        .map_err(|err| unasked(err.to_string()))?;
+    let (nodes, missed) = crate::cluster_coordinator::send_edit(targets, peers, kind, edit).await;
+    Ok(Changed {
+        warnings,
+        nodes: Some(nodes),
+        missed,
+    })
 }
 
-fn to_app_error(err: TextError) -> AppError {
+fn to_app_error(err: ChangeError) -> AppError {
     let message = err.to_string();
     match err {
-        TextError::NotFound(_) => AppError::not_found("text_not_found", message),
-        TextError::Refused(_) => AppError::bad_request(message),
-        TextError::RevisionMismatch { .. } => {
+        ChangeError::NotFound(_) => AppError::not_found("text_not_found", message),
+        ChangeError::Refused(_) => AppError::bad_request(message),
+        ChangeError::RevisionMismatch { .. } => {
             AppError::with_status(StatusCode::PRECONDITION_FAILED, message)
         }
-        TextError::Io(err) => AppError::from(err),
+        ChangeError::Io(err) => AppError::from(err),
     }
 }

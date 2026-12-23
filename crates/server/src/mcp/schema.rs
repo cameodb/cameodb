@@ -419,6 +419,14 @@ pub(super) fn enrich_index_entry(mut entry: JsonValue) -> JsonValue {
     entry
 }
 
+/// Leave out of a description what [`enrich_index_entry`] says of operators and tokenizers.
+pub(super) fn without_hints(entry: &mut JsonValue) {
+    if let Some(entry) = entry.as_object_mut() {
+        entry.shift_remove("query_hints");
+        entry.shift_remove("tokenizer_hints");
+    }
+}
+
 /// One index as the catalogue lists it: enough to choose between indexes, and no more.
 ///
 /// The entry that arrives describes every field with its type and flags. Passing that straight

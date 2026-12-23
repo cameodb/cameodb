@@ -1,20 +1,20 @@
 //! The node's own store, `<primary data path>/_system/store.redb`: what was changed through the
-//! API about the node itself rather than about an index, a table for each kind. Today that is
-//! the MCP texts (Z3); the defaults of every kind are compiled in.
+//! API about the node itself rather than about an index, a table for each [`Kind`]: the MCP texts
+//! (Z3) and the answer shapes (Z4). The defaults of every kind are compiled in.
 //!
-//! It holds changes only. A text nobody edited has no record here and is sent as compiled in, so
-//! an upgrade brings its new defaults; an edit records which default it was made from, so the
+//! It holds changes only. What nobody edited has no record here and is as compiled in, so an
+//! upgrade brings its new defaults; an edit records which default it was made from, so the
 //! ones made on a default that has since changed can be named. The file is created by the first
 //! edit, and a node that has none has nothing to read.
 //!
 //! Not an index: an index is spread over shards, so a node that is down would take some of the
-//! texts with it, and every node needs all of them. Every node keeps every edit instead. One is
+//! edits with it, and every node needs all of them. Every node keeps every edit instead. One is
 //! applied where it is made and sent to every peer, as a schema is; a peer that was away takes
 //! what it missed when it connects ([`SystemStore::newer_than`], [`SystemStore::merge`]). Two
-//! edits of one text made on two nodes at once settle on the higher revision, then the higher
+//! edits of one name made on two nodes at once settle on the higher revision, then the higher
 //! node id, the same on every node.
 //!
-//! Reads never touch the file: it is read whole at start, and what the texts are now is swapped
+//! Reads never touch the file: it is read whole at start, and what stands now is swapped
 //! in memory after each change is on disk. It is opened for each write, which edits are rare
 //! enough for, so no page cache stays allocated for it.
 
@@ -31,25 +31,72 @@ use sha2::{Digest, Sha256};
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
+use crate::answer_shapes::{self, AnswerShape, AnswerShapes};
 use crate::cluster_state::Opening;
 use storage::quiet_catch_unwind;
 
-/// Edits of the MCP texts: name -> [`TextEdit`] as JSON.
-const TABLE_MCP_TEXTS: TableDefinition<&str, &[u8]> = TableDefinition::new("mcp_texts");
+/// What the store keeps edits of, each in a table of its own: name -> [`Edit`] as JSON.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    /// What an agent reads, by the names of [`cameodb_mcp::texts`].
+    McpTexts,
+    /// What an index answers a call that does not say, by index name, or `*` for all of them:
+    /// [`crate::answer_shapes`]. An edit's `text` is the shape as JSON.
+    AnswerShapes,
+}
 
-/// Earlier texts kept with an edit, so one can be put back.
+impl Kind {
+    pub const ALL: [Self; 2] = [Self::McpTexts, Self::AnswerShapes];
+
+    fn table(self) -> TableDefinition<'static, &'static str, &'static [u8]> {
+        TableDefinition::new(match self {
+            Self::McpTexts => "mcp_texts",
+            Self::AnswerShapes => "answer_shapes",
+        })
+    }
+
+    /// One of them, for a log line.
+    pub fn what(self) -> &'static str {
+        match self {
+            Self::McpTexts => "MCP text",
+            Self::AnswerShapes => "answer shape",
+        }
+    }
+
+    /// What `name` is while nobody has edited it; `None` for a name this build does not have.
+    /// Any index may have a shape, and has none until it is given one.
+    fn default_of(self, name: &str) -> Option<&'static str> {
+        match self {
+            Self::McpTexts => default_texts()
+                .get(name)
+                .map(|default| default.text.as_str()),
+            Self::AnswerShapes => Some(""),
+        }
+    }
+
+    /// Whether `text` may stand for `name`: why not, or what its writer should look at again.
+    fn check(self, name: &str, text: &str) -> Result<Vec<String>, String> {
+        match self {
+            Self::McpTexts => check_text(name, text),
+            Self::AnswerShapes => answer_shapes::check_record(name, text),
+        }
+    }
+}
+
+/// Earlier revisions kept with an edit, so one can be put back.
 const HISTORY: usize = 10;
 
 /// redb's page cache while the file is open for one read or write.
 const CACHE_BYTES: usize = 1024 * 1024;
 
-/// One text's record: what it is now, and what it was.
+/// One name's record: what it is now, and what it was.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TextEdit {
+pub struct Edit {
     pub name: String,
     /// One past the revision it replaced, from 1.
     pub revision: u64,
-    /// `None` once reset: the default is sent. Kept as a record so a node that was away learns
+    /// `None` once reset: the default stands. Kept as a record so a node that was away learns
     /// of the reset, and so the edit it undid can be put back.
     pub text: Option<String>,
     /// SHA-256 of the default this was written over.
@@ -61,33 +108,33 @@ pub struct TextEdit {
     /// The node it was made on, which orders two edits at one revision.
     pub node: Uuid,
     /// Newest first.
-    pub history: Vec<PastText>,
+    pub history: Vec<Past>,
 }
 
-/// What a text was at an earlier revision.
+/// What it was at an earlier revision.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PastText {
+pub struct Past {
     pub revision: u64,
     pub text: Option<String>,
     pub edited_at: String,
     pub edited_by: Option<String>,
 }
 
-/// Which edit of a text a node holds.
+/// Which edit of a name a node holds.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TextStamp {
+pub struct Stamp {
     pub name: String,
     pub revision: u64,
     pub node: Uuid,
 }
 
-impl TextEdit {
+impl Edit {
     fn supersedes(&self, revision: u64, node: Uuid) -> bool {
         (self.revision, self.node) > (revision, node)
     }
 
-    fn stamp(&self) -> TextStamp {
-        TextStamp {
+    fn stamp(&self) -> Stamp {
+        Stamp {
             name: self.name.clone(),
             revision: self.revision,
             node: self.node,
@@ -95,19 +142,19 @@ impl TextEdit {
     }
 }
 
-/// What to do with one text.
+/// What to do with one of them.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum TextChange {
+pub enum Change {
     Set(String),
-    /// Put back what the text was at this revision.
+    /// Put back what it was at this revision.
     Restore(u64),
-    /// Send the default again.
+    /// Let the default stand again.
     Reset,
 }
 
 /// Why a change was refused. Each maps to one HTTP status in the routes.
 #[derive(Debug, thiserror::Error)]
-pub enum TextError {
+pub enum ChangeError {
     #[error("there is no MCP text named '{0}'; GET /_mcp/texts lists them")]
     NotFound(String),
     #[error("{0}")]
@@ -154,10 +201,50 @@ pub struct TextDetail {
     /// The template compiled in; present when `text` is another.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default: Option<String>,
-    pub history: Vec<PastText>,
+    pub history: Vec<Past>,
 }
 
-type Edits = BTreeMap<String, TextEdit>;
+/// One answer shape's record, for the listing.
+#[derive(Debug, Clone, Serialize)]
+pub struct ShapeView {
+    /// The index it is for, or `*`.
+    pub index: String,
+    /// 0 for one never set.
+    pub revision: u64,
+    /// What this record sets; empty when it sets nothing.
+    pub shape: AnswerShape,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub edited_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub edited_by: Option<String>,
+    /// Why the record is not used, though there is one: this build cannot read it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+}
+
+/// One answer shape in full.
+#[derive(Debug, Clone, Serialize)]
+pub struct ShapeDetail {
+    #[serde(flatten)]
+    pub view: ShapeView,
+    /// The settings a call on the index gets, those from `*` included. A setting absent here is
+    /// the node's default.
+    pub in_effect: AnswerShape,
+    pub history: Vec<PastShape>,
+}
+
+/// What a shape was at an earlier revision.
+#[derive(Debug, Clone, Serialize)]
+pub struct PastShape {
+    pub revision: u64,
+    /// As it was kept, whichever version kept it.
+    pub shape: serde_json::Value,
+    pub edited_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub edited_by: Option<String>,
+}
+
+type Edits = BTreeMap<String, Edit>;
 
 /// See the module documentation.
 #[derive(Debug)]
@@ -166,9 +253,12 @@ pub struct SystemStore {
     node: Uuid,
     /// Held across a change: read the current edit, write the next, swap it in.
     changing: Mutex<()>,
-    edits: ArcSwap<Edits>,
-    /// `edits` as the MCP crate takes them: those that pass this build's check.
-    served: ArcSwap<McpTexts>,
+    texts: ArcSwap<Edits>,
+    shapes: ArcSwap<Edits>,
+    /// `texts` as the MCP crate takes them: those that pass this build's check.
+    served_texts: ArcSwap<McpTexts>,
+    /// `shapes` as the tools look them up, likewise.
+    served_shapes: ArcSwap<AnswerShapes>,
 }
 
 /// Where the store is, under the node's primary data path.
@@ -179,12 +269,12 @@ pub fn store_file(primary: &Path) -> PathBuf {
 impl SystemStore {
     /// Read the store under `primary`, if there is one.
     ///
-    /// A damaged file is set aside and the node starts with the defaults: the texts are guidance,
-    /// not documents, and in a cluster the peers give them back. An error that is not damage — no
+    /// A damaged file is set aside and the node starts with the defaults: what it holds is
+    /// guidance, not documents, and in a cluster the peers give them back. An error that is not damage — no
     /// permission, a file another process holds — is returned, and the file left alone.
     pub fn open(primary: &Path, node: Uuid) -> Result<Self> {
         let file = store_file(primary);
-        let edits = match read_edits(&file) {
+        let [texts, shapes] = match read_edits(&file) {
             Ok(edits) => edits,
             Err(Opening::Failed(err)) => return Err(err),
             Err(Opening::Damaged(damage)) => {
@@ -203,52 +293,71 @@ impl SystemStore {
                     damaged = %file.display(),
                     set_aside = %aside.display(),
                     reason = %damage,
-                    "the node's settings store is damaged: set aside, and the MCP texts are the \
-                     defaults until they are edited again or a peer sends them. It holds no \
+                    "the node's settings store is damaged: set aside, and the MCP texts and \
+                     answer shapes are the defaults until they are edited again or a peer sends \
+                     them. It holds no \
                      documents."
                 );
-                Edits::new()
+                Default::default()
             }
         };
         let store = Self {
             file,
             node,
             changing: Mutex::new(()),
-            edits: ArcSwap::from_pointee(Edits::new()),
-            served: ArcSwap::default(),
+            texts: ArcSwap::default(),
+            shapes: ArcSwap::default(),
+            served_texts: ArcSwap::default(),
+            served_shapes: ArcSwap::default(),
         };
-        if !edits.is_empty() {
-            let old: Vec<&str> = edits
+        if !texts.is_empty() {
+            let old: Vec<&str> = texts
                 .values()
                 .filter(|edit| default_changed(edit))
                 .map(|edit| edit.name.as_str())
                 .collect();
-            info!(edits = edits.len(), written_on_an_older_default = ?old, "MCP texts read");
+            info!(edits = texts.len(), written_on_an_older_default = ?old, "MCP texts read");
         }
-        store.swap(edits);
+        if !shapes.is_empty() {
+            info!(edits = shapes.len(), "answer shapes read");
+        }
+        store.swap(Kind::McpTexts, texts);
+        store.swap(Kind::AnswerShapes, shapes);
         Ok(store)
     }
 
     /// What the MCP server sends in place of its defaults.
     pub fn texts(&self) -> Arc<McpTexts> {
-        self.served.load_full()
+        self.served_texts.load_full()
+    }
+
+    /// What an index answers a call that does not say.
+    pub fn shapes(&self) -> Arc<AnswerShapes> {
+        self.served_shapes.load_full()
+    }
+
+    fn edits(&self, kind: Kind) -> &ArcSwap<Edits> {
+        match kind {
+            Kind::McpTexts => &self.texts,
+            Kind::AnswerShapes => &self.shapes,
+        }
     }
 
     /// Every text an agent can be sent, edited or not.
-    pub fn list(&self) -> Vec<TextView> {
-        let edits = self.edits.load();
+    pub fn list_texts(&self) -> Vec<TextView> {
+        let edits = self.texts.load();
         default_texts()
             .keys()
             .map(|name| view(name, edits.get(name)))
             .collect()
     }
 
-    pub fn get(&self, name: &str) -> Result<TextDetail, TextError> {
+    pub fn text(&self, name: &str) -> Result<TextDetail, ChangeError> {
         let default = &default_texts()
             .get(name)
-            .ok_or_else(|| TextError::NotFound(name.to_string()))?
+            .ok_or_else(|| ChangeError::NotFound(name.to_string()))?
             .text;
-        let edits = self.edits.load();
+        let edits = self.texts.load();
         let edit = edits.get(name);
         let view = view(name, edit);
         let text = edit
@@ -262,29 +371,63 @@ impl SystemStore {
         })
     }
 
+    /// The answer shapes set now, `*` first.
+    pub fn list_shapes(&self) -> Vec<ShapeView> {
+        self.shapes
+            .load()
+            .iter()
+            .filter(|(_, edit)| edit.text.is_some())
+            .map(|(name, edit)| shape_view(name, Some(edit)))
+            .collect()
+    }
+
+    /// The answer shape of an index, or of `*`, set or not.
+    pub fn shape(&self, name: &str) -> ShapeDetail {
+        let shapes = self.shapes.load();
+        let edit = shapes.get(name);
+        let history = edit.map(|edit| edit.history.as_slice()).unwrap_or_default();
+        ShapeDetail {
+            view: shape_view(name, edit),
+            in_effect: self.shapes().of(name),
+            history: history
+                .iter()
+                .map(|past| PastShape {
+                    revision: past.revision,
+                    shape: past
+                        .text
+                        .as_deref()
+                        .and_then(|text| serde_json::from_str(text).ok())
+                        .unwrap_or_else(|| serde_json::json!({})),
+                    edited_at: past.edited_at.clone(),
+                    edited_by: past.edited_by.clone(),
+                })
+                .collect(),
+        }
+    }
+
     /// Make `change` to `name`, and answer the record it left — `None` when there was nothing to
     /// change — with what its writer should look at again.
     ///
     /// Blocks on the disk.
     pub fn change(
         &self,
+        kind: Kind,
         name: &str,
-        change: TextChange,
+        change: Change,
         if_match: Option<u64>,
         by: Option<String>,
-    ) -> Result<(Option<TextEdit>, Vec<String>), TextError> {
-        let default = &default_texts()
-            .get(name)
-            .ok_or_else(|| TextError::NotFound(name.to_string()))?
-            .text;
+    ) -> Result<(Option<Edit>, Vec<String>), ChangeError> {
+        let default = kind
+            .default_of(name)
+            .ok_or_else(|| ChangeError::NotFound(name.to_string()))?;
         let _one_at_a_time = self.changing.lock().unwrap_or_else(PoisonError::into_inner);
-        let edits = self.edits.load_full();
+        let edits = self.edits(kind).load_full();
         let held = edits.get(name);
         let current = held.map_or(0, |edit| edit.revision);
         if let Some(expected) = if_match
             && expected != current
         {
-            return Err(TextError::RevisionMismatch {
+            return Err(ChangeError::RevisionMismatch {
                 name: name.to_string(),
                 current,
                 expected,
@@ -292,12 +435,12 @@ impl SystemStore {
         }
 
         let text = match change {
-            TextChange::Set(text) => Some(as_saved(&text)),
-            TextChange::Reset => None,
-            TextChange::Restore(revision) if revision == current => {
+            Change::Set(text) => Some(as_saved(&text)),
+            Change::Reset => None,
+            Change::Restore(revision) if revision == current => {
                 held.and_then(|edit| edit.text.clone())
             }
-            TextChange::Restore(revision) => {
+            Change::Restore(revision) => {
                 let past = held.and_then(|edit| {
                     edit.history
                         .iter()
@@ -306,10 +449,10 @@ impl SystemStore {
                 });
                 match past {
                     Some(past) => past.text,
-                    // What every text was before its first edit.
+                    // What each was before its first edit.
                     None if revision == 0 => None,
                     None => {
-                        return Err(TextError::Refused(format!(
+                        return Err(ChangeError::Refused(format!(
                             "'{name}' has no revision {revision} to restore; its history holds \
                              the last {HISTORY}"
                         )));
@@ -318,7 +461,7 @@ impl SystemStore {
             }
         };
         let warnings = match &text {
-            Some(text) => check_text(name, text).map_err(TextError::Refused)?,
+            Some(text) => kind.check(name, text).map_err(ChangeError::Refused)?,
             None => Vec::new(),
         };
         // The default written out is the default: recorded as an edit, it would stay what it is
@@ -338,7 +481,7 @@ impl SystemStore {
         if let Some(held) = held {
             history.insert(
                 0,
-                PastText {
+                Past {
                     revision: held.revision,
                     text: held.text.clone(),
                     edited_at: held.edited_at.clone(),
@@ -347,7 +490,7 @@ impl SystemStore {
             );
             history.truncate(HISTORY);
         }
-        let edit = TextEdit {
+        let edit = Edit {
             name: name.to_string(),
             revision: current + 1,
             text,
@@ -357,19 +500,19 @@ impl SystemStore {
             node: self.node,
             history,
         };
-        self.write(&edits, vec![edit.clone()])
-            .map_err(TextError::Io)?;
+        self.write(kind, &edits, vec![edit.clone()])
+            .map_err(ChangeError::Io)?;
         Ok((Some(edit), warnings))
     }
 
     /// Which edits this node holds, for a peer to answer with what it is missing.
-    pub fn stamps(&self) -> Vec<TextStamp> {
-        self.edits.load().values().map(TextEdit::stamp).collect()
+    pub fn stamps(&self, kind: Kind) -> Vec<Stamp> {
+        self.edits(kind).load().values().map(Edit::stamp).collect()
     }
 
     /// The edits held here that `held`, another node's stamps, lacks or has an older one of.
-    pub fn newer_than(&self, held: &[TextStamp]) -> Vec<TextEdit> {
-        self.edits
+    pub fn newer_than(&self, kind: Kind, held: &[Stamp]) -> Vec<Edit> {
+        self.edits(kind)
             .load()
             .values()
             .filter(|edit| {
@@ -382,13 +525,13 @@ impl SystemStore {
     }
 
     /// Take another node's edits, each where it supersedes the one held here, and answer how
-    /// many did. A text this build does not have is kept: its node runs another version.
+    /// many did. One this build does not have is kept: its node runs another version.
     ///
     /// Blocks on the disk.
-    pub fn merge(&self, received: Vec<TextEdit>) -> Result<usize> {
+    pub fn merge(&self, kind: Kind, received: Vec<Edit>) -> Result<usize> {
         let _one_at_a_time = self.changing.lock().unwrap_or_else(PoisonError::into_inner);
-        let edits = self.edits.load_full();
-        let newer: Vec<TextEdit> = received
+        let edits = self.edits(kind).load_full();
+        let newer: Vec<Edit> = received
             .into_iter()
             .filter(|edit| match edits.get(&edit.name) {
                 None => true,
@@ -403,21 +546,22 @@ impl SystemStore {
                 && held.revision == edit.revision
             {
                 warn!(
-                    text = %edit.name,
+                    kind = kind.what(),
+                    name = %edit.name,
                     revision = edit.revision,
                     made_on = %edit.node,
-                    "two nodes edited an MCP text at once; the other node's edit stands and this \
+                    "two nodes made an edit at once; the other node's edit stands and this \
                      node's is replaced"
                 );
             }
         }
         let taken = newer.len();
-        self.write(&edits, newer)?;
+        self.write(kind, &edits, newer)?;
         Ok(taken)
     }
 
     /// Put `changed` on disk over `edits`, then in memory. `changing` is held.
-    fn write(&self, edits: &Edits, changed: Vec<TextEdit>) -> Result<()> {
+    fn write(&self, kind: Kind, edits: &Edits, changed: Vec<Edit>) -> Result<()> {
         let folder = self.file.parent().unwrap_or(Path::new("."));
         let failed = || format!("Failed to write {}", self.file.display());
         std::fs::create_dir_all(folder).with_context(failed)?;
@@ -427,7 +571,7 @@ impl SystemStore {
             .with_context(failed)?;
         let txn = db.begin_write().with_context(failed)?;
         {
-            let mut table = txn.open_table(TABLE_MCP_TEXTS).with_context(failed)?;
+            let mut table = txn.open_table(kind.table()).with_context(failed)?;
             for edit in &changed {
                 let bytes = serde_json::to_vec(edit).with_context(failed)?;
                 table
@@ -439,41 +583,56 @@ impl SystemStore {
 
         let mut next = edits.clone();
         next.extend(changed.into_iter().map(|edit| (edit.name.clone(), edit)));
-        self.swap(next);
+        self.swap(kind, next);
         Ok(())
     }
 
-    fn swap(&self, edits: Edits) {
-        let mut served = Vec::new();
+    fn swap(&self, kind: Kind, edits: Edits) {
+        let mut standing = Vec::new();
         for edit in edits.values() {
             let Some(text) = &edit.text else { continue };
-            match problem(edit) {
-                None => served.push((edit.name.clone(), text.clone())),
-                Some(problem) if default_texts().contains_key(&edit.name) => {
-                    warn!(text = %edit.name, problem, "an edited MCP text is not sent; its default is");
+            match problem(kind, edit) {
+                None => standing.push((edit.name.clone(), text.clone())),
+                Some(problem) if kind.default_of(&edit.name).is_some() => {
+                    warn!(
+                        kind = kind.what(),
+                        name = %edit.name,
+                        problem,
+                        "an edit is not used; the default is"
+                    );
                 }
                 Some(_) => {}
             }
         }
-        self.served.store(Arc::new(McpTexts::new(served)));
-        self.edits.store(Arc::new(edits));
+        match kind {
+            Kind::McpTexts => self.served_texts.store(Arc::new(McpTexts::new(standing))),
+            Kind::AnswerShapes => {
+                let shapes = standing.into_iter().filter_map(|(name, record)| {
+                    Some((name, AnswerShape::from_record(&record).ok()?))
+                });
+                self.served_shapes
+                    .store(Arc::new(AnswerShapes::new(shapes)));
+            }
+        }
+        self.edits(kind).store(Arc::new(edits));
     }
 }
 
-/// Every edit in `file`; none when there is no file. A record that cannot be read is left out:
-/// its text is sent as the default.
-fn read_edits(file: &Path) -> Result<Edits, Opening> {
+/// Every edit in `file`, by [`Kind::ALL`]; none when there is no file. A record that cannot be
+/// read is left out: its default stands.
+fn read_edits(file: &Path) -> Result<[Edits; 2], Opening> {
     if !file.exists() {
-        return Ok(Edits::new());
+        return Ok(Default::default());
     }
-    let read = quiet_catch_unwind(|| -> Result<Edits, Opening> {
+    let read = quiet_catch_unwind(|| -> Result<[Edits; 2], Opening> {
         let mut db: Database = redb::Builder::new()
             .set_cache_size(CACHE_BYTES)
             .create(file)
             .map_err(|e| Opening::from_db(file, e))?;
         db.check_integrity()
             .map_err(|e| Opening::from_db(file, e))?;
-        load(&db).map_err(Opening::from_load)
+        let [texts, shapes] = Kind::ALL.map(|kind| load(&db, kind).map_err(Opening::from_load));
+        Ok([texts?, shapes?])
     });
     read.unwrap_or_else(|panic| {
         Err(Opening::Damaged(format!(
@@ -483,9 +642,9 @@ fn read_edits(file: &Path) -> Result<Edits, Opening> {
     })
 }
 
-fn load(db: &Database) -> Result<Edits> {
+fn load(db: &Database, kind: Kind) -> Result<Edits> {
     let txn = db.begin_read()?;
-    let table = match txn.open_table(TABLE_MCP_TEXTS) {
+    let table = match txn.open_table(kind.table()) {
         Ok(table) => table,
         Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Edits::new()),
         Err(e) => return Err(e.into()),
@@ -493,14 +652,15 @@ fn load(db: &Database) -> Result<Edits> {
     let mut edits = Edits::new();
     for row in table.iter()? {
         let (name, bytes) = row?;
-        match serde_json::from_slice::<TextEdit>(bytes.value()) {
+        match serde_json::from_slice::<Edit>(bytes.value()) {
             Ok(edit) => {
                 edits.insert(name.value().to_string(), edit);
             }
             Err(err) => warn!(
-                text = name.value(),
+                kind = kind.what(),
+                name = name.value(),
                 error = %err,
-                "an edited MCP text cannot be read; its default is sent"
+                "an edit cannot be read; the default is used"
             ),
         }
     }
@@ -520,22 +680,22 @@ fn digest_of(text: &str) -> String {
         .collect()
 }
 
-fn default_changed(edit: &TextEdit) -> bool {
+fn default_changed(edit: &Edit) -> bool {
     edit.text.is_some()
         && default_texts()
             .get(&edit.name)
             .is_some_and(|default| digest_of(&default.text) != edit.default_digest)
 }
 
-/// Why this build does not send an edit: the check a save makes, asked again because the edit
+/// Why this build does not use an edit: the check a save makes, asked again because the edit
 /// may have been saved by another version.
-fn problem(edit: &TextEdit) -> Option<String> {
-    check_text(&edit.name, edit.text.as_deref()?).err()
+fn problem(kind: Kind, edit: &Edit) -> Option<String> {
+    kind.check(&edit.name, edit.text.as_deref()?).err()
 }
 
-fn view(name: &str, edit: Option<&TextEdit>) -> TextView {
+fn view(name: &str, edit: Option<&Edit>) -> TextView {
     let default = &default_texts()[name];
-    let problem = edit.and_then(problem);
+    let problem = edit.and_then(|edit| problem(Kind::McpTexts, edit));
     let sent = edit
         .filter(|_| problem.is_none())
         .and_then(|edit| edit.text.as_ref());
@@ -552,11 +712,28 @@ fn view(name: &str, edit: Option<&TextEdit>) -> TextView {
     }
 }
 
+fn shape_view(name: &str, edit: Option<&Edit>) -> ShapeView {
+    let problem = edit.and_then(|edit| problem(Kind::AnswerShapes, edit));
+    let shape = edit
+        .filter(|_| problem.is_none())
+        .and_then(|edit| AnswerShape::from_record(edit.text.as_deref()?).ok());
+    ShapeView {
+        index: name.to_string(),
+        revision: edit.map_or(0, |edit| edit.revision),
+        shape: shape.unwrap_or_default(),
+        edited_at: edit.map(|edit| edit.edited_at.clone()),
+        edited_by: edit.and_then(|edit| edit.edited_by.clone()),
+        problem,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const LIMIT: &str = "tool.search_index.limit";
+    const TEXTS: Kind = Kind::McpTexts;
+    const SHAPES: Kind = Kind::AnswerShapes;
 
     fn node(n: u128) -> Uuid {
         Uuid::from_u128(n)
@@ -566,9 +743,13 @@ mod tests {
         SystemStore::open(dir, node(n)).expect("the store opens")
     }
 
-    fn set(store: &SystemStore, name: &str, text: &str) -> TextEdit {
-        let change = TextChange::Set(text.to_string());
-        store.change(name, change, None, None).unwrap().0.unwrap()
+    fn set(store: &SystemStore, name: &str, text: &str) -> Edit {
+        let change = Change::Set(text.to_string());
+        store
+            .change(TEXTS, name, change, None, None)
+            .unwrap()
+            .0
+            .unwrap()
     }
 
     #[test]
@@ -585,7 +766,7 @@ mod tests {
 
         // It is there after a restart.
         let store = open(dir.path(), 1);
-        let now = store.get(LIMIT).unwrap();
+        let now = store.text(LIMIT).unwrap();
         assert_eq!(
             (now.text.as_str(), now.view.revision, now.view.edited),
             ("At most five.", 2, true)
@@ -593,16 +774,18 @@ mod tests {
         assert_eq!(now.default.as_deref(), Some(&*default_texts()[LIMIT].text));
         assert_eq!(now.history[0].text.as_deref(), Some("At most a few."));
 
-        let restored = store.change(LIMIT, TextChange::Restore(1), Some(2), None);
+        let restored = store.change(TEXTS, LIMIT, Change::Restore(1), Some(2), None);
         let restored = restored.unwrap().0.unwrap();
         assert_eq!(
             (restored.revision, restored.text.as_deref()),
             (3, Some("At most a few."))
         );
 
-        let reset = store.change(LIMIT, TextChange::Reset, None, None).unwrap();
+        let reset = store
+            .change(TEXTS, LIMIT, Change::Reset, None, None)
+            .unwrap();
         assert_eq!(reset.0.unwrap().revision, 4);
-        let now = store.get(LIMIT).unwrap();
+        let now = store.text(LIMIT).unwrap();
         assert!(!now.view.edited && now.default.is_none());
         assert_eq!(now.text, default_texts()[LIMIT].text);
         assert_eq!(*store.texts(), McpTexts::default());
@@ -614,8 +797,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = open(dir.path(), 1);
         let default = default_texts()[LIMIT].text.clone();
-        for change in [TextChange::Reset, TextChange::Set(default)] {
-            assert_eq!(store.change(LIMIT, change, None, None).unwrap().0, None);
+        for change in [Change::Reset, Change::Set(default)] {
+            assert_eq!(
+                store.change(TEXTS, LIMIT, change, None, None).unwrap().0,
+                None
+            );
         }
         assert!(!store_file(dir.path()).exists());
     }
@@ -625,27 +811,30 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = open(dir.path(), 1);
         set(&store, LIMIT, "At most five.");
-        let refused =
-            |name: &str, change, if_match| store.change(name, change, if_match, None).unwrap_err();
-        let text = || TextChange::Set("Other.".to_string());
+        let refused = |name: &str, change, if_match| {
+            store
+                .change(TEXTS, name, change, if_match, None)
+                .unwrap_err()
+        };
+        let text = || Change::Set("Other.".to_string());
         assert!(matches!(
             refused("tool.nope", text(), None),
-            TextError::NotFound(_)
+            ChangeError::NotFound(_)
         ));
         assert!(matches!(
             refused(LIMIT, text(), Some(4)),
-            TextError::RevisionMismatch { current: 1, .. }
+            ChangeError::RevisionMismatch { current: 1, .. }
         ));
         assert!(matches!(
-            refused(LIMIT, TextChange::Restore(9), None),
-            TextError::Refused(_)
+            refused(LIMIT, Change::Restore(9), None),
+            ChangeError::Refused(_)
         ));
-        let unknown = TextChange::Set("{{nope}}".to_string());
+        let unknown = Change::Set("{{nope}}".to_string());
         assert!(matches!(
             refused(LIMIT, unknown, None),
-            TextError::Refused(_)
+            ChangeError::Refused(_)
         ));
-        assert_eq!(store.get(LIMIT).unwrap().text, "At most five.");
+        assert_eq!(store.text(LIMIT).unwrap().text, "At most five.");
     }
 
     #[test]
@@ -655,7 +844,7 @@ mod tests {
         for n in 1..=HISTORY + 3 {
             set(&store, LIMIT, &format!("At most {n}."));
         }
-        let history = store.get(LIMIT).unwrap().history;
+        let history = store.text(LIMIT).unwrap().history;
         assert_eq!(history.len(), HISTORY);
         assert_eq!(history[0].revision, HISTORY as u64 + 2);
     }
@@ -674,24 +863,26 @@ mod tests {
         set(&first, "instructions", "Once, elsewhere.");
         set(&first, "instructions", "Twice.");
         let tool = set(&first, "tool.list_indexes", "List them.");
-        second.merge(vec![tool]).unwrap();
+        second.merge(TEXTS, vec![tool]).unwrap();
         second
-            .change("tool.list_indexes", TextChange::Reset, None, None)
+            .change(TEXTS, "tool.list_indexes", Change::Reset, None, None)
             .unwrap();
 
-        let exchange =
-            |to: &SystemStore, from: &SystemStore| to.merge(from.newer_than(&to.stamps())).unwrap();
+        let exchange = |to: &SystemStore, from: &SystemStore| {
+            to.merge(TEXTS, from.newer_than(TEXTS, &to.stamps(TEXTS)))
+                .unwrap()
+        };
         assert_eq!(exchange(&second, &first), 1);
         assert_eq!(exchange(&first, &second), 2);
         assert_eq!(exchange(&second, &first), 0);
         assert_eq!(exchange(&first, &second), 0);
-        assert_eq!(first.edits.load_full(), second.edits.load_full());
-        assert_eq!(first.get(LIMIT).unwrap().text, "From the second.");
-        assert_eq!(first.get("instructions").unwrap().text, "Twice.");
-        assert!(!first.get("tool.list_indexes").unwrap().view.edited);
+        assert_eq!(first.texts.load_full(), second.texts.load_full());
+        assert_eq!(first.text(LIMIT).unwrap().text, "From the second.");
+        assert_eq!(first.text("instructions").unwrap().text, "Twice.");
+        assert!(!first.text("tool.list_indexes").unwrap().view.edited);
         // And after a restart.
         let again = open(a.path(), 1);
-        assert_eq!(again.edits.load_full(), second.edits.load_full());
+        assert_eq!(again.texts.load_full(), second.texts.load_full());
     }
 
     /// An edit another version made: one of a text this build lacks is kept and not served, and
@@ -700,7 +891,7 @@ mod tests {
     fn an_edit_from_another_version_is_kept() {
         let dir = tempfile::tempdir().unwrap();
         let store = open(dir.path(), 1);
-        let edit = |name: &str, text: &str| TextEdit {
+        let edit = |name: &str, text: &str| Edit {
             name: name.to_string(),
             revision: 5,
             text: Some(text.to_string()),
@@ -715,13 +906,13 @@ mod tests {
             edit(LIMIT, "{{next_version}}"),
             edit("instructions", "Search."),
         ];
-        assert_eq!(store.merge(received).unwrap(), 3);
-        assert_eq!(store.stamps().len(), 3);
-        let limit = store.get(LIMIT).unwrap();
+        assert_eq!(store.merge(TEXTS, received).unwrap(), 3);
+        assert_eq!(store.stamps(TEXTS).len(), 3);
+        let limit = store.text(LIMIT).unwrap();
         assert!(!limit.view.edited);
         assert!(limit.view.problem.unwrap().contains("next_version"));
         assert_eq!(limit.text, default_texts()[LIMIT].text);
-        let instructions = store.get("instructions").unwrap();
+        let instructions = store.text("instructions").unwrap();
         assert!(instructions.view.edited && instructions.view.default_changed);
     }
 
@@ -747,7 +938,7 @@ mod tests {
             std::fs::write(store_file(dir.path()), bytes).unwrap();
             let store = SystemStore::open(dir.path(), node(1))
                 .unwrap_or_else(|err| panic!("{what}: not taken for damage: {err:#}"));
-            assert!(!store.get(LIMIT).unwrap().view.edited, "{what}");
+            assert!(!store.text(LIMIT).unwrap().view.edited, "{what}");
             let kept = std::fs::read_dir(dir.path().join("_system")).unwrap();
             assert!(
                 kept.flatten()
@@ -755,7 +946,84 @@ mod tests {
                 "{what}: the file was not kept"
             );
             set(&store, LIMIT, "At most six.");
-            assert_eq!(open(dir.path(), 1).get(LIMIT).unwrap().text, "At most six.");
+            assert_eq!(
+                open(dir.path(), 1).text(LIMIT).unwrap().text,
+                "At most six."
+            );
         }
+    }
+
+    /// A shape is kept, versioned and merged as a text is, in a table of its own, and one that
+    /// sets nothing is a reset.
+    #[test]
+    fn an_answer_shape_is_an_edit_like_any_other() {
+        let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (first, second) = (open(a.path(), 1), open(b.path(), 2));
+        let put = |store: &SystemStore, name: &str, record: &str| {
+            let change = Change::Set(record.to_string());
+            store.change(SHAPES, name, change, None, None)
+        };
+        put(&first, "*", r#"{"limit":5}"#).unwrap();
+        put(&first, "books", r#"{"fields":["title"]}"#).unwrap();
+        put(&first, "books", r#"{"fields":["title","year"]}"#).unwrap();
+        set(&first, LIMIT, "At most five.");
+
+        assert_eq!(
+            second
+                .merge(SHAPES, first.newer_than(SHAPES, &second.stamps(SHAPES)))
+                .unwrap(),
+            2
+        );
+        assert!(second.stamps(TEXTS).is_empty(), "a kind travels apart");
+
+        // On the other node, and after a restart.
+        for store in [&second, &open(a.path(), 1)] {
+            let books = store.shape("books");
+            assert_eq!(books.view.revision, 2);
+            assert_eq!(books.in_effect.limit, Some(5));
+            assert_eq!(books.in_effect.fields.unwrap(), ["title", "year"]);
+            assert_eq!(
+                books.history[0].shape["fields"],
+                serde_json::json!(["title"])
+            );
+            assert_eq!(store.shape("other").view.revision, 0);
+            assert_eq!(store.list_shapes().len(), 2);
+        }
+
+        assert!(matches!(
+            put(&first, "*", r#"{"fields":["title"]}"#),
+            Err(ChangeError::Refused(_))
+        ));
+        put(&first, "books", "").unwrap();
+        assert_eq!(first.shape("books").in_effect.fields, None);
+        assert_eq!(first.list_shapes().len(), 1);
+        first
+            .change(SHAPES, "books", Change::Restore(1), Some(3), None)
+            .unwrap();
+        assert_eq!(first.shapes().of("books").fields.unwrap(), ["title"]);
+    }
+
+    /// A record of a version that knows more settings is kept, named and not used.
+    #[test]
+    fn a_shape_this_build_cannot_read_is_not_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(dir.path(), 1);
+        let mut edit = store
+            .change(
+                SHAPES,
+                "books",
+                Change::Set(r#"{"limit":5}"#.to_string()),
+                None,
+                None,
+            )
+            .unwrap()
+            .0
+            .unwrap();
+        edit.revision = 2;
+        edit.text = Some(r#"{"limit":5,"colour":"red"}"#.to_string());
+        assert_eq!(store.merge(SHAPES, vec![edit]).unwrap(), 1);
+        let books = store.shape("books");
+        assert!(books.view.problem.unwrap().contains("colour"));
+        assert_eq!(books.in_effect, AnswerShape::default());
     }
 }

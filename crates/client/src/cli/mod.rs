@@ -19,8 +19,9 @@ pub(crate) use scan::*;
 pub(crate) use shell::*;
 
 use crate::sdk::{
-    CameoClient, ClientAuth, Credential, DeleteByQueryOptions, IndexInfo, KeyPatchRequest,
-    KeyRequest, ListIndexesResponse, MintedKey, RateLimits, SearchRequest, TenantRequest, TlsTrust,
+    AnswerShape, CameoClient, ClientAuth, Credential, DeleteByQueryOptions, IndexInfo,
+    KeyPatchRequest, KeyRequest, ListIndexesResponse, MintedKey, RateLimits, SearchRequest,
+    TenantRequest, TlsTrust,
 };
 use anyhow::{Context, Result, anyhow};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -605,8 +606,8 @@ pub enum ClientCommand {
     },
 
     /// The texts an agent reads from the node over MCP: its instructions, its prompt, and the
-    /// descriptions of its tools and their arguments. Edited here, sent by every node from the
-    /// next request on, with no build and no restart. Needs an admin key.
+    /// descriptions of its tools and their arguments; and, under `shape`, what an index answers
+    /// a call that does not say. Edited here, in force on every node from the next request on, with no build and no restart. Needs an admin key.
     Mcp {
         #[command(subcommand)]
         subcommand: McpCommand,
@@ -932,6 +933,108 @@ pub enum McpCommand {
         #[arg(long)]
         if_match: Option<u64>,
     },
+    /// What an index answers an agent whose call does not say: its fields, how many hits, how
+    /// much of each string, a note, and whether the description carries hints. Set for all
+    /// indexes, and for one where it differs. A call that says is answered as it asks.
+    Shape {
+        #[command(subcommand)]
+        subcommand: ShapeCommand,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum ShapeCommand {
+    /// Every shape that is set
+    List,
+    /// What is set, what is in effect, and the earlier revisions
+    Show {
+        /// The index; the shape for all indexes when left out
+        #[arg(default_value = "*", hide_default_value = true)]
+        index: String,
+    },
+    /// Change the settings given, on every node; the others stay as they are
+    Set {
+        /// The index; the shape for all indexes when left out
+        #[arg(default_value = "*", hide_default_value = true)]
+        index: String,
+        #[command(flatten)]
+        settings: ShapeSettings,
+        /// Refuse the change unless the shape is at this revision
+        #[arg(long)]
+        if_match: Option<u64>,
+    },
+    /// Put back what a shape was at an earlier revision
+    Restore {
+        /// The index; the shape for all indexes when left out
+        #[arg(default_value = "*", hide_default_value = true)]
+        index: String,
+        #[arg(long)]
+        revision: u64,
+        #[arg(long)]
+        if_match: Option<u64>,
+    },
+    /// Set nothing; what was set stays in the history
+    Reset {
+        /// The index; the shape for all indexes when left out
+        #[arg(default_value = "*", hide_default_value = true)]
+        index: String,
+        #[arg(long)]
+        if_match: Option<u64>,
+    },
+}
+
+#[derive(clap::Args)]
+#[group(required = true, multiple = true)]
+pub struct ShapeSettings {
+    /// Fields a hit carries, comma-separated; on a named index only
+    #[arg(long, value_name = "FIELDS")]
+    fields: Option<String>,
+    /// Hits returned
+    #[arg(long)]
+    limit: Option<usize>,
+    /// Characters kept of each string in a hit
+    #[arg(long)]
+    chars: Option<usize>,
+    /// A line returned with the index's answers; "" for none where all indexes have one
+    #[arg(long)]
+    note: Option<String>,
+    /// Whether describe_index returns its operator and tokenizer hints
+    #[arg(long, value_name = "true|false", action = clap::ArgAction::Set)]
+    hints: Option<bool>,
+    /// Settings to take out again, comma-separated
+    #[arg(long, value_name = "SETTINGS", value_delimiter = ',')]
+    unset: Vec<ShapeSetting>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum ShapeSetting {
+    Fields,
+    Limit,
+    Chars,
+    Note,
+    Hints,
+}
+
+impl ShapeSettings {
+    /// `shape` with these settings changed.
+    fn applied_to(self, mut shape: AnswerShape) -> AnswerShape {
+        for setting in self.unset {
+            match setting {
+                ShapeSetting::Fields => shape.fields = None,
+                ShapeSetting::Limit => shape.limit = None,
+                ShapeSetting::Chars => shape.chars = None,
+                ShapeSetting::Note => shape.note = None,
+                ShapeSetting::Hints => shape.hints = None,
+            }
+        }
+        AnswerShape {
+            fields: self.fields.as_deref().map(split_ids).or(shape.fields),
+            limit: self.limit.or(shape.limit),
+            chars: self.chars.or(shape.chars),
+            note: self.note.or(shape.note),
+            hints: self.hints.or(shape.hints),
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -1594,6 +1697,36 @@ pub async fn run_cli() -> Result<()> {
             McpCommand::Reset { name, if_match } => {
                 print_json(&client.reset_mcp_text(&name, if_match).await?)?
             }
+            McpCommand::Shape { subcommand } => match subcommand {
+                ShapeCommand::List => print_json(&client.list_answer_shapes().await?)?,
+                ShapeCommand::Show { index } => {
+                    print_json(&client.get_answer_shape(&index).await?)?
+                }
+                ShapeCommand::Set {
+                    index,
+                    settings,
+                    if_match,
+                } => {
+                    // The route takes a whole shape. Held to the revision read here, so a change
+                    // made meanwhile is refused and not undone.
+                    let held = client.get_answer_shape(&index).await?;
+                    let shape = settings.applied_to(held.shape);
+                    let if_match = if_match.or(Some(held.revision));
+                    print_json(&client.set_answer_shape(&index, &shape, if_match).await?)?
+                }
+                ShapeCommand::Restore {
+                    index,
+                    revision,
+                    if_match,
+                } => print_json(
+                    &client
+                        .restore_answer_shape(&index, revision, if_match)
+                        .await?,
+                )?,
+                ShapeCommand::Reset { index, if_match } => {
+                    print_json(&client.reset_answer_shape(&index, if_match).await?)?
+                }
+            },
         },
         ClientCommand::Groups { subcommand } => match subcommand {
             GroupsCommand::List => print_json(&client.list_groups().await?)?,

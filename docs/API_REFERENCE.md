@@ -56,6 +56,7 @@ for a `Host` it does not answer to, and `403` for a change carrying another site
 | `POST` | `/_admin/index/{index}/merge` | `node-admin` |
 | `POST` | `/_admin/index/{index}/evict-writer` | `node-admin` |
 | `GET` `PUT` `DELETE` | `/_mcp/texts`, `/_mcp/texts/{name}` | `node-admin` |
+| `GET` `PUT` `DELETE` | `/_mcp/shapes`, `/_mcp/shapes/{index}` | `node-admin` |
 | `GET` `POST` `PATCH` `DELETE` | `/_keys`, `/_keys/{key_id}` | `key-manage` |
 | `GET` `PUT` `DELETE` | `/_tenants`, `/_tenants/{tenant}` | `key-manage` |
 | `POST` `PATCH` `DELETE` | `/_tenants/{tenant}/keys`, `/_tenants/{tenant}/keys/{key_id}` | `key-manage` |
@@ -2455,6 +2456,55 @@ curl -s -X PUT http://localhost:9480/_mcp/texts/tool.search_index.limit \
   is changes nothing.
 - **Rolling upgrade.** A 0.3 node does not take an edit and is reported in `missed`; it has the
   edits once it runs 0.4.
+
+#### 📐 MCP Answer Shapes
+
+What an index answers over MCP to a call that does not say, set for all indexes and for one where it
+differs. See [Setting what an index answers](MCP.md#setting-what-an-index-answers) for the settings,
+how they combine and the commands. Every route needs `node-admin`, and is absent while
+`[mcp] enabled = false`. The search routes of this API are not affected.
+
+| Method | Path | |
+|--------|------|---|
+| `GET` | `/_mcp/shapes` | Every shape that is set |
+| `GET` | `/_mcp/shapes/{index}` | One: the `shape` set, the settings `in_effect` with those of `*`, `warnings`, the last ten revisions as `history`. An index with nothing set answers revision 0 |
+| `PUT` | `/_mcp/shapes/{index}` | Replace it whole, `{"shape": {...}}`, or put an earlier revision back, `{"restore": 3}` |
+| `DELETE` | `/_mcp/shapes/{index}` | Set nothing; what was set stays in the history |
+
+`{index}` is an index, which need not exist yet, or `*` for all of them.
+
+| Setting | Type | |
+|---|---|---|
+| `fields` | array of strings | Fields of a hit; at most 100, and not on `*` |
+| `limit` | integer | Hits returned, from 1 to the node's `max_search_limit` |
+| `chars` | integer | Characters kept of each string in a hit, from 1 |
+| `note` | string | Returned with the index's answers, up to 2,000 bytes; `""` for none where `*` has one |
+| `hints` | boolean | Whether `describe_index` returns `query_hints` and `tokenizer_hints` |
+
+**Example:**
+```bash
+curl -s -X PUT http://localhost:9480/_mcp/shapes/books \
+  -H "Authorization: Bearer $ADMIN_KEY" -H "Content-Type: application/json" \
+  -d '{"shape": {"fields": ["title", "author", "year"]}}'
+```
+
+**Response:**
+```json
+{
+  "index": "books",
+  "revision": 1,
+  "shape": {"fields": ["title", "author", "year"]},
+  "edited_at": "2026-12-23T14:02:10Z",
+  "edited_by": "6eb82d35",
+  "in_effect": {"fields": ["title", "author", "year"], "limit": 5, "chars": 300},
+  "warnings": [],
+  "nodes": 2
+}
+```
+
+`nodes`, `missed`, `If-Match` and two edits made at once are as for the [texts](#-mcp-texts). A
+setting this version does not know, and one out of its range, is `400`. `warnings` names an index
+this node does not have, and fields the index does not have or no hit carries.
 
 #### Key Ring Reload
 Re-resolve `[[security.api_keys]]` — and any `key_hash_file` they name — from the

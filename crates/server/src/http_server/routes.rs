@@ -48,6 +48,9 @@ use crate::http_server::oauth::{
     protected_resource_handler, register_handler, token_handler,
 };
 use crate::http_server::search::{search_handler, search_stream_handler};
+use crate::http_server::shapes::{
+    get_shape_handler, list_shapes_handler, put_shape_handler, reset_shape_handler,
+};
 use crate::http_server::shed::{self, ShedLog};
 use crate::http_server::tenants::{
     adopt_index_handler, create_key_handler, create_tenant_key_handler, delete_group_handler,
@@ -245,6 +248,13 @@ pub fn create_router(state: AppState, config: &RouterConfig<'_>) -> (Router, Mcp
                 get(get_text_handler)
                     .put(put_text_handler)
                     .delete(reset_text_handler),
+            )
+            .route("/_mcp/shapes", get(list_shapes_handler))
+            .route(
+                "/_mcp/shapes/{name}",
+                get(get_shape_handler)
+                    .put(put_shape_handler)
+                    .delete(reset_shape_handler),
             )
     } else {
         info!("MCP disabled: /mcp routes are not mounted");

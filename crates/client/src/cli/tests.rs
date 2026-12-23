@@ -1999,3 +1999,51 @@ fn an_mcp_text_is_given_once() {
     assert!(parse(&["set", "instructions", "Search.", "--file", "a.txt"]).is_err());
     assert!(parse(&["show", "instructions", "--default"]).is_err());
 }
+
+/// `shape set` changes the settings it is given and leaves the rest, for all indexes when none
+/// is named.
+#[test]
+fn a_shape_changes_only_what_is_given() {
+    let set = |args: &[&str]| {
+        let args = [&["cameodb-client", "mcp", "shape", "set"], args].concat();
+        ClientCli::try_parse_from(args).map(|cli| match cli.command {
+            Some(ClientCommand::Mcp {
+                subcommand:
+                    McpCommand::Shape {
+                        subcommand:
+                            ShapeCommand::Set {
+                                index, settings, ..
+                            },
+                    },
+            }) => (index, settings),
+            _ => panic!("shape set parsed as something else"),
+        })
+    };
+    let held = AnswerShape {
+        fields: Some(vec!["title".to_string()]),
+        limit: Some(5),
+        note: Some("Editions.".to_string()),
+        ..AnswerShape::default()
+    };
+    let (index, settings) = set(&[
+        "books",
+        "--fields",
+        "title, year",
+        "--hints",
+        "false",
+        "--unset",
+        "limit,note",
+    ])
+    .expect("parses");
+    assert_eq!(index, "books");
+    assert_eq!(
+        settings.applied_to(held),
+        AnswerShape {
+            fields: Some(vec!["title".to_string(), "year".to_string()]),
+            hints: Some(false),
+            ..AnswerShape::default()
+        }
+    );
+    assert_eq!(set(&["--limit", "5"]).expect("parses").0, "*");
+    assert!(set(&["books"]).is_err(), "nothing to change");
+}

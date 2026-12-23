@@ -14,6 +14,7 @@ mod health;
 mod oauth;
 mod routes;
 mod search;
+mod shapes;
 mod shed;
 mod tenants;
 mod texts;

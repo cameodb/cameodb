@@ -3,6 +3,7 @@ pub mod sdk;
 
 pub use cli::run_cli;
 pub use sdk::{
-    CameoClient, ClientAuth, Credential, DeleteByQueryOptions, HttpFailure, SearchRequest,
-    StreamStop, StreamStopped, TlsTrust, failure_status, stream_stopped,
+    AnswerShape, AnswerShapeResponse, CameoClient, ClientAuth, Credential, DeleteByQueryOptions,
+    HttpFailure, SearchRequest, StreamStop, StreamStopped, TlsTrust, failure_status,
+    stream_stopped,
 };

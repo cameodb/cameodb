@@ -5,11 +5,12 @@ use serde_json::Value as JsonValue;
 
 use cameodb_mcp::{McpAuthzRef, ToolError};
 
+use crate::answer_shapes::AnswerShape;
 use crate::authz::retain_visible_indexes;
 use crate::mcp::diagnostics::{analyze_query, cameodb_syntax_reference, tool_error};
 use crate::mcp::schema::{
     absent_index_reason, catalogue_entry, enrich_index_entry, enrich_index_entry_owned,
-    extract_field_info, extract_field_names, index_schema, select_fields,
+    extract_field_info, extract_field_names, index_schema, select_fields, without_hints,
 };
 use crate::node::ClientOp;
 use crate::state::AppState;
@@ -70,8 +71,31 @@ pub(super) fn describe_index(
             _ => entry,
         };
 
-        Ok(enrich_index_entry(entry))
+        Ok(with_answer_shape(
+            enrich_index_entry(entry),
+            &state.system_store.shapes().of(&index),
+        ))
     })
+}
+
+/// `entry` with what the operator set for the index: the settings a search takes where its call
+/// names none, as `answer_defaults`, the `note`, and no hints where they are turned off.
+fn with_answer_shape(mut entry: JsonValue, shape: &AnswerShape) -> JsonValue {
+    if shape.hints == Some(false) {
+        without_hints(&mut entry);
+    }
+    if let Some(note) = shape.note() {
+        entry["note"] = JsonValue::from(note);
+    }
+    let defaults = AnswerShape {
+        note: None,
+        hints: shape.hints.filter(|hints| !hints),
+        ..shape.clone()
+    };
+    if defaults != AnswerShape::default() {
+        entry["answer_defaults"] = serde_json::to_value(defaults).unwrap_or_default();
+    }
+    entry
 }
 
 /// The MCP index catalogue, filtered to what the caller may see.

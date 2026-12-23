@@ -5,6 +5,7 @@ use serde_json::{Map as JsonMap, Value as JsonValue};
 
 use cameodb_mcp::{McpIndexSearchRequest, McpSearchBounds, ToolError};
 
+use crate::answer_shapes::{AnswerShape, EVERY_INDEX};
 use crate::cluster_coordinator::OperationType;
 use crate::mcp::diagnostics::{
     WholeValueClause, approximate_sort_note, names_a_missing_field, narrowed_default_fields_note,
@@ -13,6 +14,7 @@ use crate::mcp::diagnostics::{
     without_string_value_quotes, zero_results_advice,
 };
 use crate::mcp::schema::{extract_field_info, index_schema};
+use crate::mcp::shapes::{DEFAULTS_APPLIED, Filled, fill};
 use crate::node::{
     APPROXIMATE_SORT_FIELD, ClientOp, NARROWED_DEFAULT_FIELDS, SORT_KINDS_FIELD, SearchWindow,
     order_hit_blocks, strip_sort_keys,
@@ -137,6 +139,11 @@ struct AgentShape {
     count_only: bool,
     /// A column that leads every row when hits carry it: `_index_source` on a federated search.
     lead: Option<&'static str>,
+}
+
+/// Whether the relevance score was named among the fields.
+fn names_score(fields: Option<&[String]>) -> bool {
+    fields.is_some_and(|fields| fields.iter().any(|field| field == "_score"))
 }
 
 /// A relevance score to three significant digits: `4.249905586242676` is `4.25`, `0.00312` stays
@@ -329,6 +336,19 @@ fn effective_window(
     .map_err(ToolError::caller)
 }
 
+/// The `limit` a search runs with, when it is not the node's: the call's, else the one `shape`
+/// sets, within what this node returns at most. And whether the shape was asked.
+fn limit_or_shape(
+    state: &AppState,
+    named: Option<usize>,
+    shape: &AnswerShape,
+) -> (Option<usize>, bool) {
+    match (named, shape.limit) {
+        (None, Some(limit)) => (Some(limit.min(state.max_search_limit)), true),
+        _ => (named, false),
+    }
+}
+
 /// Resolve the array cap this search will run with, or refuse it — on the value the search will
 /// run with, inline clause included, for the reason [`effective_window`] checks the window.
 fn effective_array_limit(state: &AppState, array: Option<usize>) -> Result<usize, ToolError> {
@@ -503,24 +523,23 @@ pub(super) fn search_index(
         let cleaned_query = inline.query;
         let cleaned_for_advice = cleaned_query.clone();
 
-        // Merge MCP-provided values with parsed values (MCP takes precedence for limit/fields)
-        let window = effective_window(
-            &state,
-            bounds.limit.or(inline.limit),
-            bounds.offset.or(inline.offset),
-        )?;
+        // Merge MCP-provided values with parsed values (MCP takes precedence for limit/fields),
+        // and what neither says with what the operator set for this index.
+        let answer_shape = state.system_store.shapes().of(&index_name);
+        let (limit, limit_filled) =
+            limit_or_shape(&state, bounds.limit.or(inline.limit), &answer_shape);
+        let window = effective_window(&state, limit, bounds.offset.or(inline.offset))?;
         let array_limit = effective_array_limit(&state, bounds.array.or(inline.array))?;
-        let chars = bounds.chars.or(inline.chars);
         let match_elements = state.match_elements(bounds.matches.or(inline.matches));
-        let final_fields = index.fields.or(inline.fields);
-        let shape = AgentShape {
-            keep_score: final_fields
-                .as_ref()
-                .is_some_and(|fields| fields.iter().any(|field| field == "_score")),
-            projected: final_fields.clone(),
-            count_only: window.limit == 0,
-            lead: None,
-        };
+        let mut filled = fill(
+            &answer_shape,
+            index.fields.or(inline.fields),
+            bounds.chars.or(inline.chars),
+            window.limit == 0,
+        );
+        if limit_filled {
+            filled.applied.push("limit");
+        }
         // The argument wins over an inline `sort` clause, as `limit` and `fields` do: a caller
         // that passed a structured sort chose it deliberately, where the clause may be part of
         // a query string it copied.
@@ -546,27 +565,34 @@ pub(super) fn search_index(
             })
             .or(inline.grep);
 
-        let result = state
-            .router
-            .route_and_handle(
+        let search = |fields: Option<Vec<String>>| {
+            state.router.route_and_handle(
                 ClientOp::Search {
                     spent_ms: None,
                     wait_ms: None,
-                    index: index.index,
-                    query: cleaned_query,
+                    index: index_name.clone(),
+                    query: cleaned_query.clone(),
                     limit: Some(window.limit),
                     offset: Some(window.offset),
-                    fields: final_fields,
-                    sort: final_sort,
+                    fields,
+                    sort: final_sort.clone(),
                     array_limit: Some(array_limit),
                     match_elements,
-                    metrics,
-                    grep,
+                    metrics: metrics.clone(),
+                    grep: grep.clone(),
                 },
                 None,
                 OperationType::Read,
             )
-            .await;
+        };
+        let mut result = search(filled.fields.clone()).await;
+        if result
+            .as_ref()
+            .is_ok_and(|answer| filled.selects_nothing_of(answer))
+        {
+            filled.whole_documents();
+            result = search(None).await;
+        }
 
         match result {
             Ok(mut response) => {
@@ -593,10 +619,24 @@ pub(super) fn search_index(
                     total_hits as usize,
                     why_empty.into_iter().collect(),
                 );
-                if let Some(max) = chars {
+                if let Some(max) = filled.chars {
                     crate::query::cap_hit_strings(&mut response, max);
                 }
-                shape_for_agent(&mut response, &shape);
+                if !filled.applied.is_empty() {
+                    response[DEFAULTS_APPLIED] = serde_json::json!(filled.applied);
+                }
+                if let Some(note) = answer_shape.note() {
+                    response["note"] = JsonValue::from(note);
+                }
+                shape_for_agent(
+                    &mut response,
+                    &AgentShape {
+                        keep_score: names_score(filled.fields.as_deref()),
+                        projected: filled.fields,
+                        count_only: window.limit == 0,
+                        lead: None,
+                    },
+                );
                 cap_response_bytes(
                     &mut response,
                     bounds.byte_allowance(state.max_response_bytes),
@@ -636,6 +676,61 @@ pub(super) fn search_index(
     })
 }
 
+/// Cut the strings of each hit to what holds on the index it came from.
+fn cap_strings_by_index(response: &mut JsonValue, names: &[String], filled: &[Filled]) {
+    let Some(hits) = response.get_mut("hits").and_then(JsonValue::as_array_mut) else {
+        return;
+    };
+    for hit in hits {
+        let source = hit.get("_index_source").and_then(JsonValue::as_str);
+        let max = names
+            .iter()
+            .position(|name| Some(name.as_str()) == source)
+            .and_then(|at| filled[at].chars);
+        if let Some(max) = max {
+            storage::cap_document_strings(hit, max);
+        }
+    }
+}
+
+/// Say on a federated answer what was filled in, and pass on the operator's notes: the settings
+/// by index, `*` for the one window, and the notes by index, or as one `note` where every index
+/// has the same.
+fn describe_filled<'a>(
+    response: &mut JsonValue,
+    limit_filled: bool,
+    answered: impl Iterator<Item = (&'a str, &'a Filled, AnswerShape)>,
+) {
+    let mut applied = JsonMap::new();
+    let mut notes: Vec<(&str, Option<String>)> = Vec::new();
+    if limit_filled {
+        applied.insert(EVERY_INDEX.to_string(), serde_json::json!(["limit"]));
+    }
+    for (index, filled, shape) in answered {
+        if !filled.applied.is_empty() {
+            applied.insert(index.to_string(), serde_json::json!(filled.applied));
+        }
+        notes.push((index, shape.note().map(str::to_string)));
+    }
+    if !applied.is_empty() {
+        response[DEFAULTS_APPLIED] = JsonValue::Object(applied);
+    }
+    match notes.first() {
+        Some((_, Some(first))) if notes.iter().all(|(_, note)| note.as_ref() == Some(first)) => {
+            response["note"] = JsonValue::from(first.as_str());
+        }
+        _ => {
+            let by_index: JsonMap<String, JsonValue> = notes
+                .into_iter()
+                .filter_map(|(index, note)| Some((index.to_string(), note?.into())))
+                .collect();
+            if !by_index.is_empty() {
+                response["notes"] = JsonValue::Object(by_index);
+            }
+        }
+    }
+}
+
 pub(super) fn search_across_indexes(
     state: AppState,
     indexes: Vec<McpIndexSearchRequest>,
@@ -668,11 +763,15 @@ pub(super) fn search_across_indexes(
         // One derivation, so that the window asked of each index, the window the merge takes,
         // and the window reported back are the same numbers — including when they come from an
         // inline clause or from this node's configured default.
-        let window = effective_window(
+        // One answer has one window, so a `limit` nobody named is the one set for all indexes,
+        // not any one index's own.
+        let shapes = state.system_store.shapes();
+        let (limit, limit_filled) = limit_or_shape(
             &state,
             bounds.limit.or(inline.limit),
-            bounds.offset.or(inline.offset),
-        )?;
+            &shapes.of(EVERY_INDEX),
+        );
+        let window = effective_window(&state, limit, bounds.offset.or(inline.offset))?;
         // One cap for every index, as one window is: the argument, else the inline clause, else
         // this node's default.
         let array_limit = effective_array_limit(&state, bounds.array.or(inline.array))?;
@@ -693,44 +792,29 @@ pub(super) fn search_across_indexes(
         // all answer" test after the merge.
         let index_count = indexes.len();
 
-        // A table only when every index searched is projected: one without a projection returns
-        // whole documents, and its rows beside the others' would be columns of nulls.
-        let projections: Vec<Option<&Vec<String>>> = indexes
+        // Fields and characters are each index's own: what the call says, else what is set for
+        // that index. In the order the indexes were named; a search that gives up the fields
+        // filled in for it writes its entry again.
+        let index_names: Vec<String> = indexes.iter().map(|req| req.index.clone()).collect();
+        let mut filled: Vec<Filled> = indexes
             .iter()
-            .map(|req| req.fields.as_ref().or(parsed_fields.as_ref()))
+            .map(|req| {
+                fill(
+                    &shapes.of(&req.index),
+                    req.fields.clone().or_else(|| parsed_fields.clone()),
+                    chars,
+                    window.limit == 0,
+                )
+            })
             .collect();
-        let projected = projections.iter().all(Option::is_some).then(|| {
-            let mut union: Vec<String> = Vec::new();
-            for field in projections
-                .iter()
-                .flatten()
-                .flat_map(|fields| fields.iter())
-            {
-                if !union.contains(field) {
-                    union.push(field.clone());
-                }
-            }
-            union
-        });
-        let shape = AgentShape {
-            keep_score: projections
-                .iter()
-                .flatten()
-                .any(|fields| fields.iter().any(|field| field == "_score")),
-            projected,
-            count_only: window.limit == 0,
-            lead: Some("_index_source"),
-        };
 
         // Each index is searched concurrently with the others, up to
         // `MAX_CONCURRENT_INDEX_SEARCHES` at a time — the rest start as those finish.
-        let searches = indexes
-            .into_iter()
-            .enumerate()
-            .map(|(named_at, index_request)| {
+        let searches = indexes.into_iter().zip(filled.clone()).enumerate().map(
+            |(named_at, (index_request, mut filled))| {
                 let McpIndexSearchRequest {
                     index,
-                    fields,
+                    fields: _,
                     sort,
                     metrics: _,
                     grep: _,
@@ -738,12 +822,10 @@ pub(super) fn search_across_indexes(
                 let index_name = index.clone();
                 let state = state.clone();
                 let cleaned_query = cleaned_query.clone();
-                let parsed_fields = parsed_fields.clone();
                 let parsed_sort = parsed_sort.clone();
 
                 async move {
-                    // Merge MCP-provided fields/sort with parsed values
-                    let final_fields = fields.or(parsed_fields);
+                    // Merge MCP-provided sort with parsed values
                     let storage_sort = sort.map(to_storage_sort).or(parsed_sort);
 
                     // The merge below orders by `_sort_key`, so this is the one caller that
@@ -756,18 +838,17 @@ pub(super) fn search_across_indexes(
                     // each index, dropping rows that belong on this page, and again at the merge
                     // below. Page 2 of a federated search would then be page 3 of an order
                     // assembled from the wrong candidates.
-                    let result = state
-                        .router
-                        .route_and_handle_keeping_sort_keys(
+                    let search = |fields: Option<Vec<String>>| {
+                        state.router.route_and_handle_keeping_sort_keys(
                             ClientOp::Search {
                                 spent_ms: None,
                                 wait_ms: None,
                                 index: index.clone(),
-                                query: cleaned_query,
+                                query: cleaned_query.clone(),
                                 limit: Some(window.fetch_count()),
                                 offset: None,
-                                fields: final_fields,
-                                sort: storage_sort,
+                                fields,
+                                sort: storage_sort.clone(),
                                 array_limit: Some(array_limit),
                                 match_elements,
                                 metrics: None,
@@ -776,11 +857,20 @@ pub(super) fn search_across_indexes(
                             None,
                             OperationType::Read,
                         )
-                        .await;
+                    };
+                    let mut result = search(filled.fields.clone()).await;
+                    if result
+                        .as_ref()
+                        .is_ok_and(|answer| filled.selects_nothing_of(answer))
+                    {
+                        filled.whole_documents();
+                        result = search(None).await;
+                    }
 
-                    (named_at, index_name, result)
+                    (named_at, index_name, filled, result)
                 }
-            });
+            },
+        );
         let mut search_futures =
             stream::iter(searches).buffer_unordered(MAX_CONCURRENT_INDEX_SEARCHES);
 
@@ -801,7 +891,8 @@ pub(super) fn search_across_indexes(
         // declared list, so which default fields a bare term reached differs between them.
         let mut narrowed_default_fields = JsonMap::new();
 
-        while let Some((named_at, index_name, result)) = search_futures.next().await {
+        while let Some((named_at, index_name, used, result)) = search_futures.next().await {
+            filled[named_at] = used;
             // Schema-aware error handling
             let mut result = match result {
                 Ok(r) => r,
@@ -976,10 +1067,41 @@ pub(super) fn search_across_indexes(
             why_empty,
         );
 
-        if let Some(max) = chars {
-            crate::query::cap_hit_strings(&mut response, max);
-        }
-        shape_for_agent(&mut response, &shape);
+        cap_strings_by_index(&mut response, &index_names, &filled);
+        describe_filled(
+            &mut response,
+            limit_filled,
+            index_names
+                .iter()
+                .zip(&filled)
+                .filter(|(name, _)| answered.contains(name))
+                .map(|(name, filled)| (name.as_str(), filled, shapes.of(name))),
+        );
+        // A table only when every index searched is projected: one without a projection returns
+        // whole documents, and its rows beside the others' would be columns of nulls.
+        let projected = filled.iter().all(|index| index.fields.is_some()).then(|| {
+            let mut union: Vec<String> = Vec::new();
+            for field in filled
+                .iter()
+                .flat_map(|index| index.fields.iter().flatten())
+            {
+                if !union.contains(field) {
+                    union.push(field.clone());
+                }
+            }
+            union
+        });
+        shape_for_agent(
+            &mut response,
+            &AgentShape {
+                keep_score: filled
+                    .iter()
+                    .any(|index| names_score(index.fields.as_deref())),
+                projected,
+                count_only: window.limit == 0,
+                lead: Some("_index_source"),
+            },
+        );
         cap_response_bytes(
             &mut response,
             bounds.byte_allowance(state.max_response_bytes),
@@ -1251,5 +1373,53 @@ mod tests {
         shape_for_agent(&mut response, &federated);
         assert_eq!(response["columns"], json!(["_index_source", "title"]));
         assert_eq!(response["rows"], json!([["books", "x"], ["papers", "y"]]));
+    }
+
+    /// Each index's own characters, fields and note, told apart in the one answer.
+    #[test]
+    fn a_federated_answer_says_what_each_index_filled_in() {
+        let books = AnswerShape {
+            fields: Some(vec!["title".to_string()]),
+            chars: Some(3),
+            note: Some("Editions.".to_string()),
+            ..AnswerShape::default()
+        };
+        let names = ["books".to_string(), "news".to_string()];
+        let filled = [
+            fill(&books, None, None, false),
+            fill(&AnswerShape::default(), None, None, false),
+        ];
+        let answer = || {
+            json!({"hits": [
+                {"title": "abcdef", "_index_source": "books"},
+                {"title": "abcdef", "_index_source": "news"},
+            ]})
+        };
+        let mut response = answer();
+        cap_strings_by_index(&mut response, &names, &filled);
+        assert_eq!(response["hits"][0]["title"], "abc");
+        assert_eq!(response["hits"][1]["title"], "abcdef");
+
+        let told = |limit_filled, shapes: [AnswerShape; 2]| {
+            let mut response = answer();
+            let answered = names.iter().zip(&filled).zip(shapes);
+            describe_filled(
+                &mut response,
+                limit_filled,
+                answered.map(|((name, filled), shape)| (name.as_str(), filled, shape)),
+            );
+            response
+        };
+        let response = told(true, [books.clone(), AnswerShape::default()]);
+        assert_eq!(
+            response[DEFAULTS_APPLIED],
+            json!({"*": ["limit"], "books": ["fields", "chars"]})
+        );
+        assert_eq!(response["notes"], json!({"books": "Editions."}));
+        assert!(response.get("note").is_none());
+
+        let response = told(false, [books.clone(), books]);
+        assert_eq!(response["note"], "Editions.");
+        assert!(response.get("notes").is_none());
     }
 }

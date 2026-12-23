@@ -237,7 +237,7 @@ where
 /// rather than failing the call: the others ran, and their answers are what the caller asked
 /// for. An error on the host is masked as it is for a whole call.
 async fn search_many<S: McpBackend>(backend: &S, searches: Vec<ResolvedSearch>) -> JsonValue {
-    let answers = futures::future::join_all(searches.into_iter().map(|search| async move {
+    let mut answers = futures::future::join_all(searches.into_iter().map(|search| async move {
         let query = search.query.clone();
         let answer = backend
             .search_index(search.request, search.query, search.bounds)
@@ -266,7 +266,26 @@ async fn search_many<S: McpBackend>(backend: &S, searches: Vec<ResolvedSearch>) 
         JsonValue::Object(entry)
     }))
     .await;
+    say_each_note_once(&mut answers);
     serde_json::json!({ "results": answers })
+}
+
+/// Keep an index's `note` on the first answer that carries it: the searches of one call are read
+/// together, and most are of one index.
+fn say_each_note_once(answers: &mut [JsonValue]) {
+    let mut said: Vec<JsonValue> = Vec::new();
+    for answer in answers {
+        let Some(answer) = answer.as_object_mut() else {
+            continue;
+        };
+        match answer.get("note") {
+            Some(note) if said.contains(note) => {
+                answer.shift_remove("note");
+            }
+            Some(note) => said.push(note.clone()),
+            None => {}
+        }
+    }
 }
 
 /// The tools this caller could actually call.
@@ -381,7 +400,10 @@ const SEARCH_INDEX_DESCRIPTION: &str = "Full-text search over one CameoDB index.
      lost elements names them in `_truncated_arrays` with their original lengths, and a cut \
      array leads with the elements the query matched, their stored positions in \
      `_matched_elements`. `chars` keeps the head of each long string, and a hit that lost \
-     characters names them in `_truncated_strings`. A query the engine cannot fully interpret \
+     characters names them in `_truncated_strings`. An index may have a `fields`, `limit` or \
+     `chars` of its own for a call that names none: `defaults_applied` then says which were \
+     used, and yours replaces it — `fields: [\"*\"]` for whole documents. `note` is the \
+     operator's word on the index. A query the engine cannot fully interpret \
      fails rather than returning partial results, and the error names the clause it could not \
      use.\n\n\
      Several searches go in one call as `queries`, answered as `results`.\n\n\
@@ -395,7 +417,8 @@ fn search_across_indexes_description() -> String {
      every index is given `fields`, and the answer is then one table across them. Per-index `fields` and \
      `sort` parameters override the equivalent inline modifiers, as they do on `search_index`. \
      One query string is applied to every index, so a field that exists in only some of them \
-     will not match in the rest.\n\n     Query syntax is the same as `search_index`; see that tool's description, or the \
+     will not match in the rest. `defaults_applied` and `notes` are by index, `*` being all \
+     of them.\n\n     Query syntax is the same as `search_index`; see that tool's description, or the \
      `cameodb://syntax` resource for the full reference."
         .to_string()
 }
@@ -404,7 +427,7 @@ fn search_across_indexes_description() -> String {
 ///
 /// Constants so that the catalogue below reads as a list of tools rather than as a wall
 /// of text with six tools hidden in it.
-const DESCRIBE_INDEX_DESCRIPTION: &str = "Describe one CameoDB index: its schema, its statistics, and how to query it. Its document count is the count in the search index as of its last commit, so a document deleted since then is still counted. Returns a 'fields' array giving each field's type, tokenizer, 'description' where one was written, and what a query can do with it: 'searchable', 'sortable' (exact order), 'returned' (whether hits carry it), 'default_search' and 'shadow', each written only where it differs from 'field_defaults', with a 'ghost' object on a ghost field; 'query_hints', whose 'types' names the operators (phrases, ranges, IN set, boost, slop) each type present supports and whose 'caveats' says once per operator what changes its result; and a 'tokenizer_hints' array saying how each tokenizer matches a value — a string field's 'raw' matches the whole value, case included. A ghost field is a search column filled from another field, the 'source' its 'ghost' object names, for every document or those its 'when' condition selects, and transformed first by its 'fn' where it names one (`extension` of a path, `host` of a URL): query it like any text field, with the value the function makes, but no hit carries it, so project, sort and pivot on the source. Call this before constructing a query against unfamiliar data; `fields` describes only the ones named.\n\nORCHESTRATION TIP: Review the returned fields to identify potential pivot fields (like foreign keys, user IDs, or hashes) before running your search.";
+const DESCRIBE_INDEX_DESCRIPTION: &str = "Describe one CameoDB index: its schema, its statistics, and how to query it. Its document count is the count in the search index as of its last commit, so a document deleted since then is still counted. Returns a 'fields' array giving each field's type, tokenizer, 'description' where one was written, and what a query can do with it: 'searchable', 'sortable' (exact order), 'returned' (whether hits carry it), 'default_search' and 'shadow', each written only where it differs from 'field_defaults', with a 'ghost' object on a ghost field; 'query_hints', whose 'types' names the operators (phrases, ranges, IN set, boost, slop) each type present supports and whose 'caveats' says once per operator what changes its result; and a 'tokenizer_hints' array saying how each tokenizer matches a value — a string field's 'raw' matches the whole value, case included. A ghost field is a search column filled from another field, the 'source' its 'ghost' object names, for every document or those its 'when' condition selects, and transformed first by its 'fn' where it names one (`extension` of a path, `host` of a URL): query it like any text field, with the value the function makes, but no hit carries it, so project, sort and pivot on the source. Call this before constructing a query against unfamiliar data; `fields` describes only the ones named. Where an operator set them, 'answer_defaults' gives the `fields`, `limit` and `chars` a search here uses when its call names none, and 'note' what to know of the index; `hints: false` there means the hints are left out, and `validate_query` has the syntax.\n\nORCHESTRATION TIP: Review the returned fields to identify potential pivot fields (like foreign keys, user IDs, or hashes) before running your search.";
 
 const LIST_INDEXES_DESCRIPTION: &str = "List every CameoDB index this key can see. Each entry carries the index name, its 'description' where an operator wrote one, its document count, and its 'field_names' — enough to choose which index holds the answer. A document count is as of the index's last commit, so it can be ahead of what a search can retrieve. Field types, the 'searchable'/'sortable'/'returned'/'shadow' flags and the query and tokenizer hints come from `describe_index` on the one you pick. Use this as the first discovery step: a new index appears here with no configuration.";
 
@@ -1121,5 +1144,20 @@ mod tests {
         // invites an agent to plan around it and fail mid-task.
         let nobody: McpAuthzRef = Arc::new(NoCapabilities);
         assert!(visible_tools(&nobody, ToolLimits::default(), &McpTexts::default()).is_empty());
+    }
+
+    /// The searches of one call are read together, so an index says its note once.
+    #[test]
+    fn a_note_is_on_the_first_answer_that_has_it() {
+        let mut answers = vec![
+            json!({"query": "a", "note": "Editions."}),
+            json!({"query": "b", "note": "Editions."}),
+            json!({"query": "c", "note": "News."}),
+            json!({"query": "d", "error": "no"}),
+        ];
+        say_each_note_once(&mut answers);
+        assert_eq!(answers[0]["note"], "Editions.");
+        assert_eq!(answers[1], json!({"query": "b"}));
+        assert_eq!(answers[2]["note"], "News.");
     }
 }

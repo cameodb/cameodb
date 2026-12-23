@@ -157,8 +157,8 @@ pub struct SetLocalOrchestrator {
     /// This node's shard stores: what the coordinator reads to decide a join (see
     /// [`JoinRefused`]) without asking the orchestrator from inside its own handler.
     pub stores: Vec<std::sync::Arc<storage::HybridStore>>,
-    /// This node's MCP text edits, which its peers' are compared with.
-    pub texts: std::sync::Arc<crate::system_store::SystemStore>,
+    /// This node's edited MCP texts and answer shapes, which its peers' are compared with.
+    pub system_store: std::sync::Arc<crate::system_store::SystemStore>,
 }
 
 /// A member refused to take the receiver's shards into its ring: the cluster holds an index,
@@ -194,7 +194,7 @@ pub struct DeleteTargets {
     pub local_orchestrator: Option<kameo::actor::ActorRef<crate::node::NodeOrchestrator>>,
     pub peers: Vec<KnownPeer>,
     pub pool: Option<std::sync::Arc<crate::remote_peer_pool::RemotePeerPool>>,
-    pub texts: Option<std::sync::Arc<crate::system_store::SystemStore>>,
+    pub system_store: Option<std::sync::Arc<crate::system_store::SystemStore>>,
 }
 
 /// Periodic tick: pull every connected peer's shard map and merge it (see

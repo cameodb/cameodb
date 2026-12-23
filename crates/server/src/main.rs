@@ -9,6 +9,7 @@ use std::time::Duration;
 use tokio::time::timeout;
 
 mod admin;
+mod answer_shapes;
 mod audit;
 mod auth;
 mod authz;
@@ -628,9 +629,10 @@ async fn run(args: Vec<String>) -> Result<()> {
         };
     let state_store = Arc::new(state_store);
 
-    // What was changed through the API about the node itself: the MCP texts.
-    let texts = Arc::new(system_store::SystemStore::open(&primary_path, node_id)?);
-    orchestrator.set_texts(Arc::clone(&texts));
+    // What was changed through the API about the node itself: the MCP texts and the
+    // answer shapes.
+    let system_store = Arc::new(system_store::SystemStore::open(&primary_path, node_id)?);
+    orchestrator.set_system_store(Arc::clone(&system_store));
 
     // Initialize distributed cluster with derived remote messaging limits
     let distributed_cluster = DistributedCluster::new(
@@ -736,7 +738,7 @@ async fn run(args: Vec<String>) -> Result<()> {
         .ask(crate::cluster_coordinator::SetLocalOrchestrator {
             orchestrator: orchestrator_ref.clone(),
             stores: shard_stores,
-            texts: Arc::clone(&texts),
+            system_store: Arc::clone(&system_store),
         })
         .await;
 
@@ -893,7 +895,7 @@ async fn run(args: Vec<String>) -> Result<()> {
             Arc::clone(&keyring),
             node_id.to_string(),
         )),
-        texts,
+        system_store,
         writer_liveness,
         shard_stores: health_stores,
         read_pool_health,

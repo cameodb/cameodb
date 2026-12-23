@@ -548,7 +548,7 @@ pub(crate) fn search_index_input_schema(limits: ToolLimits) -> JsonValue {
             "fields": {
                 "type": "array",
                 "items": { "type": "string" },
-                "description": "Field names to include in results (field projection), returned as `columns` and `rows` in the exact order specified. Name `_score` for the relevance score; metadata such as `_grep` and `_truncated_arrays` is added as a column whenever a hit carries it."
+                "description": "Field names to include in results (field projection), returned as `columns` and `rows` in the exact order specified; `[\"*\"]` for whole documents where the index has default fields. Name `_score` for the relevance score; metadata such as `_grep` and `_truncated_arrays` is added as a column whenever a hit carries it."
             },
             "array": array_schema(max_array_limit),
             "matches": matches_schema(),

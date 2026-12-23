@@ -86,7 +86,54 @@ command: the node reads no text from a file, and keeps the edits itself.
   and `list` marks it `default_changed` once the default under it has moved on: compare the two
   with `show`.
 
-What the data is belongs elsewhere: in the `description` of the index and its fields, next.
+What the data is belongs elsewhere: in the `description` of the index and its fields
+([below](#shaping-an-index-for-agent-use)).
+
+## Setting what an index answers
+
+A search that names no `fields` returns whole documents, and on an index of wide or long documents
+that is most of what an agent reads. An answer shape fills in what a call leaves out, for all
+indexes, and for one where it differs:
+
+```bash
+cameodb mcp shape set --limit 5 --chars 300                 # for every index
+cameodb mcp shape set books --fields title,author,year \
+  --note "One document per edition; group by work_id."      # books only, beside the above
+cameodb mcp shape show books                                # what is set, in effect, and was
+cameodb mcp shape set books --unset note                    # one setting out again
+cameodb mcp shape list
+cameodb mcp shape restore books --revision 1
+cameodb mcp shape reset books                               # nothing set for books
+```
+
+| Setting | What it fills in | Default |
+|---|---|---|
+| `fields` | The fields of a hit, which then come as a table. On a named index only | whole documents |
+| `limit` | Hits returned | `[search] default_search_limit` |
+| `chars` | Characters kept of each string in a hit | whole strings |
+| `note` | A line returned with the index's searches and its description | none |
+| `hints` | `false` leaves the operator and tokenizer hints out of `describe_index` | `true` |
+
+- **Each setting is looked up apart**: the index's own, then the one for all indexes, then the
+  default. Above, `books` answers with its three fields and its note, and takes `limit` and `chars`
+  from the shape for all. `--note ""` is no note on an index where all have one.
+- **The call wins.** A call that names `fields`, `limit` or `chars`, as an argument or inline, is
+  answered as it asks, and `fields: ["*"]` asks for whole documents. The answer names what was
+  filled in as `defaults_applied`, and `describe_index` gives the values as `answer_defaults`, so an
+  agent knows there is more to ask for. A shape is not access control.
+- **Across indexes**, each index has its own `fields`, `chars` and note. The answer has one `limit`,
+  so that is the one for all indexes. It is one table when every index has fields, from the call or
+  from its shape.
+- **Fields an index does not have** are named in the answer to `set` and `show`, and add nothing to
+  an answer. Where no hit has any of the fields set, as after a rename, the search returns whole
+  documents instead.
+- **When it takes effect.** On the next call, on every node, with nothing to reconnect. The HTTP API
+  is not affected. A shape stays when its index is dropped, and holds again if one of that name is
+  created.
+
+`total_hits`, `errors`, warnings and the marks of a cut answer are always returned, and the node's
+own bounds hold. The commands need an `admin` key; the HTTP API behind them is
+[MCP answer shapes](API_REFERENCE.md#-mcp-answer-shapes).
 
 ## Shaping an index for agent use
 

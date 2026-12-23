@@ -96,8 +96,9 @@ pub struct AppState {
     /// Keys and tenants managed through `/_keys` and `/_tenants`: the files
     /// `[security.managed_files]` names, rewritten under one lock and reloaded into `keyring`.
     pub tenants: Arc<crate::tenants::TenantStore>,
-    /// The MCP texts edited through the API, and what is sent in place of the defaults.
-    pub texts: Arc<crate::system_store::SystemStore>,
+    /// What was changed through the API about the node itself: the MCP texts and the answer
+    /// shapes, and what stands in place of their defaults.
+    pub system_store: Arc<crate::system_store::SystemStore>,
     /// This node's writer-thread liveness. The health endpoint reads it with one atomic load so
     /// a shard whose writer thread has died stops the node reporting green.
     pub writer_liveness: Arc<WriterLiveness>,
