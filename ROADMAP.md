@@ -90,7 +90,7 @@ on one.
 | T — OAuth for MCP clients | ✅ Done, released in 0.3.9 on 2026-11-05 | T1, the node as the OAuth 2.1 authorization server for `/mcp` — discovery, dynamic client registration, an approval page taking the key the user holds, PKCE, refresh; stateless, tokens read-only and ended by revoking the key — done 2026-11-03 |
 | V — Cluster HA | ◐ Partial | V1–V13, opened 2026-11-08; V1 (a node bringing new shards refused) and V13 (a node moved to another machine) done 2026-11-09, with OB26, O4 and N17's cluster items, in 0.3.10. A cluster is partitioned (`replication_factor = 1`, today's behaviour, for systems that are not critical or whose HA is in the hardware) or replicated; two nodes are partitioned or a mirror. Phase 1, HA: the mirror — document versions, the change stream, the copy operation (V2–V5), with the schema round working with a peer down (OB26's bootstrap is done); no shard placement needed. Phase 2, a robust partitioned cluster: N11, then cluster metadata on a quorum of voters with a single-key compare-and-set, no Raft log, and shards owned by the cluster (V6–V8). Phase 3: move, drain, rebalance (V10) and replication with fewer copies than nodes (V9). Phase 4: online reindex and splitting (V11, V12) |
 | U — Post-0.3.9 features | ✅ Done, released in 0.3.10 on 2026-11-15 | U3, `raw_fold` — a whole value matched in any case, diacritics folded — done 2026-11-09, in 0.3.10. U1, CJK analyzers — `cjk` (characters and character pairs, so Chinese, Japanese and Korean are searchable by word) and `cjk_fold` (traditional Chinese folded to simplified first, so a query in either script finds both) — done 2026-11-06. U2, Japanese and Korean folds — `cjk_ja_fold` (old-style kanji to new) and `cjk_ko_fold` (Hanja to Hangul, with the initial-sound rule) — done 2026-11-06 |
-| Z — The system store, and what it serves | ◐ Partial | Z1–Z7, opened 2026-12-23. Done the same day: Z1 (a web page kept off a node without keys), Z2 (the system indexes and the node's own settings store) and Z3 (MCP texts edited with `cameodb mcp`). For 0.4.0 still: Z4 (declared answer shapes) and Z5 (Studio served by the node). Z6 (saved queries as MCP tools) is later; Z7 (a notebook) is an experiment in its own repository first |
+| Z — The system store, and what it serves | ◐ Partial | Z1–Z7, opened 2026-12-23. Done the same day: Z1 (a web page kept off a node without keys), Z2 (the system indexes and the node's own settings store) and Z3 (MCP texts edited with `cameodb mcp`). For 0.4.0 still: Z4 (answer shapes declared for all indexes, and per index where one differs), then Z5 (Studio served by the node). Z6 (saved queries as MCP tools) is later; Z7 (a notebook) is an experiment in its own repository first |
 | X — Stored documents, compressed | ✅ Done, released in 0.3.10 on 2026-11-15 | X1 done 2026-11-13: a document row in a shard's `store.redb` is LZ4-compressed against a 64 KB dictionary of the index's first documents, append-only so every row stays readable as it fills. Text rows take 29–61% of their bytes, bulk ingest +20%, search and single writes unchanged; `cameodb compact --rewrite` compresses what a node wrote before. 0.3.9 cannot read what 0.3.10 then writes. X2 done 2026-11-14: `[storage] document_compression = "lz4"` (default) or `"zstd"` (level 1), per node, for writes only — rows of both kinds are always read; prose rows 45% of their bytes against LZ4's 61%; dictionary size, level, frame and trained dictionaries measured |
 | Y — Indexing posture: code, substrings, regex and JSON | ✅ Done, released in 0.3.11 on 2026-11-30 | Y1, the `code`, `code_ident` and `code_stem` analyzers, done 2026-11-28. Y2, the `trigram` and `default_fold` analyzers, done 2026-11-28. Y3, ghost functions — `reverse`, `basename`, `dirname`, `extension`, `host` — done 2026-11-28. Y4, leading wildcards answered from ghosts, done 2026-11-28. Y5, term regex, and Y6, grep over stored text, done 2026-11-29. Y8, a wide json field listed a part at a time, done 2026-11-28. Y7, the code index loader with C and C++, done 2026-11-29. Y9, MCP search answers shaped for the agent, and Y10, several searches per call and `chars`, done 2026-11-29; the group archived 2026-11-30. |
 | W — Mixed-workload review | ✅ Done, released in 0.3.10 on 2026-11-15 | W1–W7 done 2026-11-13: a review of one node taking searches, bulk and single writes and deletes by query together. One bug (an index lost its idle commit when its shard's writer thread was replaced), one cadence regression (the operation backstop committed ahead of the interval under bulk), a delete by query that paid a store lookup per match on any index under ingestion, unserialized reader reloads, admission at the door that let one kind of request take every permit, and a worker that stopped serving reads behind its limit of set-aside writes |
@@ -625,7 +625,7 @@ first written down here, so the chronology stays visible under the cost ordering
 | [Z1](docs/ROADMAP-ARCHIVE.md#z1--a-web-page-cannot-use-a-node-without-keys) | A web page cannot use a node without keys — another site's `Host` or `Origin` refused while authentication is off; done 2026-12-23 | — | 2026-12-23 | ✅ |
 | [Z2](docs/ROADMAP-ARCHIVE.md#z2--the-_system-store-and-its-indexes) | The `_system` store and its indexes — `_<name>` indexes reached only by name, and the node's own settings, changes only; done 2026-12-23 | — | 2026-12-23 | ✅ |
 | [Z3](docs/ROADMAP-ARCHIVE.md#z3--mcp-texts-edited-without-a-build) | MCP texts edited without a build — `cameodb mcp` and `/_mcp/texts`, applied on every node; done 2026-12-23 | — | 2026-12-23 | ✅ |
-| [Z4](#z4--answer-shapes-declared-not-compiled) | Answer shapes declared, not compiled | — | 2026-12-23 | 📋 |
+| [Z4](#z4--answer-shapes-declared-not-compiled) | Answer shapes declared, not compiled — default `fields`, `limit`, `chars` and a note, for all indexes and per index where one differs | — | 2026-12-23 | 📋 |
 | [Z5](#z5--studio-served-by-the-node) | Studio served by the node | — | 2026-12-23 | 📋 |
 | [Z6](#z6--saved-queries-as-mcp-tools) | Saved queries as MCP tools — not in 0.4.0 | — | 2026-12-23 | 📋 |
 | [Z7](#z7--a-notebook-on-the-system-store) | A notebook on the system store — an experiment first | — | 2026-12-23 | 📋 |
@@ -3337,9 +3337,46 @@ capabilities and the marks of an incomplete answer are not editable.
 
 ### Z4 — Answer shapes declared, not compiled
 
-📋 **Planned, 0.4.0.** Kept in Z2's store and edited as Z3's texts are, with `cameodb mcp`. Rules per tool: keys dropped, renamed or ordered, table or documents,
-default `fields`, `limit` and `chars`, a fixed note. No template or script language. `errors`,
-`total_hits`, warnings and truncation marks cannot be removed.
+📋 **Planned, 0.4.0, before Z5.** What an index returns to an agent whose call does not say, set by
+the operator for all indexes, and for one where it differs. Kept in Z2's store and edited as Z3's
+texts are, with `cameodb mcp`: history, restore, applied on every node.
+
+Global first, as the compiled definitions are: the record `*` holds for every index, and is all most
+nodes need. An index gets a record of its own only where it differs, and that record holds only the
+parts that differ. `index` is the discriminator. Each setting is looked up apart: the index's
+record, then `*`, then the compiled default. Z3's texts stay global.
+
+```json
+{ "index": "*", "limit": 10, "chars": 300, "hints": false }
+
+{ "index": "books",
+  "fields": ["title", "author", "year"],
+  "note": "One document per edition; group by `work_id`." }
+```
+
+Here `books` answers with its three fields and its note, and takes `limit`, `chars` and `hints` from
+`*`.
+
+- **`fields`, `limit`, `chars`**: what `search_index` uses where the call names none. `fields` only
+  on a named index, since field names differ between them; hits then come as a table, as they do
+  when a call names its fields.
+- **`note`**: a fixed line returned with the index's answers.
+- **`hints`**: whether `describe_index` returns its operator and tokenizer hints.
+- **The call wins.** A record fills in what a call leaves out, and the answer names the defaults it
+  applied, so an agent knows the index has more fields. It is not access control: an agent may
+  still ask for any field its key reads.
+- **Not removable**: `errors`, `total_hits`, warnings and truncation marks. The node's bounds hold.
+- **Applies from the next call**, with no reconnect. The HTTP API is unchanged.
+- **Left out**: renaming and reordering keys, which saves nothing (the envelope is about 45
+  characters) and parts the answer from what the tool descriptions say of it; and any template or
+  script language.
+- **To settle when built**: `search_across_indexes`, where the indexes named may each have their own
+  `fields` and share one table; and a record naming a field the index does not have, or no longer.
+
+Measured 2026-12-23 on this repository's code index (11,339 rows, 52 fields), four searches of ten
+hits: 20,300 characters on average with no `fields`, 11,700 with texts cut at 300, 1,200 with five
+fields as a table. `describe_index` returns 18,200, about 40% of it hints. The gain is for calls
+that name no fields, on indexes of wide or long documents.
 
 ### Z5 — Studio served by the node
 
