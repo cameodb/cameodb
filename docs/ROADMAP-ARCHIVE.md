@@ -10324,3 +10324,30 @@ Questions asked and answered. Two are rejections, kept so they are not rebuilt.
 2. ~~**Document and default the affinity flags.**~~ ✅ Landed 2026-08-09, and the answer was *no*: see [The affinity flags, measured](#the-affinity-flags-measured). Both stay `false`, now present and explained in `cameodb.example.toml`, `crates/server/cameodb.toml`, `docker/cameodb-docker.toml` and `docs/CONFIGURATION.md`
 3. ~~**Give a worker more than one operation at a time.**~~ ✅ Landed 2026-08-10. A worker now carries up to 8 operations, bounded by a semaphore acquired *before* the receive so the channel stays the backpressure signal. Worth **+65-70% write throughput and −64% on p90** where the pool is the constraint, and nothing where it is not — see [Worker concurrency, measured](#worker-concurrency-measured). It did *not* redeem the affinity flags, which was the other reason to do it
 4. ~~**A bounded linger before the writer commits.**~~ ❌ Built and rejected 2026-08-10 — no measurable gain at any concurrency tested, and the arrival arithmetic says there cannot be one against a closed-loop client. Removed; the reasoning is recorded in [Mixed read/write load, measured](#mixed-readwrite-load-measured) so it is not rebuilt. **An open-loop load generator was the prerequisite for revisiting it**, and [F2](#f2--an-open-loop-load-generator) landed it on 2026-09-15. The rejection stands on the evidence taken at the time; it is no longer unfalsifiable
+
+---
+
+## Z. The system store, and what it serves — delivered items
+
+### Z1 — A web page cannot use a node without keys
+
+✅ **Done 2026-12-23, for 0.4.0.** Filed as the `Host` check Studio needs before the node serves it. A
+node without keys answered any `Host`, so a page using DNS rebinding could read it. Testing that found
+a second way in with no rebinding: a browser sends a cross-site `POST` with a form's content type
+without asking first, and `POST /api/{index}/document/stream`, which reads a raw body, wrote a
+document sent that way with `Origin: https://evil.example`; `/_admin/memory/purge` ran. The JSON
+routes and `/mcp` refused it (`415`) already.
+
+**What was built** (`http_server/browser_guard.rs`), asked only while authentication is off, per
+request, since a key reload can change that:
+
+- A `Host` that a public DNS name could stand behind is refused, `421`. Accepted: addresses, which no
+  rebinding produces; names of one label; `.localhost`, `.local`, `.internal`, `.home.arpa`;
+  `bind_address`; and `[network.http] allowed_hosts`. Every host a request names is checked.
+- A change carrying an `Origin` that is neither the node's own nor in `cors_allowed_origins` is
+  refused, `403`. Reads are left to the browser, which withholds the answer.
+
+**Decided:** not asked with keys on. A browser attaches no key by itself, so a page is refused by the
+gate, and a node behind a public name would otherwise need its names listed for nothing. **The cost:**
+a node without keys reached by a public-style DNS name has to list it after the upgrade.
+
