@@ -103,6 +103,11 @@ so the description can name them.
 
 ## 4. Write the descriptions
 
+The lengths below are a node's defaults. One that sets `[mcp] max_index_description_chars` or
+`max_field_description_chars` has its own (its refusal names them): pass those to `schema_body.py`
+as `--max-index` and `--max-field`. A higher limit is room for what a reader needs, not a length to
+fill: every listing and every schema read carries the text.
+
 Write `<scratch>/desc.json`: `{"description": "...", "fields": {"<name>": "...", ...}}`.
 
 **Index (≤ 512 characters).** What the dataset is, its span, what one row is, how to get one hit per record,

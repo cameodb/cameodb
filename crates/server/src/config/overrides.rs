@@ -79,6 +79,16 @@ pub(crate) const OVERRIDES: &[Override] = &[
         apply: |c, v| { c.limits.max_open_indexes = v.parse()?; Ok(()) },
     },
     Override {
+        flag: "--max-index-description-chars", env: "CAMEODB_MAX_INDEX_DESCRIPTION_CHARS", kind: FlagKind::Value,
+        placeholder: "<N>", help: "Longest description an index may be given, in characters (default: 512)",
+        apply: |c, v| { c.mcp.max_index_description_chars = v.parse()?; Ok(()) },
+    },
+    Override {
+        flag: "--max-field-description-chars", env: "CAMEODB_MAX_FIELD_DESCRIPTION_CHARS", kind: FlagKind::Value,
+        placeholder: "<N>", help: "Longest description a field may be given, in characters (default: 200)",
+        apply: |c, v| { c.mcp.max_field_description_chars = v.parse()?; Ok(()) },
+    },
+    Override {
         flag: "--max-concurrent-requests", env: "CAMEODB_MAX_CONCURRENT_REQUESTS", kind: FlagKind::Value,
         placeholder: "<N>", help: "Max concurrent in-flight HTTP requests (default: 128)",
         apply: |c, v| { c.network.http.max_concurrent_requests = v.parse()?; Ok(()) },

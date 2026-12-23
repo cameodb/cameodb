@@ -519,6 +519,8 @@ max_response_bytes = 16777216
         assert!(sample.contains("indexer_memory_min_mb = 64"));
         assert!(sample.contains("default_batch_size = 1000"));
         assert!(sample.contains("max_record_size_mb = 64"));
+        assert!(sample.contains("max_index_description_chars = 512"));
+        assert!(sample.contains("max_field_description_chars = 200"));
         assert!(sample.contains("data_paths"));
     }
 
@@ -704,6 +706,39 @@ max_response_bytes = 16777216
         assert_eq!(config.search.default_array_limit, 40);
     }
 
+    /// The limits are read from the file and from the environment, are 512 and 200 when neither
+    /// says, and a zero is refused naming the setting.
+    #[test]
+    fn description_limits_are_configured_under_mcp() {
+        let default = CameoDbConfig::default();
+        assert_eq!(default.mcp.max_index_description_chars, 512);
+        assert_eq!(default.mcp.max_field_description_chars, 200);
+
+        let config = CameoDbConfig::parse_config_content(
+            "[mcp]\nmax_index_description_chars = 4000\n",
+            "cameodb.toml",
+        )
+        .expect("parses");
+        assert_eq!(config.mcp.max_index_description_chars, 4000);
+        assert_eq!(config.mcp.max_field_description_chars, 200);
+
+        let overrides = CliOverrides::default()
+            .with_environment(&[("CAMEODB_MAX_FIELD_DESCRIPTION_CHARS", "900")]);
+        let config = CameoDbConfig::load_with_cli(&overrides).unwrap();
+        assert_eq!(config.mcp.max_field_description_chars, 900);
+        assert_eq!(config.mcp.description_limits().field, 900);
+
+        for name in ["max_index_description_chars", "max_field_description_chars"] {
+            let config = CameoDbConfig::parse_config_content(
+                &format!("[mcp]\n{name} = 0\n"),
+                "cameodb.toml",
+            )
+            .expect("parses");
+            let error = config.validate().expect_err("zero is refused").to_string();
+            assert!(error.contains(&format!("mcp.{name}")), "{error}");
+        }
+    }
+
     /// A response ceiling of zero would describe every response as truncated rather than
     /// refusing any, since one hit always survives the trim.
     #[test]
@@ -823,7 +858,7 @@ max_response_bytes = 16777216
             sse_keepalive_secs: 5,
             legacy_sse_enabled: false,
             max_in_flight_per_session: 12,
-            enabled: true,
+            ..Default::default()
         };
         let transport = config.transport();
         assert_eq!(

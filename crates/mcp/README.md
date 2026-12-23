@@ -251,7 +251,7 @@ Retrieve schema and statistics for a single CameoDB index.
 
 **Returns:** Complete field definitions, types, document count, size, metadata, and a `fields` array with per-field details, plus a `query_hints` section showing which operators work with each field type and a `tokenizer_hints` section saying how each tokenizer present matches a value.
 
-`description` appears on the index and on a field only when an operator wrote one. It is the one part of a schema that says what the data is rather than how it is shaped, so prefer it over anything a field name suggests; most indexes carry none, and its absence says nothing about them. See [Create/Update Index Schema](../../docs/API_REFERENCE.md#createupdate-index-schema) for how they are set and the length limits.
+`description` appears on the index and on a field only when an operator wrote one. It is the one part of a schema that says what the data is rather than how it is shaped, so prefer it over anything a field name suggests; most indexes carry none, and its absence says nothing about them. See [Create/Update Index Schema](../../docs/API_REFERENCE.md#createupdate-index-schema) for how they are set. They are at most 512 and 200 characters unless `[mcp] max_index_description_chars` and `max_field_description_chars` say otherwise.
 
 Each field is described by what a query can do with it, not by what its schema declares.
 `searchable` is whether the built index can reach the field — a field declared after the index was

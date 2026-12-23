@@ -194,6 +194,11 @@ sse_keepalive_secs = 15
 # Note that transport ties a session to one TCP connection: it never idles out, but the session
 # dies the moment the connection does, where a Streamable HTTP one survives the reconnect.
 legacy_sse_enabled = true
+# Longest description an index and a field may be given, in characters. Descriptions are what an
+# agent chooses an index and a field by: list_indexes returns one per index, describe_index one
+# per field. Checked when a schema is declared, never against what is stored.
+max_index_description_chars = 512
+max_field_description_chars = 200
 
 # Audit trail — who read what. Refusals have always been logged; without this a node cannot
 # say who legitimately read which index, which is the question an incident asks. Reads and

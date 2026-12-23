@@ -440,11 +440,14 @@ max_sessions = 1024                # concurrent MCP clients held, idlest evicted
 sse_keepalive_secs = 15            # how often an idle SSE stream is written to
 legacy_sse_enabled = true          # the superseded /mcp/sse + /mcp/messages transport
 max_in_flight_per_session = 32     # requests one session may hold in flight on /mcp/messages
+max_index_description_chars = 512  # longest description an index may be given
+max_field_description_chars = 200  # longest description a field may be given
 ```
 
-The transport itself, as opposed to what a caller may spend on it — that is
+The endpoint itself, as opposed to what a caller may spend on it — that is
 [`[security.limits]`](#rate-limiting-tool-calls-search-and-writes-securitylimits), which meters a *key*.
-Nothing here changes what a client is told; the protocol is the same either way.
+The last two bound what an index may say of itself to an agent; the rest is about the transport,
+and the protocol is the same either way.
 
 #### `session_idle_timeout_secs` — how long a paused client keeps its session
 
@@ -511,6 +514,27 @@ but it ties that session to one TCP connection, and the session is forgotten the
 connection drops. A laptop sleeping or a proxy recycling the connection ends it with no grace
 period, where a Streamable HTTP session survives the reconnect for
 `session_idle_timeout_secs`. For a client that pauses and reconnects, that is the worse trade.
+
+#### `max_index_description_chars`, `max_field_description_chars` — how much an index may say
+
+An index and each of its fields can carry a `description`, set with `PUT /api/{index}/_config`. It
+is what an agent chooses an index and writes a query by. These two settings bound its length, in
+characters, and the defaults, 512 and 200, suit a node of many indexes. Raise them where the data
+needs more said: few indexes, coded values to explain, rules on how fields combine.
+
+- **What a longer description costs is the agent's context.** `list_indexes` returns the
+  description of every index the caller can see, so a hundred indexes at 4,000 characters is
+  400,000 characters in each listing. `describe_index` returns every field's.
+- **Checked when a schema is declared.** One past its limit is refused with `400`, naming the
+  field, the limit and the setting; nothing is cut. A stored description is never checked again:
+  after a limit is lowered, the indexes described before it open and answer as they did, and a
+  longer description is refused only when that schema is next sent.
+- **They hold for every schema declared on the node**, with `enabled = false` as well: the HTTP
+  API returns the same descriptions.
+- **The node that receives the request decides.** The others apply what it accepted, so give every
+  node of a cluster the same values, or the answer depends on which node was asked.
+- `0` is refused at startup. Flags: `--max-index-description-chars` and
+  `--max-field-description-chars`.
 
 #### `enabled` — withholding MCP altogether
 
@@ -1906,6 +1930,10 @@ clear, only digests. That variable is read by the **client**.
 - `CAMEODB_MAX_RECORD_SIZE_MB`: Largest single record; the other message sizes derive from it
 - `CAMEODB_MAX_BODY_SIZE_MB`: HTTP body ceiling, overriding the derived one
 - `CAMEODB_TOTAL_MEMORY_LIMIT_MB`: The node's memory budget
+
+### MCP
+- `CAMEODB_MAX_INDEX_DESCRIPTION_CHARS`: Longest description an index may be given, in characters
+- `CAMEODB_MAX_FIELD_DESCRIPTION_CHARS`: Longest description a field may be given, in characters
 
 ### Search Configuration
 - `CAMEODB_INDEXER_MEMORY_MIN_MB`: Minimum indexer memory

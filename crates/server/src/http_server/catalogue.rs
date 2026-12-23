@@ -115,7 +115,7 @@ pub(super) async fn create_config_handler(
     // Checked here rather than in the engine so that an over-long description is a 400 naming
     // the offender, instead of a write that half-succeeds across shards.
     schema
-        .validate_descriptions()
+        .validate_descriptions(state.description_limits)
         .map_err(AppError::bad_request)?;
     info!("Create config request - index: {}", index);
 

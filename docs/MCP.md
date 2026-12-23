@@ -98,7 +98,10 @@ most of that:
   part of a schema that says what the data *is* — the names and types describe the shape.
   Nothing infers one, and both listings carry it verbatim to the agent choosing between
   indexes and composing a query. An index without one asks the agent to guess from the
-  name, and it will guess.
+  name, and it will guess. An index description may be up to 512 characters and a field's up
+  to 200; where your data needs more said, raise `[mcp] max_index_description_chars` and
+  `max_field_description_chars`
+  ([Configuration](CONFIGURATION.md#max_index_description_chars-max_field_description_chars--how-much-an-index-may-say)).
 - **Declare fields up front** with `PUT /api/{index}/_config`, or make sure the first
   write carries every field you intend to be searchable. A field that appears only in
   later writes stays unindexed: it cannot be queried, a search naming it is refused on

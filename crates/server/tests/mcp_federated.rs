@@ -1398,6 +1398,50 @@ async fn an_over_long_description_is_refused_at_the_config_endpoint() {
     );
 }
 
+/// The limits are the node's own: one that allows longer descriptions stores them and gives them
+/// to an agent whole, and one that allows shorter refuses at its own number.
+#[tokio::test]
+async fn description_limits_are_the_ones_the_node_is_configured_with() {
+    let node = TestNode::start_with(
+        r#"
+[mcp]
+max_index_description_chars = 3000
+max_field_description_chars = 20
+"#,
+    )
+    .await;
+    let declare = |index: String, field: String| {
+        http()
+            .put(format!("{}/api/filings/_config", node.url))
+            .json(&json!({
+                "description": index,
+                "fields": {"title": {"field_type": "text", "indexed": true, "description": field}}
+            }))
+            .send()
+    };
+
+    let refused = declare("x".repeat(3000), "y".repeat(21))
+        .await
+        .expect("put");
+    assert_eq!(refused.status(), 400);
+    let body = refused.text().await.expect("body");
+    assert!(
+        body.contains("the limit is 20") && body.contains("[mcp] max_field_description_chars"),
+        "the refusal must name the limit and where it is set: {body}"
+    );
+
+    let accepted = declare("x".repeat(3000), "y".repeat(20))
+        .await
+        .expect("put");
+    assert!(accepted.status().is_success(), "{}", accepted.status());
+    let (is_error, listed) = node.call_tool("list_indexes", json!({})).await;
+    assert!(!is_error, "list_indexes failed: {listed}");
+    assert!(
+        listed.to_string().contains(&"x".repeat(3000)),
+        "the listing cut the description: {listed}"
+    );
+}
+
 /// The default operator, checked against the engine rather than assumed.
 ///
 /// Every syntax surface is rendered from one table, so a wrong entry there is wrong in the tool

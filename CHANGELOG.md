@@ -46,6 +46,12 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
   and still refused where no system index is named beside it. A provisioner grants one only when
   its own list names it. Before, a name starting with `_` was refused.
 
+- **How long a description may be is a setting.** `[mcp] max_index_description_chars` (512) and
+  `max_field_description_chars` (200), with a flag and an environment variable each, bound the
+  descriptions `PUT /api/{index}/_config` accepts; both were fixed at those values. A refusal
+  names the setting. Stored descriptions are not checked again, so lowering a limit changes no
+  index. `cameodb check-config` prints both.
+
 - **What an agent is told, edited without a build.** The instructions an MCP client receives, the
   prompt, and the description of every tool and argument have names, and any of them can be
   replaced while the node runs, with **`cameodb mcp list|show|set|restore|reset`** or

@@ -93,6 +93,13 @@ max_body_size_mb = 0
 # The node's memory budget: the indexer pool is sized from it.
 total_memory_limit_mb = 4096
 
+[mcp]
+# Longest description an index and a field may be given, in characters. Descriptions are what an
+# agent chooses an index and a field by: list_indexes returns one per index, describe_index one
+# per field. Checked when a schema is declared, never against what is stored.
+max_index_description_chars = 512
+max_field_description_chars = 200
+
 [network.cluster]
 enabled = false
 bind_address = "0.0.0.0"

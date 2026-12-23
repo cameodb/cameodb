@@ -126,6 +126,11 @@ export CAMEODB_TOTAL_MEMORY_LIMIT_MB=1024
 export CAMEODB_MEMORY_PRESSURE_THRESHOLD_PERCENT=80
 export CAMEODB_DEFAULT_SEARCH_LIMIT=10
 
+# How long the descriptions of an index and of a field may be, in characters: what an agent
+# chooses them by
+export CAMEODB_MAX_INDEX_DESCRIPTION_CHARS=512
+export CAMEODB_MAX_FIELD_DESCRIPTION_CHARS=200
+
 # Example usage:
 # source .env && cargo run --release --bin cameodb
 EOF

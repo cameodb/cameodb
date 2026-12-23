@@ -257,19 +257,40 @@ pub(crate) fn default_routing_field() -> String {
     "id".to_string()
 }
 
-/// Longest description an index may carry, in characters.
+/// Longest description an index may carry, in characters, where the node sets no other limit.
 ///
 /// A description is read by a caller choosing between datasets, and a catalogue listing returns
 /// one per index, so the whole node's worth of them is resident in that caller's context at once.
-/// A paragraph is enough to say what a dataset is; a page of it is a document, and belongs
-/// somewhere that can be fetched on purpose.
-pub(crate) const MAX_INDEX_DESCRIPTION_CHARS: usize = 512;
+/// A paragraph is enough to say what most datasets are.
+pub const DEFAULT_MAX_INDEX_DESCRIPTION_CHARS: usize = 512;
 
-/// Longest description a single field may carry, in characters.
+/// Longest description a single field may carry, in characters, where the node sets no other
+/// limit.
 ///
 /// Tighter than the index limit because it is paid per field on every schema read: one line
 /// saying what the field means, not the history of how it came to exist.
-pub(crate) const MAX_FIELD_DESCRIPTION_CHARS: usize = 200;
+pub const DEFAULT_MAX_FIELD_DESCRIPTION_CHARS: usize = 200;
+
+/// How long the descriptions a schema declares may be, in characters.
+///
+/// Held against a declaration as it arrives, never against a stored schema: an index described
+/// under a higher limit keeps its descriptions and opens as before.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DescriptionLimits {
+    /// The index's own description, from `[mcp] max_index_description_chars`.
+    pub index: usize,
+    /// Each field's description, from `[mcp] max_field_description_chars`.
+    pub field: usize,
+}
+
+impl Default for DescriptionLimits {
+    fn default() -> Self {
+        Self {
+            index: DEFAULT_MAX_INDEX_DESCRIPTION_CHARS,
+            field: DEFAULT_MAX_FIELD_DESCRIPTION_CHARS,
+        }
+    }
+}
 
 /// Blank is the same as unset, so an operator clearing a description gets `None` rather than a
 /// key with nothing in it.
@@ -2293,20 +2314,22 @@ impl IndexSchema {
         Ok(())
     }
 
-    /// Check operator-supplied descriptions against their limits.
+    /// Check operator-supplied descriptions against the node's limits.
     ///
     /// Rejected rather than truncated: a description cut off mid-sentence still reads as the
     /// whole statement, and the caller who wrote it is the only one who can say what to drop.
     ///
     /// Counted in characters rather than bytes, so a description in a non-ASCII script gets the
-    /// same allowance as one in English.
-    pub fn validate_descriptions(&self) -> Result<(), String> {
+    /// same allowance as one in English. A refusal names the setting that holds the limit, since
+    /// raising it is as good an answer as shortening the text.
+    pub fn validate_descriptions(&self, limits: DescriptionLimits) -> Result<(), String> {
         if let Some(text) = &self.description {
             let length = text.chars().count();
-            if length > MAX_INDEX_DESCRIPTION_CHARS {
+            if length > limits.index {
                 return Err(format!(
-                    "index description is {length} characters; the limit is \
-                     {MAX_INDEX_DESCRIPTION_CHARS}"
+                    "index description is {length} characters; the limit is {} \
+                     ([mcp] max_index_description_chars)",
+                    limits.index
                 ));
             }
         }
@@ -2317,7 +2340,7 @@ impl IndexSchema {
             .filter(|(_, def)| {
                 def.description
                     .as_ref()
-                    .is_some_and(|text| text.chars().count() > MAX_FIELD_DESCRIPTION_CHARS)
+                    .is_some_and(|text| text.chars().count() > limits.field)
             })
             .map(|(name, _)| name)
             .collect();
@@ -2337,8 +2360,9 @@ impl IndexSchema {
                 n => format!(" (and {n} other fields)"),
             };
             return Err(format!(
-                "description for field '{name}' is {length} characters; the limit is \
-                 {MAX_FIELD_DESCRIPTION_CHARS}{and_others}"
+                "description for field '{name}'{and_others} is {length} characters; the limit is \
+                 {} ([mcp] max_field_description_chars)",
+                limits.field
             ));
         }
 

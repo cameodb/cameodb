@@ -11,15 +11,14 @@ columns, default and id fields — and a node with ROADMAP P3 takes it back as i
 changes descriptions and nothing else. A description is not a built column, so a node accepts the
 body on an index holding documents and rebuilds nothing.
 
-Before anything is written the body is checked: lengths (index 512, field 200 characters), names the
+Before anything is written the body is checked: lengths (index 512, field 200 characters, or
+--max-index and --max-field where the node's [mcp] settings differ), names the
 index does not have, and the old and new text of every change. The live schema is saved first,
 complete as GET reports it (<index>.v<version>.<thumbprint>.json), and after --apply the new one too,
 so every version the node held is on record; the two reads are then compared, and anything but a
 description having moved is an error.
 """
 import argparse, json, os, sys, urllib.error, urllib.request
-
-MAX_INDEX, MAX_FIELD = 512, 200
 
 
 def call(url, method, path, key=None, body=None):
@@ -63,6 +62,8 @@ def main():
     ap.add_argument('--out', required=True)
     ap.add_argument('--apply', action='store_true', help='PUT the body to the index')
     ap.add_argument('--history', help='where each version of the live schema is saved (default: beside --out)')
+    ap.add_argument('--max-index', type=int, default=512, help="the node's [mcp] max_index_description_chars")
+    ap.add_argument('--max-field', type=int, default=200, help="the node's [mcp] max_field_description_chars")
     args = ap.parse_args()
 
     status, live = call(args.url, 'GET', f'/api/{args.index}/_config', args.key)
@@ -76,8 +77,8 @@ def main():
     unknown = sorted(set(new.get('fields', {})) - set(fields))
     problems += [f'{n}: the index has no such field' for n in unknown]
     index_desc = new.get('description', live.get('description'))
-    if index_desc and len(index_desc) > MAX_INDEX:
-        problems.append(f'index description: {len(index_desc)} characters, the limit is {MAX_INDEX}')
+    if index_desc and len(index_desc) > args.max_index:
+        problems.append(f'index description: {len(index_desc)} characters, the limit is {args.max_index}')
     if index_desc != live.get('description'):
         changes.append(('(index)', live.get('description'), index_desc))
 
@@ -88,8 +89,8 @@ def main():
     for f in body['fields']:
         name = f['name']
         desc = new.get('fields', {}).get(name, f.get('description'))
-        if desc and len(desc) > MAX_FIELD:
-            problems.append(f'{name}: {len(desc)} characters, the limit is {MAX_FIELD}')
+        if desc and len(desc) > args.max_field:
+            problems.append(f'{name}: {len(desc)} characters, the limit is {args.max_field}')
         if (desc or None) != f.get('description'):
             changes.append((name, f.get('description'), desc))
         if desc:

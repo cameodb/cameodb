@@ -227,7 +227,7 @@ def bands(shares):
 def report(pr):
     out = [f"# {pr['index']}: {pr['documents']:,} documents, {len(pr['fields'])} fields",
            f"sample {pr['sample_rows']} rows, {pr['queries']} queries, {pr['seconds']}s",
-           f"description ({len(pr['description'] or '')}/512): {pr['description'] or '—'}"]
+           f"description ({len(pr['description'] or '')} characters): {pr['description'] or '—'}"]
     if pr['strata']:
         out.append(f"{pr['stratify']}: " + ', '.join(f'{k} {v:,}' for k, v in sorted(pr['strata'].items(), key=lambda kv: -kv[1])))
     if pr['spread']:
@@ -235,7 +235,7 @@ def report(pr):
     for name, p in pr['fields'].items():
         pres = f"{p['present']:,} ({p['present'] / pr['documents']:.1%})" if p['present'] is not None else f"sample {p['sample_present']}/{pr['sample_rows']}"
         out.append(f"\n## {name}  [{p['type']}{'/' + p['tokenizer'] if p['tokenizer'] else ''}{', sortable' if p['sortable'] else ''}]  present {pres}")
-        out.append(f"desc ({len(p['description'] or '')}/200): {p['description'] or '—'}")
+        out.append(f"desc ({len(p['description'] or '')} characters): {p['description'] or '—'}")
         if p.get('by_stratum'):
             out.append('rows: ' + ', '.join(f"{k} {v:,}/{pr['strata'][k]:,}" for k, v in sorted(p['by_stratum'].items(), key=lambda kv: -kv[1])))
         if p.get('spread_first') is not None:

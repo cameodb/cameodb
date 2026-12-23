@@ -84,6 +84,7 @@ pub use projection::{
 };
 pub use query::{FieldReference, field_references};
 pub use schema::{
+    DEFAULT_MAX_FIELD_DESCRIPTION_CHARS, DEFAULT_MAX_INDEX_DESCRIPTION_CHARS, DescriptionLimits,
     DropsCounted, FieldDef, Ghost, GhostCondition, IndexSchema, SchemaChange, SchemaFieldUpdate,
     SchemaFields, SchemaRecord, SchemaState, SchemaVersion, TantivyFieldType, UnknownFieldType,
     WalOp, byte_value_error, count_drops, date_out_of_range, date_sort_secs, document_key_field,

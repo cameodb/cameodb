@@ -71,6 +71,8 @@ pub struct AppState {
     /// Most documents a delete by query removes without `confirm`, from
     /// `[search] delete_max_docs`.
     pub delete_max_docs: usize,
+    /// How long the descriptions of a declared schema may be, from `[mcp]`.
+    pub description_limits: storage::DescriptionLimits,
     /// Largest `array` a search may ask for, from `[security.limits] max_array_limit`.
     ///
     /// Enforced on HTTP and MCP alike, and advertised as the `maximum` of each MCP search

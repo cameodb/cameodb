@@ -952,14 +952,16 @@ curl -s -X PUT http://localhost:9480/api/books/_config \
   }'
 ```
 
-**Descriptions.** `description` is optional on the index and on each field, and is the only part
-of a schema that says what the data *is* rather than how it is shaped — field names and types
-describe the shape. Nothing infers one; it is carried verbatim to every reader, including the
-discovery tools an agent uses to choose an index. An index description may be up to 512
-characters and a field description up to 200, counted in characters rather than bytes; a longer
-one is refused with `400` naming the offending field, since a description truncated mid-sentence
-still reads as the whole statement. A blank description is stored as no description, and an
-absent one is omitted from the schema entirely rather than serialised as null.
+**Descriptions.** `description` is optional on the index and on each field, and is the only part of
+a schema that says what the data *is* rather than how it is shaped — field names and types describe
+the shape. Nothing infers one; it is carried verbatim to every reader, including the discovery tools
+an agent uses to choose an index. An index description may be up to 512 characters and a field
+description up to 200, or what the node sets under
+[`[mcp]`](CONFIGURATION.md#max_index_description_chars-max_field_description_chars--how-much-an-index-may-say),
+counted in characters rather than bytes; a longer one is refused with `400` naming the offending
+field, the limit and its setting, since a description truncated mid-sentence still reads as the
+whole statement. A blank description is stored as no description, and an absent one is omitted from
+the schema entirely rather than serialised as null.
 
 **Fast columns.** `fast` is optional on each field and has three states, not two. Omit it and the
 default for the type applies: a numeric or date field gets a fast column, because a range or a

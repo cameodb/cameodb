@@ -2586,29 +2586,34 @@ mod tests {
     /// The limits exist because a catalogue listing carries every index's description at once.
     #[test]
     fn an_over_long_description_is_refused_by_name() {
+        let limits = DescriptionLimits::default();
         let mut schema = IndexSchema {
-            description: Some("x".repeat(MAX_INDEX_DESCRIPTION_CHARS + 1)),
+            description: Some("x".repeat(DEFAULT_MAX_INDEX_DESCRIPTION_CHARS + 1)),
             ..Default::default()
         };
-        let err = schema.validate_descriptions().expect_err("must be refused");
+        let err = schema
+            .validate_descriptions(limits)
+            .expect_err("must be refused");
         assert!(
             err.contains("index description")
-                && err.contains(&MAX_INDEX_DESCRIPTION_CHARS.to_string()),
+                && err.contains(&DEFAULT_MAX_INDEX_DESCRIPTION_CHARS.to_string()),
             "the refusal must say what was too long and by what measure: {err}"
         );
 
-        schema.description = Some("x".repeat(MAX_INDEX_DESCRIPTION_CHARS));
+        schema.description = Some("x".repeat(DEFAULT_MAX_INDEX_DESCRIPTION_CHARS));
         assert!(
-            schema.validate_descriptions().is_ok(),
+            schema.validate_descriptions(limits).is_ok(),
             "the limit is inclusive"
         );
 
         for name in ["zebra", "apple"] {
             let mut def = FieldDef::new(name.to_string(), TantivyFieldType::Text);
-            def.description = Some("x".repeat(MAX_FIELD_DESCRIPTION_CHARS + 1));
+            def.description = Some("x".repeat(DEFAULT_MAX_FIELD_DESCRIPTION_CHARS + 1));
             schema.fields.insert(name.to_string(), def);
         }
-        let err = schema.validate_descriptions().expect_err("must be refused");
+        let err = schema
+            .validate_descriptions(limits)
+            .expect_err("must be refused");
         assert!(
             err.starts_with("description for field 'apple'"),
             "fields live in a HashMap, so the one named has to be chosen in a stable order or \
@@ -2621,12 +2626,45 @@ mod tests {
 
         // A multi-byte description gets the same allowance as an ASCII one.
         let schema = IndexSchema {
-            description: Some("é".repeat(MAX_INDEX_DESCRIPTION_CHARS)),
+            description: Some("é".repeat(DEFAULT_MAX_INDEX_DESCRIPTION_CHARS)),
             ..Default::default()
         };
         assert!(
-            schema.validate_descriptions().is_ok(),
+            schema.validate_descriptions(limits).is_ok(),
             "the limit counts characters, not bytes"
+        );
+    }
+
+    /// A node may allow more or less, for the index and for the fields apart, and a refusal says
+    /// which setting to change.
+    #[test]
+    fn description_limits_are_the_ones_given() {
+        let mut described = FieldDef::new("body".to_string(), TantivyFieldType::Text);
+        described.description = Some("x".repeat(300));
+        let mut schema = IndexSchema {
+            description: Some("x".repeat(2_000)),
+            ..Default::default()
+        };
+        schema.fields.insert("body".to_string(), described);
+
+        let limits = |index, field| DescriptionLimits { index, field };
+        assert!(schema.validate_descriptions(limits(2_000, 300)).is_ok());
+
+        let err = schema
+            .validate_descriptions(limits(1_999, 300))
+            .expect_err("the index is over");
+        assert!(
+            err.contains("1999") && err.contains("max_index_description_chars"),
+            "{err}"
+        );
+        let err = schema
+            .validate_descriptions(limits(2_000, 299))
+            .expect_err("the field is over");
+        assert!(
+            err.contains("'body'")
+                && err.contains("299")
+                && err.contains("max_field_description_chars"),
+            "{err}"
         );
     }
 

@@ -353,6 +353,11 @@ async fn run(args: Vec<String>) -> Result<()> {
         } else {
             println!("MCP: disabled, /mcp is not mounted");
         }
+        // Outside the branch: they hold for every schema declared, whether /mcp is mounted or not.
+        println!(
+            "Descriptions: index up to {} characters, field up to {}",
+            mcp.max_index_description_chars, mcp.max_field_description_chars,
+        );
 
         // Render the matrix before deciding, so a failure arrives with the context of
         // everything that passed rather than as a single line.
@@ -877,6 +882,7 @@ async fn run(args: Vec<String>) -> Result<()> {
         default_array_limit: cameodb_config.search.default_array_limit,
         match_elements_first: cameodb_config.search.match_elements_first,
         delete_max_docs: cameodb_config.search.delete_max_docs,
+        description_limits: cameodb_config.mcp.description_limits(),
         max_array_limit: cameodb_config.security.limits.max_array_limit,
         max_response_bytes: cameodb_config.effective_max_response_bytes(),
         audit: Arc::clone(&audit_sink),

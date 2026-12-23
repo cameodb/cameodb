@@ -115,7 +115,7 @@ pub struct CameoDbConfig {
     #[serde(default)]
     pub limits: LimitsConfig,
 
-    /// The MCP transport: `[mcp]`.
+    /// The MCP endpoint, and what an agent may be told about an index: `[mcp]`.
     #[serde(default)]
     pub mcp: McpConfig,
 
@@ -129,12 +129,14 @@ pub struct CameoDbConfig {
     pub max_record_size_mb: Option<usize>,
 }
 
-/// `[mcp]` — the MCP endpoint and how long a conversation with it lives.
+/// `[mcp]` — the MCP endpoint, how long a conversation with it lives, and how much an index may
+/// say of itself to an agent.
 ///
 /// Deliberately not `[security.limits]`, which meters what one *key* may spend, and not
-/// `[limits]`, which bounds how large a thing may get. Everything here is about the transport:
-/// which of it is mounted, and how long the server keeps the state a client's session id names.
-/// None of it changes what a client is told — the protocol is the same either way.
+/// `[limits]`, which bounds how large a thing may get. Most of it is about the transport: which
+/// of it is mounted, and how long the server keeps the state a client's session id names. The
+/// description limits are here because agents are who descriptions are written for; they hold for
+/// every schema declared on the node, with `/mcp` mounted or not.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields, default)]
 pub struct McpConfig {
@@ -187,6 +189,19 @@ pub struct McpConfig {
     /// Past the bound a request is refused `429` rather than queued. Well past what an agent's
     /// parallel tool calls reach for; the loop this stops is the one that does not stop.
     pub max_in_flight_per_session: usize,
+
+    /// Longest description an index may carry, in characters (default: 512).
+    ///
+    /// `list_indexes` returns one per index, so this times the indexes an agent can see is what
+    /// a listing puts in its context. Held against a schema as `PUT /api/{index}/_config`
+    /// declares it, by the node that receives it. A stored description is never measured again,
+    /// so lowering a limit changes no index.
+    pub max_index_description_chars: usize,
+
+    /// Longest description a field may carry, in characters (default: 200).
+    ///
+    /// `describe_index` returns one per described field. Held as the index's is.
+    pub max_field_description_chars: usize,
 }
 
 /// Written out rather than derived, so a config built in code and one parsed from an absent
@@ -201,6 +216,8 @@ impl Default for McpConfig {
             sse_keepalive_secs: default_sse_keepalive_secs(),
             legacy_sse_enabled: default_legacy_sse_enabled(),
             max_in_flight_per_session: default_max_in_flight_per_session(),
+            max_index_description_chars: storage::DEFAULT_MAX_INDEX_DESCRIPTION_CHARS,
+            max_field_description_chars: storage::DEFAULT_MAX_FIELD_DESCRIPTION_CHARS,
         }
     }
 }
@@ -242,6 +259,14 @@ impl Default for LoggingConfig {
 }
 
 impl McpConfig {
+    /// The two description limits as the schema check takes them.
+    pub fn description_limits(&self) -> storage::DescriptionLimits {
+        storage::DescriptionLimits {
+            index: self.max_index_description_chars,
+            field: self.max_field_description_chars,
+        }
+    }
+
     /// This section as the MCP crate's own transport configuration.
     ///
     /// The conversion lives here rather than in that crate so it depends on nothing of the
@@ -1430,6 +1455,29 @@ impl CameoDbConfig {
             .into());
         }
 
+        // Zero would refuse every description, and could as easily be meant as "no limit".
+        // Neither is guessed at.
+        for (name, limit) in [
+            (
+                "max_index_description_chars",
+                self.mcp.max_index_description_chars,
+            ),
+            (
+                "max_field_description_chars",
+                self.mcp.max_field_description_chars,
+            ),
+        ] {
+            if limit == 0 {
+                return Err(ConfigError::McpConfig {
+                    message: format!(
+                        "mcp.{name} is 0, which would refuse every description; set the most \
+                         characters one may have"
+                    ),
+                }
+                .into());
+            }
+        }
+
         // A keep-alive that fires less often than a session expires cannot hold one open: the
         // stream would be swept between two writes. Refused because the two settings look
         // independent and are not — an operator who shortened the timeout for a reason should
@@ -1865,6 +1913,12 @@ impl CameoDbConfig {
                 out.push_str(
                     "# A cluster needs one pre-shared key on every node: `openssl rand -hex 32` into a file\n\
                      # named here as psk_file. Required unless the profile is local.\n",
+                );
+            }
+            if line.starts_with("max_index_description_chars = ") {
+                out.push_str(
+                    "# Longest description an index and a field may be given, in characters: what an agent\n\
+                     # chooses them by. Raise them where the data needs more explained.\n",
                 );
             }
             out.push_str(line);
