@@ -65,6 +65,7 @@ for a `Host` it does not answer to, and `403` for a change carrying another site
 | `POST` `GET` `DELETE` | `/mcp` | `read` at the endpoint, then per tool |
 | `GET` `POST` | `/mcp/sse` | `read` at the endpoint, then per tool |
 | `POST` | `/mcp/messages` | `read` at the endpoint, then per tool |
+| `GET` | `/`, `/studio`, `/studio/`, `/studio/{file}` | none (public), with [Studio](CONFIGURATION.md#studio-studio) on: a page and its files, no data |
 | `GET` | `/.well-known/oauth-protected-resource`, `…/mcp`, `/.well-known/oauth-authorization-server` | none (public), with [OAuth](#-oauth-for-mcp-clients) on |
 | `POST` | `/oauth/register`, `/oauth/token` | none (public), with OAuth on |
 | `GET` `POST` | `/oauth/authorize` | none (public) — the page takes a key, with OAuth on |
@@ -88,8 +89,8 @@ listed only when `allowed_indexes` names it (`403` otherwise; see
 [Configuration](CONFIGURATION.md#authentication-security)). In a cluster, declare one once every
 node runs 0.4.
 
-**Health is the one public data-plane route, and its body depends on who is asking.** (The OAuth
-endpoints are public too, when they are on; they answer the same to everyone.) An anonymous
+**Health is the one public data-plane route, and its body depends on who is asking.** (Studio's
+files and the OAuth endpoints are public too, when they are on; they answer the same to everyone.) An anonymous
 caller gets liveness only; presenting any valid key returns the full body:
 
 ```bash

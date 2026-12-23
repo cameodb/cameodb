@@ -1,0 +1,13 @@
+<svg width="100" height="100" viewBox="0 0 100 100" fill="none" xmlns="http://www.w3.org/2000/svg">
+    <!-- Dark tile, so the white frame stays legible on a light browser tab -->
+    <rect width="100" height="100" rx="22" fill="#0c172a"/>
+    <g transform="translate(14 14) scale(1.0746)">
+        <path fill="#fff" fill-rule="evenodd" d="M0 0H67V67H0ZM5 5V62H62V5Z"/>
+        <g fill="#2b9ad6">
+            <rect x="10" y="23" width="8" height="34"/>
+            <path d="M10 10H31V49H57V57H23V18H10Z"/>
+            <path d="M36 10H57V18H44V36H57V44H36Z"/>
+        </g>
+        <path d="M49 27L57 20.5V33.5Z" fill="#f59e0b"/>
+    </g>
+</svg>

@@ -119,6 +119,10 @@ pub struct CameoDbConfig {
     #[serde(default)]
     pub mcp: McpConfig,
 
+    /// The browser workbench the node serves: `[studio]`.
+    #[serde(default)]
+    pub studio: StudioConfig,
+
     /// Where the node's log goes besides standard output: `[logging]`.
     #[serde(default)]
     pub logging: LoggingConfig,
@@ -220,6 +224,18 @@ impl Default for McpConfig {
             max_field_description_chars: storage::DEFAULT_MAX_FIELD_DESCRIPTION_CHARS,
         }
     }
+}
+
+/// `[studio]` — CameoDB Studio, the browser workbench, at `/studio/`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields, default)]
+pub struct StudioConfig {
+    /// Whether the node serves it (default: yes, except under profile `external`).
+    ///
+    /// Unset, the profile decides — see [`CameoDbConfig::studio_enabled`]. Off, its routes are
+    /// absent rather than refusing. The files are public and hold no data: what the page shows, it
+    /// reads through the API with the key its user gives it.
+    pub enabled: Option<bool>,
 }
 
 /// `[logging]` — a log file beside standard output, and the level both are written at.
@@ -1299,6 +1315,15 @@ impl CameoDbConfig {
         Ok(())
     }
 
+    /// Whether this node serves Studio: what `[studio] enabled` says, or else yes unless the node
+    /// is declared reachable from an untrusted network, where nothing is served by default that a
+    /// client does not need.
+    pub fn studio_enabled(&self) -> bool {
+        self.studio
+            .enabled
+            .unwrap_or(self.node.profile != Some(crate::posture::Profile::External))
+    }
+
     fn validate_logging(&self) -> Result<()> {
         let invalid = |message: String| ConfigError::LoggingConfig { message };
         if self.logging.directory.is_some() && self.logging.max_files == 0 {
@@ -1821,6 +1846,8 @@ impl CameoDbConfig {
 
         let mut config = Self::default();
         config.node.profile = Some(profile);
+        // What the profile decides when nothing is written, written where an operator looks.
+        config.studio.enabled = Some(config.studio_enabled());
         let mut needs = Vec::new();
         if profile != Profile::Local {
             let http = &mut config.network.http;

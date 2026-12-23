@@ -541,6 +541,36 @@ needs more said: few indexes, coded values to explain, rules on how fields combi
 `false` unmounts `/mcp` and everything under it. For a node whose callers are all using the
 HTTP API, this removes the surface rather than guarding it.
 
+### Studio (`[studio]`)
+
+```toml
+[studio]
+enabled = true   # left out, it follows the profile: served, except under "external"
+```
+
+CameoDB Studio is the browser workbench the node serves at `/studio/`, compiled into the binary:
+search and browse an index, read a record, look through a schema, and watch the node's load, memory
+and storage. It changes no document, schema or key. `/` leads to it.
+
+- **The files are public and hold no data.** They are the same on every node. Whatever the page
+  shows, it asks of this API from the browser, with the key its user pastes, and is refused what
+  that key is refused: a `reader` sees the indexes its scope allows and no admin figures. The key is
+  kept for the browser tab and forgotten when the tab closes.
+- **Without keys, anyone who reaches the port reads the data**, with Studio or without it. Studio
+  changes what is convenient there, not what is allowed.
+- **Off means absent.** `false` leaves `/`, `/studio` and everything under it unmounted, as
+  `admin_enabled` does the admin API. Left out, a node of profile `external` does not serve it, and
+  any other does; `cameodb check-config` says which, as the `studio` rule, and warns where it is set
+  on under `external`.
+- **The Node page reads `/_admin/memory` and `/_admin/workers`** where the key may; with
+  `admin_enabled = false`, or a key without `node-admin`, it says so in their place.
+- **Behind a proxy that gives the node a path of its own** (`https://example.com/db/studio/`) it works
+  as it is: every address in it is relative. In front of a node without keys the proxy has to pass
+  the client's `Host` on, or the page's origin has to be in `cors_allowed_origins`; otherwise its
+  searches are refused as [another site's](#web-pages-and-a-node-without-keys).
+- **Its pages load scripts and make requests to this node alone**, by a `Content-Security-Policy`
+  that also refuses inline scripts and being framed.
+
 ### Storage Configuration
 
 ```toml
@@ -817,6 +847,7 @@ profile = "internal"   # local | internal | external
 | TLS | optional | warned if off | **required** |
 | CORS `"*"` | allowed (warned) | rejected | rejected |
 | `/_admin/*` | allowed | allowed | **must be disabled** |
+| [Studio](#studio-studio) at `/studio/` | served | served | not served unless set |
 | Cluster PSK | warned | **required** | **required** |
 | Authentication | optional | warned if off; fails `check-config` off a loopback bind | **required** |
 

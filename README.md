@@ -31,6 +31,7 @@ Built on the **Kameo** actor framework and **Tokio**, CameoDB is also decentrali
 
 * **Unified Storage Architecture:** Every shard is an atomic unit containing both a KV store (for data/WAL) and an inverted index (for full-text search), written through one path, so a document is readable by ID when the write returns and searchable after the next commit.
 * **Built for Agents (MCP):** A Model Context Protocol surface an agent searches through, scoped per key, with every tool checked against the capability and index it needs. See the [MCP Server](docs/MCP.md) guide.
+* **Studio, in the Binary:** A browser workbench the node serves itself at `/studio/`: search and filter an index, read records, look through schemas, and watch load, memory and storage. It holds no data and asks for a key where the node does. See [Studio](docs/CONFIGURATION.md#studio-studio).
 * **Lean Context by Design:** Field projection on the shard that holds the document, and hits sized for their reader (below), so a response carries what the model asked for and nothing it has to pay tokens to skip.
 * **Each Value Stored Once:** A document's key is not repeated in its body, and ghost fields (below) search one stored text through as many analyzers as needed without storing it again, so a multilingual text is kept once rather than once per stemmed column.
 * **Decentralized Topology:** Zero master nodes. Utilizes Consistent Hashing and a custom Kademlia DHT behavior for seamless peer discovery and routing.
@@ -71,7 +72,7 @@ docker run -it --rm \
   cameodb/cameodb:latest \
   client --interactive --connect http://localhost:9480
 ```
-*(CameoDB's HTTP API is now available on `http://localhost:9480`)*
+*(CameoDB's HTTP API is now available on `http://localhost:9480`, and CameoDB Studio, to browse and search it, on `http://localhost:9480/studio/`)*
 
 For more deployment options (Docker Compose, multi-node clusters), see the [Deployment Guide](docs/DEPLOYMENT.md).
 
@@ -257,7 +258,7 @@ Dive deeper into CameoDB's architecture and APIs:
 
 ## 🛠️ Single Binary Architecture
 
-CameoDB is distributed as a single, self-contained executable. It acts as the database server, a powerful CLI client, a schema operator, and a bulk data loader.
+CameoDB is distributed as a single, self-contained executable. It acts as the database server, a powerful CLI client, a schema operator, and a bulk data loader, and it carries Studio, the browser workbench.
 
 ```bash
 # Start the database server (HTTP API available on port 9480)

@@ -182,6 +182,14 @@ const ROUTES: &[RouteRule] = &[
     rule("POST",   "/mcp/sse",                          Access::Mcp),
     rule("POST",   "/mcp/messages",                     Access::Mcp),
 
+    // Studio's files, the same on every node. Mounted only when Studio is on. Public because a
+    // browser opens a page before anyone can give it a key; everything the page then asks for is
+    // asked of the routes above, with the key its user pastes.
+    rule("GET",    "/",                                 Access::Public),
+    rule("GET",    "/studio",                           Access::Public),
+    rule("GET",    "/studio/",                          Access::Public),
+    rule("GET",    "/studio/{file}",                    Access::Public),
+
     // OAuth for MCP clients (T1). Mounted only when `[security.oauth]` is on. Public because a
     // client reaches them before it holds anything: discovery and registration hand out
     // nothing a caller could use, the approval page checks the key it is given, and the token
@@ -1308,6 +1316,7 @@ mod tests {
             ("health", include_str!("http_server/health.rs")),
             ("mod", include_str!("http_server/mod.rs")),
             ("search", include_str!("http_server/search.rs")),
+            ("studio", include_str!("http_server/studio.rs")),
             ("write", include_str!("http_server/write.rs")),
         ] {
             assert!(

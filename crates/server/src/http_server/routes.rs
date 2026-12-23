@@ -52,6 +52,7 @@ use crate::http_server::shapes::{
     get_shape_handler, list_shapes_handler, put_shape_handler, reset_shape_handler,
 };
 use crate::http_server::shed::{self, ShedLog};
+use crate::http_server::studio::{studio_file_handler, studio_page_handler, to_studio_handler};
 use crate::http_server::tenants::{
     adopt_index_handler, create_key_handler, create_tenant_key_handler, delete_group_handler,
     delete_tenant_handler, get_group_handler, get_tenant_handler, list_groups_handler,
@@ -94,6 +95,8 @@ pub struct RouterConfig<'a> {
     pub admin_enabled: bool,
     /// The `[mcp]` section: which of the MCP transport is mounted, and session lifetime.
     pub mcp: &'a crate::config::McpConfig,
+    /// Whether Studio is served: `[studio] enabled`, or what the profile says.
+    pub studio_enabled: bool,
 }
 
 /// Creates the main HTTP router with all endpoints and middleware
@@ -112,6 +115,7 @@ pub fn create_router(state: AppState, config: &RouterConfig<'_>) -> (Router, Mcp
         request_timeout_secs,
         admin_enabled,
         mcp,
+        studio_enabled,
     } = config;
 
     let body_limit_bytes = max_body_size_mb * 1024 * 1024;
@@ -160,8 +164,10 @@ pub fn create_router(state: AppState, config: &RouterConfig<'_>) -> (Router, Mcp
             // is how an operator reads `refused_at_admission` and the queue depth, and a node
             // that stops answering the endpoint explaining why it is refusing is a node that
             // cannot be diagnosed at the one moment it needs to be — the same mistake OB13
-            // was, arrived at from the other direction.
+            // was, arrived at from the other direction. Studio is the page those are read on, and
+            // its files cost no worker anything.
             if !path.starts_with("/_admin/")
+                && !path.starts_with("/studio/")
                 && let Some(load) = queue_load.as_ref()
                 && let Some(predicted) = load.would_refuse(OpClass::Any)
             {
@@ -336,6 +342,19 @@ pub fn create_router(state: AppState, config: &RouterConfig<'_>) -> (Router, Mcp
             )
     } else {
         info!("Admin API disabled: /_admin/* routes are not mounted");
+        router
+    };
+
+    // Studio's files, public: the page asks for a key and holds nothing until it has one. Absent
+    // when off, as the admin API is.
+    let router = if studio_enabled {
+        router
+            .route("/", get(to_studio_handler))
+            .route("/studio", get(to_studio_handler))
+            .route("/studio/", get(studio_page_handler))
+            .route("/studio/{file}", get(studio_file_handler))
+    } else {
+        info!("Studio disabled: /studio is not mounted");
         router
     };
 
@@ -554,7 +573,7 @@ fn handle_panic(panic: Box<dyn std::any::Any + Send + 'static>) -> axum::respons
 /// Echoes the path only, not the query string: the audit layer strips the query from its
 /// records, and the trace layer logs this body in full — so echoing the raw URI here would
 /// put the query string (which may carry tokens or other secrets) into both.
-async fn fallback_handler(uri: axum::http::Uri) -> impl IntoResponse {
+pub(super) async fn fallback_handler(uri: axum::http::Uri) -> impl IntoResponse {
     (
         StatusCode::NOT_FOUND,
         Json(serde_json::json!({

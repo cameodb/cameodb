@@ -16,6 +16,7 @@ mod routes;
 mod search;
 mod shapes;
 mod shed;
+mod studio;
 mod tenants;
 mod texts;
 mod write;

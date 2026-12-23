@@ -354,6 +354,14 @@ async fn run(args: Vec<String>) -> Result<()> {
         } else {
             println!("MCP: disabled, /mcp is not mounted");
         }
+        println!(
+            "Studio: {}",
+            if cameodb_config.studio_enabled() {
+                "served at /studio/"
+            } else {
+                "not served"
+            }
+        );
         // Outside the branch: they hold for every schema declared, whether /mcp is mounted or not.
         println!(
             "Descriptions: index up to {} characters, field up to {}",
@@ -915,6 +923,7 @@ async fn run(args: Vec<String>) -> Result<()> {
             request_timeout_secs: cameodb_config.effective_request_timeout_secs(),
             admin_enabled: cameodb_config.network.http.admin_enabled,
             mcp: &cameodb_config.mcp,
+            studio_enabled: cameodb_config.studio_enabled(),
         },
     );
 
@@ -1044,6 +1053,12 @@ async fn run(args: Vec<String>) -> Result<()> {
         );
     } else {
         println!("  (MCP is disabled, /mcp is not mounted)");
+    }
+
+    if cameodb_config.studio_enabled() {
+        println!("  GET  /studio/ - CameoDB Studio: open {protocol}://{bind_address}/studio/");
+    } else {
+        println!("  (Studio is not served)");
     }
 
     println!();

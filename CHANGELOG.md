@@ -173,6 +173,17 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
   `tenants put`, and `--no-limits`; the SDK's `RateLimits`, on the key and tenant requests and
   responses.
 
+- **CameoDB Studio, served by the node** at `/studio/`, compiled into the binary; `/` leads to it.
+  Search and browse an index, narrow it by its values and ranges, match a regular expression where
+  the index has a `trigram` field, read a record beside the table, look through a schema, and watch
+  the node's load, memory and storage. Dark or light. It changes nothing on the node.
+  - Its files are public and hold no data. What the page shows it asks of the API, with the key its
+    user pastes, which is kept for the browser tab; `/_admin/*` figures appear for a key with
+    `node-admin`.
+  - **`[studio] enabled`** turns it off, its routes then absent. Left out, a node of profile
+    `external` does not serve it and any other does. `check-config` has a `studio` rule.
+  - Before, Studio was a page of its own project behind a proxy of its own.
+
 - **`cameodb migrate`** upgrades a stopped node's data to this build's layout, ahead of the
   node's first start, and reports each shard it upgraded. It claims the data directories as the
   node does, so it refuses while a node holds them.

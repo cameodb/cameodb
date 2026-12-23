@@ -106,6 +106,12 @@ total_memory_limit_mb = 4096
 max_index_description_chars = 512
 max_field_description_chars = 200
 
+# CameoDB Studio, the browser workbench, at /studio/. Its files are public and hold no data: what it
+# shows, it asks of the API with the key its user pastes. Left out, `enabled` follows the profile,
+# served except under "external"; false leaves its routes unmounted.
+[studio]
+# enabled = true
+
 [network.cluster]
 enabled = false
 bind_address = "0.0.0.0"

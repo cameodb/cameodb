@@ -90,7 +90,7 @@ on one.
 | T — OAuth for MCP clients | ✅ Done, released in 0.3.9 on 2026-11-05 | T1, the node as the OAuth 2.1 authorization server for `/mcp` — discovery, dynamic client registration, an approval page taking the key the user holds, PKCE, refresh; stateless, tokens read-only and ended by revoking the key — done 2026-11-03 |
 | V — Cluster HA | ◐ Partial | V1–V13, opened 2026-11-08; V1 (a node bringing new shards refused) and V13 (a node moved to another machine) done 2026-11-09, with OB26, O4 and N17's cluster items, in 0.3.10. A cluster is partitioned (`replication_factor = 1`, today's behaviour, for systems that are not critical or whose HA is in the hardware) or replicated; two nodes are partitioned or a mirror. Phase 1, HA: the mirror — document versions, the change stream, the copy operation (V2–V5), with the schema round working with a peer down (OB26's bootstrap is done); no shard placement needed. Phase 2, a robust partitioned cluster: N11, then cluster metadata on a quorum of voters with a single-key compare-and-set, no Raft log, and shards owned by the cluster (V6–V8). Phase 3: move, drain, rebalance (V10) and replication with fewer copies than nodes (V9). Phase 4: online reindex and splitting (V11, V12) |
 | U — Post-0.3.9 features | ✅ Done, released in 0.3.10 on 2026-11-15 | U3, `raw_fold` — a whole value matched in any case, diacritics folded — done 2026-11-09, in 0.3.10. U1, CJK analyzers — `cjk` (characters and character pairs, so Chinese, Japanese and Korean are searchable by word) and `cjk_fold` (traditional Chinese folded to simplified first, so a query in either script finds both) — done 2026-11-06. U2, Japanese and Korean folds — `cjk_ja_fold` (old-style kanji to new) and `cjk_ko_fold` (Hanja to Hangul, with the initial-sound rule) — done 2026-11-06 |
-| Z — The system store, and what it serves | ◐ Partial | Z1–Z7, opened 2026-12-23. Done the same day: Z1 (a web page kept off a node without keys), Z2 (the system indexes and the node's own settings store), Z3 (MCP texts edited with `cameodb mcp`) and Z4 (answer shapes set for all indexes, and per index where one differs, with `cameodb mcp shape`). For 0.4.0 still: Z5 (Studio served by the node). Z6 (saved queries as MCP tools) is later; Z7 (a notebook) is an experiment in its own repository first |
+| Z — The system store, and what it serves | ◐ Partial | Z1–Z7, opened 2026-12-23. Done the same day: Z1 (a web page kept off a node without keys), Z2 (the system indexes and the node's own settings store), Z3 (MCP texts edited with `cameodb mcp`) and Z4 (answer shapes set for all indexes, and per index where one differs, with `cameodb mcp shape`). For 0.4.0 still: the rest of Z5 (Studio is served by the node since 2026-12-23; its files made editable, and pages for the MCP texts and answer shapes, remain). Z6 (saved queries as MCP tools) is later; Z7 (a notebook) is an experiment in its own repository first |
 | X — Stored documents, compressed | ✅ Done, released in 0.3.10 on 2026-11-15 | X1 done 2026-11-13: a document row in a shard's `store.redb` is LZ4-compressed against a 64 KB dictionary of the index's first documents, append-only so every row stays readable as it fills. Text rows take 29–61% of their bytes, bulk ingest +20%, search and single writes unchanged; `cameodb compact --rewrite` compresses what a node wrote before. 0.3.9 cannot read what 0.3.10 then writes. X2 done 2026-11-14: `[storage] document_compression = "lz4"` (default) or `"zstd"` (level 1), per node, for writes only — rows of both kinds are always read; prose rows 45% of their bytes against LZ4's 61%; dictionary size, level, frame and trained dictionaries measured |
 | Y — Indexing posture: code, substrings, regex and JSON | ✅ Done, released in 0.3.11 on 2026-11-30 | Y1, the `code`, `code_ident` and `code_stem` analyzers, done 2026-11-28. Y2, the `trigram` and `default_fold` analyzers, done 2026-11-28. Y3, ghost functions — `reverse`, `basename`, `dirname`, `extension`, `host` — done 2026-11-28. Y4, leading wildcards answered from ghosts, done 2026-11-28. Y5, term regex, and Y6, grep over stored text, done 2026-11-29. Y8, a wide json field listed a part at a time, done 2026-11-28. Y7, the code index loader with C and C++, done 2026-11-29. Y9, MCP search answers shaped for the agent, and Y10, several searches per call and `chars`, done 2026-11-29; the group archived 2026-11-30. |
 | W — Mixed-workload review | ✅ Done, released in 0.3.10 on 2026-11-15 | W1–W7 done 2026-11-13: a review of one node taking searches, bulk and single writes and deletes by query together. One bug (an index lost its idle commit when its shard's writer thread was replaced), one cadence regression (the operation backstop committed ahead of the interval under bulk), a delete by query that paid a store lookup per match on any index under ingestion, unserialized reader reloads, admission at the door that let one kind of request take every permit, and a worker that stopped serving reads behind its limit of set-aside writes |
@@ -636,7 +636,7 @@ first written down here, so the chronology stays visible under the cost ordering
 | [Z2](docs/ROADMAP-ARCHIVE.md#z2--the-_system-store-and-its-indexes) | The `_system` store and its indexes — `_<name>` indexes reached only by name, and the node's own settings, changes only; done 2026-12-23 | — | 2026-12-23 | ✅ |
 | [Z3](docs/ROADMAP-ARCHIVE.md#z3--mcp-texts-edited-without-a-build) | MCP texts edited without a build — `cameodb mcp` and `/_mcp/texts`, applied on every node; done 2026-12-23 | — | 2026-12-23 | ✅ |
 | [Z4](docs/ROADMAP-ARCHIVE.md#z4--answer-shapes-declared-not-compiled) | Answer shapes declared, not compiled — default `fields`, `limit`, `chars`, a note and hints on or off, for all indexes and per index where one differs; `cameodb mcp shape` and `/_mcp/shapes`; done 2026-12-23 | — | 2026-12-23 | ✅ |
-| [Z5](#z5--studio-served-by-the-node) | Studio served by the node | — | 2026-12-23 | 📋 |
+| [Z5](#z5--studio-served-by-the-node) | Studio served by the node — served since 2026-12-23; editable files and admin pages remain | — | 2026-12-23 | ◐ |
 | [Z6](#z6--saved-queries-as-mcp-tools) | Saved queries as MCP tools — not in 0.4.0 | — | 2026-12-23 | 📋 |
 | [Z7](#z7--a-notebook-on-the-system-store) | A notebook on the system store — an experiment first | — | 2026-12-23 | 📋 |
 
@@ -3388,9 +3388,18 @@ capabilities and the marks of an incomplete answer are not editable.
 
 ### Z5 — Studio served by the node
 
-📋 **Planned, 0.4.0.** Needs Z2. Compiled in, served from the node's own port, so no proxy and
-no CORS; editable by an admin key through the API and the client, the changes kept in Z2's store. The page holds no data and is public; the key is
-pasted and kept for the tab. Scripts only from the node. On under `local`, off under `external`.
+◐ **Partial, 0.4.0.** Needs Z2.
+
+**Done 2026-12-23: served.** Compiled in from `crates/server/studio` and served at `/studio/` from the
+node's own port, so no proxy and no CORS. The page is public and holds no data; the key is pasted and
+kept for the tab. Scripts and requests only from and to the node, by its content policy. `[studio]
+enabled`, left out, follows the profile: off under `external`, on otherwise. Browse (query, filters,
+regex, the record beside the table), Schema, and Node (load, memory, storage, refreshed every 10, 30
+or 60 seconds or by hand). It changes nothing on the node.
+
+**Remains:**
+- Editable by an admin key through the API and the client, the changes kept in Z2's store.
+- Pages for what `cameodb mcp` edits: the texts an agent is told, and the answer shapes.
 
 ### Z6 — Saved queries as MCP tools
 
