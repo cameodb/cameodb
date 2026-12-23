@@ -435,22 +435,27 @@ impl HybridStore {
         let data_table_def = TableDefinition::<&str, &[u8]>::new(&data_table_name);
 
         let dict_epoch = self.dict_epoch();
-        let read_txn = db.begin_read()?;
+        self.on_index_file(index, || {
+            let read_txn = db.begin_read()?;
 
-        match read_txn.open_table(data_table_def) {
-            Ok(data_table) => match data_table.get(key)? {
-                Some(value) => Ok(Some(
-                    self.decode_row(
-                        index,
-                        value.value(),
-                        &mut RowDict::new(&read_txn, dict_epoch),
-                    )?
-                    .into_owned(),
-                )),
-                None => Ok(None),
-            },
-            Err(_) => Ok(None), // Table doesn't exist (index was deleted)
-        }
+            match read_txn.open_table(data_table_def) {
+                Ok(data_table) => match data_table.get(key)? {
+                    Some(value) => Ok(Some(
+                        self.decode_row(
+                            index,
+                            value.value(),
+                            &mut RowDict::new(&read_txn, dict_epoch),
+                        )?
+                        .into_owned(),
+                    )),
+                    None => Ok(None),
+                },
+                // An index never written holds nothing. Any other failure is the store's, and is not
+                // to read as "no such document".
+                Err(redb::TableError::TableDoesNotExist(_)) => Ok(None),
+                Err(err) => Err(err.into()),
+            }
+        })
     }
 
     /// Batch retrieve documents by keys from specific index
@@ -491,33 +496,35 @@ impl HybridStore {
         };
         // Single read transaction for all keys.
         let dict_epoch = self.dict_epoch();
-        let read_txn = db.begin_read()?;
-        let data_table = match read_txn.open_table(data_table_def) {
-            Ok(table) => table,
-            // An index never written holds nothing. Any other failure is the store's, and
-            // answering it as "no such documents" would hide it behind an empty page.
-            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
-            Err(err) => return Err(err.into()),
-        };
+        self.on_index_file(index, || {
+            let read_txn = db.begin_read()?;
+            let data_table = match read_txn.open_table(data_table_def) {
+                Ok(table) => table,
+                // An index never written holds nothing. Any other failure is the store's, and
+                // answering it as "no such documents" would hide it behind an empty page.
+                Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
+                Err(err) => return Err(err.into()),
+            };
 
-        let mut results = Vec::with_capacity(keys.len());
-        // One copy of the dictionary for the page, taken on the first row that needs it.
-        let mut doc_dict = RowDict::new(&read_txn, dict_epoch);
+            let mut results = Vec::with_capacity(keys.len());
+            // One copy of the dictionary for the page, taken on the first row that needs it.
+            let mut doc_dict = RowDict::new(&read_txn, dict_epoch);
 
-        for (i, key) in keys.iter().enumerate() {
-            if i.is_multiple_of(256)
-                && let Some(deadline) = deadline
-            {
-                deadline.check()?;
+            for (i, key) in keys.iter().enumerate() {
+                if i.is_multiple_of(256)
+                    && let Some(deadline) = deadline
+                {
+                    deadline.check()?;
+                }
+                if let Some(value) = data_table.get(key.as_str())? {
+                    let doc = self.decode_row(index, value.value(), &mut doc_dict)?;
+                    results.push((key.clone(), doc.into_owned()));
+                }
+                // Skip keys that don't exist (document may have been deleted)
             }
-            if let Some(value) = data_table.get(key.as_str())? {
-                let doc = self.decode_row(index, value.value(), &mut doc_dict)?;
-                results.push((key.clone(), doc.into_owned()));
-            }
-            // Skip keys that don't exist (document may have been deleted)
-        }
 
-        Ok(results)
+            Ok(results)
+        })
     }
 
     /// Which of `keys` the store holds a row for, in `keys`' order, under a search deadline.
@@ -541,30 +548,32 @@ impl HybridStore {
         let Some(db) = self.open_index_db(index, false, false)? else {
             return Ok(vec![false; keys.len()]);
         };
-        let mut present = Vec::with_capacity(keys.len());
-        for chunk in keys.chunks(PRESENCE_TXN_KEYS) {
-            let read_txn = db.begin_read()?;
-            let data_table = match read_txn.open_table(data_table_def) {
-                Ok(table) => table,
-                // An index never written holds none of them. Any other failure is the store's,
-                // and reading it as "none present" would make a delete match nothing and call
-                // itself complete.
-                Err(redb::TableError::TableDoesNotExist(_)) => {
-                    present.resize(keys.len(), false);
-                    return Ok(present);
+        self.on_index_file(index, || {
+            let mut present = Vec::with_capacity(keys.len());
+            for chunk in keys.chunks(PRESENCE_TXN_KEYS) {
+                let read_txn = db.begin_read()?;
+                let data_table = match read_txn.open_table(data_table_def) {
+                    Ok(table) => table,
+                    // An index never written holds none of them. Any other failure is the store's,
+                    // and reading it as "none present" would make a delete match nothing and call
+                    // itself complete.
+                    Err(redb::TableError::TableDoesNotExist(_)) => {
+                        present.resize(keys.len(), false);
+                        return Ok(present);
+                    }
+                    Err(err) => return Err(err.into()),
+                };
+                for (i, key) in chunk.iter().enumerate() {
+                    if i.is_multiple_of(256)
+                        && let Some(deadline) = deadline
+                    {
+                        deadline.check()?;
+                    }
+                    present.push(data_table.get(key.as_str())?.is_some());
                 }
-                Err(err) => return Err(err.into()),
-            };
-            for (i, key) in chunk.iter().enumerate() {
-                if i.is_multiple_of(256)
-                    && let Some(deadline) = deadline
-                {
-                    deadline.check()?;
-                }
-                present.push(data_table.get(key.as_str())?.is_some());
             }
-        }
-        Ok(present)
+            Ok(present)
+        })
     }
 
     /// Helper: Get fields cache (Lock-Free Read)
@@ -1778,12 +1787,16 @@ impl HybridStore {
         let data_table_def = TableDefinition::<&str, &[u8]>::new(&data_table_name);
         let db = self.open_index_db(index, false, false)?;
         let dict_epoch = self.dict_epoch();
-        let read_txn = db.as_ref().map(|db| db.begin_read()).transpose()?;
-        let data_table = match read_txn.as_ref().map(|txn| txn.open_table(data_table_def)) {
-            Some(Ok(table)) => Some(table),
-            None | Some(Err(redb::TableError::TableDoesNotExist(_))) => None,
-            Some(Err(err)) => return Err(err.into()),
-        };
+        let read_txn = self.on_index_file(index, || {
+            Ok(db.as_ref().map(|db| db.begin_read()).transpose()?)
+        })?;
+        let data_table = self.on_index_file(index, || {
+            match read_txn.as_ref().map(|txn| txn.open_table(data_table_def)) {
+                Some(Ok(table)) => Ok(Some(table)),
+                None | Some(Err(redb::TableError::TableDoesNotExist(_))) => Ok(None),
+                Some(Err(err)) => Err(err.into()),
+            }
+        })?;
         let mut doc_dict = read_txn.as_ref().map(|txn| RowDict::new(txn, dict_epoch));
         let mut verified: HashMap<tantivy::index::SegmentId, Vec<tantivy::DocId>> = HashMap::new();
         let segments = searcher.segment_readers();
@@ -1801,10 +1814,16 @@ impl HybridStore {
             let Some(id) = doc.get_first(id_field).and_then(|value| value.as_str()) else {
                 continue;
             };
-            let Some(row) = table.get(id)? else {
+            let row = self.on_index_file(index, || {
+                let Some(row) = table.get(id)? else {
+                    return Ok(None);
+                };
+                let bytes = self.decode_row(index, row.value(), doc_dict)?;
+                Ok(Some(bytes.into_owned()))
+            })?;
+            let Some(bytes) = row else {
                 continue;
             };
-            let bytes = self.decode_row(index, row.value(), doc_dict)?;
             let stored: StoredDocOwned = serde_json::from_slice(&bytes)
                 .map_err(|e| StoreError::Serialization(e.to_string()))?;
             if stored
@@ -2246,13 +2265,17 @@ impl HybridStore {
     ///
     /// A live index's record is its file's schema row, so every index file is read, each opened
     /// for the read unless its index is open; a dropped index's is its marker in the registry.
+    /// One whose file is damaged has no record here, and is in [`Self::damaged_indexes`].
     pub fn schema_records(&self) -> Result<Vec<SchemaRecord>, StoreError> {
         let mut records = Vec::new();
         for index in self.registry.live_names()? {
-            if let Some(schema) = self
-                .read_index(&index, |txn| read_schema_row(txn, &index))?
-                .flatten()
-            {
+            let schema = match self.read_index(&index, |txn| read_schema_row(txn, &index)) {
+                Ok(schema) => schema.flatten(),
+                // Left out, and named by `damaged_indexes`: the others' records still stand.
+                Err(StoreError::DamagedIndex(_)) => continue,
+                Err(e) => return Err(e),
+            };
+            if let Some(schema) = schema {
                 records.push(SchemaRecord::of(index, &schema));
             }
         }
@@ -2375,14 +2398,24 @@ impl HybridStore {
             }
 
             let tantivy_bytes = self.measure_tantivy_bytes(index_name)?;
-            let (document_count, redb_bytes) = if include_data_size {
+            let count = if include_data_size {
                 // With the data size, the count from redb too, so the two describe one store.
-                (
-                    self.document_count(index_name)?,
-                    self.measure_redb_bytes(index_name)?,
-                )
+                self.document_count(index_name)
             } else {
-                (self.listed_document_count(index_name)?, 0)
+                self.listed_document_count(index_name)
+            };
+            let document_count = match count {
+                // One damaged index is not to fail the listing of every other: the search index
+                // knows how many documents it holds.
+                Err(StoreError::DamagedIndex(_)) => {
+                    self.get_document_count_from_tantivy(index_name)?
+                }
+                count => count?,
+            };
+            let redb_bytes = if include_data_size {
+                self.measure_redb_bytes(index_name)?
+            } else {
+                0
             };
 
             // The "fast" entry always, and the "full" one when the redb size was measured: the

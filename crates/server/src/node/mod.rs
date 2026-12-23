@@ -106,7 +106,7 @@ pub(crate) use quota::TenantQuotas;
 pub(crate) use router::{RouterActor, ShardAffineConfig, StreamingSearchConfig};
 pub(crate) use search::{
     APPROXIMATE_SORT_FIELD, DISCARDED_CLAUSES_FIELD, NARROWED_DEFAULT_FIELDS, SORT_KINDS_FIELD,
-    SearchWindow, order_hit_blocks, renumber_reasons, strip_sort_keys,
+    SearchWindow, is_damaged_index, order_hit_blocks, renumber_reasons, strip_sort_keys,
 };
 pub(crate) use shard::{ReadPoolHealth, WriterLiveness};
 
@@ -737,6 +737,10 @@ impl OrchestratorError {
             | Self::NotReady(_)
             | Self::Storage(StoreError::WriterPanicked(_))
             | Self::Storage(StoreError::WriterClosed(_)) => RemoteVerdict::Unavailable,
+
+            // Not the caller's fault, and not a fault to mask: the message names the index and
+            // says what an administrator has to do.
+            Self::Storage(StoreError::DamagedIndex(_)) => RemoteVerdict::Unavailable,
 
             Self::Validation(_) => RemoteVerdict::BadRequest,
 

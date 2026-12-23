@@ -19,6 +19,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use storage::quiet_catch_unwind;
 use tracing::{info, warn};
 use uuid::Uuid;
 
@@ -269,7 +270,7 @@ impl ClusterStateStore {
             Ok(result) => result,
             Err(panic) => Err(Opening::Damaged(format!(
                 "redb panicked reading it: {}",
-                panic_message(&*panic)
+                panic
             ))),
         }
     }
@@ -579,44 +580,6 @@ impl Opening {
             Opening::Damaged(format!("{e:#}"))
         }
     }
-}
-
-thread_local! {
-    /// Set while this thread runs [`quiet_catch_unwind`].
-    static QUIET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// `catch_unwind`, without the panic hook's report for a panic on this thread.
-///
-/// A panic caught here is reported by the caller as the damage it is; the default hook would
-/// first print `thread 'main' panicked at …redb…` on the terminal, which reads as the node
-/// crashing. The hook is process-wide and other threads are running by now, so it is wrapped
-/// rather than replaced: a panic on any other thread is reported exactly as before.
-pub(crate) fn quiet_catch_unwind<R>(
-    f: impl FnOnce() -> R + std::panic::UnwindSafe,
-) -> std::thread::Result<R> {
-    static WRAPPED: std::sync::Once = std::sync::Once::new();
-    WRAPPED.call_once(|| {
-        let previous = std::panic::take_hook();
-        std::panic::set_hook(Box::new(move |info| {
-            if !QUIET.with(|quiet| quiet.get()) {
-                previous(info);
-            }
-        }));
-    });
-    QUIET.with(|quiet| quiet.set(true));
-    let result = std::panic::catch_unwind(f);
-    QUIET.with(|quiet| quiet.set(false));
-    result
-}
-
-/// The text of a caught panic's payload.
-pub(crate) fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
-    payload
-        .downcast_ref::<&str>()
-        .map(|s| (*s).to_string())
-        .or_else(|| payload.downcast_ref::<String>().cloned())
-        .unwrap_or_else(|| "a panic without a message".to_string())
 }
 
 // ============================================================================

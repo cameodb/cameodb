@@ -2137,10 +2137,7 @@ impl MicroshardActor {
 
         self.spawn_on_read_pool(move || store.gather_index_stats(include_data_size))
             .await?
-            .map_err(|e: StoreError| match e {
-                StoreError::Io(io_err) => OrchestratorError::Io(io_err),
-                _ => OrchestratorError::Io(std::io::Error::other(e.to_string())),
-            })
+            .map_err(store_error_to_orchestrator)
     }
 
     /// Signal the supervisor for a specific index that a write has occurred.
@@ -2408,10 +2405,7 @@ impl MicroshardActor {
         reply_rx
             .await
             .map_err(|_| OrchestratorError::Io(std::io::Error::other("Writer dropped reply")))?
-            .map_err(|e: StoreError| match e {
-                StoreError::Io(io_err) => OrchestratorError::Io(io_err),
-                _ => OrchestratorError::Io(std::io::Error::other(e.to_string())),
-            })
+            .map_err(store_error_to_orchestrator)
     }
 
     /// Rebuild an index under `schema` if this shard holds none of its documents, on the
@@ -2433,10 +2427,7 @@ impl MicroshardActor {
         reply_rx
             .await
             .map_err(|_| OrchestratorError::Io(std::io::Error::other("Writer dropped reply")))?
-            .map_err(|e: StoreError| match e {
-                StoreError::Io(io_err) => OrchestratorError::Io(io_err),
-                _ => OrchestratorError::Io(std::io::Error::other(e.to_string())),
-            })
+            .map_err(store_error_to_orchestrator)
     }
 }
 
@@ -2463,6 +2454,8 @@ fn store_error_to_orchestrator(e: StoreError) -> OrchestratorError {
             elapsed_ms,
             budget_ms,
         },
+        // Typed too: health and the search's refusal act on which index it is.
+        StoreError::DamagedIndex(_) => OrchestratorError::Storage(e),
         _ => OrchestratorError::Io(std::io::Error::other(e.to_string())),
     }
 }

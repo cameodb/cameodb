@@ -727,6 +727,7 @@ async fn run(args: Vec<String>) -> Result<()> {
     let mailbox_lane = orchestrator.mailbox_lane();
     // Read before the orchestrator moves into its actor: the coordinator decides a join from them.
     let shard_stores = orchestrator.shard_stores();
+    let health_stores = shard_stores.iter().map(Arc::downgrade).collect();
     let orchestrator_ref = NodeOrchestrator::spawn(orchestrator);
     let remote_name = orchestrator_remote_name(&node_id);
 
@@ -894,6 +895,7 @@ async fn run(args: Vec<String>) -> Result<()> {
         )),
         texts,
         writer_liveness,
+        shard_stores: health_stores,
         read_pool_health,
         queue_load,
         request_timeout: Duration::from_secs(cameodb_config.effective_request_timeout_secs()),

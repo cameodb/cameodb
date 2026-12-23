@@ -259,6 +259,21 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
 
 ### Fixed
 
+- **A damaged index file no longer affects the other indexes.** When the `store.redb` of one index
+  was damaged, redb could panic reading it, and the panic ended the shard's recovery at start: the
+  documents every other index there had written since its last commit stayed out of searches. Each
+  index now recovers on its own.
+  - **Health says so.** `/_cluster/health` is `yellow`, and `damaged_indexes` names each such index
+    the key reaches and on how many of the node's shards it is damaged. Before, it could stay
+    `green`.
+  - **The answer says what is wrong.** What cannot be done on a damaged shard is refused with `503`
+    and `index '<name>' is damaged`, not a bare `500`, and the shard takes no more writes for that
+    index. Searches are answered from the other shards and say what is missing, on every start;
+    before, whether they were answered or failed could change from one start to the next.
+  - The damage is logged once, with the file and the reason. A damaged index can be deleted
+    with `?delete_schema=true` and loaded again. See DEPLOYMENT, "When an index's `store.redb` is damaged".
+- **Reading a document by id reports a failed read.** Any error opening the index's table was
+  answered as if the document did not exist.
 - **Two nodes started at the same moment find each other.** Nodes dial from their cluster port, so
   two that dial each other at once use the same pair of addresses. When the dials collided, macOS
   refused every redial over that pair with "address already in use", and the nodes stayed apart

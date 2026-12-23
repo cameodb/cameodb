@@ -101,6 +101,9 @@ pub struct AppState {
     /// This node's writer-thread liveness. The health endpoint reads it with one atomic load so
     /// a shard whose writer thread has died stops the node reporting green.
     pub writer_liveness: Arc<WriterLiveness>,
+    /// This node's shards, for health to ask which of their indexes are damaged: a load each,
+    /// where none is. Weak, so that a shutdown closes them.
+    pub shard_stores: Vec<std::sync::Weak<storage::HybridStore>>,
     /// This node's read-pool health. The health endpoint reads it the same non-blocking way for
     /// the saturation gauge and to turn the node red when the pool has wedged.
     pub read_pool_health: Arc<ReadPoolHealth>,

@@ -1534,6 +1534,17 @@ pub struct HealthResponse {
     pub cluster_enabled: Option<bool>,
     pub total_nodes: Option<usize>,
     pub connected_nodes: Option<usize>,
+    /// The indexes this node cannot serve whole, because their files are damaged: those the key
+    /// reaches. Empty from a node older than the field.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub damaged_indexes: Vec<DamagedIndex>,
+}
+
+/// An index whose file is damaged on some of a node's shards.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DamagedIndex {
+    pub index: String,
+    pub shards: usize,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

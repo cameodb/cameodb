@@ -35,6 +35,7 @@ use thiserror::Error;
 
 mod analysis;
 mod cache_pool;
+mod damage;
 mod deadline;
 mod delete_query;
 mod directory;
@@ -66,6 +67,7 @@ mod tests;
 // (O4). Now widening it is an edit here: an item a caller outside the crate needs goes in the
 // list, on purpose, and everything else stays the crate's own business.
 pub use analysis::TOKENIZERS;
+pub use damage::quiet_catch_unwind;
 pub use deadline::{DeadlineQuery, SearchDeadline};
 pub use delete_query::{DeleteCount, DeleteMatches};
 pub use ghost_fn::GhostFn;
@@ -662,6 +664,17 @@ pub enum StoreError {
     #[error("corrupt index state: {0}")]
     CorruptIndex(String),
 
+    /// The index's file on this shard is damaged. Nothing is written to it from then on, and a
+    /// read fails where it needs what is damaged; retrying changes nothing until the file is
+    /// restored or the index deleted. The reason and the path are in the log, not here: this
+    /// text reaches the caller.
+    #[error(
+        "index '{0}' is damaged on one of this node's shards: it takes no writes there, and reads \
+         are partial; an administrator has to restore its files from a backup, or delete the \
+         index with its schema (delete_schema=true) and load it again"
+    )]
+    DamagedIndex(String),
+
     #[error("serialization error: {0}")]
     Serialization(String),
 
@@ -734,6 +747,7 @@ impl StoreError {
                 reason: reason.clone(),
             },
             StoreError::CorruptIndex(reason) => StoreError::CorruptIndex(reason.clone()),
+            StoreError::DamagedIndex(index) => StoreError::DamagedIndex(index.clone()),
             StoreError::FieldNotFound(field) => StoreError::FieldNotFound(field.clone()),
             other => StoreError::Serialization(other.to_string()),
         }

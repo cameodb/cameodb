@@ -31,7 +31,8 @@ use sha2::{Digest, Sha256};
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
-use crate::cluster_state::{Opening, panic_message, quiet_catch_unwind};
+use crate::cluster_state::Opening;
+use storage::quiet_catch_unwind;
 
 /// Edits of the MCP texts: name -> [`TextEdit`] as JSON.
 const TABLE_MCP_TEXTS: TableDefinition<&str, &[u8]> = TableDefinition::new("mcp_texts");
@@ -477,7 +478,7 @@ fn read_edits(file: &Path) -> Result<Edits, Opening> {
     read.unwrap_or_else(|panic| {
         Err(Opening::Damaged(format!(
             "redb panicked reading it: {}",
-            panic_message(&*panic)
+            panic
         )))
     })
 }

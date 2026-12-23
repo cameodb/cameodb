@@ -1766,6 +1766,11 @@ budget; if the count is not done by then, both read `0` and `degraded` names `to
 `active_shards` are read without waiting on anything, so they are never degraded. A writer that exited abnormally or stalled mid-batch,
 or a read pool saturated with no progress, turns the node `red`.
 
+`damaged_indexes` lists the indexes whose file is damaged on this node, as `[{"index": "books",
+"shards": 1}]` with the number of its shards affected, and turns the node `yellow`; it is absent
+when there are none. It names only indexes the caller's key reaches, while the status counts them
+all. See DEPLOYMENT, "When an index's `store.redb` is damaged".
+
 The load fields are what an operator reads when a node starts answering `503`:
 
 | Field | Meaning |

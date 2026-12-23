@@ -12,6 +12,9 @@ use crate::node::{OrchestratorError, RemoteVerdict};
 /// The `code` of a 404 answered for an index that does not exist. A wire value: clients match it.
 pub const INDEX_NOT_FOUND: &str = "index_not_found";
 
+/// The `Retry-After` of a `503` for an index whose file is damaged.
+const DAMAGED_INDEX_RETRY_SECS: u64 = 60;
+
 /// Application error wrapper for consistent error handling.
 ///
 /// `status` short-circuits the string-sniffing classification below. Handlers
@@ -33,7 +36,8 @@ pub struct AppError {
     /// The answer is "a peer this node already knows is lost": a request for its keys, refused
     /// at once. Logged at `DEBUG` — the loss itself was reported once, as a `WARN` when the peer
     /// was lost and in health's `connected_nodes` and `ping_failures`, and one `ERROR` per
-    /// request for it is the per-refusal logging OB15 measured costing half the goodput.
+    /// request for it is the per-refusal logging OB15 measured costing half the goodput. An
+    /// index known to be damaged is refused as quietly, and for the same reasons.
     pub quiet: bool,
     /// The `code` a 404 body carries, when the missing thing is not an index. `None` is
     /// [`INDEX_NOT_FOUND`], what every 404 meant before anything else could be missing.
@@ -157,13 +161,22 @@ impl AppError {
             OrchestratorError::Overloaded {
                 predicted_wait_ms, ..
             } => Some(predicted_wait_ms.div_ceil(1000).max(1)),
+            // It waits on an administrator: a client asking every second would ask for hours.
+            OrchestratorError::Storage(storage::StoreError::DamagedIndex(_)) => {
+                Some(DAMAGED_INDEX_RETRY_SECS)
+            }
             _ => None,
         };
         let shed = matches!(
             err,
             OrchestratorError::Overloaded { .. } | OrchestratorError::ReadDeadlineExpired { .. }
         );
-        let quiet = matches!(err, OrchestratorError::PeerUnreachable { .. });
+        // An index's damage is logged once, when it is found, and health names it from then on.
+        let damaged = matches!(
+            err,
+            OrchestratorError::Storage(storage::StoreError::DamagedIndex(_))
+        );
+        let quiet = damaged || matches!(err, OrchestratorError::PeerUnreachable { .. });
 
         // A search that ran out of its own deadline is a 408, not the 400 its `BadRequest`
         // verdict would otherwise carry: the verdict is about whose fault it is (the

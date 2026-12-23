@@ -784,6 +784,35 @@ make them again.
 Two processes writing one data directory damage it this way; the node now refuses a second
 process on its directories — see "One process per data directory".
 
+### When an index's `store.redb` is damaged
+
+Each index keeps its documents in a `store.redb` of its own in every shard, so damage to one
+file touches one index on one shard. The node starts, and serves every other index as before.
+It finds the damage when it reads the file, at start or later, and then:
+
+- logs one error naming the index, the file and what was found;
+- reports `yellow` on `/_cluster/health`, whose `damaged_indexes` names the index and on how many
+  of the node's shards its file is damaged;
+- answers a search of that index from its other shards, with `stats.shards.failed` and `errors`
+  saying what is missing. A shard whose file is damaged in part still answers what it can read;
+- refuses what it cannot do with that shard with `503` and `index '<name>' is damaged`: writes
+  whose documents belong there, and a search when no shard can answer.
+
+Health reports what the node has met, not the result of a scan: damage in a part of a file nothing
+has read yet is not known. The node does not repair the file or set it aside, since the index would
+then answer with documents missing and nothing to say so. To put it right, either:
+
+- **restore it**: stop the node, put back the index's whole directory in that shard — `store.redb`
+  and the search index beside it, from one backup taken while the node was stopped — and start the
+  node. Documents written to that shard since the backup are gone; or
+- **load it again**: save the schema (`GET /api/{index}/_config`; damaged on every shard, it cannot
+  be read and has to come from a copy), delete the index with
+  `DELETE /api/{index}?delete_schema=true` (without `delete_schema` it is a clear, which a damaged
+  file refuses), create it with the saved schema, and load its documents.
+
+A damaged file usually means a failing disk, a copy taken from a running node, or two processes on
+one data directory: find which before loading the data back.
+
 ## 🍎 macOS: the binary
 
 The macOS release is a single program, `mac/cameodb`, built for Apple Silicon (arm64) only.

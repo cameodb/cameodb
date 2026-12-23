@@ -996,17 +996,27 @@ impl SchemaCache {
 
 /// The schema the first shard's store holds for `index`, or `None` when no shard has a store
 /// or none holds one — the read every load-from-store path used to spell out for itself.
+///
+/// Every shard stores the same schema, so a shard whose file of the index is damaged is passed
+/// over for the next. Which shard is first differs from one start to the next, and asked alone, a
+/// damaged one failed every request for the index while the others could answer (ROADMAP OB32).
 pub(super) async fn schema_from_shards(
     shards: &HashMap<Uuid, MicroshardActor>,
     index: &str,
 ) -> Result<Option<Arc<IndexSchema>>, OrchestratorError> {
-    let Some(shard) = shards.values().next() else {
-        return Ok(None);
-    };
-    let Some(store) = &shard.store else {
-        return Ok(None);
-    };
-    schema_from_store(store, index).await
+    let mut damaged = None;
+    for shard in shards.values() {
+        let Some(store) = &shard.store else {
+            break;
+        };
+        match schema_from_store(store, index).await {
+            Err(e) if is_damaged_index(&e) => damaged = Some(e),
+            // A shard that holds no schema does not unsay the damage of one that did.
+            Ok(None) if damaged.is_some() => {}
+            answer => return answer,
+        }
+    }
+    damaged.map_or(Ok(None), Err)
 }
 
 /// One store's answer for `index`, off the async runtime — `get_schema_cached` is a blocking
@@ -5726,12 +5736,24 @@ impl NodeOrchestrator {
         Ok(JsonValue::Bool(missed))
     }
 
-    /// See [`ClientOp::SchemaRecords`]. Every shard stores the same schema rows, so one is read.
+    /// See [`ClientOp::SchemaRecords`]. Every shard stores the same schema rows, so one is read;
+    /// where it has damaged indexes, the next fills in their records.
     async fn orch_schema_records(&self) -> Result<JsonValue, OrchestratorError> {
-        let Some(store) = self.shards.values().find_map(|shard| shard.store.clone()) else {
-            return Ok(JsonValue::Array(Vec::new()));
-        };
-        let records = blocking(move || store.schema_records()).await?;
+        let mut records: BTreeMap<String, storage::SchemaRecord> = BTreeMap::new();
+        for store in self.shards.values().filter_map(|shard| shard.store.clone()) {
+            let (read, whole) = blocking(move || {
+                let read = store.schema_records()?;
+                Ok((read, store.damaged_indexes().is_empty()))
+            })
+            .await?;
+            for record in read {
+                records.entry(record.index.clone()).or_insert(record);
+            }
+            if whole {
+                break;
+            }
+        }
+        let records: Vec<_> = records.into_values().collect();
         serde_json::to_value(records).map_err(|e| OrchestratorError::Io(std::io::Error::other(e)))
     }
 
@@ -5768,6 +5790,7 @@ impl NodeOrchestrator {
 
         let mut deleted_from_shards = 0;
         let mut errors = Vec::new();
+        let mut damaged = None;
 
         for (shard_id, result) in results {
             match result {
@@ -5788,6 +5811,9 @@ impl NodeOrchestrator {
                         "Failed to delete index from shard"
                     );
                     errors.push(format!("shard {}: {}", shard_id, e));
+                    if is_damaged_index(&e) {
+                        damaged = Some(e);
+                    }
                 }
             }
         }
@@ -5812,6 +5838,10 @@ impl NodeOrchestrator {
             }
         }
 
+        // Only a delete that keeps the index can fail on damage, and repeating it cannot help.
+        if let Some(damaged) = damaged {
+            return Err(damaged);
+        }
         if !errors.is_empty() {
             let finished_by = if delete_schema {
                 "the index is recorded as dropped, and the node's next start, or the next write \

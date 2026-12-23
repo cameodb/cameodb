@@ -4245,6 +4245,52 @@ pages unchanged, a single-node start setting it aside and serving all 30, and a 
 the rebuilt file cleanly. Docs: `docs/DEPLOYMENT.md` "When `metadata.redb` is damaged";
 `CHANGELOG.md`.
 
+### OB32 — A damaged index file stops the recovery of its neighbours
+
+✅ **Done 2026-12-23, for 0.4.0.** Found the same day, by damaging one index's `store.redb` in four
+ways on a node of two indexes and four shards. Since
+[F13](#f13--one-redb-file-per-index-in-the-indexs-directory) each index has a file of its own, so
+the damage should have been that index's alone. It was not:
+
+- **The other indexes' last writes stayed out of searches.** redb panics on some pages it cannot
+  read (`entered unreachable code`, `btree.rs`). The threads that look for unfinished writes at
+  start were joined by their scope, which raises such a panic again, so one bad file ended the
+  recovery of every index on the shard.
+- **Whether the damaged index answered was chance.** A node reads an index's schema from one shard,
+  the first of a map whose order differs at each start. If that was the damaged one every search
+  failed with `500`; if not, they were answered in part.
+- **Health stayed `green`** in three of the four, and the count it makes in the background failed
+  each time, so a probe waited out its 5 s.
+- Writes to the shard answered a masked `500`, with an `ERROR` line each.
+
+**One place that knows.** `HybridStore::on_index_file` (`crates/storage/src/damage.rs`) runs what
+uses an index's file, and turns both an error of redb's that means damage and a panic inside redb
+into `StoreError::DamagedIndex`. The first time, it logs the file, the reason and the remedy, and
+remembers the index until it is deleted or the node restarts. From then on the index takes no
+writes, since writing to a broken tree can break more of it; reads are still tried, since whole
+pages still answer.
+
+- A schema is read from the next shard where the first cannot give it, and so are the records a
+  node sends its peers.
+- `503` and `index '<name>' is damaged` for what cannot be done, with `Retry-After: 60` and no log
+  line per request. A search is refused only when no shard can answer.
+- Health is `yellow`, and names in `damaged_indexes` the indexes the key reaches. Not `red`:
+  every other index is served, and recycling the node would put nothing right.
+- `DELETE …?delete_schema=true` works, on an index damaged on every shard too. A clear is refused:
+  the schema it would keep is in the file.
+- A node with a damaged index is not taken for an empty one by the coordinator.
+
+**Decided against.** *Setting the file aside*, as is done for `metadata.redb`: that file is rebuilt
+from the shards, and this one holds the only copy of its documents, so the index would answer with
+documents missing and nothing to say so. *Checking every file at start*: 78 s for a 10 GB store
+(measured for OB31), so damage is found when it is read, and health reports what has been met.
+
+**Tests.** `crates/storage/tests/damaged_index_test.rs`, five kinds of damage: the neighbours
+recover, the index is named and remembered, a read that finds damage stops the writes, and the
+index is deleted and made again. `crates/server/tests/damaged_index.rs`, on a running node: health,
+whole, partial and refused searches, writes, a clear and a delete; a directory restored from a
+backup is whole again; a key reads the names of its own indexes only.
+
 ### F13 — One redb file per index, in the index's directory
 
 ✅ **Done 2026-12-22.** Planned 2026-12-08; for 0.4.0, ahead of [V2](../ROADMAP.md#v2--document-versions-and-delete-markers)

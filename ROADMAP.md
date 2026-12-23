@@ -462,6 +462,9 @@ it, and not the mirror:
 **Added 2026-12-23:** [Z1–Z5](#z-the-system-store-and-what-it-serves--partial), the system store with
 the editable MCP texts and answers and the built-in Studio on it. Z6 and Z7 are not part of it.
 
+Also for 0.4.0, [OB32](docs/ROADMAP-ARCHIVE.md#ob32--a-damaged-index-file-stops-the-recovery-of-its-neighbours):
+a damaged index file affects that index only, and health names it. Done 2026-12-23.
+
 **Moved out of 0.4.0:** V's phase 1, the mirror
 ([V2](#v2--document-versions-and-delete-markers)–[V5](#v5--the-mirror-two-nodes-every-document-on-both)),
 planned for it until 2026-12-22, is for a later 0.4.x, probably 0.4.1. V2 needs no migration on a
@@ -562,6 +565,7 @@ first written down here, so the chronology stays visible under the cost ordering
 | [OB29](docs/ROADMAP-ARCHIVE.md#ob29--what-verifying-ob28-over-mcp-found) | **What verifying OB28 over MCP found** — a query whose every clause was dropped ran as match-all, a json path matched nothing unreported, and `validate_query` called a path an unknown field | — | 2026-10-21 | ✅ |
 | [OB30](docs/ROADMAP-ARCHIVE.md#ob30--two-processes-can-open-one-data-directory) | **Two processes can open one data directory** — redb's file locks do not cross a container bind mount, and a node opens every store before it binds its port; two writers are what explains the `metadata.redb` found damaged on 2026-11-03. A data-directory lock taken first, with an owner record that names who holds it. Built and verified on macOS with OrbStack (`cameodb unlock`, `compact` included); Windows verified between native processes by `scripts/validate/windows.ps1`, recorded with 0.3.9 | — | 2026-11-05 | ✅ |
 | [OB31](docs/ROADMAP-ARCHIVE.md#ob31--a-damaged-metadataredb-panics-the-node) | **A damaged `metadata.redb` panicked the node** — inside redb, and through two `expect`s around it. Now checked at open (6–7 ms); a single node sets the file aside and rebuilds it, a cluster member refuses with the remedy | — | 2026-11-04 | ✅ |
+| [OB32](docs/ROADMAP-ARCHIVE.md#ob32--a-damaged-index-file-stops-the-recovery-of-its-neighbours) | **A damaged index file stopped the recovery of its neighbours** — a panic inside redb ended it for every index on the shard, with health `green`. Now the damage is one index's: no more writes to it, `503` where it cannot answer, and `damaged_indexes` in health | — | 2026-12-23 | ✅ |
 | [F9](docs/ROADMAP-ARCHIVE.md#f9--commit-on-a-clock-not-a-count) | **Commit on a clock, not a count** — bulk ingest 1.8–6.6×, a trickle searchable within 2 s, single writes unchanged | — | 2026-09-26 | ✅ |
 | [K1](docs/ROADMAP-ARCHIVE.md#k1--min-and-max-in-the-engine) | min and max in the engine, refused before any shard runs — a collector over the fast column, exact in its type | 19 | 2026-08-27 | ✅ |
 | [K2](docs/ROADMAP-ARCHIVE.md#k2--the-merge-across-shards-and-nodes) | The merge across shards and nodes | 19 | 2026-08-27 | ✅ |
@@ -2097,6 +2101,7 @@ one node's disk therefore breaks the cluster until its metadata is edited by han
 - ✅ [**OB29 — What verifying OB28 over MCP found**](docs/ROADMAP-ARCHIVE.md#ob29--what-verifying-ob28-over-mcp-found)
 - ✅ [**OB30 — Two processes can open one data directory**](docs/ROADMAP-ARCHIVE.md#ob30--two-processes-can-open-one-data-directory)
 - ✅ [**OB31 — A damaged `metadata.redb` panics the node**](docs/ROADMAP-ARCHIVE.md#ob31--a-damaged-metadataredb-panics-the-node)
+- ✅ [**OB32 — A damaged index file stops the recovery of its neighbours**](docs/ROADMAP-ARCHIVE.md#ob32--a-damaged-index-file-stops-the-recovery-of-its-neighbours)
 - ✅ [**F9 — Commit on a clock, not a count**](docs/ROADMAP-ARCHIVE.md#f9--commit-on-a-clock-not-a-count)
 
 ---

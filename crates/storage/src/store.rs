@@ -564,6 +564,8 @@ pub struct HybridStore {
     /// Everything this shard holds in memory for each index — writer, reader, counters,
     /// caches and locks — one entry per index name; see [`crate::index_state`].
     pub(crate) indexes: IndexStates,
+    /// The indexes whose file was found damaged; see [`crate::damage`].
+    pub(crate) damaged: crate::damage::DamagedIndexes,
     /// The origin `pending_since` is measured from.
     pub(crate) commit_clock_epoch: std::time::Instant,
     /// Moves whenever an index's dictionary stops existing. A dictionary read under one value
@@ -650,6 +652,7 @@ impl HybridStore {
             registry,
             cache_pool,
             indexes: IndexStates::new(),
+            damaged: Default::default(),
             commit_clock_epoch: std::time::Instant::now(),
             doc_dict_epoch: Arc::new(AtomicU64::new(0)),
             max_open_indexes,
@@ -867,6 +870,7 @@ impl HybridStore {
     /// retried, the write finds out. A writer without a file is one whose file is being reopened
     /// with another cache ([`Self::grow_index_cache`]): waited for, or opened here if that failed.
     fn writer_db(&self, index: &str) -> Result<Arc<Database>, StoreError> {
+        self.refuse_if_damaged(index)?;
         if let Some(db) = self.indexes.db(index) {
             return Ok(db);
         }
@@ -893,8 +897,9 @@ impl HybridStore {
         create: bool,
         f: impl FnOnce(&Database) -> Result<R, StoreError>,
     ) -> Result<Option<R>, StoreError> {
+        self.refuse_if_damaged(index)?;
         if let Some(db) = self.indexes.db(index) {
-            return f(&db).map(Some);
+            return self.on_index_file(index, || f(&db)).map(Some);
         }
         let path = self.index_store_path(index)?;
         if !create && !path.exists() {
@@ -912,8 +917,9 @@ impl HybridStore {
         file: &IndexLockGuard<'_>,
         f: impl FnOnce(&Database) -> Result<R, StoreError>,
     ) -> Result<Option<R>, StoreError> {
+        self.refuse_if_damaged(index)?;
         if let Some(db) = self.indexes.db(index) {
-            return f(&db).map(Some);
+            return self.on_index_file(index, || f(&db)).map(Some);
         }
         let path = self.index_store_path(index)?;
         let Some((db, new)) =
@@ -921,7 +927,7 @@ impl HybridStore {
         else {
             return Ok(None);
         };
-        let done = f(&db);
+        let done = self.on_index_file(index, || f(&db));
         if new.is_some() {
             match &done {
                 Ok(_) => self.registry.register(index)?,
@@ -966,7 +972,7 @@ impl HybridStore {
         f: impl FnOnce(&redb::ReadTransaction) -> Result<R, StoreError>,
     ) -> Result<Option<R>, StoreError> {
         if let Some(db) = self.indexes.db(index) {
-            return f(&db.begin_read()?).map(Some);
+            return self.on_index_file(index, || f(&db.begin_read()?)).map(Some);
         }
         if !self.index_store_path(index)?.exists() {
             return Ok(None);
@@ -983,12 +989,12 @@ impl HybridStore {
         f: impl FnOnce(&redb::ReadTransaction) -> Result<R, StoreError>,
     ) -> Result<Option<R>, StoreError> {
         if let Some(db) = self.indexes.db(index) {
-            return f(&db.begin_read()?).map(Some);
+            return self.on_index_file(index, || f(&db.begin_read()?)).map(Some);
         }
         let path = self.index_store_path(index)?;
         let mut builder = redb::Builder::new();
         builder.set_cache_size(TRANSIENT_CACHE_BYTES);
-        match builder.open_read_only(&path) {
+        self.on_index_file(index, || match builder.open_read_only(&path) {
             Ok(db) => f(&db.begin_read()?).map(Some),
             Err(redb::DatabaseError::Storage(redb::StorageError::Io(e)))
                 if e.kind() == std::io::ErrorKind::NotFound =>
@@ -1000,7 +1006,7 @@ impl HybridStore {
                 f(&db.begin_read()?).map(Some)
             }
             Err(e) => Err(e.into()),
-        }
+        })
     }
 
     /// Open `index`'s file at `path`, or create it when `create`; `None` when it does not exist
@@ -1033,7 +1039,7 @@ impl HybridStore {
             }
         }
         if path.exists() {
-            let db = open_redb_file(path, cache_bytes, false)?;
+            let db = self.on_index_file(index, || open_redb_file(path, cache_bytes, false))?;
             return Ok(Some((db, new)));
         }
         if !create {
@@ -1593,6 +1599,15 @@ impl HybridStore {
     /// Returns `(replayed_count, max_wal_seq, checkpoint_seq)` so the caller can seed the
     /// sequence counter without repeating the lookups.
     pub(crate) fn recover_index(
+        &self,
+        index: &str,
+        writer: &mut IndexWriter,
+        tantivy_index: &Index,
+    ) -> Result<(usize, u64, u64), StoreError> {
+        self.on_index_file(index, || self.replay_wal_tail(index, writer, tantivy_index))
+    }
+
+    fn replay_wal_tail(
         &self,
         index: &str,
         writer: &mut IndexWriter,
@@ -2267,6 +2282,8 @@ impl HybridStore {
             return Ok((writer_arc, fields));
         }
 
+        self.refuse_if_damaged(index)?;
+
         // Create index directory and Tantivy index if it doesn't exist.
         // `index_dir` rejects any name the index-name rule does, so a traversal attempt cannot
         // reach the `create_dir_all` below.
@@ -2841,7 +2858,8 @@ impl HybridStore {
     /// write's interval measured from these operations, not from its own.
     pub fn commit_due(&self, index: &str, deferred: bool) -> CommitDue {
         let pending = self.get_operations_count(index);
-        if pending == 0 {
+        // A damaged index's commit cannot be made: asked for, it would fail on every drain.
+        if pending == 0 || self.is_damaged(index) {
             return CommitDue::No;
         }
         if self.at_commit_backstop(index, pending) {
@@ -3116,6 +3134,7 @@ impl HybridStore {
             if index_path.exists() {
                 fs::remove_dir_all(&index_path)?;
             }
+            self.forget_damage(index);
             return Ok(());
         }
 
@@ -3191,7 +3210,9 @@ impl HybridStore {
             Ok(())
         };
         let cleared = match held {
-            Some(db) => clear(&db),
+            Some(db) => self
+                .refuse_if_damaged(index)
+                .and_then(|()| self.on_index_file(index, || clear(&db))),
             None => self
                 .with_index_db_locked(index, false, file, clear)
                 .map(drop),
@@ -3592,6 +3613,7 @@ impl HybridStore {
         if ops.is_empty() {
             return Ok((Vec::new(), 0));
         }
+        self.refuse_if_damaged(index)?;
         let batch_deletes = ops
             .iter()
             .filter(|op| matches!(op, WalOp::Delete { .. }))
@@ -3834,8 +3856,6 @@ impl HybridStore {
             }
         }
 
-        // Single transaction for all operations.
-        let mut write_txn = self.begin_write(&db)?;
         let batch_size = ops_len as u64;
 
         /// The last operation for an id in this batch. A batch may name the same id several
@@ -3885,126 +3905,136 @@ impl HybridStore {
             }
         }
 
-        let mut final_ops: Vec<FinalEntry> = Vec::with_capacity(ops_len);
-        // Where in `final_ops` an id's entry lives, so a repeat put or delete overwrites in place
-        // rather than appending a second entry.
-        let mut final_index: HashMap<String, usize> = HashMap::with_capacity(ops_len);
+        // Single transaction for all operations.
+        let (final_ops, seq_ids, batch_bytes, grown_dict) = self.on_index_file(index, || {
+            let mut write_txn = self.begin_write(&db)?;
+            let mut final_ops: Vec<FinalEntry> = Vec::with_capacity(ops_len);
+            // Where in `final_ops` an id's entry lives, so a repeat put or delete overwrites in place
+            // rather than appending a second entry.
+            let mut final_index: HashMap<String, usize> = HashMap::with_capacity(ops_len);
 
-        // Collect sequence IDs during processing
-        let mut seq_ids = Vec::with_capacity(ops_len);
-        let mut batch_bytes = 0u64;
-        let mut grown_dict: Option<Vec<u8>> = None;
+            // Collect sequence IDs during processing
+            let mut seq_ids = Vec::with_capacity(ops_len);
+            let mut batch_bytes = 0u64;
+            let mut grown_dict: Option<Vec<u8>> = None;
 
-        {
-            // A schema row is metadata and is always written with `Immediate`; folding it into
-            // this transaction must not quietly downgrade that. A batch that evolves the schema
-            // therefore commits durably whatever `wal_sync` says.
-            let durability = if self.config.wal_sync || evolved_schema_bytes.is_some() {
-                Durability::Immediate
-            } else {
-                Durability::None
-            };
-            write_txn.set_durability(durability)?;
-            tracing::trace!(index = %index, batch_size = batch_size, durability = ?durability, "Data transaction durability set (user data)");
+            {
+                // A schema row is metadata and is always written with `Immediate`; folding it into
+                // this transaction must not quietly downgrade that. A batch that evolves the schema
+                // therefore commits durably whatever `wal_sync` says.
+                let durability = if self.config.wal_sync || evolved_schema_bytes.is_some() {
+                    Durability::Immediate
+                } else {
+                    Durability::None
+                };
+                write_txn.set_durability(durability)?;
+                tracing::trace!(
+                    index = %index,
+                    batch_size = batch_size,
+                    durability = ?durability,
+                    "Data transaction durability set (user data)"
+                );
 
-            // redb commits the WAL entries, the document rows and any schema the batch evolved
-            // together, before Tantivy sees any of them: the search index cannot run ahead of
-            // the store, and a document that introduces a field cannot become durable without
-            // the schema that names it.
-            if let Some(schema_bytes) = &evolved_schema_bytes {
-                let mut schema_table = write_txn.open_table(TABLE_SCHEMA)?;
-                schema_table.insert(index, schema_bytes.as_slice())?;
-            }
-
-            let mut wal_table = write_txn.open_table(wal_table_def)?;
-            let mut data_table = write_txn.open_table(data_table_def)?;
-
-            // The dictionary as the table holds it, while it may still grow. Read here, under
-            // the write lock, because the cached copy can be behind it.
-            let mut dict_table = if dict_has_room {
-                Some(write_txn.open_table(TABLE_DOC_DICT)?)
-            } else {
-                None
-            };
-            let mut growing: Option<Vec<u8>> = match &dict_table {
-                Some(table) => Some(
-                    table
-                        .get(index)?
-                        .map_or_else(Vec::new, |d| d.value().to_vec()),
-                ),
-                None => None,
-            };
-            let mut dict_grew = false;
-
-            // Step 2: the transaction itself — the two table writes, and the bookkeeping that
-            // depends on what they displaced. Every document was built above.
-            for prepared in prepared_ops {
-                let PreparedOp {
-                    wal_bytes,
-                    doc_bytes,
-                    raw_len,
-                    dict_feed,
-                    id,
-                    seq_id,
-                    kind,
-                } = prepared;
-
-                // Write to WAL
-                wal_table.insert(seq_id, wal_bytes.as_slice())?;
-                batch_bytes += (wal_bytes.len() + raw_len) as u64;
-                if let (Some(dict), Some(feed)) = (growing.as_mut(), dict_feed.as_deref()) {
-                    dict_grew |= doc_codec::grow(dict, feed);
+                // redb commits the WAL entries, the document rows and any schema the batch evolved
+                // together, before Tantivy sees any of them: the search index cannot run ahead of
+                // the store, and a document that introduces a field cannot become durable without
+                // the schema that names it.
+                if let Some(schema_bytes) = &evolved_schema_bytes {
+                    let mut schema_table = write_txn.open_table(TABLE_SCHEMA)?;
+                    schema_table.insert(index, schema_bytes.as_slice())?;
                 }
 
-                // Collect sequence ID for final result
-                seq_ids.push(seq_id);
+                let mut wal_table = write_txn.open_table(wal_table_def)?;
+                let mut data_table = write_txn.open_table(data_table_def)?;
 
-                match kind {
-                    PreparedKind::Put { tantivy_doc } => {
-                        // What `insert` displaced, which says whether the id already had a row —
-                        // but only on this id's first appearance in the batch. `record_final`
-                        // below is what enforces that.
-                        let displaced_a_row = match &doc_bytes {
-                            Some(bytes) => {
-                                data_table.insert(id.as_str(), bytes.as_slice())?.is_some()
-                            }
-                            None => false,
-                        };
+                // The dictionary as the table holds it, while it may still grow. Read here, under
+                // the write lock, because the cached copy can be behind it.
+                let mut dict_table = if dict_has_room {
+                    Some(write_txn.open_table(TABLE_DOC_DICT)?)
+                } else {
+                    None
+                };
+                let mut growing: Option<Vec<u8>> = match &dict_table {
+                    Some(table) => Some(
+                        table
+                            .get(index)?
+                            .map_or_else(Vec::new, |d| d.value().to_vec()),
+                    ),
+                    None => None,
+                };
+                let mut dict_grew = false;
 
-                        record_final(
-                            &mut final_ops,
-                            &mut final_index,
-                            id,
-                            displaced_a_row,
-                            FinalOp::Add(tantivy_doc),
-                        );
+                // Step 2: the transaction itself — the two table writes, and the bookkeeping that
+                // depends on what they displaced. Every document was built above.
+                for prepared in prepared_ops {
+                    let PreparedOp {
+                        wal_bytes,
+                        doc_bytes,
+                        raw_len,
+                        dict_feed,
+                        id,
+                        seq_id,
+                        kind,
+                    } = prepared;
+
+                    // Write to WAL
+                    wal_table.insert(seq_id, wal_bytes.as_slice())?;
+                    batch_bytes += (wal_bytes.len() + raw_len) as u64;
+                    if let (Some(dict), Some(feed)) = (growing.as_mut(), dict_feed.as_deref()) {
+                        dict_grew |= doc_codec::grow(dict, feed);
                     }
-                    PreparedKind::Delete => {
-                        // `remove` answers the same question `insert` does, for the arm that
-                        // would otherwise hide it from a later put of the same id.
-                        let removed_a_row = data_table.remove(id.as_str())?.is_some();
-                        record_final(
-                            &mut final_ops,
-                            &mut final_index,
-                            id,
-                            removed_a_row,
-                            FinalOp::Delete,
-                        );
+
+                    // Collect sequence ID for final result
+                    seq_ids.push(seq_id);
+
+                    match kind {
+                        PreparedKind::Put { tantivy_doc } => {
+                            // What `insert` displaced, which says whether the id already had a row —
+                            // but only on this id's first appearance in the batch. `record_final`
+                            // below is what enforces that.
+                            let displaced_a_row = match &doc_bytes {
+                                Some(bytes) => {
+                                    data_table.insert(id.as_str(), bytes.as_slice())?.is_some()
+                                }
+                                None => false,
+                            };
+
+                            record_final(
+                                &mut final_ops,
+                                &mut final_index,
+                                id,
+                                displaced_a_row,
+                                FinalOp::Add(tantivy_doc),
+                            );
+                        }
+                        PreparedKind::Delete => {
+                            // `remove` answers the same question `insert` does, for the arm that
+                            // would otherwise hide it from a later put of the same id.
+                            let removed_a_row = data_table.remove(id.as_str())?.is_some();
+                            record_final(
+                                &mut final_ops,
+                                &mut final_index,
+                                id,
+                                removed_a_row,
+                                FinalOp::Delete,
+                            );
+                        }
                     }
                 }
-            }
 
-            // What the batch added to the dictionary commits with the batch. Kept either way:
-            // the table may simply have held more than the cached copy did.
-            if let (Some(table), Some(dict)) = (dict_table.as_mut(), growing) {
-                if dict_grew {
-                    table.insert(index, dict.as_slice())?;
+                // What the batch added to the dictionary commits with the batch. Kept either way:
+                // the table may simply have held more than the cached copy did.
+                if let (Some(table), Some(dict)) = (dict_table.as_mut(), growing) {
+                    if dict_grew {
+                        table.insert(index, dict.as_slice())?;
+                    }
+                    grown_dict = Some(dict);
                 }
-                grown_dict = Some(dict);
             }
-        }
 
-        write_txn.commit()?;
+            write_txn.commit()?;
+            Ok((final_ops, seq_ids, batch_bytes, grown_dict))
+        })?;
 
         // Committed, so rows may now be compressed against it.
         if let Some(dict) = grown_dict {
@@ -4209,29 +4239,34 @@ impl HybridStore {
             .clamp(1, 4)
             .min(indexes.len());
         std::thread::scope(|scope| {
-            for _ in 0..workers {
-                scope.spawn(|| {
-                    loop {
-                        let at = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(index) = indexes.get(at) else {
-                            break;
-                        };
-                        let _permit = RECOVERY_GATE.acquire();
-                        let has_tail = match self.read_index(index, |txn| wal_tail_end(txn, index))
-                        {
-                            Ok(end) => end.unwrap_or(0) > 0,
-                            Err(e) => {
-                                tracing::warn!(
-                                    index = %index,
-                                    error = %e,
-                                    "Could not read the WAL tail; recovery will try the index"
-                                );
-                                true
-                            }
-                        };
-                        let _ = found[at].set(has_tail);
-                    }
-                });
+            let worker = || {
+                loop {
+                    let at = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(index) = indexes.get(at) else {
+                        break;
+                    };
+                    let _permit = RECOVERY_GATE.acquire();
+                    let has_tail = match self.read_index(index, |txn| wal_tail_end(txn, index)) {
+                        Ok(end) => end.unwrap_or(0) > 0,
+                        Err(e) => {
+                            tracing::warn!(
+                                index = %index,
+                                error = %e,
+                                "Could not read the WAL tail; recovery will try the index"
+                            );
+                            true
+                        }
+                    };
+                    let _ = found[at].set(has_tail);
+                }
+            };
+            let workers: Vec<_> = (0..workers).map(|_| scope.spawn(worker)).collect();
+            // Joined here: a scope raises again the panic of a thread it had to join itself, and
+            // that would end the recovery of every index on the shard.
+            for worker in workers {
+                if worker.join().is_err() {
+                    tracing::error!("A thread reading WAL tails panicked");
+                }
             }
         });
         // A worker that panicked left its index unread: recovery tries it, as a read error does.
@@ -4272,8 +4307,12 @@ impl HybridStore {
 
         let has_tail = self.scan_wal_tails(&index_names);
         let mut needs_recovery = Vec::new();
+        // Found damaged by the scan: there is no replaying it, and nothing to retry.
+        let mut damaged = Vec::new();
         for (index_name, has_tail) in index_names.iter().zip(has_tail) {
-            if has_tail {
+            if self.is_damaged(index_name) {
+                damaged.push(index_name.clone());
+            } else if has_tail {
                 self.indexes
                     .set_warmup_state(index_name, IndexWarmupState::Recovering);
                 needs_recovery.push(index_name.clone());
@@ -4303,7 +4342,8 @@ impl HybridStore {
                     tracing::warn!(index = %index_name, error = %e, "WAL replay failed");
                 })
         };
-        let (recovered, failed) = Self::recover_with_a_retry(&needs_recovery, &attempt);
+        let (recovered, mut failed) = Self::recover_with_a_retry(&needs_recovery, &attempt);
+        failed.append(&mut damaged);
 
         for index_name in &recovered {
             // Recovered, but the reader is still cold — phase 2 warms it.

@@ -6,9 +6,11 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
+use storage::HybridStore;
 use tokio::time::{Instant, timeout_at};
 use tracing::{error, warn};
 
@@ -156,6 +158,7 @@ use crate::cluster_coordinator::GetStatus;
 use crate::http_server::error::AppError;
 use crate::node::ClientOp;
 use crate::state::AppState;
+use cameodb_mcp::McpAuthz as _;
 
 /// Liveness endpoint path. Exempt from the concurrency guard so that an overloaded node
 /// still reports its real state instead of 503-ing its own health check.
@@ -227,6 +230,11 @@ pub struct HealthResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mailbox_service_p90_ms: Option<u64>,
 
+    /// The indexes whose file is damaged on a shard of this node, those of them the caller's key
+    /// reaches. Absent when there is none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub damaged_indexes: Vec<DamagedIndex>,
+
     /// Which parts of this body could not be filled in before the actor budget ran out.
     ///
     /// Absent on a healthy answer. Present, it names the fields whose values below are
@@ -236,6 +244,28 @@ pub struct HealthResponse {
     /// without waiting on anything and are never degraded.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub degraded: Option<Vec<String>>,
+}
+
+/// An index this node cannot serve whole, because its file is damaged.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DamagedIndex {
+    pub index: String,
+    /// On how many of this node's shards.
+    pub shards: usize,
+}
+
+/// Every damaged index of this node's shards, from what they already know: no file is read.
+fn damaged_indexes(stores: &[Weak<HybridStore>]) -> Vec<DamagedIndex> {
+    let mut found: BTreeMap<String, usize> = BTreeMap::new();
+    for store in stores.iter().filter_map(Weak::upgrade) {
+        for index in store.damaged_indexes() {
+            *found.entry(index).or_default() += 1;
+        }
+    }
+    found
+        .into_iter()
+        .map(|(index, shards)| DamagedIndex { index, shards })
+        .collect()
 }
 
 /// Handler for cluster health check.
@@ -252,7 +282,9 @@ pub(super) async fn health_handler(
     State(state): State<AppState>,
     authz: Option<Extension<Authz>>,
 ) -> Result<Response, AppError> {
-    let identified = authz.is_some_and(|Extension(authz)| authz.is_identified());
+    let identified = authz
+        .as_ref()
+        .is_some_and(|Extension(authz)| authz.is_identified());
 
     // The two ways a shard's data path stops serving while the request path stays up: a writer
     // that has died or wedged mid-batch (no more writes), and a read pool with every thread stuck
@@ -265,6 +297,11 @@ pub(super) async fn health_handler(
         state.writer_liveness.unavailable_writers(),
         state.read_pool_health.is_wedged(),
     );
+
+    // Yellow and not red: every other index is served, and recycling the node would put nothing
+    // right. As cheap to ask as the liveness above, a load per shard where nothing is damaged.
+    let mut damaged_indexes = damaged_indexes(&state.shard_stores);
+    let local_status = degrade_status(local_status, !damaged_indexes.is_empty());
 
     if !identified {
         // Still the *real* status, not a constant: a health check that cannot go yellow is
@@ -363,7 +400,13 @@ pub(super) async fn health_handler(
     // It is still serving, which is why this is not red: red is reserved for a data path that
     // has stopped (a dead writer, a wedged pool), and an orchestrator evicting a node that is
     // merely congested would turn a slow node into an outage.
-    let status = degrade_status(status, !degraded.is_empty());
+    let status = degrade_status(status, !degraded.is_empty() || !damaged_indexes.is_empty());
+    // The names of other tenants' indexes are not this caller's to read; the status is.
+    damaged_indexes.retain(|damaged| {
+        authz
+            .as_ref()
+            .is_some_and(|Extension(authz)| authz.allows_index(&damaged.index))
+    });
 
     let response = HealthResponse {
         status,
@@ -390,6 +433,7 @@ pub(super) async fn health_handler(
         ping_failures: cluster_status.as_ref().map(|s| s.ping_failures),
         bootstrap_successes: cluster_status.as_ref().map(|s| s.bootstrap_successes),
         routing_updates: cluster_status.as_ref().map(|s| s.routing_updates),
+        damaged_indexes,
         degraded: (!degraded.is_empty())
             .then(|| degraded.iter().map(|name| name.to_string()).collect()),
     };

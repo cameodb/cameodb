@@ -823,9 +823,10 @@ impl ClusterCoordinator {
                 return true;
             };
             store.schema_records().map_or(true, |records| {
-                records
-                    .iter()
-                    .any(|record| store.document_count(&record.index).map_or(true, |n| n > 0))
+                !store.damaged_indexes().is_empty()
+                    || records
+                        .iter()
+                        .any(|record| store.document_count(&record.index).map_or(true, |n| n > 0))
             })
         })
     }

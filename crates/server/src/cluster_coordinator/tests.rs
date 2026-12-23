@@ -496,16 +496,20 @@ mod tests {
         );
     }
 
-    /// A store under `dir`, holding index `docs` with `count` documents.
-    fn store_with_index(dir: &std::path::Path, count: u32) -> std::sync::Arc<storage::HybridStore> {
-        let store = storage::HybridStore::new(
+    fn open_store(dir: &std::path::Path) -> storage::HybridStore {
+        storage::HybridStore::new(
             storage::StorageConfig {
                 shard_path: dir.to_path_buf(),
                 ..storage::StorageConfig::default()
             },
             1,
         )
-        .unwrap();
+        .unwrap()
+    }
+
+    /// A store under `dir`, holding index `docs` with `count` documents.
+    fn store_with_index(dir: &std::path::Path, count: u32) -> std::sync::Arc<storage::HybridStore> {
+        let store = open_store(dir);
         store
             .store_schema_and_cache("docs", &storage::IndexSchema::default())
             .unwrap();
@@ -629,6 +633,18 @@ mod tests {
         assert!(!cc.holds_documents());
         let full_store = store_with_index(full.path(), 2);
         cc.local_stores.push(std::sync::Arc::downgrade(&full_store));
+        assert!(cc.holds_documents());
+    }
+
+    /// A damaged index is not in the store's listing, and its documents are not known to be gone.
+    #[test]
+    fn a_node_with_a_damaged_index_counts_as_holding_documents() {
+        let dir = tempfile::TempDir::new().unwrap();
+        drop(store_with_index(dir.path(), 0));
+        std::fs::write(dir.path().join("docs/store.redb"), b"not a database").unwrap();
+        let store = std::sync::Arc::new(open_store(dir.path()));
+        let mut cc = ClusterCoordinator::new(make_cluster());
+        cc.local_stores = vec![std::sync::Arc::downgrade(&store)];
         assert!(cc.holds_documents());
     }
 }

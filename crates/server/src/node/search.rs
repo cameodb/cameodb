@@ -635,6 +635,14 @@ pub(super) fn no_shard_answered(
         return Some(shed);
     }
 
+    // Damaged on every shard this node has of it, which on a node with one shard is any damage:
+    // the damage is the answer, and its `503` says what to do about it.
+    if failures.iter().all(|(_, err)| is_damaged_index(err)) {
+        return Some(OrchestratorError::Storage(StoreError::DamagedIndex(
+            index.to_string(),
+        )));
+    }
+
     let mut reasons: Vec<String> = Vec::new();
     for (_, err) in failures {
         let reason = match err {
@@ -679,6 +687,11 @@ fn shed_again(err: &OrchestratorError) -> Option<OrchestratorError> {
         }),
         _ => None,
     }
+}
+
+/// Whether a shard could not answer because the index's file on it is damaged.
+pub(crate) fn is_damaged_index(err: &OrchestratorError) -> bool {
+    matches!(err, OrchestratorError::Storage(StoreError::DamagedIndex(_)))
 }
 
 /// The per-shard failures as a response reports them, one line each, naming the shard.

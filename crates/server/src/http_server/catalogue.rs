@@ -12,7 +12,7 @@ use tracing::info;
 use crate::authz::Authz;
 use crate::cluster_coordinator::OperationType;
 use crate::http_server::error::AppError;
-use crate::node::ClientOp;
+use crate::node::{ClientOp, is_damaged_index};
 use crate::state::AppState;
 use storage::IndexSchema;
 
@@ -333,7 +333,10 @@ pub(super) async fn delete_index_handler(
     // not tell "no node holds this" from "one node did not answer", and read the second as the
     // first: a `404` for an index that exists on a node that was briefly unreachable, followed
     // by no delete at all. That case now arrives here as an error and leaves as a `503`.
-    let found = state
+    //
+    // An index damaged on every shard has no schema to find, and is there: deleting it is how an
+    // administrator gets rid of it.
+    let found = match state
         .router
         .route_and_handle(
             ClientOp::FindSchemaInCluster {
@@ -343,16 +346,19 @@ pub(super) async fn delete_index_handler(
             OperationType::Read,
         )
         .await
+    {
+        Err(e) if is_damaged_index(&e) => true,
         // Classified by the error's verdict rather than by reading its text for "not found",
         // which could not tell a missing index from a shard that failed to answer — and would
         // have told the caller their index was gone when the lookup itself broke.
-        .map_err(AppError::from_route)?;
+        found => !found.map_err(AppError::from_route)?.is_null(),
+    };
 
     // Worded for either mode. "not found on any node in the cluster" was accurate on a
     // clustered node and a puzzle on a standalone one, which has no cluster to have looked in;
     // and the reassurance it was carrying — that the whole cluster was canvassed, not just this
     // node — is already given by this not being a 503.
-    if found.is_null() {
+    if !found {
         return Err(AppError::index_not_found(format!(
             "index '{}' does not exist",
             index
