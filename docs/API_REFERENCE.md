@@ -485,12 +485,33 @@ curl -s -X POST http://localhost:9480/api/books/search \
   "hits_returned": 1,
   "total_hits": 42,
   "limit": 10,
-  "total_shards": 4,
-  "nodes_contacted": 1,
-  "failed_shards": 0,
-  "took_ms": 12
+  "offset": 0,
+  "took_ms": 12,
+  "stats": {
+    "shards": {"total": 4, "responded": 4, "failed": 0},
+    "schema": {"version": 3, "thumbprint": "af00d0f44b0e2b7e"}
+  }
 }
 ```
+
+> **What the answer covers (`stats.shards`, `stats.nodes`, `errors`):** a search answers `200` with
+> what it could read. `stats.shards.failed` above `0` means documents may be missing, and `errors`
+> then says why, one line for each shard or node, those from another node under its id. `errors` is
+> absent when every shard answered.
+>
+> In a cluster the counts are those of all its nodes, whichever one was asked: a shard that failed
+> on another node counts as it does in that node's own answer. `stats.nodes` has `contacted`, this
+> node and every other one the search concerned, and `failed`, those that gave no answer: down, too
+> slow, or past `[network.cluster.messaging] broadcast_fanout_limit` and so not asked. Each is a
+> node id, or `this node`, and all of its shards count as failed.
+>
+> ```json
+> "stats": {
+>   "shards": {"total": 8, "responded": 4, "failed": 4},
+>   "nodes": {"contacted": 2, "failed": ["7c9e6679-7425-40de-944b-e07fc1f90ae7"]}
+> },
+> "errors": ["Remote node 7c9e6679-7425-40de-944b-e07fc1f90ae7 search failed: node 7c9e6679-7425-40de-944b-e07fc1f90ae7 is not reachable"]
+> ```
 
 > **The schema searched (`stats.schema`, `schema_divergence`):** `stats.schema` names the
 > `version` and `thumbprint` of the schema the search ran under, spelled as `GET /_config` spells

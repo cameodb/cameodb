@@ -126,6 +126,23 @@ fn cap_response_bytes(response: &mut JsonValue, max_bytes: usize) {
 /// that cannot see which page it was given cannot tell a right answer from page 1 twice.
 const ENGINE_ACCOUNT_KEYS: &[&str] = &["stats", "took_ms", "hits_returned"];
 
+/// The entry in a federated answer's `errors` for an index that answered without some of its
+/// shards, whose hits would otherwise read as all of them.
+fn read_in_part(index: &str, answer: &JsonValue) -> Option<JsonValue> {
+    let missing: Vec<&str> = answer
+        .get("errors")?
+        .as_array()?
+        .iter()
+        .filter_map(JsonValue::as_str)
+        .collect();
+    (!missing.is_empty()).then(|| {
+        serde_json::json!({
+            "index": index,
+            "error": format!("read in part, so documents may be missing: {}", missing.join("; ")),
+        })
+    })
+}
+
 /// How a search answer is shaped for the agent reading it.
 struct AgentShape {
     /// The fields the caller projected, in the order asked: hits become a table — `columns` once,
@@ -788,10 +805,6 @@ pub(super) fn search_across_indexes(
             .map(to_storage_sort)
             .or_else(|| parsed_sort.clone());
 
-        // Read before the requests move into the futures below, for the "did anything at
-        // all answer" test after the merge.
-        let index_count = indexes.len();
-
         // Fields and characters are each index's own: what the call says, else what is set for
         // that index. In the order the indexes were named; a search that gives up the fields
         // filled in for it writes its entry again.
@@ -938,6 +951,7 @@ pub(super) fn search_across_indexes(
 
             total_hits += index_hits;
             answered.push(index_name.clone());
+            errors.extend(read_in_part(&index_name, &result));
             // One index sorting approximately makes the merged order approximate, since these
             // hits are merged with the rest and the sample they came from is not the whole of
             // what matched there.
@@ -978,7 +992,7 @@ pub(super) fn search_across_indexes(
         // an empty `hits` beside a populated `errors` reads to an agent exactly like a query
         // that legitimately matched nothing — which is the one reading that must not be
         // available. Partial failure is a success; total failure is not.
-        if !errors.is_empty() && errors.len() == index_count {
+        if !errors.is_empty() && answered.is_empty() {
             let detail = errors
                 .iter()
                 .map(|entry| {

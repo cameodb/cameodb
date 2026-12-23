@@ -178,6 +178,113 @@ fn finish_values(mut metrics: JsonValue, top: Option<usize>) -> JsonValue {
 pub(super) type PeerAnswer =
     Result<Result<JsonValue, OrchestratorError>, tokio::time::error::Elapsed>;
 
+/// One peer's part of a broadcast.
+pub(super) struct PeerShare {
+    pub(super) node_id: Uuid,
+    /// Shards the shard map gives it, missing from the answer when it does not give its part.
+    pub(super) shards: usize,
+    pub(super) answer: PeerAnswer,
+}
+
+/// How much of the index a cluster's search answer covers: the shards and nodes behind it, and
+/// why those that are missing are.
+///
+/// Added up from each node's own account, so a shard that failed on a node that answered is said
+/// here as it is in that node's own answer. Only the shards that responded used to be read, and an
+/// answer with a damaged shard's documents missing said that every shard had answered (ROADMAP
+/// OB34).
+#[derive(Debug, Default)]
+pub(super) struct Coverage {
+    shards: usize,
+    responded: usize,
+    failed: usize,
+    nodes_contacted: usize,
+    nodes_failed: Vec<String>,
+    errors: Vec<String>,
+}
+
+impl Coverage {
+    /// A node gave its part: its shards, and the reasons of those that failed, a `peer`'s under its
+    /// id, since they say "this node" of themselves.
+    pub(super) fn answered(&mut self, peer: Option<Uuid>, answer: &JsonValue) {
+        let shards = answer.pointer("/stats/shards");
+        let count = |name| {
+            shards
+                .and_then(|shards| shards.get(name))
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0) as usize
+        };
+        self.nodes_contacted += 1;
+        self.shards += count("total");
+        self.responded += count("responded");
+        self.failed += count("failed");
+        let errors = answer.get("errors").and_then(JsonValue::as_array);
+        self.errors.extend(
+            errors
+                .into_iter()
+                .flatten()
+                .filter_map(JsonValue::as_str)
+                .map(|error| match peer {
+                    Some(node_id) => format!("Remote node {node_id}: {error}"),
+                    None => error.to_string(),
+                }),
+        );
+    }
+
+    /// A node holds nothing of the index, so nothing of it is missing.
+    pub(super) fn holds_none(&mut self) {
+        self.nodes_contacted += 1;
+    }
+
+    /// This node did not give its part of `shards` shards.
+    pub(super) fn local_failed(&mut self, shards: usize, reason: &OrchestratorError) {
+        self.missing(
+            "this node".to_string(),
+            shards,
+            format!("This node's search failed: {reason}"),
+        );
+    }
+
+    /// A peer did not give its part.
+    pub(super) fn peer_failed(
+        &mut self,
+        node_id: Uuid,
+        shards: usize,
+        reason: &dyn std::fmt::Display,
+    ) {
+        self.missing(
+            node_id.to_string(),
+            shards,
+            format!("Remote node {node_id} search failed: {reason}"),
+        );
+    }
+
+    /// Every shard of the node is missing. One whose shards are not known yet counts as one, so
+    /// `failed` is never `0` over an answer that is not whole.
+    fn missing(&mut self, node: String, shards: usize, error: String) {
+        let shards = shards.max(1);
+        self.nodes_contacted += 1;
+        self.shards += shards;
+        self.failed += shards;
+        self.nodes_failed.push(node);
+        self.errors.push(error);
+    }
+
+    /// Say it in `response`: `stats.shards`, `stats.nodes`, and `errors` when there are any.
+    pub(super) fn attach(self, response: &mut JsonValue) {
+        response["stats"]["shards"] = serde_json::json!({
+            "total": self.shards,
+            "responded": self.responded,
+            "failed": self.failed,
+        });
+        response["stats"]["nodes"] = serde_json::json!({
+            "contacted": self.nodes_contacted,
+            "failed": self.nodes_failed,
+        });
+        attach_shard_errors(response, self.errors);
+    }
+}
+
 /// What a broadcast asks every source and gets back, before the merge differs.
 ///
 /// Built once by [`RouterActor::broadcast_fanout`] for both broadcast paths — the counter,
@@ -195,7 +302,7 @@ pub(super) struct BroadcastFanout {
     /// Every asked peer's answer back in dispatch order — not completion order, which a
     /// merge reading ties off source order would leak into the response. The outer `Err`
     /// is the timeout.
-    pub(super) remote: Vec<(Uuid, PeerAnswer)>,
+    pub(super) remote: Vec<PeerShare>,
     /// When the local + remote join started — the `took_ms` floor when no source says one.
     pub(super) started: Instant,
 }
@@ -211,14 +318,6 @@ pub(super) fn push_hits(
 ) {
     if let Some(hits) = value.get_mut("hits").and_then(|h| h.as_array_mut()) {
         blocks.push(std::mem::take(hits));
-    }
-    // Extract shard statistics from the response
-    if let Some(stats_obj) = value.get("stats").and_then(|s| s.as_object())
-        && let Some(shards) = stats_obj.get("shards").and_then(|s| s.as_object())
-        && let Some(responded) = shards.get("responded").and_then(|r| r.as_u64())
-    {
-        stats.total_shards_queried += responded as usize;
-        _ = shards.get("total").and_then(|t| t.as_u64()); // Could track total shards attempted
     }
     if let Some(total) = value.get("total_hits").and_then(|t| t.as_u64()) {
         stats.total_hits_sum += total as usize;
@@ -248,7 +347,6 @@ pub(super) fn push_hits(
             None => stats.grep = Some(grep.clone()),
         }
     }
-    stats.nodes_contacted += 1;
     if let Some(t) = value.get("took_ms").and_then(|v| v.as_u64()) {
         stats.max_took_ms = match stats.max_took_ms {
             Some(cur) => Some(cur.max(t)),
@@ -937,10 +1035,11 @@ impl RouterActor {
             debug!("  📍 Peer: {} at {}", peer.node_id, peer.address);
         }
 
-        let peer_count = peers.len().min(self.broadcast_fanout_limit);
+        let fanout_limit = self.broadcast_fanout_limit;
+        let peer_count = peers.len().min(fanout_limit);
         debug!(
             timeout_ms = self.broadcast_timeout.as_millis(),
-            fanout_limit = self.broadcast_fanout_limit,
+            fanout_limit,
             local_shard_concurrency_limit = self.streaming.max_concurrent_shard_searches,
             remote_concurrency_limit = self.streaming.max_concurrent_remote_searches.max(1),
             known_peers = peers.len(),
@@ -976,35 +1075,46 @@ impl RouterActor {
         // Each peer carries the ordinal it was dispatched at. `buffer_unordered` yields in
         // completion order, and a merge that breaks ties by which peer answered first is a merge
         // that answers one query two ways.
-        let remote_results_future = futures::stream::iter(
-            peers
-                .into_iter()
-                .take(self.broadcast_fanout_limit)
-                .enumerate()
-                .map(move |(dispatch_ordinal, peer)| {
-                    let mut op_clone = remote_op.clone();
-                    let remote_router = remote_router.clone();
-                    let node_id = peer.node_id;
-                    let peer_addr = peer.address;
-                    let connected = peer.connected;
-                    async move {
-                        // A lost peer is still counted — as a node that did not answer, so the
-                        // response says it is incomplete — but not waited on for the timeout.
-                        if !connected {
-                            let lost = Err(OrchestratorError::PeerUnreachable {
-                                message: format!("node {node_id} is not reachable"),
-                            });
-                            return (dispatch_ordinal, node_id, Ok(lost));
+        let remote_results_future = futures::stream::iter(peers.into_iter().enumerate().map(
+            move |(dispatch_ordinal, peer)| {
+                let mut op_clone = remote_op.clone();
+                let remote_router = remote_router.clone();
+                let node_id = peer.node_id;
+                let peer_addr = peer.address;
+                let shards = peer.shards;
+                // A lost peer is still counted — as a node that did not answer, so the
+                // response says it is incomplete — but not waited on for the timeout. So is
+                // one past the fan-out limit, which is not asked.
+                let unasked = if !peer.connected {
+                    Some(format!("node {node_id} is not reachable"))
+                } else if dispatch_ordinal >= fanout_limit {
+                    Some(format!(
+                        "node {node_id} was not asked: [network.cluster.messaging] \
+                             broadcast_fanout_limit is {fanout_limit}, fewer than the other nodes"
+                    ))
+                } else {
+                    None
+                };
+                async move {
+                    let answer = match unasked {
+                        Some(message) => Ok(Err(OrchestratorError::PeerUnreachable { message })),
+                        None => {
+                            timeout(
+                                remote_timeout,
+                                remote_router.try_remote(&mut op_clone, node_id, &peer_addr),
+                            )
+                            .await
                         }
-                        let outcome = timeout(
-                            remote_timeout,
-                            remote_router.try_remote(&mut op_clone, node_id, &peer_addr),
-                        )
-                        .await;
-                        (dispatch_ordinal, node_id, outcome)
-                    }
-                }),
-        )
+                    };
+                    let share = PeerShare {
+                        node_id,
+                        shards,
+                        answer,
+                    };
+                    (dispatch_ordinal, share)
+                }
+            },
+        ))
         .buffer_unordered(remote_limit)
         .collect::<Vec<_>>();
 
@@ -1019,10 +1129,7 @@ impl RouterActor {
             window,
             op,
             local: local_result,
-            remote: remote_results
-                .into_iter()
-                .map(|(_, node_id, outcome)| (node_id, outcome))
-                .collect(),
+            remote: remote_results.into_iter().map(|(_, share)| share).collect(),
             started,
         }
     }
@@ -1052,17 +1159,7 @@ impl RouterActor {
             let sort = sort.clone();
             let mut searched = std::collections::BTreeSet::new();
             let mut error_count = 0u64;
-            let mut stats = BroadcastStats {
-                total_shards_queried: 0,
-                nodes_contacted: 0,
-                max_took_ms: None,
-                total_hits_sum: 0,
-                discarded: Vec::new(),
-                approximate_sort: None,
-                narrowed_default_fields: None,
-                metrics: None,
-                grep: None,
-            };
+            let mut stats = BroadcastStats::default();
 
             // The local node is rank 0, then each peer in the order it was dispatched to.
             let mut blocks: Vec<Vec<JsonValue>> = Vec::new();
@@ -1072,9 +1169,13 @@ impl RouterActor {
             match local_result {
                 Ok(mut val) => {
                     searched.extend(searched_schema(&val));
+                    stats.coverage.answered(None, &val);
                     push_hits(&mut val, &mut blocks, &mut stats)
                 }
-                Err(e) if holds_no_such_index(&e) => absent += 1,
+                Err(e) if holds_no_such_index(&e) => {
+                    absent += 1;
+                    stats.coverage.holds_none();
+                }
                 // Every node runs the same refusals against the same schema — an unsortable sort, a
                 // metric with no column, a query with nothing left — so this node's is the
                 // cluster's answer, as it would be on one node. Merged, it became a 200 with the
@@ -1083,23 +1184,37 @@ impl RouterActor {
                 Err(e) => {
                     error_count += 1;
                     warn!(error = %e, "Broadcast: local search failed");
+                    stats.coverage.local_failed(self.live_shard_count(), &e);
                 }
             }
 
-            for (_, result) in remote_results {
-                match result {
+            for PeerShare {
+                node_id,
+                shards,
+                answer,
+            } in remote_results
+            {
+                match answer {
                     Ok(Ok(mut val)) => {
                         searched.extend(searched_schema(&val));
+                        stats.coverage.answered(Some(node_id), &val);
                         push_hits(&mut val, &mut blocks, &mut stats)
                     }
-                    Ok(Err(e)) if holds_no_such_index(&e) => absent += 1,
+                    Ok(Err(e)) if holds_no_such_index(&e) => {
+                        absent += 1;
+                        stats.coverage.holds_none();
+                    }
                     Ok(Err(e)) => {
                         error_count += 1;
                         warn!(error = %e, "Broadcast: remote search failed");
+                        stats.coverage.peer_failed(node_id, shards, &e);
                     }
                     Err(elapsed) => {
                         error_count += 1;
                         warn!(error = %elapsed, "Broadcast: remote search timed out");
+                        stats
+                            .coverage
+                            .peer_failed(node_id, shards, &"no answer in time");
                     }
                 }
             }
@@ -1125,17 +1240,8 @@ impl RouterActor {
                 "limit": window.limit,
                 "offset": window.offset,
                 "took_ms": stats.max_took_ms.unwrap_or_else(|| t_start.elapsed().as_millis() as u64),
-                "stats": {
-                    "shards": {
-                        "total": stats.total_shards_queried,
-                        "responded": stats.total_shards_queried.saturating_sub(error_count as usize),
-                        "failed": error_count as usize
-                    },
-                    "nodes": {
-                        "contacted": stats.nodes_contacted
-                    }
-                }
             });
+            stats.coverage.attach(&mut response);
             attach_discarded(&mut response, stats.discarded);
             attach_approximate_sort(&mut response, stats.approximate_sort);
             attach_narrowed_default_fields(&mut response, stats.narrowed_default_fields);
@@ -1166,8 +1272,8 @@ impl RouterActor {
 
         // Already back in dispatch order — the fan-out sorted them — so the merge below
         // ranks the nodes the same way on every run rather than by which answered first.
-        for (_, result) in remote_results {
-            match result {
+        for share in remote_results {
+            match share.answer {
                 Ok(Ok(val)) => all_results.push(val),
                 Ok(Err(e)) => {
                     error_count += 1;
@@ -1480,10 +1586,7 @@ impl RouterActor {
                 // dispatch order; the key is what puts a tie back the same way every time.
                 let mut blocks: Vec<((u8, Uuid), Vec<JsonValue>)> = Vec::new();
                 let mut total_hits_sum = 0usize;
-                let mut nodes_contacted = 0usize;
-                // The local block carries no shard identity — one nil stands in.
-                let mut unique_shard_ids = std::collections::HashSet::new();
-                let mut errors = Vec::new();
+                let mut coverage = Coverage::default();
                 let sources = 1 + remote.len();
                 let mut absent = 0usize;
                 // Lowest low, highest high across the sources that answered (ROADMAP K2). A source that
@@ -1515,40 +1618,33 @@ impl RouterActor {
                         if let Some(hits) = val.get_mut("hits").and_then(|h| h.as_array_mut()) {
                             blocks.push(((0, Uuid::nil()), std::mem::take(hits)));
                         }
-                        // Counted from the result, not from its hits — a shard that matched
-                        // nothing still answered, and reading the id back out of each
-                        // document missed that as well as costing a copy of it per hit.
+                        coverage.answered(None, &val);
                         take_metrics(&val);
                         if let Some(total) = val.get("total_hits").and_then(|t| t.as_u64()) {
                             total_hits_sum += total as usize;
                         }
-                        unique_shard_ids.insert(Uuid::nil());
-                        nodes_contacted += 1;
                     }
                     // A refusal is the cluster's answer, as in `handle_broadcast`: every node runs it
                     // against the same schema. Taken as an empty block it vanished, and the peers'
                     // copies of it arrived as errors inside a 200.
                     Err(e) if is_caller_error(&e) => return Err(e),
+                    Err(e) if holds_no_such_index(&e) => {
+                        absent += 1;
+                        coverage.holds_none();
+                    }
                     Err(e) => {
-                        if holds_no_such_index(&e) {
-                            absent += 1;
-                        }
-                        // A failed local answer still holds this node's place in the merge —
-                        // an empty block, no error note. That was the streaming merge's
-                        // answer before the fan-out was shared, and it stands.
-                        unique_shard_ids.insert(Uuid::nil());
-                        blocks.push(((0, Uuid::nil()), Vec::new()));
-                        nodes_contacted += 1;
+                        warn!(error = %e, "Broadcast: local search failed");
+                        coverage.local_failed(self.live_shard_count(), &e);
                     }
                 }
 
-                // This node's nil sentinel counts for one; each peer's `responded` adds its
-                // own below.
-                let mut shards_queried = unique_shard_ids.len();
-
-                for (node_id, result) in remote {
-                    nodes_contacted += 1;
-                    match result {
+                for PeerShare {
+                    node_id,
+                    shards,
+                    answer,
+                } in remote
+                {
+                    match answer {
                         Ok(Ok(mut val)) => {
                             searched.extend(searched_schema(&val));
                             // Take mutable reference to array to move items
@@ -1556,34 +1652,18 @@ impl RouterActor {
                                 let block: Vec<JsonValue> = std::mem::take(hits);
                                 blocks.push(((1, node_id), block));
                             }
+                            coverage.answered(Some(node_id), &val);
                             take_metrics(&val);
                             if let Some(total) = val.get("total_hits").and_then(|t| t.as_u64()) {
                                 total_hits_sum += total as usize;
                             }
-                            // Extract shard statistics from the response
-                            if let Some(stats) = val.get("stats").and_then(|s| s.as_object())
-                                && let Some(shards) =
-                                    stats.get("shards").and_then(|s| s.as_object())
-                                && let Some(responded) =
-                                    shards.get("responded").and_then(|r| r.as_u64())
-                            {
-                                shards_queried += responded as usize;
-                            }
                         }
-                        Ok(Err(e)) if holds_no_such_index(&e) => absent += 1,
-                        Ok(Err(e)) => {
-                            errors.push(format!("Remote node {} search failed: {}", node_id, e));
+                        Ok(Err(e)) if holds_no_such_index(&e) => {
+                            absent += 1;
+                            coverage.holds_none();
                         }
-                        Err(_) => {
-                            errors.push(format!(
-                                "Remote node {} search failed: {}",
-                                node_id,
-                                OrchestratorError::Io(std::io::Error::new(
-                                    std::io::ErrorKind::TimedOut,
-                                    "Remote operation timed out",
-                                ))
-                            ));
-                        }
+                        Ok(Err(e)) => coverage.peer_failed(node_id, shards, &e),
+                        Err(_) => coverage.peer_failed(node_id, shards, &"no answer in time"),
                     }
                 }
 
@@ -1614,24 +1694,14 @@ impl RouterActor {
                     // page 1 returned twice, which is how the bug above stayed invisible.
                     "offset": window.offset,
                     "took_ms": started.elapsed().as_millis(),
-                    "stats": {
-                        "shards": {
-                            "total": shards_queried,
-                            "responded": shards_queried.saturating_sub(errors.len()),
-                            "failed": errors.len()
-                        },
-                        "nodes": {
-                            "contacted": nodes_contacted
-                        }
-                    },
                 });
+                coverage.attach(&mut response);
                 if let Some(metrics) = metrics {
                     response["metrics"] = finish_values(metrics, top);
                 }
                 if let Some(grep) = grep {
                     response["grep"] = grep;
                 }
-                attach_shard_errors(&mut response, errors);
                 if attach_searched_schema(&mut response, &searched) {
                     self.schemas_diverged(&index, &searched);
                 }

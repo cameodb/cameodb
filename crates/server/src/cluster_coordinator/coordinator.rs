@@ -491,6 +491,23 @@ impl ClusterCoordinator {
         }
     }
 
+    /// `nodes` as the other actors are told of them, each with the shards the map gives it.
+    fn known_peers<'a>(&self, nodes: impl Iterator<Item = &'a NodeInfo>) -> Vec<KnownPeer> {
+        let mut shards: HashMap<Uuid, usize> = HashMap::new();
+        for meta in self.shard_assignments.values() {
+            *shards.entry(meta.node_id).or_default() += 1;
+        }
+        nodes
+            .map(|info| KnownPeer {
+                node_id: info.node_id,
+                node_name: info.node_name.clone(),
+                address: info.address.clone(),
+                connected: info.status == NodeStatus::Connected,
+                shards: shards.get(&info.node_id).copied().unwrap_or(0),
+            })
+            .collect()
+    }
+
     /// Sync expected_nodes registry with current peer connections and shard counts
     fn sync_expected_nodes(&mut self) {
         // 1. Calculate authoritative shard counts from assignments
@@ -1437,17 +1454,7 @@ impl Message<GetDeleteTargets> for ClusterCoordinator {
     ) -> Self::Reply {
         DeleteTargets {
             local_orchestrator: self.local_orchestrator.clone(),
-            peers: self
-                .cluster
-                .peer_nodes
-                .values()
-                .map(|info| KnownPeer {
-                    node_id: info.node_id,
-                    node_name: info.node_name.clone(),
-                    address: info.address.clone(),
-                    connected: info.status == NodeStatus::Connected,
-                })
-                .collect(),
+            peers: self.known_peers(self.cluster.peer_nodes.values()),
             pool: self.remote_peer_pool.clone(),
             system_store: self.system_store.clone(),
         }
@@ -2277,16 +2284,7 @@ impl Message<GetKnownPeers> for ClusterCoordinator {
         _msg: GetKnownPeers,
         _ctx: &mut Context<Self, Self::Reply>,
     ) -> Self::Reply {
-        self.cluster
-            .peer_nodes
-            .values()
-            .map(|info| KnownPeer {
-                node_id: info.node_id,
-                node_name: info.node_name.clone(),
-                address: info.address.clone(),
-                connected: info.status == NodeStatus::Connected,
-            })
-            .collect()
+        self.known_peers(self.cluster.peer_nodes.values())
     }
 }
 
@@ -2310,23 +2308,17 @@ impl Message<GetBroadcastPeers> for ClusterCoordinator {
         let undiscovered = self
             .expected_nodes
             .values()
-            .filter(|node| node.node_id != local && !peer_nodes.contains_key(&node.node_id))
-            .map(|node| KnownPeer {
-                node_id: node.node_id,
-                node_name: node.node_name.clone(),
-                address: node.address.clone(),
-                connected: false,
-            });
-        peer_nodes
-            .values()
-            .map(|info| KnownPeer {
-                node_id: info.node_id,
-                node_name: info.node_name.clone(),
-                address: info.address.clone(),
-                connected: info.status == NodeStatus::Connected,
-            })
-            .chain(undiscovered)
-            .collect()
+            .filter(|node| node.node_id != local && !peer_nodes.contains_key(&node.node_id));
+        let mut peers = self.known_peers(peer_nodes.values());
+        peers.extend(
+            self.known_peers(undiscovered)
+                .into_iter()
+                .map(|peer| KnownPeer {
+                    connected: false,
+                    ..peer
+                }),
+        );
+        peers
     }
 }
 

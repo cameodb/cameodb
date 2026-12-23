@@ -753,7 +753,8 @@ pub struct MessagingConfig {
     #[serde(default = "default_broadcast_timeout_secs")]
     pub broadcast_timeout_secs: u64,
 
-    /// Maximum number of local shards to fan out to when broadcasting
+    /// How many other nodes a broadcast asks. In a larger cluster an answer names the rest as
+    /// nodes that did not give their part.
     #[serde(default = "default_broadcast_fanout_limit")]
     pub broadcast_fanout_limit: usize,
 }

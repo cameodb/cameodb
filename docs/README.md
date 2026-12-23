@@ -115,9 +115,10 @@ sequenceDiagram
    the query matched (`_matched_elements`), because the shard is where the whole array still is.
 3. **The receiving node merges** the pages from itself and every peer (`order_hit_blocks`) under
    the requested sort, or by score, and takes the caller's slice. A peer that does not answer within
-   `network.cluster.messaging.broadcast_timeout_secs`, or one this node has not discovered yet, is counted as failed in the
-   response's stats rather than left out silently.
-4. **The answer** carries `total_hits` summed across nodes, and the shards and nodes that answered.
+   `network.cluster.messaging.broadcast_timeout_secs`, or one this node has not discovered yet, is
+   named in `stats.nodes.failed` and its shards count as failed, rather than left out silently.
+4. **The answer** carries `total_hits` and `stats.shards` summed across nodes, and in `errors` the
+   reason for each shard or node missing from it.
 
 A **single node** runs the same gather with no peers. The node-side search, the HTTP and MCP
 surfaces and their options are in [API_REFERENCE.md](API_REFERENCE.md#-search-operations) and

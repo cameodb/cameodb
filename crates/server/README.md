@@ -235,8 +235,9 @@ Schema metadata is cached per node inside `NodeOrchestrator` to avoid repeated r
 
 When there is **no routing_key**, or the coordinator chooses `Broadcast` because of missing metadata, the router performs a scatter–gather:
 
-1. Ask `ClusterCoordinator` for known peers via `GetKnownPeers`.
-2. Select up to `broadcast_fanout_limit` peers.
+1. Ask `ClusterCoordinator` for the peers via `GetBroadcastPeers`, those lost or not yet discovered
+   included, each with the number of shards the shard map gives it.
+2. Ask up to `broadcast_fanout_limit` of them. The rest count as nodes that did not answer.
 3. Execute in parallel:
    - Local `handle_client_op` over local microshards, with shard-level concurrency bounded by `max_concurrent_shard_searches`.
    - Remote `try_remote` calls to selected peers, each wrapped in `timeout(broadcast_timeout, ...)` and bounded by `max_concurrent_remote_searches`.
@@ -245,7 +246,9 @@ When there is **no routing_key**, or the coordinator chooses `Broadcast` because
       - Collect `hits` arrays from successful responses.
       - Merge into a bounded score-aware top-K set capped by the requested limit.
       - Allow later higher-scoring remote hits to displace weaker early hits.
-      - Report `hits_returned`, `total_hits`, `limit`, plus `total_shards` and `failed_shards`.
+      - Report `hits_returned`, `total_hits`, `limit`, `offset`.
+      - Add up `stats.shards` and `errors` from each node's own answer (`Coverage`). A node that did
+        not answer is named in `stats.nodes.failed`, and all its shards count as failed.
    - **Write/BulkWrite**:
      - Report number of nodes contacted, succeeded, and failed.
    - Other operations:
@@ -619,8 +622,8 @@ sequenceDiagram
         end
     end
 
-    Router->>Router: bounded top-K merge by _score and track failed_shards
-    Router-->>HTTP: aggregated JSON { hits, total_shards, failed_shards }
+    Router->>Router: bounded top-K merge by _score, shards and errors added up
+    Router-->>HTTP: aggregated JSON { hits, stats, errors }
     HTTP-->>Client: HTTP response
 ```
 

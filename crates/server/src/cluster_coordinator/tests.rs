@@ -375,14 +375,28 @@ mod tests {
         }
         cc.expected_nodes
             .insert(local, node(local, NodeStatus::Connected));
+        // The lost peer's shards and the undiscovered one's: what a search without them misses.
+        for owner in [local, connected, lost, lost, undiscovered, undiscovered] {
+            let shard_id = Uuid::new_v4();
+            cc.shard_assignments.insert(
+                shard_id,
+                ShardMetadata {
+                    shard_id,
+                    node_id: owner,
+                    vnode_tokens: Vec::new(),
+                    storage_bytes: 0,
+                    document_count: 0,
+                },
+            );
+        }
 
         let actor = <ClusterCoordinator as kameo::actor::Spawn>::spawn(cc);
-        let broadcast: HashMap<Uuid, bool> = actor
+        let broadcast: HashMap<Uuid, (bool, usize)> = actor
             .ask(GetBroadcastPeers)
             .await
             .expect("broadcast peers")
             .into_iter()
-            .map(|peer| (peer.node_id, peer.connected))
+            .map(|peer| (peer.node_id, (peer.connected, peer.shards)))
             .collect();
         let known: HashSet<Uuid> = actor
             .ask(GetKnownPeers)
@@ -394,7 +408,11 @@ mod tests {
 
         assert_eq!(
             broadcast,
-            HashMap::from([(connected, true), (lost, false), (undiscovered, false)]),
+            HashMap::from([
+                (connected, (true, 1)),
+                (lost, (false, 2)),
+                (undiscovered, (false, 2))
+            ]),
             "every expected peer once, the local node never, only the connected one as connected"
         );
         assert_eq!(known, HashSet::from([connected, lost]));

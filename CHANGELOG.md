@@ -302,10 +302,24 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
     `green`.
   - **The answer says what is wrong.** What cannot be done on a damaged shard is refused with `503`
     and `index '<name>' is damaged`, not a bare `500`, and the shard takes no more writes for that
-    index. Searches are answered from the other shards and say what is missing, on every start;
+    index. Searches are answered, and the index's settings read, from the other shards, on every
+    start, and a search says what is missing;
     before, whether they were answered or failed could change from one start to the next.
   - The damage is logged once, with the file and the reason. A damaged index can be deleted
     with `?delete_schema=true` and loaded again. See DEPLOYMENT, "When an index's `store.redb` is damaged".
+
+- **A cluster's search answer accounts for every shard it is missing.** `stats.shards` counted the
+  node asked as one shard and a node that was down as one, and a shard that failed on another node
+  was not counted at all: the answer said `failed: 0`, without `errors`, and left out that shard's
+  documents. The counts and `errors` are now added up from every node's own answer, another node's
+  reasons under its id. A node that gives no answer is named in the new `stats.nodes.failed`, and
+  all its shards count as failed.
+  - Nodes past `[network.cluster.messaging] broadcast_fanout_limit` (16) are named there too, and
+    in the answer of a delete by query, and counted in a listing's `nodes_failed`. Before, they were
+    left out without a word.
+  - MCP `search_across_indexes` names in `errors` an index it read in part, and the instructions
+    say what `errors` means for a single index as well.
+
 - **`cameodb-bench` counts the documents written**, not those sent: a batch answered with some
   refused counted whole. A run now says how many were not written and why, and stops when its
   seed documents are not all stored.

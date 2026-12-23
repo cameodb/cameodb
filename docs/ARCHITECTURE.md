@@ -236,10 +236,9 @@ The system exposes a RESTful API built on **Axum**. It rejects the complexity of
     "hits_returned": 1,
     "total_hits": 42,
     "limit": 20,
-    "total_shards": 4,
-    "nodes_contacted": 1,
-    "failed_shards": 0,
-    "took_ms": 12
+    "offset": 0,
+    "took_ms": 12,
+    "stats": {"shards": {"total": 4, "responded": 4, "failed": 0}}
   }
   ```
 * **Query Capabilities:** The supported query syntax — Boolean operators (`AND`, `OR`, `NOT`, `+`/`-`), phrase queries with optional slop (`"foo bar"~2`), prefix queries (`field:pre*`), range queries (`[10 TO 20]`, `{10 TO 20}`), comparisons (`field:>=4`), and `IN` sets — is defined in one place (`crates/mcp/src/syntax.rs`) and rendered identically into the MCP tools' reference. Fuzzy matching is **not** supported: a trailing `~N` on a bare term is only phrase slop.

@@ -6,6 +6,7 @@
 //! accounting in [`super::admission`], and the routing-key ladder in [`super::routing`].
 
 use super::delete_query::delete_by_query_on_shards;
+use super::router::Coverage;
 use super::*;
 
 use futures::future::join_all;
@@ -1197,9 +1198,10 @@ impl WriteCtx<'_> {
 }
 
 /// Accumulator for broadcast search statistics across local and remote results.
+#[derive(Default)]
 pub(super) struct BroadcastStats {
-    pub(super) total_shards_queried: usize,
-    pub(super) nodes_contacted: usize,
+    /// The shards and nodes behind the answer.
+    pub(super) coverage: Coverage,
     pub(super) max_took_ms: Option<u64>,
     pub(super) total_hits_sum: usize,
     /// Distinct dropped clauses across the nodes that answered.
@@ -6851,15 +6853,22 @@ impl NodeOrchestrator {
             "Attempting to retrieve schema from shards"
         );
 
+        let mut damaged = None;
         for (shard_id, shard) in &self.shards {
             if let Some(store) = &shard.store {
                 // A dropped index's record is not a schema. It is kept only so a write still
                 // carrying the dropped schema cannot reinstall it; answered here, it told a
                 // loader the index already had a schema, so the loader applied none and the
                 // index was typed by guesswork from its documents instead.
-                let schema = schema_from_store(store, index)
-                    .await?
-                    .filter(|s| s.state != storage::SchemaState::Dropped);
+                let schema = match schema_from_store(store, index).await {
+                    Ok(schema) => schema.filter(|s| s.state != storage::SchemaState::Dropped),
+                    // Every shard holds the same schema: the next one's will do.
+                    Err(e) if is_damaged_index(&e) => {
+                        damaged = Some(e);
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                };
                 tracing::debug!(
                     index = %index,
                     shard_id = %shard_id,
@@ -6896,6 +6905,10 @@ impl NodeOrchestrator {
                     return Ok(response);
                 }
             }
+        }
+
+        if let Some(damaged) = damaged {
+            return Err(damaged);
         }
 
         tracing::warn!(

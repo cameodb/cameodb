@@ -450,7 +450,7 @@ impl RouterActor {
             fanout
                 .remote
                 .into_iter()
-                .map(|(node_id, answer)| (node_id.to_string(), answer)),
+                .map(|share| (share.node_id.to_string(), share.answer)),
         );
         for (node, answer) in answers {
             tally.nodes_contacted += 1;

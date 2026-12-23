@@ -813,7 +813,8 @@ single slow answer never costs a live peer its connection. That takes up to
 `2 × ping_interval_secs + ping_timeout_secs + 10 s` (the last term is libp2p's fixed timeout for
 opening the second ping's stream): about 40 s by default, 35 s measured. When that was the last connection to it, the peer is marked lost: health
 reports it (`connected_nodes`, `ping_failures`), a write whose key it owns is answered `503`
-at once, and a search counts it in `stats.shards.failed` without waiting for it. Its shards stay
+at once, and a search names it in `stats.nodes.failed`, its shards counted in
+`stats.shards.failed`, without waiting for it. Its shards stay
 assigned — nothing is moved — and the node keeps redialing it, so it is back as soon as it
 answers. Shorter settings detect sooner at the risk of declaring a node lost that is only
 slow; the validation suite checks that none is under its write-and-delete storm. Measured on

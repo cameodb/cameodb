@@ -26,7 +26,7 @@ A `string` field matches its whole value, case included: write values in the cas
 
 Read what a response is telling you:
 - A call that fails naming a dropped clause did not run the query you wrote. Correct the clause; re-sending the same query repeats the same failure.
-- `errors` on a federated result names indexes that could not be read. The hits are real but partial: report which indexes are missing.
+- `errors` names the shards, nodes or indexes that could not be read. The hits are real but partial: report what is missing.
 - An empty result means nothing matched. A search naming an index that does not exist is refused instead, so absence of hits is never a misspelled index name.
 - `_index_source` on each federated hit names the index it came from, which is what makes a cross-index answer citable.
 

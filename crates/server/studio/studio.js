@@ -427,9 +427,9 @@ function noticesOf(idx, d) {
   if (d._approximate_sort) out.push(notice(`The order by <code>${esc(d._approximate_sort)}</code> is approximate.`, 'The field has no fast column, so only the best matches were ordered.'));
   if (d._narrowed_default_fields) { const n = d._narrowed_default_fields; out.push(notice('Bare words searched some of the default fields only:', `${n.searched.map(f => `<code>${esc(f)}</code>`).join(', ')} of ${n.available}. Name a field to search it.`)); }
   if (d.grep?.partial) out.push(notice('The regex was run on part of the matches.', `${fmtNum(d.grep.verified)} of ${fmtNum(d.grep.candidates)} candidates were read. Narrow the query to cover them all.`));
-  // A cluster's answer counts a node that failed, not its shards.
-  if (d.stats?.nodes && sh?.failed > 0) out.push(notice(`${plural(sh.failed, 'node')} did not answer.`, `These results are partial. ${esc((d.errors || []).join('; ').slice(0, 300))}`, 'bad'));
-  else if (sh?.failed > 0 && !hurt) out.push(notice(`${sh.failed} of ${sh.total} shards did not answer.`, 'These results are partial.', 'bad'));
+  const lost = d.stats?.nodes?.failed?.length || 0;
+  // The damaged file is said above, for this node's own; a cluster's answer may be missing another node's.
+  if (sh?.failed > 0 && (lost || sh.failed > (hurt?.shards || 0))) out.push(notice(lost ? `${plural(lost, 'node')} did not answer, and ${sh.failed} of ${sh.total} shards are missing.` : `${sh.failed} of ${sh.total} shards did not answer.`, `These results are partial. ${esc((d.errors || []).join('; ').slice(0, 300))}`, 'bad'));
   if (d.schema_divergence) out.push(notice('Nodes answered under different schemas.', esc(d.schema_divergence.note || '')));
   return out.join('');
 }
@@ -443,8 +443,8 @@ function renderResults(idx) {
     if (status === 0) pollHealth();
     return;
   }
-  const hits = data.hits || [], total = data.total_hits ?? hits.length, off = data.offset ?? r.offset, sh = data.stats?.shards, nodes = data.stats?.nodes?.contacted;
-  const asked = nodes ? ` · ${nodes - (sh?.failed || 0)}/${plural(nodes, 'node')}` : sh ? ` · ${sh.responded}/${sh.total} shards` : '';
+  const hits = data.hits || [], total = data.total_hits ?? hits.length, off = data.offset ?? r.offset, sh = data.stats?.shards, nodes = data.stats?.nodes;
+  const asked = !sh ? '' : ` · ${sh.responded}/${sh.total} shards${nodes ? ` on ${plural(nodes.contacted - (nodes.failed?.length || 0), 'node')}` : ''}`;
   $('#sum').innerHTML = `<b>${fmtNum(total)} ${total === 1 ? 'match' : 'matches'}</b> <span class="small">${data.took_ms ?? '?'} ms on the node · ${rtt} ms in all${asked}</span>`;
   put($('#notices'), noticesOf(idx, data));
   if (hits.length) drawGrid(idx);

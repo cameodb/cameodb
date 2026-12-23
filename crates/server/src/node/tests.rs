@@ -13,6 +13,7 @@ use storage::{FieldDef, HybridStore, IndexSchema, StorageConfig, StoreError, Tan
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
+use super::router::Coverage;
 use super::routing::routing_key_without_schema;
 use super::*;
 use serde_json::json;
@@ -5165,17 +5166,7 @@ fn a_values_count_the_engine_cannot_answer_is_refused_before_any_shard_runs() {
 /// (ROADMAP K2): lowest low, highest high, a node that matched nothing changing neither.
 #[test]
 fn a_broadcast_merges_each_nodes_metrics_into_one() {
-    let mut stats = BroadcastStats {
-        total_shards_queried: 0,
-        nodes_contacted: 0,
-        max_took_ms: None,
-        total_hits_sum: 0,
-        discarded: Vec::new(),
-        approximate_sort: None,
-        narrowed_default_fields: None,
-        metrics: None,
-        grep: None,
-    };
+    let mut stats = BroadcastStats::default();
     let mut blocks = Vec::new();
     for mut answer in [
         json!({"hits": [], "total_hits": 3,
@@ -5196,21 +5187,60 @@ fn a_broadcast_merges_each_nodes_metrics_into_one() {
     );
 }
 
+/// A cluster's answer accounts for every shard of every node: one that failed on a node that
+/// answered, and all of those on a node that did not (ROADMAP OB34).
+#[test]
+fn a_broadcast_accounts_for_every_nodes_shards() {
+    let whole = json!({"stats": {"shards": {"total": 4, "responded": 4, "failed": 0}}});
+    let part = json!({"stats": {"shards": {"total": 4, "responded": 3, "failed": 1}},
+                      "errors": ["Shard a: index 'i' is damaged"]});
+    let said = |coverage: Coverage| {
+        let mut response = json!({"hits": []});
+        coverage.attach(&mut response);
+        response
+    };
+
+    let mut coverage = Coverage::default();
+    coverage.answered(None, &whole);
+    coverage.answered(Some(Uuid::nil()), &whole);
+    coverage.holds_none();
+    assert_eq!(
+        said(coverage),
+        json!({"hits": [], "stats": {
+            "shards": {"total": 8, "responded": 8, "failed": 0},
+            "nodes": {"contacted": 3, "failed": []},
+        }}),
+        "nothing missing, and no `errors` to say so"
+    );
+
+    let [lost, unknown, partial] = [1, 2, 3].map(Uuid::from_u128);
+    let mut coverage = Coverage::default();
+    coverage.local_failed(4, &OrchestratorError::Validation("why".into()));
+    coverage.answered(Some(partial), &part);
+    coverage.peer_failed(lost, 6, &"no answer in time");
+    // Its shards are not in the map yet: counted as one, so that `failed` is not short of it.
+    coverage.peer_failed(unknown, 0, &"no answer in time");
+    let answer = said(coverage);
+    assert_eq!(
+        answer["stats"],
+        json!({
+            "shards": {"total": 15, "responded": 3, "failed": 12},
+            "nodes": {"contacted": 4, "failed": ["this node", lost.to_string(), unknown.to_string()]},
+        })
+    );
+    let errors = answer["errors"].as_array().expect("errors");
+    assert_eq!(errors.len(), 4, "{answer}");
+    assert_eq!(
+        errors[1],
+        format!("Remote node {partial}: Shard a: index 'i' is damaged")
+    );
+}
+
 /// The nodes' grep reports are summed across a broadcast, and one partial node makes the answer
 /// partial (ROADMAP Y6).
 #[test]
 fn a_broadcast_sums_each_nodes_grep_report() {
-    let mut stats = BroadcastStats {
-        total_shards_queried: 0,
-        nodes_contacted: 0,
-        max_took_ms: None,
-        total_hits_sum: 0,
-        discarded: Vec::new(),
-        approximate_sort: None,
-        narrowed_default_fields: None,
-        metrics: None,
-        grep: None,
-    };
+    let mut stats = BroadcastStats::default();
     let mut blocks = Vec::new();
     for mut answer in [
         json!({"hits": [], "total_hits": 3,

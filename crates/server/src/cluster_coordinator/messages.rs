@@ -144,6 +144,9 @@ pub struct KnownPeer {
     /// — but does not wait on it.
     #[serde(default = "known_peer_connected")]
     pub connected: bool,
+    /// Shards the shard map gives the peer: what an answer without it is missing.
+    #[serde(default)]
+    pub shards: usize,
 }
 
 fn known_peer_connected() -> bool {

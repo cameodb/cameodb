@@ -66,6 +66,7 @@ max_shards_per_node = {SHARDS}
         let answer = self
             .http
             .request(method, format!("{}{path}", self.url))
+            .header("accept", "application/json, text/event-stream")
             .json(&body)
             .send()
             .await
@@ -186,6 +187,32 @@ async fn a_damaged_index_is_reported_and_the_rest_is_served() {
         assert!(partial["total_hits"].as_u64().unwrap() > 0, "{partial}");
         let errors = partial["errors"].to_string();
         assert!(errors.contains("'part' is damaged"), "{errors}");
+
+        // Its settings are read from the shard that is whole, whichever is asked first.
+        let (status, config) = node
+            .call(Method::GET, "/api/part/_config", Value::Null)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{config}");
+
+        // An agent's search over several indexes says which of them it read in part.
+        let (_, called) = node
+            .call(
+                Method::POST,
+                "/mcp",
+                json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+                    "name": "search_across_indexes",
+                    "arguments": {"indexes": [{"index": "whole"}, {"index": "part"}], "query": "title:sea"},
+                }}),
+            )
+            .await;
+        let text = called["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{called}"));
+        let across: Value = serde_json::from_str(text).expect("a result");
+        let errors = across["errors"].as_array().expect("errors");
+        assert_eq!(errors.len(), 1, "{across}");
+        assert_eq!(errors[0]["index"], "part");
+        assert!(errors[0].to_string().contains("'part' is damaged"));
 
         // No shard left to answer: the reason, not a masked fault.
         let (status, none) = node.search("lost").await;

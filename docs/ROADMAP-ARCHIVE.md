@@ -4319,6 +4319,36 @@ hold only bad rows. A `4xx` or `5xx` stays a refusal of the request.
 **Left as it was.** `POST /api/{index}/delete` answers `200` with `complete: false` for a delete its
 budget cut short: it is continued by the same request, not mended document by document.
 
+### OB34 — A cluster search did not count the shards it missed
+
+✅ **Done 2026-12-23, for 0.4.0.** Found the same day, checking the built-in Studio on a cluster of
+two nodes with two shards each. Healthy, a search reported 3 shards of 4: the node asked counted
+itself as one. With the other node down it reported 1 shard, failed. And with one damaged index file
+on a node that was up, it returned 32 of 40 documents with `failed: 0` and no `errors`, though that
+node's own health named the damage. The merge read only `responded` from each node's answer and
+dropped its `failed` and its `errors`. An MCP agent, which is sent `errors` and not the counts, was
+told nothing at all.
+
+- **One account, `Coverage` (`node/router.rs`), for both merge paths.** It adds up `total`,
+  `responded`, `failed` and `errors` from each node's own answer, a peer's reasons under its id.
+  The path without streaming never returned `errors`.
+- **A node that did not answer counts by its shards**, which the coordinator now sends with each
+  peer (`KnownPeer.shards`, from the shard map), and is named in `stats.nodes.failed`, as a delete by
+  query already did. Shards not known yet count as one, so `failed` is never `0` over a partial answer.
+- **This node's own failure is counted.** It was an empty block, with nothing said.
+- **Nodes past `broadcast_fanout_limit` (16) are accounted for**: named by searches and deletes by
+  query, and counted in a listing's `nodes_failed`. They were left out of the request and of the answer.
+- **MCP `search_across_indexes`** names in `errors` an index that was read in part.
+- **An index's settings are read past a damaged shard**, which [OB32](#ob32--a-damaged-index-file-stops-the-recovery-of-its-neighbours)
+  had done for searches and writes: `GET /_config` was a `503` when that shard was asked first.
+
+**Left as it was.** When no node could answer, for a reason other than a refusal, the answer is still
+a `200`, with `responded: 0` and the reasons in `errors`.
+
+**Tests.** `crates/server/tests/cluster_coverage.rs`, two nodes, with streaming and without: whole,
+one damaged file, one node stopped. Unit tests for the account and for the peers' shard counts;
+`damaged_index.rs` covers the search across indexes.
+
 ### F13 — One redb file per index, in the index's directory
 
 ✅ **Done 2026-12-22.** Planned 2026-12-08; for 0.4.0, ahead of [V2](../ROADMAP.md#v2--document-versions-and-delete-markers)
