@@ -170,6 +170,15 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
 
 ### Changed
 
+- **A bulk write that did not store every document answers `207`, not `200`.** The same for the
+  write stream (`document/stream`) and `_bulk/delete`. The reasons were always in `errors`, but
+  under a `200` a client that looked at the code alone took the batch as stored. `200` now means
+  every document was applied, `207` that `errors` has to be read, and a `4xx` or `5xx` still
+  that the request was refused. The body of all three has `status`: `ok`, `partial`, or `failed`
+  when nothing was applied. **Check before upgrading:** a client that takes only `200` as success
+  now stops on a partial batch, and one that takes any `2xx` still has to read `status`.
+- **`cameodb client data load` exits with an error when documents were not written**, once it has
+  loaded the rest and printed its totals. It exited `0`, with the count in `failed=`.
 - **The packaged configurations meter each caller** — the DEB and RPM's, the Windows
   installer's and the Docker image's. `[security.limits]` there gives one caller (a key, or with
   authentication off an address) half of what an 8-core node sustains, so a runaway caller always
@@ -272,6 +281,9 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
     before, whether they were answered or failed could change from one start to the next.
   - The damage is logged once, with the file and the reason. A damaged index can be deleted
     with `?delete_schema=true` and loaded again. See DEPLOYMENT, "When an index's `store.redb` is damaged".
+- **`cameodb-bench` counts the documents written**, not those sent: a batch answered with some
+  refused counted whole. A run now says how many were not written and why, and stops when its
+  seed documents are not all stored.
 - **Reading a document by id reports a failed read.** Any error opening the index's table was
   answered as if the document did not exist.
 - **Two nodes started at the same moment find each other.** Nodes dial from their cluster port, so

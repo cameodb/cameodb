@@ -680,7 +680,8 @@ impl CameoClient {
     /// and dispatched by the node, so one call covers a batch that spans the cluster.
     ///
     /// The reply counts what was deleted and lists per-id errors: an id that cannot be routed is
-    /// reported against that id rather than failing the batch.
+    /// reported against that id rather than failing the batch. `status` is `ok` only when every
+    /// id was applied, as in [`Self::bulk_index`].
     pub async fn delete_documents(&self, index: &str, ids: &[JsonValue]) -> Result<JsonValue> {
         let url = self.base_url.join(&format!("api/{}/_bulk/delete", index))?;
         self.send_json(self.http.post(url).json(&ids), "Bulk delete")
@@ -729,6 +730,11 @@ impl CameoClient {
             .context("Delete by query: the answer could not be read")
     }
 
+    /// Write many documents in one request (`POST /api/{index}/_bulk`).
+    ///
+    /// `Ok` is the node's account of the batch, not that all of it was written: documents are
+    /// stored or refused one by one. `status` is `ok` when every one was stored, and `partial` or
+    /// `failed` (HTTP `207`) when `errors` has a reason, `document N: …`, for each that was not.
     pub async fn bulk_index(&self, index: &str, batch: &[JsonValue]) -> Result<JsonValue> {
         let url = self.base_url.join(&format!("api/{}/_bulk", index))?;
         self.send_json(self.http.post(url).json(batch), "Bulk ingest")
@@ -741,7 +747,8 @@ impl CameoClient {
     /// body is not sent again whole (R12): the summary's `resume_from_line` says where the
     /// unwritten part starts, and after the wait `Retry-After` gives, only that part is sent.
     /// The answer adds up every part: `items_written` and `errors` are the whole body's, and a
-    /// reason's `line N` counts from the start of `body`. A node that names no resume line is
+    /// reason's `line N` counts from the start of `body`. As in [`Self::bulk_index`], `Ok` can
+    /// hold a `status` of `partial` or `failed`. A node that names no resume line is
     /// sent the body again only if it wrote none of it; otherwise its `429` is returned.
     ///
     /// A failure after some of the body may have been written carries how far it got; see
@@ -1264,8 +1271,12 @@ impl StreamTotals {
     /// Put the totals into the last part's answer.
     fn write_into(self, answer: &mut JsonValue) {
         if let Some(object) = answer.as_object_mut() {
-            let clean = self.errors.is_empty() && self.suppressed == 0;
-            object.insert("status".into(), if clean { "ok" } else { "partial" }.into());
+            let status = match (self.errors.is_empty() && self.suppressed == 0, self.written) {
+                (true, _) => "ok",
+                (false, 0) => "failed",
+                (false, _) => "partial",
+            };
+            object.insert("status".into(), status.into());
             object.insert("items_written".into(), self.written.into());
             object.insert("lines_received".into(), self.received.into());
             object.insert("batches".into(), self.batches.into());

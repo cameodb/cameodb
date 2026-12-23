@@ -2573,6 +2573,18 @@ pub(crate) async fn load_data_from_source(
     );
     totals.ledger.report(&id, explicit, candidate.as_deref());
     totals.clamped.report();
+    all_loaded(index, totals.sent, totals.failed)
+}
+
+/// Fails a load that left documents out, once everything it did has been reported, so that a
+/// script sees it in the exit code and not only in the output.
+pub(crate) fn all_loaded(index: &str, sent: usize, failed: usize) -> Result<()> {
+    anyhow::ensure!(
+        failed == 0,
+        "{failed} of {} documents were not written to '{index}', and {sent} were. The first \
+         reasons of each batch are in the warnings above",
+        sent + failed
+    );
     Ok(())
 }
 

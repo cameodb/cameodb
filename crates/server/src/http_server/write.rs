@@ -230,7 +230,7 @@ pub(super) async fn bulk_delete_handler(
     State(state): State<AppState>,
     caller: Option<Extension<Caller>>,
     Json(docs): Json<Vec<DeletePayload>>,
-) -> Result<Json<JsonValue>, AppError> {
+) -> Result<Response, AppError> {
     info!(
         "Bulk delete request - index: {}, ids: {}",
         index,
@@ -259,7 +259,7 @@ pub(super) async fn bulk_delete_handler(
         .route_and_handle(client_op, None, OperationType::Write)
         .await
         .map_err(AppError::from_route)?;
-    Ok(Json(result))
+    Ok(batch_answer(result, "items_deleted", "items_received"))
 }
 
 /// Handler for bulk write operations
@@ -269,7 +269,7 @@ pub(super) async fn bulk_write_handler(
     caller: Option<Extension<Caller>>,
     authz: Option<Extension<crate::authz::Authz>>,
     Json(docs): Json<Vec<DocPayload>>,
-) -> Result<Json<JsonValue>, AppError> {
+) -> Result<Response, AppError> {
     info!(
         "Bulk write request - index: {}, docs: {}",
         index,
@@ -334,7 +334,7 @@ pub(super) async fn bulk_write_handler(
         );
     }
 
-    Ok(Json(result))
+    Ok(batch_answer(result, "items_written", "items_received"))
 }
 
 /// Handler for streaming document write operations (NDJSON input)
@@ -650,7 +650,7 @@ pub(super) async fn write_stream_handler(
     }
 
     // Nothing written and nothing that even parsed: this body was not NDJSON. Reporting a line
-    // at a time would answer 200 to a request that was the wrong shape entirely, which is the
+    // at a time would answer 207 to a request that was the wrong shape entirely, which is the
     // one thing a caller cannot tell from a partial success.
     if written == 0 && unparseable == documents {
         return Err(AppError::bad_request(format!(
@@ -691,7 +691,6 @@ pub(super) async fn write_stream_handler(
     );
 
     let result = serde_json::json!({
-        "status": if errors.total() == 0 { "ok" } else { "partial" },
         "items_written": written,
         "lines_received": documents,
         "batches": batches,
@@ -699,14 +698,33 @@ pub(super) async fn write_stream_handler(
         "suppressed_errors": errors.suppressed,
     });
 
-    Ok(json_response(StatusCode::OK, &result))
+    Ok(batch_answer(result, "items_written", "lines_received"))
+}
+
+/// The answer to a request that carried many documents, from its counts: `applied` and
+/// `received` name them in `result`.
+///
+/// `200` says every document was applied, `207` that `errors` has to be read; `status` says the
+/// same in the body, and tells some from none. The reasons used to come under a `200`, which a
+/// client looking at the code alone takes for the whole batch. A `4xx` or `5xx` would be wrong the
+/// other way: it reads as "nothing was done", loses the reasons in most clients, and a `503` is
+/// sent again whole by many. So a refusal of the request keeps those, and `207` is used however
+/// many documents failed: how a load is cut into batches must not change what its answer means.
+fn batch_answer(mut result: JsonValue, applied: &str, received: &str) -> Response {
+    let count = |name: &str| result[name].as_u64().unwrap_or(0);
+    let (status, outcome) = match (count(applied), count(received)) {
+        (applied, received) if applied >= received => (StatusCode::OK, "ok"),
+        (0, _) => (StatusCode::MULTI_STATUS, "failed"),
+        _ => (StatusCode::MULTI_STATUS, "partial"),
+    };
+    result["status"] = outcome.into();
+    json_response(status, &result)
 }
 
 /// A JSON response at a given status.
 ///
-/// Shared by the stream handler's two exits — the summary it answers with, and the refusal it
-/// answers with when the body passed its ceiling — because those two differ in status and in
-/// one field, and should not differ in anything else.
+/// Shared by the batch routes' summaries and the refusals a stream answers with when it is cut
+/// short, which differ in status and in a few fields, and should not differ in anything else.
 fn json_response(status: StatusCode, body: &JsonValue) -> Response {
     // Serialising a `serde_json::Value` cannot fail, so the fallible form this replaces was
     // carrying an error arm nothing could reach.

@@ -277,9 +277,9 @@ def cmd_bulks(seconds, writers, index):
     def request(node, tag, i):
         docs = [{"id": f"x{tag}b{i}d{d}", "doc": {"title": "cross", "n": d}} for d in range(30)]
         status, t, body = call("POST", f"{node}/api/{index}/_bulk", docs, timeout=75)
-        # A batch can answer 200 with documents refused inside it — a node whose shard map is
+        # A batch is answered 207 with documents refused inside it — a node whose shard map is
         # missing a peer's shards does exactly that — so a refused document fails the batch.
-        if status in (200, 201) and isinstance(body, dict) and body.get("errors"):
+        if status in (200, 207) and isinstance(body, dict) and body.get("errors"):
             return "partial", t
         return status, t
 
@@ -328,7 +328,7 @@ def cmd_bulkmints(seconds, writers):
     def request(node, tag, i):
         docs = [{"id": f"x{tag}b{i}d{d}", "doc": {"title": "minted", "n": d}} for d in range(30)]
         status, t, body = call("POST", f"{node}/api/bm{run}n{tag}x{i}/_bulk", docs, timeout=75)
-        if status in (200, 201) and isinstance(body, dict) and body.get("errors"):
+        if status in (200, 207) and isinstance(body, dict) and body.get("errors"):
             return "partial", t
         return status, t
 
@@ -830,8 +830,14 @@ def cmd_fault(seconds, fault_from, fault_to, index):
         base = next_id() * 1000
         docs = [{"id": f"b{base + k}", "doc": {"title": "during", "n": k}} for k in range(30)]
         status, took, body = call("POST", f"{node}/api/{index}/_bulk", docs, timeout=write_timeout)
-        written = body.get("items_written") if isinstance(body, dict) else None
-        return status, took, written
+        if status not in (200, 207):
+            return status, took, None
+        # Each document is stored or has a reason naming it by its place in the batch, and only
+        # a batch stored whole is a 200.
+        written, errors = body.get("items_written", 0), body.get("errors", [])
+        named = {e.split(":")[0] for e in errors if e.startswith("document ")}
+        told = written + len(errors) == len(docs) and len(named) == len(errors)
+        return status, took, (written, told and (status == 200) == (not errors))
 
     # Several single writers: one parked on a key the frozen node owns must not hide whether
     # writes to every other key kept going.
@@ -852,12 +858,13 @@ def cmd_fault(seconds, fault_from, fault_to, index):
             if not es:
                 continue
             t = [e[3] for e in es]
-            ok = sum(1 for e in es if e[2] in (200, 201))
-            other = collections.Counter(str(e[2]) for e in es if e[2] not in (200, 201))
+            ok = sum(1 for e in es if e[2] in (200, 201, 207))
+            other = collections.Counter(str(e[2]) for e in es if e[2] not in (200, 201, 207))
             docs = ""
             if kind == "bulk":
-                written = sum(e[4] or 0 for e in es)
-                docs = f"  docs {written}/{30 * len(es)}"
+                written = sum(e[4][0] for e in es if e[4])
+                partial = sum(1 for e in es if e[2] == 207)
+                docs = f"  docs {written}/{30 * len(es)} (207 {partial})"
             print(f"METRIC fault {kind:<6} {ph:<6} {len(es):>4} ops  ok {ok:>4}  "
                   f"p50 {percentile(t, 50):5.2f}s  max {max(t):5.2f}s  not-ok {json.dumps(dict(other))}"
                   f"{docs}")
@@ -870,6 +877,12 @@ def cmd_fault(seconds, fault_from, fault_to, index):
              else f"never (stayed {healthy_view})"))
 
     # RESULT lines are verdicts the shell side turns into PASS/FAIL, one per property.
+    answered = [e for e in events if e[1] == "bulk" and e[4]]
+    silent = sum(1 for e in answered if not e[4][1])
+    partial = sum(1 for e in answered if e[2] == 207)
+    print(f"RESULT {'FAIL' if silent or not partial else 'PASS'} every bulk answer names each "
+          f"document it did not store, under a 207 ({len(answered)} answers, {partial} partial, "
+          f"{silent} that did not)")
     within = NOTICE_WITHIN_SECS
     if noticed is not None and noticed - fault_from <= within:
         print(f"RESULT PASS node1 health noticed the frozen peer within {within}s "

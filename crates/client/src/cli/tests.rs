@@ -590,6 +590,18 @@ mod tests {
         assert_eq!(sent + failed, 4000, "written plus refused is what was sent");
     }
 
+    /// A load that left documents out ends in an error, which is a non-zero exit code.
+    #[test]
+    fn a_load_with_refused_documents_fails() {
+        assert!(all_loaded("books", 4000, 0).is_ok());
+        assert!(all_loaded("books", 0, 0).is_ok());
+        let said = all_loaded("books", 100, 3900).unwrap_err().to_string();
+        assert!(
+            said.starts_with("3900 of 4000 documents were not written to 'books'"),
+            "{said}"
+        );
+    }
+
     /// `schema load` takes the index first, as `data load` does, and still the form it was first
     /// written in.
     #[test]

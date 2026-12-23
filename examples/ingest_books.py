@@ -127,6 +127,7 @@ def main() -> None:
             f"  {early_dates:,} books are dated before 1677-09-21: stored as written, but searched "
             f"and sorted as that date."
         )
+    loader.exit_if_refused()
 
 
 if __name__ == "__main__":

@@ -4205,7 +4205,7 @@ async fn one_unparseable_path_refuses_a_list_of_facets() {
         ]),
     )
     .await;
-    assert_eq!(status, 200, "a bulk write reports partial success: {body}");
+    assert_eq!(status, 207, "a bulk write reports partial success: {body}");
     assert_eq!(
         body["items_written"], 1,
         "the good document is written: {body}"
@@ -4346,7 +4346,7 @@ async fn a_bulk_write_accounts_for_every_item_it_received() {
         ]),
     )
     .await;
-    assert_eq!(status, 200, "a bulk write reports partial success: {body}");
+    assert_eq!(status, 207, "a bulk write reports partial success: {body}");
 
     let received = body["items_received"].as_u64().expect("items_received");
     let written = body["items_written"].as_u64().expect("items_written");
@@ -4375,6 +4375,47 @@ async fn a_bulk_write_accounts_for_every_item_it_received() {
         vec![1, 2, 4],
         "the refused documents are named by position: {body}"
     );
+}
+
+/// What a client reads from the code alone: `200` when every document of a batch was applied,
+/// `207` when any was not, however many. `status` in the body says the same, and tells some from
+/// none. The three batch routes answer alike.
+#[tokio::test]
+async fn a_batch_is_a_200_only_when_every_document_was_applied() {
+    let node = TestNode::start("").await;
+    let schema = json!({"fields": {
+        "id": {"field_type": "text", "indexed": true},
+        "n": {"field_type": "i64", "indexed": true}
+    }});
+    let (status, body) = put_config(&node, "codes", &schema).await;
+    assert_eq!(status, 200, "{body}");
+
+    let good = json!({"id": "a", "doc": {"n": 1}});
+    let bad = json!({"id": "b", "doc": {"n": "twelve"}});
+    for (batch, code, outcome) in [
+        (vec![&good], 200, "ok"),
+        (vec![&good, &bad], 207, "partial"),
+        (vec![&bad, &bad], 207, "failed"),
+    ] {
+        let (status, body) = post_json(&node, "/api/codes/_bulk", json!(batch)).await;
+        assert_eq!(status, code, "{body}");
+        assert_eq!(body["status"], outcome, "{body}");
+
+        let lines: String = batch.iter().map(|doc| format!("{doc}\n")).collect();
+        let (status, body) = post_ndjson(&node, "/api/codes/document/stream", &lines).await;
+        assert_eq!(status, code, "{body}");
+        assert_eq!(body["status"], outcome, "{body}");
+    }
+
+    for (ids, code, outcome) in [
+        (json!(["a"]), 200, "ok"),
+        (json!(["a", ""]), 207, "partial"),
+        (json!([""]), 207, "failed"),
+    ] {
+        let (status, body) = post_json(&node, "/api/codes/_bulk/delete", ids).await;
+        assert_eq!(status, code, "{body}");
+        assert_eq!(body["status"], outcome, "{body}");
+    }
 }
 
 /// An NDJSON import survives a line it cannot use, and names the line by its place in the file.
@@ -4415,7 +4456,7 @@ async fn a_write_stream_reports_a_bad_line_and_loads_the_rest() {
     );
 
     let (status, body) = post_ndjson(&node, "/api/feed/document/stream", ndjson).await;
-    assert_eq!(status, 200, "a bad line does not fail the import: {body}");
+    assert_eq!(status, 207, "a bad line does not fail the import: {body}");
     assert_eq!(body["status"], "partial", "and it is reported: {body}");
 
     let received = body["lines_received"].as_u64().expect("lines_received");
@@ -4474,7 +4515,7 @@ async fn a_write_stream_skips_an_oversized_line() {
 
     let (status, body) = post_ndjson(&node, "/api/huge/document/stream", &ndjson).await;
     assert_eq!(
-        status, 200,
+        status, 207,
         "an oversized line does not fail the import: {body}"
     );
     assert_eq!(body["items_written"], 2, "the ordinary lines load: {body}");
@@ -4513,7 +4554,7 @@ async fn a_write_stream_refuses_an_oversized_line_delivered_whole() {
 
     let (status, body) = post_ndjson(&node, "/api/whole/document/stream", &ndjson).await;
     assert_eq!(
-        status, 200,
+        status, 207,
         "an oversized line does not fail the import: {body}"
     );
     assert_eq!(
@@ -4571,7 +4612,7 @@ async fn a_stream_of_bad_lines_reports_a_bounded_number_of_reasons() {
     }
 
     let (status, body) = post_ndjson(&node, "/api/spam/document/stream", &ndjson).await;
-    assert_eq!(status, 200, "a bad line does not fail the import: {body}");
+    assert_eq!(status, 207, "a bad line does not fail the import: {body}");
     assert_eq!(body["status"], "partial", "and it is reported: {body}");
     assert_eq!(body["items_written"], 1, "the one good line loaded: {body}");
 
@@ -5840,7 +5881,7 @@ async fn a_ghost_field_is_searched_through_and_never_written_or_returned() {
         ]),
     )
     .await;
-    assert_eq!(status, 200, "{body}");
+    assert_eq!(status, 207, "{body}");
     assert_eq!(body["items_written"], 1, "{body}");
     assert!(
         body["errors"]
@@ -5857,7 +5898,7 @@ async fn a_ghost_field_is_searched_through_and_never_written_or_returned() {
         ),
     )
     .await;
-    assert_eq!(status, 200, "{body}");
+    assert_eq!(status, 207, "{body}");
     assert_eq!(body["status"], "partial", "{body}");
     assert_eq!(body["items_written"], 1, "{body}");
     assert!(

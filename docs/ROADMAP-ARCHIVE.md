@@ -4291,6 +4291,34 @@ index is deleted and made again. `crates/server/tests/damaged_index.rs`, on a ru
 whole, partial and refused searches, writes, a clear and a delete; a directory restored from a
 backup is whole again; a key reads the names of its own indexes only.
 
+### OB33 — A batch stored in part answered as one stored whole
+
+✅ **Done 2026-12-23, for 0.4.0.** Found the same day, asking whether a client learns of the
+documents a bulk write did not store. It does: on a three-node cluster with one node frozen, then
+stopped, 540 documents went through another node by `_bulk` and by the stream. All 421 reported
+written were stored, and all 119 reported failed were not, each named with its reason. But the
+answer was a `200`, and what reads only the code missed it, our own tools among them: `cameodb-bench`
+counted the whole batch, and `data load` and `examples/loader.py` exited `0`. `_bulk` had no
+`status`, and the API reference called it "a single atomic operation".
+
+- **`207` when any document was not applied**, on `_bulk`, `document/stream` and `_bulk/delete`,
+  with `status` `ok`, `partial` or `failed` in the body. One function answers for all three
+  (`batch_answer`, `http_server/write.rs`).
+- `data load` and the example loaders report everything, then exit with an error.
+- The benchmark counts the documents written and says how many were not; it does not start on seed
+  documents that are not all stored.
+- The cluster suite's frozen-node phase checks every bulk answer: each document stored or named,
+  under the right code.
+
+**Decided.** *`207` and not `200` with a field in the body*, which is what was being missed. *Not a
+`4xx` or `5xx`*: documents were stored; most clients drop the body of an error, which holds the
+reasons, and many send a `503` again whole. *`207` also when nothing was stored*: otherwise the code
+would depend on how a load is cut into batches, and a loader would stop at a batch that happened to
+hold only bad rows. A `4xx` or `5xx` stays a refusal of the request.
+
+**Left as it was.** `POST /api/{index}/delete` answers `200` with `complete: false` for a delete its
+budget cut short: it is continued by the same request, not mended document by document.
+
 ### F13 — One redb file per index, in the index's directory
 
 ✅ **Done 2026-12-22.** Planned 2026-12-08; for 0.4.0, ahead of [V2](../ROADMAP.md#v2--document-versions-and-delete-markers)

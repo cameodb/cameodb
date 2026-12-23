@@ -138,6 +138,7 @@ def main() -> None:
     loader.finish(args.index)
     if skipped:
         print(f"  {skipped:,} rows had no videoId and were skipped.")
+    loader.exit_if_refused()
 
 
 if __name__ == "__main__":

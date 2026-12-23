@@ -121,7 +121,11 @@ class BatchLoader:
             self.first_refusal = json.dumps(errors[0], ensure_ascii=False)
 
     def finish(self, index: str) -> None:
-        """Send what is left and say what the node did with every document."""
+        """Send what is left and say what the node did with every document.
+
+        Documents are stored or refused one by one: a batch with some refused is answered `207`,
+        with a reason for each. `exit_if_refused` turns that into the script's exit code.
+        """
         self.flush()
         elapsed = time.time() - self.started
         rate = self.written / elapsed if elapsed > 0 else 0.0
@@ -134,3 +138,8 @@ class BatchLoader:
             print(f"  {self.refused:,} documents were refused; the first: {self.first_refusal}")
         if not self.dry_run:
             print("  Searchable within a few seconds, once the index commits.")
+
+    def exit_if_refused(self) -> None:
+        """End the script with an error if any document was not written; call it last."""
+        if self.refused:
+            raise SystemExit(f"{self.refused:,} of {self.sent:,} documents were not written.")

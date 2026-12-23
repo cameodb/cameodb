@@ -28,6 +28,53 @@
 use std::fmt::Display;
 use std::time::Duration;
 
+/// The documents of a run's bulk requests. An answered request is not a written batch: the node
+/// stores or refuses its documents one by one, and counting what was sent would credit it with
+/// documents it does not hold.
+#[derive(Debug, Default)]
+pub struct DocTally {
+    pub written: u64,
+    pub refused: u64,
+    /// The first reason given, so a run that lost documents says why.
+    first_reason: Option<String>,
+}
+
+impl DocTally {
+    pub fn written(written: u64) -> Self {
+        Self {
+            written,
+            ..Self::default()
+        }
+    }
+
+    /// What `answer` says of a batch of `sent` documents.
+    pub fn of_batch(sent: usize, answer: &serde_json::Value) -> Self {
+        let written = answer["items_written"].as_u64().unwrap_or(0);
+        Self {
+            written,
+            refused: (sent as u64).saturating_sub(written),
+            first_reason: answer["errors"][0].as_str().map(str::to_string),
+        }
+    }
+
+    pub fn merge(&mut self, other: DocTally) {
+        self.written += other.written;
+        self.refused += other.refused;
+        self.first_reason = self.first_reason.take().or(other.first_reason);
+    }
+
+    /// The documents not written, as a sentence; `None` when there are none.
+    pub fn shortfall(&self) -> Option<String> {
+        (self.refused > 0).then(|| {
+            format!(
+                "{} documents were not written; the first: {}",
+                self.refused,
+                self.first_reason.as_deref().unwrap_or("no reason given")
+            )
+        })
+    }
+}
+
 /// What became of a request. Every class is a different fact about the node, and collapsing
 /// them into one "errors" count throws away the result of an overload run.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -432,6 +479,26 @@ pub fn ms(micros: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A batch answered with documents refused is counted for what was written, and says why.
+    #[test]
+    fn a_batch_counts_the_documents_written_not_those_sent() {
+        let mut tally = DocTally::default();
+        tally.merge(DocTally::of_batch(
+            3,
+            &serde_json::json!({"items_written": 3, "errors": []}),
+        ));
+        assert_eq!(tally.shortfall(), None);
+        tally.merge(DocTally::of_batch(
+            3,
+            &serde_json::json!({"items_written": 1, "errors": ["document 1: no", "document 2: no"]}),
+        ));
+        assert_eq!((tally.written, tally.refused), (4, 2));
+        assert_eq!(
+            tally.shortfall().as_deref(),
+            Some("2 documents were not written; the first: document 1: no")
+        );
+    }
 
     #[test]
     fn percentiles_land_on_real_samples() {

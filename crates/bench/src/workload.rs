@@ -1,7 +1,7 @@
 //! The workloads themselves — all of them ordinary SDK calls.
 
 use crate::args::Args;
-use crate::stats::{Samples, Summary};
+use crate::stats::{DocTally, Samples, Summary};
 use anyhow::{Context, Result};
 use client::sdk::AdminWorkersResponse;
 use client::{CameoClient, failure_status};
@@ -52,10 +52,14 @@ pub async fn prepare_index(client: &CameoClient, args: &Args) -> Result<()> {
             })
             .collect();
         written += batch.len();
-        client
+        let answer = client
             .bulk_index(&args.index, &batch)
             .await
             .context("seeding failed")?;
+        // A run over fewer documents than it says is not the run that was asked for.
+        if let Some(shortfall) = DocTally::of_batch(batch.len(), &answer).shortfall() {
+            anyhow::bail!("seeding failed: {shortfall}");
+        }
     }
 
     // Commit so the seeded documents are searchable before measurement starts; otherwise the
@@ -82,7 +86,7 @@ pub struct Report {
     /// is one 200ms sample. `docs` carries the document count so per-document cost can be
     /// derived without pretending 500 documents each took 200ms.
     pub bulk: Samples,
-    pub bulk_docs: u64,
+    pub bulk_docs: DocTally,
     pub searches: Samples,
     /// The node's own `took_ms` for each search, as microseconds so it shares a scale with
     /// the client-side samples.
@@ -120,14 +124,17 @@ impl Report {
         if bulked {
             let secs = wall.as_secs_f64();
             let docs_per_sec = if secs > 0.0 {
-                bulk_docs as f64 / secs
+                bulk_docs.written as f64 / secs
             } else {
                 0.0
             };
             println!(
                 "\n  {:>10}  {} documents, {:.0} docs/s",
-                "bulk total", bulk_docs, docs_per_sec
+                "bulk total", bulk_docs.written, docs_per_sec
             );
+            if let Some(shortfall) = bulk_docs.shortfall() {
+                println!("  {:>10}  {shortfall}", "");
+            }
             println!(
                 "  {:>10}  compare docs/s against the write mode's ok/s — that ratio is what\n\
                  {:>12}batching buys. Per-request latency rises with batch size; per-document\n\
@@ -193,7 +200,7 @@ pub async fn run(
     let mut report = Report {
         writes: Samples::default(),
         bulk: Samples::default(),
-        bulk_docs: 0,
+        bulk_docs: DocTally::default(),
         searches: Samples::default(),
         server_side: Samples::default(),
     };
@@ -203,7 +210,7 @@ pub async fn run(
             WorkerOutput::Writes(samples) => report.writes.merge(samples),
             WorkerOutput::Bulk { samples, docs } => {
                 report.bulk.merge(samples);
-                report.bulk_docs += docs;
+                report.bulk_docs.merge(docs);
             }
             WorkerOutput::Searches { client, server } => {
                 report.searches.merge(client);
@@ -216,7 +223,7 @@ pub async fn run(
 
 enum WorkerOutput {
     Writes(Samples),
-    Bulk { samples: Samples, docs: u64 },
+    Bulk { samples: Samples, docs: DocTally },
     Searches { client: Samples, server: Samples },
 }
 
@@ -234,7 +241,7 @@ async fn bulk_worker(
     deadline: Instant,
 ) -> WorkerOutput {
     let mut samples = Samples::default();
-    let mut docs = 0u64;
+    let mut docs = DocTally::default();
     let mut seq = 0usize;
     while Instant::now() < deadline {
         let batch: Vec<_> = (0..batch_size)
@@ -247,9 +254,9 @@ async fn bulk_worker(
 
         let started = Instant::now();
         match client.bulk_index(&index, &batch).await {
-            Ok(_) => {
+            Ok(answer) => {
                 samples.record(started.elapsed());
-                docs += batch_size as u64;
+                docs.merge(DocTally::of_batch(batch_size, &answer));
             }
             Err(err) => samples.record_failure(failure_status(&err), &err),
         }

@@ -29,7 +29,7 @@
 //! ceiling, the run measured this harness.
 
 use crate::args::{Args, Arrival, OpenLoop, Step, Workload};
-use crate::stats::{Samples, SecondBucket, ms};
+use crate::stats::{DocTally, Samples, SecondBucket, ms};
 use crate::workload::{WORDS, document};
 use anyhow::Result;
 use client::{CameoClient, failure_status};
@@ -133,7 +133,7 @@ impl RequestContext {
 enum Answer {
     Ok {
         /// Documents written, for the bulk per-document figure. One elsewhere.
-        docs: u64,
+        docs: DocTally,
         /// The node's own `took_ms`, where it reports one.
         server_micros: Option<u64>,
     },
@@ -160,7 +160,7 @@ async fn issue(ctx: &RequestContext, workload: Workload, seq: u64, batch_size: u
                 .search(&ctx.index, &query, Some(10), None, None, None)
                 .await
                 .map(|response| Answer::Ok {
-                    docs: 1,
+                    docs: DocTally::written(1),
                     server_micros: response
                         .get("took_ms")
                         .and_then(|v| v.as_u64())
@@ -174,7 +174,7 @@ async fn issue(ctx: &RequestContext, workload: Workload, seq: u64, batch_size: u
                 .write_document(&ctx.index, &id, &doc, None)
                 .await
                 .map(|_| Answer::Ok {
-                    docs: 1,
+                    docs: DocTally::written(1),
                     server_micros: None,
                 })
         }
@@ -183,8 +183,8 @@ async fn issue(ctx: &RequestContext, workload: Workload, seq: u64, batch_size: u
             ctx.client
                 .bulk_index(&ctx.index, &batch)
                 .await
-                .map(|_| Answer::Ok {
-                    docs: batch_size as u64,
+                .map(|answer| Answer::Ok {
+                    docs: DocTally::of_batch(batch_size, &answer),
                     server_micros: None,
                 })
         }
@@ -313,7 +313,7 @@ pub struct WorkloadReport {
     pub offered_rate: f64,
     pub scheduler: SchedulerReport,
     pub samples: Samples,
-    pub docs: u64,
+    pub docs: DocTally,
     /// The node's own `took_ms`, where it reports one.
     pub server_side: Samples,
 }
@@ -632,7 +632,7 @@ async fn run_step(
 #[derive(Default)]
 struct Bucket {
     samples: Samples,
-    docs: u64,
+    docs: DocTally,
     server_side: Samples,
 }
 
@@ -676,7 +676,7 @@ async fn collect(
                 bucket
                     .samples
                     .record_open(completion.intended, completion.sent, completion.done);
-                bucket.docs += docs;
+                bucket.docs.merge(docs);
                 if let Some(micros) = server_micros {
                     bucket.server_side.record(Duration::from_micros(micros));
                 }
@@ -868,7 +868,6 @@ fn print_workload(workload: WorkloadReport, wall: Duration) {
     let label = format!("{name} — offered {:.0}/s", workload.offered_rate);
     let per_second = workload.samples.per_second().to_vec();
     let is_bulk = workload.workload == Workload::Bulk;
-    let docs = workload.docs;
 
     workload.samples.summarize(&label, wall).print();
 
@@ -904,11 +903,20 @@ fn print_workload(workload: WorkloadReport, wall: Duration) {
 
     if is_bulk {
         let secs = wall.as_secs_f64();
-        let docs_per_sec = if secs > 0.0 { docs as f64 / secs } else { 0.0 };
+        let docs = workload.docs;
+        let written = docs.written;
+        let docs_per_sec = if secs > 0.0 {
+            written as f64 / secs
+        } else {
+            0.0
+        };
         println!(
-            "  {:>10}  {docs} documents, {docs_per_sec:.0} docs/s",
+            "  {:>10}  {written} documents, {docs_per_sec:.0} docs/s",
             "bulk total"
         );
+        if let Some(shortfall) = docs.shortfall() {
+            println!("  {:>10}  {shortfall}", "");
+        }
     }
 
     if !workload.server_side.is_empty() {
@@ -1003,7 +1011,7 @@ mod tests {
             offered_rate: 1_000.0,
             scheduler: SchedulerReport { offered, dropped },
             samples,
-            docs: ok,
+            docs: DocTally::written(ok),
             server_side: Samples::default(),
         }
     }
@@ -1061,7 +1069,7 @@ mod tests {
                 dropped: 0,
             },
             samples,
-            docs: 1,
+            docs: DocTally::written(1),
             server_side: Samples::default(),
         };
         match report(vec![errored], 0, 1).verdict() {
@@ -1087,7 +1095,7 @@ mod tests {
                 dropped: 0,
             },
             samples,
-            docs: 0,
+            docs: DocTally::default(),
             server_side: Samples::default(),
         };
         match report(vec![both], 0, 1).verdict() {

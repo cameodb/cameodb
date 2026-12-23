@@ -173,6 +173,7 @@ close`, and a client mid-upload may see the connection close instead.
 | `503`, *the node that owns this key (…) is not reachable* | On a cluster, a single-document write or delete whose owning node is down, still joining, or was never reached since this node started; nothing was written | Retry. If it lasts, the owner is down — or was started again with an empty data directory, which leaves its old identity owning those keys; see [Deployment](DEPLOYMENT.md#2-multi-node-cluster-deployment) |
 | `503`, *request abandoned: spent …ms of a …ms budget* | On a cluster, the node that owns a share of the request refused it because the request's time was already spent by the time it got there — the first node passes on how much it has used, and the owner judges the share against what is left. A bulk write or delete may have landed on the other owners; one write or delete forwarded and retried may have landed on the owner before the retry was refused | Retry the whole request: writes and deletes are keyed by id, so applying one twice leaves the same document |
 | `503`, *… did not answer within …; not confirmed, it may still have taken effect* | On a cluster, the node that owns a write or delete was sent it and did not answer in time. It may still be running it, so the write is neither confirmed nor refused, and it is not resent. In a bulk answer the same text marks each document of a forwarded share that got no answer: those are counted under `errors`, but *not confirmed* means they may be stored | Treat as unknown, like a `408`: read the documents back, or retry, since writes and deletes are keyed by id |
+| `207` | A bulk write, a write stream or a bulk delete was run, and some or all of its documents were not applied. `status` is `partial` or `failed`, and `errors` has a reason for each | Read `errors`, and send again what it names: see [Bulk Write Documents](#bulk-write-documents) |
 | `408` | The request timeout fired on work already in progress | Treat as unknown: a write may or may not have landed |
 | `429` + `Retry-After` | A rate limit, not a capacity limit — the per-caller token buckets in [`[security.limits]`](CONFIGURATION.md#rate-limiting-tool-calls-search-and-writes-securitylimits), or a key's or its tenant's own `limits`. One meters MCP tool calls and both search routes; the other meters the five write routes, in documents. Both off by default | Wait what the header says; the node is not overloaded. The bundled client and SDK do |
 
@@ -631,7 +632,8 @@ curl -s -X PUT http://localhost:9480/api/books/document \
 > The same rule applies to a shadow field, which is this key under another name.
 
 #### Bulk Write Documents
-Insert or update multiple documents in a single atomic operation.
+Insert or update multiple documents in one request. The batch is not one transaction: each
+document is stored or refused on its own, and the answer accounts for every one.
 
 ```bash
 POST /api/{index}/_bulk
@@ -664,12 +666,39 @@ curl -s -X POST http://localhost:9480/api/books/_bulk \
 **Response:**
 ```json
 {
+  "status": "ok",
   "items_written": 2,
   "items_received": 2,
   "errors": [],
   "duration_ms": 7
 }
 ```
+
+**`200` means every document was stored; `207` means `errors` has to be read.** A document the
+schema refuses, or one owned by a cluster node that cannot be reached, does not stop the others:
+
+```json
+{
+  "status": "partial",
+  "items_written": 1,
+  "items_received": 3,
+  "errors": [
+    "document 1: Type mismatch for field 'year': expected I64, got Text",
+    "document 2: forwarding to node 8da172e0-… failed: node 8da172e0-… is not reachable"
+  ],
+  "duration_ms": 9
+}
+```
+
+- `status` is `ok`, `partial`, or `failed` when none was stored. A batch of which nothing was
+  stored is a `207` too. A `4xx` or `5xx` is a refusal of the request: what it says of the
+  documents is in [the table of refusals](#-refusals-under-load).
+- `document N` is the document's place in the array sent, counted from 0. `items_written` and
+  the length of `errors` add up to `items_received`.
+- A reason saying *not confirmed* means the node owning the document did not answer: it may have
+  been stored. Any other document in `errors` was not.
+- `207` is a success code, so a client that only checks for `4xx` and `5xx` does not see it: check
+  for `200`, or read `status`. Sending a document again is safe, since writes are keyed by id.
 
 **Sizing a batch.** This is the highest-throughput write path, and how much you put in one
 request matters more than anything else you can tune — measured at roughly **11x between batches
@@ -725,7 +754,9 @@ leave the documents already committed unreported, with no count and nowhere to r
 }
 ```
 
-`status` is `partial` whenever any line failed and `ok` otherwise. Line numbers count physical
+The code is `207` whenever any line failed and `200` otherwise, as for a
+[bulk write](#bulk-write-documents); `status` is `partial`, or `failed` when no document was
+stored. Line numbers count physical
 lines including blanks, so `line 2` is what `sed -n 2p` prints — an oversized record reads
 `line 2: exceeds the 1 MB single-record limit`.
 
@@ -782,6 +813,7 @@ curl -s -X POST http://localhost:9480/api/books/_bulk/delete \
 **Response:**
 ```json
 {
+  "status": "ok",
   "items_received": 2,
   "items_deleted": 2,
   "errors": [],
@@ -789,7 +821,9 @@ curl -s -X POST http://localhost:9480/api/books/_bulk/delete \
 }
 ```
 
-An id that cannot be routed is reported in `errors` against that id; the rest of the batch is still applied.
+An id that cannot be routed is reported in `errors` against that id; the rest of the batch is still
+applied, and the answer is a `207` with `status` `partial` or `failed`, as for a
+[bulk write](#bulk-write-documents).
 
 #### What deletion promises
 

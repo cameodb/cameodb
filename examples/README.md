@@ -35,7 +35,8 @@ keeps the schema as it is. See the [client README](../crates/client/README.md) f
 
 The scripts are worked examples of loading through the HTTP API with transformations written by
 hand. They declare the schema with `PUT /api/{index}/_config`, then send documents to
-`POST /api/{index}/_bulk` in batches — the shared part is in `loader.py`.
+`POST /api/{index}/_bulk` in batches — the shared part is in `loader.py`. A batch with documents
+refused is answered `207`: the script goes on, says how many and why, and exits with an error.
 
 ```bash
 python3 -m pip install requests
