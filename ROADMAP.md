@@ -78,7 +78,7 @@ on one.
 | 17 — Record deletion | ✅ Done | — |
 | 18 — Field types: Facet and JSON | ✅ Done, released in 0.3.11 on 2026-11-30 | J1 (facet writable) and OB1 (the `fast` three-state prerequisite) done 2026-08; J2 and J3 built as P5 on 2026-11-28 — a json field indexes its paths, typed, with ranges at a path, and the reference describes both json lanes |
 | 19 — Field metrics: min and max | ✅ Done, released in 0.3.10 on 2026-11-15 | K1–K3 done 2026-11-09: `"metrics": {"min": [...], "max": [...]}` on a search or `min(f)`/`max(f)` clauses in the query itself, exact per column type, merged across shards and nodes, on HTTP, MCP `search_index`, the SDK and the CLI. No other aggregation, by design |
-| Code health — reviewed at 0.3.1, extended 2026-09-01 | ◐ Partial | Thirteen items; CH1, CH2 (both halves, by the L11 and L12 splits), CH4–CH12 done, CH7 on 2026-12-07. Left: CH3 (cursor paging) and CH13, `chrono` replaced (unmaintained), planned for 0.4.x |
+| Code health — reviewed at 0.3.1, extended 2026-09-01 | ◐ Partial | Fifteen items; CH1, CH2 (both halves, by the L11 and L12 splits), CH4–CH12 done, CH7 on 2026-12-07. Left: CH3 (cursor paging) and, planned for 0.4.x, CH13 (`chrono` replaced, being unmaintained), CH14 (tantivy 0.27) and CH15 (redb 5) |
 | L — Post-0.3.4 review: the refactor cycle | ✅ Done | All twenty closed — four defects, six security remainder items, three decompositions, six simplifications, and the retrospective (L20, run 2026-09-19) |
 | M — The 0.3.5 goal set: multi-tenant exposure | ✅ Done, released in 0.3.5 on 2026-09-28 | M0 closed; M1, M2, M3, M4, M5 and M7 done — the blocker is cleared, the surface is metered, and tenants are bounded and isolated per index. No feature build remains; M8 closed with the prefix floor and default-field cap, the clause cap deferred. M6 done: the open-loop arms show goodput degrading rather than collapsing on the bulk, single-write and read lanes, after fixing the two defects its arms found — [OB14](#ob14--a-timed-out-request-never-leaves-the-worker-pool-and-the-node-degrades-until-it-is-restarted) and [OB15](docs/ROADMAP-ARCHIVE.md#ob15--every-refused-request-was-an-error-line-and-under-write-overload-the-logging-cost-half-the-goodput), and its confirmation run on 2026-09-27 found OB22 costs a single node nothing measurable |
 | N — Pre-0.3.6 whole-code review | ◐ Partial | N1–N10 and N10a done 2026-10-07/08, in 0.3.6: a `HEAD` authorization gap, batched writes that never learn a field, a peer's 400 answered as 503, node identity replaced silently, query rewrites by substring, three client errors, the first shard's memory budget, streaming broadcast, a storage shutdown race, flattened storage errors, a search of a missing index answering 200. Left, planned and not release blockers: N11–N17 — one way to reach a peer, dead surface, `run_change`, typed boundaries, single owners, the orchestrator split. Done of them 2026-11-09, in 0.3.10: N12's coordinator dead surface (with OB26), and N17's shutdown, snapshot, checksum, peer-task, audit, streamed-search, index-listing and two client items; 2026-11-30, in 0.3.11: N17's field listings from the cached reader and a string column read back as a string; 2026-12-07, unreleased: N12's shard, storage, client and comment items, and N17's date parsing, `default_search_limit = 0`, `TantivyFieldType::as_str`, `parse_exact_id_query` and UUID-doc items; 2026-12-13, unreleased: N15's storage half, one entry per index |
@@ -469,8 +469,9 @@ a damaged index file affects that index only, and health names it. Done 2026-12-
 ([V2](#v2--document-versions-and-delete-markers)–[V5](#v5--the-mirror-two-nodes-every-document-on-both)),
 planned for it until 2026-12-22, is for a later 0.4.x, probably 0.4.1. V2 needs no migration on a
 single node, so 0.4.0's stays the one storage migration; a cluster upgrades once more, by a full
-restart, when it comes. CH13 is planned for the 0.4.x cycle; F12 is deferred, and times stay in
-milliseconds for now.
+restart, when it comes. CH13 and the library upgrades,
+[CH14](#ch14--tantivy-027) and [CH15](#ch15--redb-5), are planned for the 0.4.x cycle; F12 is
+deferred, and times stay in milliseconds for now.
 
 Agreed 2026-12-07, ahead of that work: a code-health sweep of the shard, storage and config code
 that V2–V5 will change, so they are made in code that says each thing once. No change to the wire
@@ -544,6 +545,8 @@ first written down here, so the chronology stays visible under the cost ordering
 | [CH1](docs/ROADMAP-ARCHIVE.md#ch1--one-scatter-gather-written-twice) … [CH7](docs/ROADMAP-ARCHIVE.md#ch7--the-string-fast-collector-repeats-the-macros-body) | Code health, seven items — all but CH3 done, CH7 on 2026-12-07 | — | 2026-08-16 | ◐ |
 | [CH11](docs/ROADMAP-ARCHIVE.md#ch11--routing-key-derivation-is-written-four-times-with-two-algorithms) | Routing-key derivation, four spellings and two hashes — closed ahead of the split | — | 2026-09-01 | ✅ |
 | [CH8](docs/ROADMAP-ARCHIVE.md#ch8--the-single-write-path-clones-the-whole-schema-and-document) … [CH12](docs/ROADMAP-ARCHIVE.md#ch12--write-path-serialization-and-round-trip-waste) | Code health, write-path efficiency, five items — all done | — | 2026-09-01 | ✅ |
+| [CH14](#ch14--tantivy-027) | tantivy 0.27 — taken only if the stems stay the same | — | 2026-12-23 | 📋 |
+| [CH15](#ch15--redb-5) | redb 5 — after CH14, once 5.0.2 is out | — | 2026-12-23 | 📋 |
 | [OB1](docs/ROADMAP-ARCHIVE.md#ob1--fast-false-is-not-honoured-on-a-numeric-field) | `fast: false` is not honoured on a numeric field — landed ahead of [J2](docs/ROADMAP-ARCHIVE.md#j2--a-json-field-should-mean-subfield-addressing), whose override it would otherwise have eaten | 18 | 2026-08-13 | ✅ |
 | [J1](docs/ROADMAP-ARCHIVE.md#j1--a-facet-field-cannot-be-written-to) | A facet field cannot be written to | 18 | 2026-08-27 | ✅ |
 | [J2](docs/ROADMAP-ARCHIVE.md#j2--a-json-field-should-mean-subfield-addressing) | A json field should mean subfield addressing — built as P5, 2026-11-28 | 18 | 2026-08-27 | ✅ |
@@ -1763,6 +1766,44 @@ back with the same spelling.
 refuses, parsed to the same instant before and after; date-range queries and the date sort
 answering the same hits on an index written by the previous build; the audit and log timestamp
 format unchanged.
+
+### CH14 — tantivy 0.27
+
+📋 **Planned** 2026-12-23, for 0.4.x, after 0.4.0 is released. 0.27.0 is out; CameoDB is on 0.26.2.
+
+**What it brings.** Range bounds with a fraction on an integer column answered correctly, faster
+intersections, and a query parser that no longer hangs on some nested queries. Nothing here waits
+on the last: every shape the reports name, nested up to 64 deep, was answered by a node on 0.26.2
+in under 1 ms.
+
+**What it risks.** The stemmers come from another crate (`frostem` for `rust-stemmers`). A word
+stemmed differently is a term an existing index does not hold, so a query for it would find nothing
+in documents written before. The upgrade is taken only when the stems are the same; if some differ,
+either the old stemmer stays or those languages need a reindex note, decided then. The API changes
+too (`set_fast` among others).
+
+**Tests.** Every stemming analyzer over a word list per language, the same stems before and after;
+an index written by the previous build opened, searched, written to and merged; the range cases on
+integer columns; the full gate, and the search benchmark against the previous build.
+
+### CH15 — redb 5
+
+📋 **Planned** 2026-12-23, for 0.4.x, after CH14 and once 5.0.2 is out. CameoDB is on 4.6.0; 5.0.1 is
+the newest release.
+
+**What it brings.** Both reasons to take it are in 5.0.2, not yet released: uncached reads are no
+longer several times slower after a commit, as in every version since 4.2, and a file is repaired
+after a crash up to twice as fast, by its changelog.
+
+**What it risks.** The API changes. The encoding of `Option` types changes as well, which no CameoDB
+table uses.
+
+**Tests.** Data written by the previous build opened after a clean stop and after a kill, with every
+document; whether the previous build still opens a file the new one has written, which decides what
+the upgrade note says; the damaged-file tests of
+[OB32](docs/ROADMAP-ARCHIVE.md#ob32--a-damaged-index-file-stops-the-recovery-of-its-neighbours), since where redb
+panics on a damaged page may move; the full gate, and the write benchmark, with flushes per second
+beside it.
 
 ---
 
