@@ -420,7 +420,10 @@ mod index_name_validation_tests {
 
     #[test]
     fn rejects_non_alphanumeric_start() {
-        assert!(validate_index_name("_bad").is_err());
+        assert!(validate_index_name("_notes").is_ok(), "a system index");
+        for bad in ["_", "__bad", "_-bad", "_.bad"] {
+            assert!(validate_index_name(bad).is_err(), "{bad}");
+        }
         assert!(validate_index_name("-bad").is_err());
         assert!(validate_index_name(".bad").is_err());
     }

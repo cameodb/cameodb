@@ -37,6 +37,15 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
     `put_group` and `delete_group`.
   - A group is a name in a scope only: requests still name an index by its own name.
 
+- **System indexes.** An index named `_<name>`, such as `_notes`, is one an application or the
+  node keeps for itself. It is stored, searched, compacted and answered from every node as any
+  index is, in `_system/<name>/` of each shard. No write creates it: it is declared with `PUT
+  /api/_notes/_config`. A key reaches it, and sees it listed over HTTP and MCP, only when its
+  `allowed_indexes` or its tenant's names it; a key with no list does not, whatever its role.
+  `allowed_indexes = ["*", "_notes"]` is every ordinary index and that one: `*` is taken there,
+  and still refused where no system index is named beside it. A provisioner grants one only when
+  its own list names it. Before, a name starting with `_` was refused.
+
 - **An index adopted by a tenant.** `PUT /_tenants/{tenant}/indexes/{index}` gives an index no
   tenant owns, one loaded by the operator or before its tenant existed, to the tenant, which then
   lists it and counts it against its `max_indexes` and `max_bytes`; `DELETE` releases it, and the

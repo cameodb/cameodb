@@ -570,7 +570,7 @@ pub(crate) fn index_files(config: &CameoDbConfig, indexes: &[String]) -> Result<
             continue;
         }
         for (i, index) in indexes.iter().enumerate() {
-            let file = shard.join(index).join("store.redb");
+            let file = storage::index_directory(&shard, index).join("store.redb");
             if file.is_file() {
                 found[i] = true;
                 files.push(file);
@@ -632,24 +632,12 @@ fn shard_dirs(config: &CameoDbConfig) -> Vec<PathBuf> {
 /// The redb files of one shard's directory, sorted: its registry, its indexes' files, and the
 /// single file of the layout before 0.4.
 fn shard_redb_files(shard: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = std::fs::read_dir(shard) else {
-        return Vec::new();
-    };
-    let mut files: Vec<PathBuf> = entries
-        .flatten()
-        .filter_map(|entry| {
-            let name = entry.file_name();
-            let name = name.to_str()?;
-            let path = entry.path();
-            if name == "_registry.redb" || name == "store.redb" {
-                return path.is_file().then_some(path);
-            }
-            if storage::index_name_problem(name).is_some() {
-                return None;
-            }
-            let file = path.join("store.redb");
-            file.is_file().then_some(file)
-        })
+    let own = ["_registry.redb", "store.redb"].map(|name| shard.join(name));
+    let indexes = storage::index_directories(shard).unwrap_or_default();
+    let mut files: Vec<PathBuf> = own
+        .into_iter()
+        .chain(indexes.into_iter().map(|(_, dir)| dir.join("store.redb")))
+        .filter(|file| file.is_file())
         .collect();
     files.sort();
     files
@@ -1457,6 +1445,7 @@ mod tests {
         let registry = file(a.join("_registry.redb"));
         let docs = file(a.join("docs").join("store.redb"));
         let logs = file(a.join("logs").join("store.redb"));
+        let system = file(a.join("_system").join("notes").join("store.redb"));
         // An index with no file yet, and a shard-level directory: neither is a file to compact.
         std::fs::create_dir_all(a.join("empty")).unwrap();
         file(a.join("_migrating").join("x").join("store.redb"));
@@ -1485,7 +1474,14 @@ mod tests {
 
         assert_eq!(
             redb_files(&config),
-            vec![registry, docs, logs, b, first.path().join("metadata.redb")]
+            vec![
+                registry,
+                system,
+                docs,
+                logs,
+                b,
+                first.path().join("metadata.redb")
+            ]
         );
     }
 
@@ -1509,6 +1505,7 @@ mod tests {
         file(a.join("logs").join("store.redb"));
         let docs_b = file(b.join("docs").join("store.redb"));
         let notes_b = file(b.join("notes").join("store.redb"));
+        let system_b = file(b.join("_system").join("notes").join("store.redb"));
         file(b.join("_registry.redb"));
         std::fs::write(first.path().join("metadata.redb"), b"").unwrap();
 
@@ -1519,6 +1516,10 @@ mod tests {
         assert_eq!(
             index_files(&config, &names(&["docs"])).unwrap(),
             vec![docs_a.clone(), docs_b.clone()]
+        );
+        assert_eq!(
+            index_files(&config, &names(&["_notes"])).unwrap(),
+            vec![system_b]
         );
         // An index that one shard holds and another does not.
         assert_eq!(

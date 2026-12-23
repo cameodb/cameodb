@@ -2152,7 +2152,8 @@ impl HybridStore {
     }
 
     /// The directory of `index` in this shard: its redb file and its Tantivy segments, side by
-    /// side, directly in the shard's directory (ROADMAP F13).
+    /// side, directly in the shard's directory (ROADMAP F13), or in `_system/` for a system index
+    /// ([`crate::is_system_index`]).
     ///
     /// Every path derived from an index name goes through here rather than joining
     /// directly, so that a name the index-name rule refuses — one with `..` or a path

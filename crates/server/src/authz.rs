@@ -444,7 +444,7 @@ pub fn filter_index_listing(value: &mut serde_json::Value, authz: &Authz) {
         // today — which is exactly why it must not be the permissive branch. The day one is
         // made public, an anonymous caller gets an empty list rather than the catalogue.
         Authz::Anonymous => retain_indexes(value, &|_| false),
-        Authz::Key(entry) if !entry.is_index_scoped() => {}
+        // A key with no scope too: it reaches no system index.
         Authz::Key(entry) => retain_indexes(value, &|index| entry.allows_index(index)),
     }
 }

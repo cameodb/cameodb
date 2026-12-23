@@ -69,7 +69,9 @@ pub use analysis::TOKENIZERS;
 pub use deadline::{DeadlineQuery, SearchDeadline};
 pub use delete_query::{DeleteCount, DeleteMatches};
 pub use ghost_fn::GhostFn;
-pub use layout::{index_name_problem, upgrade_shard};
+pub use layout::{
+    index_directories, index_directory, index_name_problem, is_system_index, upgrade_shard,
+};
 pub use merge::MergeStarted;
 pub use metrics::{
     DEFAULT_VALUES_TOP, FieldMetrics, MAX_VALUES_TOP, MetricValue, MetricsSpec, SOURCE_VALUES,

@@ -3874,6 +3874,13 @@ impl NodeOrchestrator {
             // effect of a write, refuse: the caller's remedy is `PUT /api/{index}/_config`,
             // which is the `IndexAdmin` capability this setting exists to hand the decision
             // back to.
+            if storage::is_system_index(index) {
+                return Err(OrchestratorError::Validation(format!(
+                    "index '{index}' does not exist, and a name starting with '_' is a system \
+                     index's, which no write creates; declare it with PUT /api/{index}/_config \
+                     before writing"
+                )));
+            }
             if !self.config.implicit_index_creation {
                 return Err(OrchestratorError::Validation(format!(
                     "index '{index}' does not exist and this node does not create indexes \

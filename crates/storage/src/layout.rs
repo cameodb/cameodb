@@ -17,8 +17,31 @@ use crate::{IndexSchema, Registry, SchemaState, StoreError};
 /// because names also arrive from peers and from the command-line tools. A name starts with a
 /// letter or a digit, holds only letters, digits, `_`, `-` and `.`, has no `..`, and is at
 /// most 255 bytes. So it is always one normal path component, and never starts with `_`, the
-/// prefix a shard keeps for its own files.
+/// prefix a shard keeps for its own files. One `_` before such a name makes it a system index's
+/// ([`is_system_index`]), which has its directory elsewhere.
 pub fn index_name_problem(index: &str) -> Option<&'static str> {
+    if index.len() > 255 {
+        return Some("index name must not exceed 255 characters");
+    }
+    directory_name_problem(index.strip_prefix(SYSTEM_PREFIX).unwrap_or(index))
+}
+
+/// Whether `index` names a system index: one the node or an application on it keeps for itself,
+/// such as `_notes`. Stored, searched and compacted as any index is, but made only by declaring
+/// it, and reached only by a key that names it.
+pub fn is_system_index(index: &str) -> bool {
+    index.starts_with(SYSTEM_PREFIX)
+}
+
+/// What a system index's name starts with, and no other index's.
+const SYSTEM_PREFIX: char = '_';
+
+/// The directory in a shard that holds its system indexes, each under its name without the `_`.
+const SYSTEM_DIR: &str = "_system";
+
+/// What is wrong with `index` as the name of an index's directory, or `None`: the rule of
+/// [`index_name_problem`] for what follows a system index's `_`, and for any other name whole.
+fn directory_name_problem(index: &str) -> Option<&'static str> {
     if index.is_empty() {
         return Some("index name must not be empty");
     }
@@ -54,7 +77,40 @@ pub(crate) fn resolve_index_dir(base: &Path, index: &str) -> Result<PathBuf, Sto
             "'{index}': {problem}"
         )));
     }
-    Ok(base.join(index))
+    Ok(index_directory(base, index))
+}
+
+/// Where `shard` keeps `index`, whose name [`index_name_problem`] has passed: a system index in
+/// `_system/`, any other beside it.
+pub fn index_directory(shard: &Path, index: &str) -> PathBuf {
+    match index.strip_prefix(SYSTEM_PREFIX) {
+        Some(name) => shard.join(SYSTEM_DIR).join(name),
+        None => shard.join(index),
+    }
+}
+
+/// Every directory in `shard` named as an index's is, with the index it would be: those directly
+/// in the shard, and those in `_system/`. Whether an index is in it is the caller's to see.
+pub fn index_directories(shard: &Path) -> std::io::Result<Vec<(String, PathBuf)>> {
+    let mut found = Vec::new();
+    let mut list = |dir: &Path, prefix: &str| -> std::io::Result<()> {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir()
+                && let Some(name) = entry.file_name().to_str()
+                && directory_name_problem(name).is_none()
+            {
+                found.push((format!("{prefix}{name}"), entry.path()));
+            }
+        }
+        Ok(())
+    };
+    list(shard, "")?;
+    let system = shard.join(SYSTEM_DIR);
+    if system.is_dir() {
+        list(&system, "_")?;
+    }
+    Ok(found)
 }
 
 // ---- The shard's directory ---------------------------------------------------------------------
@@ -166,7 +222,7 @@ pub fn upgrade_shard(shard: &Path, quick_repair: bool) -> Result<bool, StoreErro
             let name = entry.file_name();
             let Some(name) = name
                 .to_str()
-                .filter(|name| index_name_problem(name).is_none())
+                .filter(|name| directory_name_problem(name).is_none())
             else {
                 return Err(upgrade_error(
                     shard,
@@ -292,7 +348,7 @@ fn read_old_shard_file(
         let entry = entry?;
         if entry.file_type()?.is_dir()
             && let Some(name) = entry.file_name().to_str()
-            && index_name_problem(name).is_none()
+            && directory_name_problem(name).is_none()
             && !rows.contains_key(name)
             && !(ignores_case && rows.keys().any(|row| row.eq_ignore_ascii_case(name)))
         {
@@ -318,7 +374,7 @@ fn read_old_shard_file(
         }
     }
     for index in &live {
-        if let Some(problem) = index_name_problem(index) {
+        if let Some(problem) = directory_name_problem(index) {
             return Err(upgrade_error(
                 shard,
                 &format!("the file holds an index named '{index}': {problem}"),
@@ -648,25 +704,12 @@ pub(crate) fn settle_shard(shard: &Path, registry: &Registry) -> Result<(), Stor
     let ignores_case = disk_ignores_case(shard, crate::registry::REGISTRY_FILE);
     let live: std::collections::HashSet<String> = registry.live_names()?.into_iter().collect();
     let mut adopted = Vec::new();
-    for entry in fs::read_dir(shard)? {
-        let entry = entry?;
-        if !entry.file_type()?.is_dir() {
-            continue;
-        }
-        let Some(name) = entry
-            .file_name()
-            .to_str()
-            .filter(|name| index_name_problem(name).is_none())
-            .map(str::to_string)
-        else {
-            continue;
-        };
+    for (name, dir) in index_directories(shard)? {
         if live.contains(&name)
             || (ignores_case && live.iter().any(|held| held.eq_ignore_ascii_case(&name)))
         {
             continue;
         }
-        let dir = entry.path();
         if !recorded && dir.join(crate::store::INDEX_STORE_FILE).exists() {
             adopted.push(name);
             continue;

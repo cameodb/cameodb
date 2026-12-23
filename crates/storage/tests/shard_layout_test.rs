@@ -661,12 +661,52 @@ fn a_dropped_index_is_its_directory_deleted() {
     assert_eq!(hits(&store, "short", "*"), 3);
 }
 
+/// A system index is an index like any other, in `_system/` under its name without the `_`: it
+/// shares nothing with an index of that name, a start finds it, and one the registry does not
+/// list is a drop to finish, there as beside it.
+#[test]
+fn a_system_index_has_its_directory_in_system_and_is_kept_and_dropped_as_any() {
+    let temp = TempDir::new().unwrap();
+    let shard = temp.path();
+    let store = open(shard);
+    fill(&store, "_notes", 12);
+    fill(&store, "notes", 5);
+    assert!(shard.join("_system/notes/store.redb").is_file());
+    assert!(shard.join("notes/store.redb").is_file());
+    assert_eq!(hits(&store, "_notes", "*"), 12);
+    assert_eq!(hits(&store, "notes", "*"), 5);
+    drop(store);
+
+    // Left by a drop that stopped before its directory was deleted.
+    std::fs::create_dir_all(shard.join("_system/gone")).unwrap();
+    let store = open(shard);
+    assert!(!shard.join("_system/gone").exists());
+    let mut names = store.get_index_names().unwrap();
+    names.sort();
+    assert_eq!(names, ["_notes", "notes"]);
+    assert_eq!(hits(&store, "_notes", "*"), 12);
+    assert_eq!(stored(&store, "_notes", 3), Some(body("_notes", 3)));
+
+    store.delete_index_data("notes", true).unwrap();
+    assert_eq!(hits(&store, "_notes", "*"), 12);
+    store.delete_index_data("_notes", true).unwrap();
+    assert!(!shard.join("_system/notes").exists());
+    drop(store);
+
+    // A registry lost with the shard's indexes in place takes them as they are.
+    let store = open(shard);
+    fill(&store, "_notes", 4);
+    drop(store);
+    std::fs::remove_file(shard.join("_registry.redb")).unwrap();
+    assert_eq!(hits(&open(shard), "_notes", "*"), 4);
+}
+
 #[test]
 fn the_storage_crate_refuses_a_name_the_http_rule_refuses() {
     let temp = TempDir::new().unwrap();
     let shard = temp.path();
     let store = open(shard);
-    for name in ["_registry.redb", "_migrating", "a..b", ".hidden", "a b"] {
+    for name in ["_", "__migrating", "_../a", "a..b", ".hidden", "a b"] {
         let refused = store.store_schema_and_cache(name, &IndexSchema::default());
         assert!(
             matches!(refused, Err(StoreError::InvalidIndexName(_))),

@@ -79,6 +79,13 @@ schema — so `write` includes minting indexes unless the node sets
 [Configuration](CONFIGURATION.md#authentication-security)). With that off, such a write is
 refused `400` and the index has to be created explicitly with `PUT /api/{index}/_config`.
 
+An index name starts with a letter or a digit and holds letters, digits, `_`, `-` and `.`. One `_`
+before such a name makes it a **system index**, such as `_notes`: every route takes it as any
+index, but it is created only with `PUT /api/_notes/_config`, and a key reaches it and sees it
+listed only when `allowed_indexes` names it (`403` otherwise; see
+[Configuration](CONFIGURATION.md#authentication-security)). In a cluster, declare one once every
+node runs 0.4.
+
 **Health is the one public data-plane route, and its body depends on who is asking.** (The OAuth
 endpoints are public too, when they are on; they answer the same to everyone.) An anonymous
 caller gets liveness only; presenting any valid key returns the full body:

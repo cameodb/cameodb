@@ -941,6 +941,20 @@ group written `@name` ([Groups of indexes](#groups-of-indexes-securitygroups)) �
 prefix needs no new key. A bare `*` is refused (omit the field to allow every index), and so is a
 `*` anywhere but the end.
 
+**A system index is reached only by naming it.** An index whose name starts with `_`, such as
+`_notes`, is one an application or the node keeps for itself. A key with no `allowed_indexes`
+reaches every index but those, whatever its role, and does not see them listed. To reach both,
+write `*` beside the name — the one place it is taken, where it means every index that is not a
+system one:
+
+```toml
+allowed_indexes = ["*", "_notes"]    # every ordinary index, and _notes
+allowed_indexes = ["_notes"]         # _notes alone
+```
+
+`_*` is every system index. A provisioner grants one only if its own list names it. With
+`enabled = false` a system index is open, as every index is.
+
 **`index_overrides` reduces a key on one index.** The case it exists for is a `writer` that
 must be read-only on a single sensitive index while keeping write everywhere else — one key
 instead of two, and no fourth role:
@@ -990,7 +1004,8 @@ disk with arbitrarily many indexes. Set it `false` where creating indexes must b
 decision: a write to an index with no schema anywhere is then refused `400` naming the remedy,
 and the index has to be created with `PUT /api/{index}/_config` — the `index-admin`
 capability's route. The setting decides what a write may cause, so it holds whoever sends the
-write, key or no key.
+write, key or no key. A system index (`_<name>`) is never created by a write, whatever the
+setting says.
 
 The config is validated even when `enabled = false`, so a key stanza cannot be wrong in a way
 you only discover on the day you turn authentication on. These all refuse to start:
@@ -1002,7 +1017,8 @@ you only discover on the day you turn authentication on. These all refuse to sta
 - two keys with the same `key_id`, the hash's first eight hex characters — revocation and the
   audit trail go by it; mint one of the two again
 - `allowed_indexes = []`, which reads as "no restriction" but means "no index at all"
-- `allowed_indexes` holding a bare `*`, or a `*` that is not at the end
+- `allowed_indexes` holding a bare `*` with no system index beside it, or a `*` that is not at
+  the end
 - an `index_overrides` entry that grants more than the key's own role
 - an `index_overrides` entry naming an index outside `allowed_indexes`
 - an `index_overrides` entry no index can match, such as `"a b"` or `"*"`

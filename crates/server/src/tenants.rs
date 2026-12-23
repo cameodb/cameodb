@@ -799,6 +799,11 @@ impl TenantStore {
         // As on mint: the pattern's own fault, before anything is written.
         if let Some(list) = &patch.allowed_indexes {
             crate::auth::IndexScope::parse(list, &self.groups()).map_err(TenantError::Refused)?;
+            if list.iter().any(|entry| entry.trim() == "*") {
+                return Err(TenantError::Refused(
+                    "'*' widens a key to every index, and that is a new key".to_string(),
+                ));
+            }
         }
         // Written as UTC to the second, whatever offset it came in, so a listing reads alike.
         let expires_at = match &patch.expires_at {
@@ -970,7 +975,11 @@ impl TenantStore {
         }
         // Every tenant has a scope (`<tenant>-*` when it declares none), so only a key in the
         // keys file can reach every index.
-        if spec.role == Role::Maintainer && tenant.is_none() && spec.allowed_indexes.is_none() {
+        let every = match &spec.allowed_indexes {
+            None => true,
+            Some(list) => list.iter().any(|entry| entry.trim() == "*"),
+        };
+        if spec.role == Role::Maintainer && tenant.is_none() && every {
             return Err(TenantError::Forbidden(
                 "a maintainer key outside a tenant needs allowed_indexes: one reaching every \
                  index could drop every index"
@@ -2618,6 +2627,12 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, TenantError::Forbidden(_)), "{err}");
+        let err = node
+            .store
+            .create_key(user("ops", Role::Maintainer, Some(&["*", "_notes"])), None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, TenantError::Forbidden(_)), "{err}");
         assert!(!node.root.join("keys.d/keys.toml").exists());
 
         let minted = node
@@ -2630,6 +2645,20 @@ mod tests {
         assert_eq!(entry.role(), Role::Maintainer);
         assert!(entry.has_on(crate::auth::Capability::IndexAdmin, "docs-hr"));
         assert!(!entry.allows_index("wiki"));
+        let err = node
+            .store
+            .update_key(
+                &minted.key_id,
+                KeyPatch {
+                    allowed_indexes: Some(vec!["*".to_string(), "_notes".to_string()]),
+                    ..Default::default()
+                },
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, TenantError::Refused(_)), "{err}");
 
         // A tenant's scope bounds a key with no list of its own.
         node.store

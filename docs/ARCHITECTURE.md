@@ -119,15 +119,21 @@ To solve the trade-off between Search (Tantivy) and Retrieval (Redb), both engin
 ├── {index_name_1}/     # One directory per index
 │   ├── store.redb     # The index's redb file: data, WAL, schema row, checkpoint, dictionary
 │   └── meta.json, …   # Its Tantivy segments, beside it
-└── {index_name_2}/
-    └── …
+├── {index_name_2}/
+│   └── …
+└── _system/            # The system indexes, each under its name without the `_`
+    └── {name}/         # The index `_{name}`
+        └── …
 ```
 
 Each index has its own redb file, so a drop is a marker in the registry followed by deleting the
 index's directory, an index's size is the size of its files, and a durable commit flushes only
 its own index. A file opens with the index's writer or reader and closes when the open-index
 cap evicts it. A name at the shard level that starts with `_` is the shard's own; an index name
-starts with a letter or a digit, and the storage crate refuses any other. A shard kept in the
+starts with a letter or a digit, after one `_` for a system index, and the storage crate refuses
+any other. A system index (`_notes`) is one an application or the node keeps for itself: its
+documents are placed, searched and compacted as any index's, but no write creates it and only a
+key that names it reaches it. A shard kept in the
 0.3 layout (one `store.redb` for every index, the Tantivy indexes under `indices/`) is upgraded
 in place on the first start of a 0.4 node, or ahead of it by `cameodb migrate`.
 

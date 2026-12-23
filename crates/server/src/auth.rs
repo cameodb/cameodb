@@ -480,7 +480,8 @@ impl TenantReach {
 ///
 /// One type for a key's `allowed_indexes` and a tenant's, so both follow one matching rule. A
 /// bare `*` is refused — omitting the field already means every index, and a second spelling of
-/// "no restriction" would read as a restriction. A `*` anywhere but the end is refused too:
+/// "no restriction" would read as a restriction — unless a system index is named beside it: `*`
+/// is every index but those, and that pair is the one way to reach both. A `*` anywhere but the end is refused too:
 /// index names are routing keys, not file names, and a prefix is the one shape a tenant's
 /// namespace needs.
 ///
@@ -513,15 +514,15 @@ impl fmt::Display for ScopePattern {
 enum IndexPattern {
     Exact(String),
     Prefix(String),
+    /// `*`: every index but the system ones ([`storage::is_system_index`]).
+    Every,
 }
 
 impl IndexPattern {
     /// `field` names the setting in a refusal: `allowed_indexes` or `allowed_tenants`.
     fn parse(raw: &str, field: &str) -> Result<Self, String> {
         match raw.strip_suffix('*') {
-            Some("") => Err(format!(
-                "'*' alone is not a scope; omit {field} to allow every one"
-            )),
+            Some("") => Err(every_alone(field)),
             Some(prefix) if prefix.contains('*') => Err(format!(
                 "'{raw}': `*` is accepted only once, at the end, as a prefix"
             )),
@@ -537,6 +538,7 @@ impl IndexPattern {
         match self {
             Self::Exact(name) => name == index,
             Self::Prefix(prefix) => index.starts_with(prefix.as_str()),
+            Self::Every => !storage::is_system_index(index),
         }
     }
 
@@ -546,6 +548,8 @@ impl IndexPattern {
             (Self::Exact(a), Self::Exact(b)) => a == b,
             (Self::Exact(_), Self::Prefix(_)) => false,
             (Self::Prefix(a), Self::Exact(b) | Self::Prefix(b)) => b.starts_with(a.as_str()),
+            (Self::Every, other) => !other.is_system(),
+            (_, Self::Every) => false,
         }
     }
 
@@ -558,8 +562,22 @@ impl IndexPattern {
             (Self::Prefix(a), Self::Prefix(b)) => {
                 a.starts_with(b.as_str()) || b.starts_with(a.as_str())
             }
+            (Self::Every, other) | (other, Self::Every) => !other.is_system(),
         }
     }
+
+    /// Whether this names system indexes, and so no other kind: no pattern reaches both.
+    fn is_system(&self) -> bool {
+        match self {
+            Self::Exact(text) | Self::Prefix(text) => storage::is_system_index(text),
+            Self::Every => false,
+        }
+    }
+}
+
+/// Why `*` is refused where nothing beside it says what it leaves out.
+fn every_alone(field: &str) -> String {
+    format!("'*' alone is not a scope; omit {field} to allow every one")
 }
 
 impl fmt::Display for IndexPattern {
@@ -567,6 +585,7 @@ impl fmt::Display for IndexPattern {
         match self {
             Self::Exact(name) => f.write_str(name),
             Self::Prefix(prefix) => write!(f, "{prefix}*"),
+            Self::Every => f.write_str("*"),
         }
     }
 }
@@ -608,12 +627,20 @@ impl IndexScope {
                         via: Some(group.to_string()),
                     }));
                 }
+                (None, Some(_)) if entry == "*" => patterns.push(ScopePattern {
+                    pattern: IndexPattern::Every,
+                    via: None,
+                }),
                 (None, _) => patterns.push(ScopePattern {
                     pattern: IndexPattern::parse(entry, field)?,
                     via: None,
                 }),
             }
             written.push(entry.to_string());
+        }
+        let every = patterns.iter().any(|p| p.pattern == IndexPattern::Every);
+        if every && !patterns.iter().any(|p| p.pattern.is_system()) {
+            return Err(every_alone(field));
         }
         if patterns.is_empty() {
             return Err(format!(
@@ -629,6 +656,13 @@ impl IndexScope {
     /// a group name is checked as a name. The loader resolves the groups.
     pub(crate) fn check_written(list: &[String]) -> Result<(), String> {
         let mut any = false;
+        let entries = || list.iter().map(|entry| entry.trim());
+        // A group may be what names a system index, which only the loader can tell.
+        if entries().any(|entry| entry == "*")
+            && !entries().any(|entry| entry.starts_with('@') || storage::is_system_index(entry))
+        {
+            return Err(every_alone("allowed_indexes"));
+        }
         for entry in list.iter().map(|entry| entry.trim()) {
             if entry.is_empty() {
                 continue;
@@ -638,6 +672,7 @@ impl IndexScope {
                     return Err(format!("'{entry}' is not a group name: {GROUP_NAME_RULE}"));
                 }
                 Some(_) => {}
+                None if entry == "*" => {}
                 None => {
                     IndexPattern::parse(entry, "allowed_indexes")?;
                 }
@@ -652,6 +687,17 @@ impl IndexScope {
             );
         }
         Ok(())
+    }
+
+    /// What no list reaches: every index but the system ones, which are reached by name alone.
+    fn unlisted() -> Self {
+        Self {
+            patterns: vec![ScopePattern {
+                pattern: IndexPattern::Every,
+                via: None,
+            }],
+            written: vec!["*".to_string()],
+        }
     }
 
     pub fn allows(&self, index: &str) -> bool {
@@ -850,7 +896,10 @@ fn member_pattern(entry: &str) -> Result<IndexPattern, String> {
     let pattern = IndexPattern::parse(entry, "indexes")?;
     let text = match &pattern {
         IndexPattern::Exact(name) => name,
+        // `_*`, every system index, is a prefix no name could be.
+        IndexPattern::Prefix(prefix) if prefix == "_" => return Ok(pattern),
         IndexPattern::Prefix(prefix) => prefix,
+        IndexPattern::Every => return Ok(pattern),
     };
     if let Some(problem) = storage::index_name_problem(text) {
         return Err(format!("'{entry}' can match no index ({problem})"));
@@ -1325,6 +1374,17 @@ impl SecurityConfig {
                 // reads as protection and provides none, which is worse than absent. One that
                 // reaches some of the key's indexes protects those. The tenant's scope is
                 // checked below, once the tenant is known.
+                if allowed_indexes.is_none()
+                    && entry.tenant.is_none()
+                    && !IndexScope::unlisted().reaches_any(&patterns)
+                {
+                    bail!(
+                        "{origin}: index_overrides names '{index}', a system index, which a key \
+                         reaches only by naming it. The override protects nothing — set \
+                         allowed_indexes = [\"*\", \"{index}\"] to reach it, or remove the \
+                         override"
+                    );
+                }
                 if let Some(allowed) = &allowed_indexes
                     && !allowed.reaches_any(&patterns)
                 {
@@ -1898,7 +1958,13 @@ impl KeyEntry {
     /// name indexes that need no encoding — and an encoded request for one of them is
     /// refused rather than allowed, which is the direction to fail in. Decoding here instead
     /// would mean comparing against a different string than the router hands the handler.
+    ///
+    /// A system index is reached only where the key's list or its tenant's names it, so not by a
+    /// key with neither.
     pub fn allows_index(&self, index: &str) -> bool {
+        if !self.is_index_scoped() {
+            return IndexScope::unlisted().allows(index);
+        }
         self.allowed_indexes
             .as_ref()
             .is_none_or(|own| own.allows(index))
@@ -1964,7 +2030,7 @@ impl KeyEntry {
 
     /// What of `grant` lies outside this key's own scope, when this key — a provisioner —
     /// would hand `grant` to another key, a tenant or a group. `None` is no list: every index.
-    /// A key with no scope may grant anything; a list that does not parse is the store's to
+    /// A key with no scope may grant anything but a system index, which it does not reach; a list that does not parse is the store's to
     /// refuse, with its own reason. The groups `grant` names are expanded with `groups`, so a
     /// group reaching past this key's scope is outside it.
     ///
@@ -1978,13 +2044,13 @@ impl KeyEntry {
         groups: &IndexGroups,
         tenant: Option<&str>,
     ) -> Option<String> {
-        if !self.is_index_scoped() {
-            return None;
-        }
-        let Some(list) = grant else {
-            return Some("every index".to_string());
+        let grant = match grant {
+            None => IndexScope::unlisted(),
+            Some(list) => IndexScope::parse(list, groups).ok()?,
         };
-        let grant = IndexScope::parse(list, groups).ok()?;
+        if !self.is_index_scoped() {
+            return IndexScope::unlisted().first_outside(&grant);
+        }
         let of_tenant = if tenant.is_some() && tenant == self.tenant.as_deref() {
             self.tenant_reach()
         } else {
@@ -1994,6 +2060,10 @@ impl KeyEntry {
             .into_iter()
             .flatten()
             .find_map(|own| own.first_outside(&grant))
+            .map(|outside| match outside.as_str() {
+                "'*'" => "every index".to_string(),
+                _ => outside,
+            })
     }
 
     /// True when this key may manage only some tenants: by `allowed_tenants`, or as a tenant
@@ -3914,6 +3984,70 @@ mod tests {
             overridden(&[("@other", Role::Reader)], &[("other", &["beta-x"])]).unwrap_err()
         );
         assert!(err.contains("which is not in allowed_indexes"), "{err}");
+    }
+
+    /// A system index is reached by a key that names it, and by no other: not by one with no
+    /// list, whatever its role, nor through a prefix or `*`.
+    #[test]
+    fn a_system_index_is_reached_only_by_name() {
+        let load = |scope: Option<&[&str]>| {
+            grouped(
+                &[("desk", &["_notes", "wiki"])],
+                scoped(&[], vec![tenant_key(Role::Admin, None, scope)]),
+            )
+            .load_keyring()
+        };
+        for (scope, reached, refused) in [
+            (None, &["docs"][..], &["_notes"][..]),
+            (Some(&["n*"][..]), &["notes"], &["_notes"]),
+            (Some(&["_notes"]), &["_notes"], &["docs", "_notes2"]),
+            (Some(&["*", "_notes"]), &["docs", "_notes"], &["_other"]),
+            (Some(&["*", "_n*"]), &["docs", "_notes"], &["_other"]),
+            (Some(&["*", "_*"]), &["docs", "_notes", "_other"], &[]),
+            (Some(&["*", "@desk"]), &["docs", "_notes"], &["_other"]),
+        ] {
+            let ring = load(scope).unwrap();
+            let entry = &ring.entries()[0];
+            for index in reached {
+                assert!(entry.allows_index(index), "{scope:?} {index}");
+            }
+            for index in refused {
+                assert!(!entry.allows_index(index), "{scope:?} {index}");
+            }
+        }
+        // `*` says nothing without a system index beside it.
+        for scope in [&["*"][..], &["*", "docs"]] {
+            let err = format!("{:#}", load(Some(scope)).unwrap_err());
+            assert!(err.contains("'*' alone is not a scope"), "{err}");
+            assert!(IndexScope::check_written(&list(scope)).is_err());
+        }
+        assert!(IndexScope::check_written(&list(&["*", "_notes"])).is_ok());
+
+        // What a key does not reach is not its to grant.
+        let outside = |own: Option<&[&str]>, grant: Option<&[&str]>| {
+            let ring = load(own).unwrap();
+            ring.entries()[0].grant_outside(grant.map(list).as_deref(), ring.groups(), None)
+        };
+        assert_eq!(outside(None, None), None);
+        assert_eq!(outside(None, Some(&["docs"])), None);
+        assert_eq!(outside(None, Some(&["_notes"])).unwrap(), "'_notes'");
+        assert_eq!(outside(None, Some(&["*", "_n*"])).unwrap(), "'_n*'");
+        assert_eq!(outside(Some(&["*", "_notes"]), None), None);
+        assert_eq!(outside(Some(&["*", "_notes"]), Some(&["_notes"])), None);
+        assert_eq!(outside(Some(&["_notes"]), None).unwrap(), "every index");
+
+        // An override of one the key does not reach protects nothing.
+        let mut admin = tenant_key(Role::Admin, None, None);
+        admin.index_overrides = Some([("_notes".to_string(), Role::Reader)].into());
+        let err = format!(
+            "{:#}",
+            scoped(&[], vec![admin.clone()]).load_keyring().unwrap_err()
+        );
+        assert!(err.contains("a system index"), "{err}");
+        admin.allowed_indexes = Some(list(&["*", "_notes"]));
+        let ring = scoped(&[], vec![admin]).load_keyring().unwrap();
+        assert!(!ring.entries()[0].has_on(Capability::Write, "_notes"));
+        assert!(ring.entries()[0].has_on(Capability::Write, "docs"));
     }
 
     /// A scope names groups as `@name`; the gate sees the members, a listing sees the name.

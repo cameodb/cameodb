@@ -57,14 +57,17 @@ mod index_dir_tests {
     }
 
     /// Every name the HTTP routes refuse is refused here too: names reach storage from peers
-    /// and the command-line tools as well. A name starting with `_` would sit beside the
-    /// shard's own files, which start with `_`.
+    /// and the command-line tools as well. The shard's own files start with `_`, and no index's
+    /// directory sits beside them under such a name: a system index's is in `_system/`.
     #[test]
     fn refuses_what_the_http_rule_refuses() {
         let long = "a".repeat(256);
         for name in [
-            "_registry.redb",
-            "_migrating",
+            "_",
+            "__migrating",
+            "_-bad",
+            "_..",
+            "_a/b",
             "-bad",
             ".bad",
             "a..b",
@@ -83,6 +86,12 @@ mod index_dir_tests {
             );
         }
         assert!(resolve_index_dir(base(), &"a".repeat(255)).is_ok());
+        for name in ["registry.redb", "migrating", "system", "notes"] {
+            assert_eq!(
+                resolve_index_dir(base(), &format!("_{name}")).unwrap(),
+                base().join("_system").join(name)
+            );
+        }
         for name in [
             "indices",
             "registry.redb",
