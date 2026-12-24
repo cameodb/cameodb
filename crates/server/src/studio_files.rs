@@ -40,6 +40,7 @@ const BUILT_IN: &[(&str, &[u8])] = &[
     (INDEX, include_bytes!("../studio/index.html")),
     ("studio.js", include_bytes!("../studio/studio.js")),
     ("agents.js", include_bytes!("../studio/agents.js")),
+    ("files.js", include_bytes!("../studio/files.js")),
     ("studio.css", include_bytes!("../studio/studio.css")),
     (CUSTOM_CSS, include_bytes!("../studio/custom.css")),
     ("favicon.svg", include_bytes!("../studio/favicon.svg")),
@@ -209,11 +210,53 @@ fn files_of(record: &str) -> Result<BTreeMap<String, File>, String> {
     Ok(files)
 }
 
+/// What `sheet` loads that the browser would not: anything not on this node, and a file beside it
+/// that is not there.
+fn css_warnings(name: &str, sheet: &str, there: impl Fn(&str) -> bool) -> Vec<String> {
+    let quoted = |rest: &str| {
+        let rest = rest.trim_start();
+        let end = rest.trim_start_matches(['"', '\'']);
+        end.split(['"', '\'', ')', ';', '\n'])
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_string()
+    };
+    let imports = sheet
+        .split("@import")
+        .skip(1)
+        .map(str::trim_start)
+        .filter(|rest| !rest.starts_with("url("));
+    let named = sheet.split("url(").skip(1).chain(imports).map(quoted);
+    named
+        .filter_map(|target| {
+            if target.contains(':') || target.starts_with("//") {
+                let shown: String = target.chars().take(60).collect();
+                Some(format!(
+                    "'{name}' loads '{shown}', which the browser refuses: Studio's files come from \
+                     the node alone"
+                ))
+            } else if target.is_empty() || target.contains(['/', '#', '?']) || there(&target) {
+                None
+            } else {
+                Some(format!(
+                    "'{name}' loads '{target}', and there is no such file"
+                ))
+            }
+        })
+        .collect()
+}
+
 /// Whether `record` may stand: why not, or what its writer should look at again.
 pub fn check_record(record: &str) -> Result<Vec<String>, String> {
     let files = files_of(record)?;
     let mut warnings = Vec::new();
+    let there = |named: &str| files.contains_key(named) || built_in(named).is_some();
     for (name, file) in &files {
+        if name.ends_with(".css") {
+            let sheet = String::from_utf8_lossy(&file.body);
+            warnings.extend(css_warnings(name, &sheet, there));
+        }
         if !name.ends_with(".html") {
             continue;
         }
@@ -235,7 +278,7 @@ pub fn check_record(record: &str) -> Result<Vec<String>, String> {
             }
         }
         for named in names_in(&page) {
-            if !files.contains_key(named) && built_in(named).is_none() {
+            if !there(named) {
                 warnings.push(format!(
                     "'{name}' loads '{named}', and there is no such file"
                 ));
@@ -391,7 +434,7 @@ mod tests {
     /// write.
     #[test]
     fn nothing_in_the_page_needs_what_the_policy_refuses() {
-        for name in [INDEX, "studio.js", "agents.js"] {
+        for name in [INDEX, "studio.js", "agents.js", "files.js"] {
             let text = text(name);
             for inline in [
                 " style=\"",
@@ -405,8 +448,8 @@ mod tests {
                 assert!(!text.contains(inline), "{name} holds {inline:?}");
             }
         }
-        assert_eq!(text(INDEX).matches("<script").count(), 2);
-        assert_eq!(text(INDEX).matches("<script src=\"").count(), 2);
+        assert_eq!(text(INDEX).matches("<script").count(), 3);
+        assert_eq!(text(INDEX).matches("<script src=\"").count(), 3);
     }
 
     /// Everything the page loads is one of the files served beside it, and its own sheet is last.
@@ -417,7 +460,7 @@ mod tests {
         for name in &named {
             assert!(built_in(name).is_some(), "{name}");
         }
-        assert!(named.len() >= 6, "read {named:?} of the page's files");
+        assert!(named.len() >= 7, "read {named:?} of the page's files");
         let sheets: Vec<_> = named.iter().filter(|name| name.ends_with(".css")).collect();
         assert_eq!(sheets.last(), Some(&&CUSTOM_CSS));
         // What is compiled in passes the check a change does.
@@ -486,6 +529,18 @@ mod tests {
         assert!(warnings.iter().any(|w| w.contains("'mine.js'")));
         let whole = [(INDEX, page), ("mine.js", "z()")];
         assert_eq!(check_record(&record(&whole)).unwrap().len(), 3);
+
+        let sheet = r#"@import "https://fonts.example/x.css"; @import url('//cdn.example/y.css');
+            @font-face { src: url(ours.woff2) format("woff2"), url("mine.woff2"); }
+            .a { background: url( data:image/png;base64,AAAA ); mask: url(#m) }
+            .b { background: url(favicon.svg) }"#;
+        let files = [("ours.woff2", "AAAA"), (CUSTOM_CSS, sheet)];
+        let files: BTreeMap<_, _> = files.into_iter().collect();
+        let warnings = check_record(&serde_json::to_string(&files).unwrap()).unwrap();
+        assert_eq!(warnings.len(), 4, "{warnings:?}");
+        for named in ["fonts.example", "cdn.example", "'mine.woff2'", "data:image"] {
+            assert!(warnings.iter().any(|w| w.contains(named)), "{named}");
+        }
     }
 
     /// When a set is served: on the files it was made over, or on any when it replaces none; and

@@ -639,7 +639,7 @@ first written down here, so the chronology stays visible under the cost ordering
 | [Z2](docs/ROADMAP-ARCHIVE.md#z2--the-_system-store-and-its-indexes) | The `_system` store and its indexes — `_<name>` indexes reached only by name, and the node's own settings, changes only; done 2026-12-23 | — | 2026-12-23 | ✅ |
 | [Z3](docs/ROADMAP-ARCHIVE.md#z3--mcp-texts-edited-without-a-build) | MCP texts edited without a build — `cameodb mcp` and `/_mcp/texts`, applied on every node; done 2026-12-23 | — | 2026-12-23 | ✅ |
 | [Z4](docs/ROADMAP-ARCHIVE.md#z4--answer-shapes-declared-not-compiled) | Answer shapes declared, not compiled — default `fields`, `limit`, `chars`, a note and hints on or off, for all indexes and per index where one differs; `cameodb mcp shape` and `/_mcp/shapes`; done 2026-12-23 | — | 2026-12-23 | ✅ |
-| [Z5](docs/ROADMAP-ARCHIVE.md#z5--studio-served-by-the-node) | Studio served by the node — compiled in, with pages for the MCP texts and answer shapes, and its files changed with `cameodb studio` and `/_studio/files`; done 2026-12-24 | — | 2026-12-23 | ✅ |
+| [Z5](docs/ROADMAP-ARCHIVE.md#z5--studio-served-by-the-node) | Studio served by the node — compiled in, with pages for the MCP texts and answer shapes, and its files changed on its own page, with `cameodb studio` and `/_studio/files`; done 2026-12-24 | — | 2026-12-23 | ✅ |
 | [Z6](#z6--saved-queries-as-mcp-tools) | Saved queries as MCP tools — not in 0.4.0 | — | 2026-12-23 | 📋 |
 | [Z7](#z7--a-notebook-on-the-system-store) | A notebook on the system store — an experiment first | — | 2026-12-23 | 📋 |
 

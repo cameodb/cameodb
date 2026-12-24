@@ -158,6 +158,7 @@ async fn a_node_with_keys_serves_the_page_to_anyone_and_its_data_to_nobody() {
         ("/studio/index.html", "text/html", "studio.js"),
         ("/studio/studio.js", "text/javascript", "'use strict'"),
         ("/studio/agents.js", "text/javascript", "'use strict'"),
+        ("/studio/files.js", "text/javascript", "'use strict'"),
         ("/studio/studio.css", "text/css", "--accent"),
         ("/studio/favicon.svg", "image/svg+xml", "<svg"),
     ] {

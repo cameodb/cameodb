@@ -10557,7 +10557,7 @@ that name no fields, on indexes of wide or long documents.
 
 ### Z5 — Studio served by the node
 
-✅ **Done 2026-12-24, for 0.4.0.** In three parts.
+✅ **Done 2026-12-24, for 0.4.0.** In four parts.
 
 **Served, 2026-12-23.** Compiled in from `crates/server/studio` and served at `/studio/` from the
 node's own port, so no proxy and no CORS. The page is public and holds no data; the key is pasted and
@@ -10587,6 +10587,16 @@ node, with no build and no restart.
   leave a script there that is later handed every user's key.
 - *Not editable:* the content policy, and `/studio-builtin/`, which serves the compiled-in files
   whatever was changed.
+
+**A page for them, 2026-12-24.** "Studio" in the sidebar: what is changed and whether it is served,
+each file compared with the node's own, the earlier sets, and accept, restore and reset.
+
+- *`custom.css` alone is edited there.* A script is written in an editor and tried before it is sent,
+  so the page gives the `pull` and `push` commands for the rest.
+- *What is typed is shown in that window only*, on every page of it, until it is saved. At
+  `/studio-builtin/` nothing is put on, so a style that hides the page can be mended there.
+- *Read only while changed files are switched off.* Saving it would send the others along and so
+  accept them without a word.
 
 **Checked:** a set of the largest size with ten before it reaches a node that was down; two builds
 with different files on one data directory, forth and back; a folder pulled from one version refused

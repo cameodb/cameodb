@@ -39,20 +39,42 @@ function pairUp(a, b) {
   return out.concat(a.slice(a.length - e).map(t => [' ', t]));
 }
 const linesBetween = (from, to) => pairUp(from.split('\n'), to.split('\n'));
-function compareHtml(from, to) {
+// With `around`, that many lines on each side of a difference, and how many alike were left out.
+function compareHtml(from, to, around) {
   const runs = linesBetween(from, to), out = [];
+  const shown = around == null ? null : runs.map((_, i) => runs.slice(Math.max(0, i - around), i + around + 1).some(r => r[0] !== ' '));
   const line = (sign, html) => out.push(`<div class="dl${sign === '+' ? ' add' : sign === '-' ? ' del' : ''}"><span class="dg">${sign === '-' ? '−' : sign === '+' ? '+' : ''}</span><span class="grow">${html}</span></div>`);
   for (let k = 0; k < runs.length;) {
+    if (shown && !shown[k]) {
+      const at = k;
+      while (k < runs.length && !shown[k]) k++;
+      out.push(`<div class="dl gap">${plural(k - at, 'line')} alike</div>`); continue;
+    }
     if (runs[k][0] === ' ') { line(' ', esc(runs[k++][1])); continue; }
     const del = [], add = [];
     while (k < runs.length && runs[k][0] !== ' ') (runs[k][0] === '-' ? del : add).push(runs[k++][1]);
-    const words = del.map((d, n) => (d && add[n] ? pairUp(d.split(/(\s+)/), add[n].split(/(\s+)/)) : null));
+    // Word by word only where most of the line stayed: otherwise it is another line.
+    const words = del.map((d, n) => {
+      const pairs = d && add[n] ? pairUp(d.split(/(\s+)/), add[n].split(/(\s+)/)) : [], same = pairs.reduce((s, p) => s + (p[0] === ' ' ? p[1].trim().length : 0), 0);
+      return same * 2 > Math.min(d.length, add[n]?.length ?? 0) ? pairs : null;
+    });
     const marked = (pairs, sign, whole) => (pairs ? pairs.filter(p => p[0] === ' ' || p[0] === sign).map(p => (p[0] === sign ? `<mark>${esc(p[1])}</mark>` : esc(p[1]))).join('').replaceAll('</mark><mark>', '') : esc(whole));
     del.forEach((d, n) => line('-', marked(words[n], '-', d)));
     add.forEach((a, n) => line('+', marked(words[n], '+', a)));
   }
   return out.join('');
 }
+
+// What a change that was made came to. One that could not reach every node is not finished; the
+// same request again finishes it.
+function saidOf(r, flash) {
+  const missed = r.data.missed || [], n = r.data.nodes;
+  flash.textContent = missed.length ? '' : n > 1 ? `Saved on ${n} of ${n} nodes` : 'Saved';
+  return [...missed.map(m => [`Node ${m.node} did not take it:`, `${m.reason}. It takes what it missed when it connects again.`]), ...(r.data.warnings || []).map(w => ['Look at this again:', w])]
+    .map(([t, d]) => notice(esc(t), esc(d))).join('');
+}
+// Changed by someone else since it was read: what was typed stays, over what is there now.
+const notSaved = r => (r.status === 412 ? notice('This was changed since you opened it.', 'What you typed is kept here. Compare it with what is there now, then save again.') : notice('It was not saved.', esc(errorOf(r)), 'bad'));
 
 const agents = {
   seq: 0, busy: false, off: false, refused: null,
@@ -123,13 +145,6 @@ const agents = {
     put($('#a-alert'), answers ? '' : alert(lost, 'a-pick', 'Correct', `<b>${plural(lost.length, 'edited text')} ${lost.length === 1 ? 'is' : 'are'} not sent.</b> This version of the node does not accept ${lost.length === 1 ? 'it' : 'them'}, and agents get the default.`)
       + alert(old, 'a-compare', 'Compare', `<b>The default changed under ${plural(old.length, 'text')} you edited.</b> Yours ${old.length === 1 ? 'is' : 'are'} still what agents get. Compare the two, then keep yours or take the new default.`));
     this.count();
-  },
-  // A change that could not reach every node is not finished; the same request again finishes it.
-  told(r) {
-    const missed = r.data.missed || [], n = r.data.nodes;
-    $('#a-flash').textContent = missed.length ? '' : n > 1 ? `Saved on ${n} of ${n} nodes` : 'Saved';
-    return [...missed.map(m => [`Node ${m.node} did not take it:`, `${m.reason}. It takes what it missed when it connects again.`]), ...(r.data.warnings || []).map(w => ['Look at this again:', w])]
-      .map(([t, d]) => notice(esc(t), esc(d))).join('');
   },
 
   // ---------- texts
@@ -246,11 +261,9 @@ const agents = {
     this.busy = false;
     if (r.ok) this.drafts.delete(name);
     if (!$('#a-text') || this.text?.name !== name) { if (r.ok) this.texts.set(name, { ...this.texts.get(name), ...view(r.data) }); this.count(); return; }
-    this.said = r.ok ? { of: name, html: this.told(r) } : { of: name, error: this.failed(r) };
+    this.said = r.ok ? { of: name, html: saidOf(r, $('#a-flash')) } : { of: name, error: notSaved(r) };
     if (r.ok || r.status === 412) await this.read(name); else this.sync();
   },
-  // Changed by someone else since it was read: what was typed stays, over what is sent now.
-  failed: r => (r.status === 412 ? notice('This was changed since you opened it.', 'What you typed is kept here. Compare it with what is sent now, then save again.') : notice('It was not saved.', esc(errorOf(r)), 'bad')),
 
   // ---------- answers
   // What is set here, as edited; else what is set for all indexes; else the node's default.
@@ -359,7 +372,7 @@ const agents = {
     this.busy = false;
     if (r.ok) this.shapeDrafts.delete(n);
     if (!$('#s-panel') || this.shape?.index !== n) { if (r.ok) this.shapes.set(n, r.data); this.count(); return; }
-    this.said = r.ok ? { of: n, html: this.told(r) } : { of: n, error: this.failed(r) };
+    this.said = r.ok ? { of: n, html: saidOf(r, $('#a-flash')) } : { of: n, error: notSaved(r) };
     if (r.ok || r.status === 412) await this.readShape(n); else this.syncShape();
   },
 

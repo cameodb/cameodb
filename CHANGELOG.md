@@ -186,6 +186,10 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
   - Its files are public and hold no data. What the page shows it asks of the API, with the key its
     user pastes, which is kept for the browser tab; `/_admin/*` figures appear for a key with
     `node-admin`.
+  - **Its Studio page edits its own looks**, for a key with `node-admin`: `custom.css`, shown in the
+    editor's window while it is typed and to everybody once saved. It also shows which files are
+    changed, compares them with the node's own, restores an earlier set, and accepts or resets one an
+    upgrade switched off.
   - **Its files can be changed**, on every node, with no build and no restart: `cameodb studio
     pull|push|status|accept|restore|reset`, `/_studio/files` and the SDK's `studio_files`, with a key
     holding `node-admin`. `custom.css`, empty and loaded last, is for a change of looks. An upgrade

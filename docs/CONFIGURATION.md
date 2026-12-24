@@ -550,9 +550,9 @@ enabled = true   # left out, it follows the profile: served, except under "exter
 
 CameoDB Studio is the browser workbench the node serves at `/studio/`, compiled into the binary:
 search and browse an index, read a record, look through a schema, watch the node's load, memory and
-storage, and edit [what an agent is told](MCP.md#editing-what-an-agent-is-told) and
-[what an index answers it](MCP.md#setting-what-an-index-answers). It changes no document, schema or
-key. `/` leads to it.
+storage, and edit [what an agent is told](MCP.md#editing-what-an-agent-is-told),
+[what an index answers it](MCP.md#setting-what-an-index-answers) and
+[its own looks](#changing-studios-files). It changes no document, schema or key. `/` leads to it.
 
 - **The files are public and hold no data.** They are the same on every node, and an admin may
   [change them](#changing-studios-files). Whatever the page shows, it asks of this API from the
@@ -581,6 +581,11 @@ key. `/` leads to it.
 Studio's page, scripts and styles can be replaced, and files added, without a build or a restart, on
 every node of a cluster. It needs a key with `node-admin`.
 
+**In Studio**, the page of the same name shows which files are changed and whether they are served,
+compares each with the node's own, restores an earlier set and resets. `custom.css` is edited there:
+what you type is shown in your own window at once, and to everybody once it is saved. The other files
+are changed in a folder, **with the client**:
+
 ```bash
 cameodb studio pull look              # the files, into the folder look
 $EDITOR look/custom.css               # change them there
@@ -592,15 +597,16 @@ cameodb studio reset                  # the ones the node came with
 
 - **`custom.css` is the place for a change of looks.** It is empty and loaded last, so its rules
   win: `:root { --accent: #c26d00; }` changes the accent colour of the dark theme, and
-  `:root[data-theme="light"] { … }` is for the light one.
+  `:root[data-theme="light"] { … }` is for the light one. A rule that loads something from another
+  host is warned about when it is saved, as the browser refuses it.
 - **An upgrade that brings other Studio files switches the changed ones off**, since they were made
   for the page as it was. They are kept, the node says so when it starts and in `status`, and it
   serves its new files. Put your changes into those, your `custom.css` too, and send them
   (`cameodb studio pull new --built-in`, then `cameodb studio push new`), or serve the kept ones as
-  they are with `cameodb studio accept`. Where only `custom.css` is changed, or files are only added, they stay on through
-  upgrades. In a rolling upgrade each node decides this for itself.
+  they are with `cameodb studio accept`. Where only `custom.css` is changed, or files are only added,
+  they stay on through upgrades. In a rolling upgrade each node decides this for itself.
 - **`/studio-builtin/` always serves the files the node came with**: the way in when a change broke
-  the page.
+  the page. On its Studio page `custom.css` can be mended, and everything reset.
 - **Whoever may change a script here can act with every user's key**: it runs in the browser of
   everyone who opens Studio and pastes one. That is why it takes `node-admin`, and why files changed
   on a node without keys are switched off once it has them, until an admin runs `cameodb studio

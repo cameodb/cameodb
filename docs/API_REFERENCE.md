@@ -2580,7 +2580,8 @@ curl -s -X PUT http://localhost:9480/_studio/files \
   `made_over`, there when one of them is replaced, is the one the changed files were made over. A
   `PUT` may carry the `fingerprint` its files were made from, and is `409` on a node with others.
 - `nodes`, `missed`, `If-Match` and two edits made at once are as for the [texts](#-mcp-texts). A set
-  that cannot be served is `400`, with the reason.
+  that cannot be served is `400`, with the reason. What can be served and will not work, such as an
+  inline script or a style that loads from another host, is in `warnings`.
 
 #### Key Ring Reload
 Re-resolve `[[security.api_keys]]` — and any `key_hash_file` they name — from the
