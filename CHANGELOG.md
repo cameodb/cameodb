@@ -432,6 +432,14 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
 
 ### Security
 
+- **A short query can no longer stop a node.** A query nested thousands of levels deep overflowed
+  the stack and ended the process, and the limit of 64 levels, there since 0.3.6, could be passed:
+  it stopped counting after a `"` or a bracket inside a word, as in `x" ((((`, where the grammar
+  still reads groups. About 4 KB was enough, from anyone allowed to search or validate a query. The
+  depth is now counted as the grammar reads the text, before and after the query is rewritten, and
+  such a query is not run. A bracket inside a single-quoted phrase or a regex is no longer counted
+  as a level.
+
 - **A web page can no longer use a node without keys.** With authentication off, which is the
   default on loopback, any page open in a browser on the machine could reach the node: read
   everything through DNS rebinding, a name of its own pointed at `127.0.0.1`; and, with no

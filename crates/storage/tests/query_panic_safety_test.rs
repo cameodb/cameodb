@@ -344,3 +344,36 @@ fn a_query_nested_past_the_limit_is_refused_before_parsing() {
         ));
     }
 }
+
+/// The same limit where the text before the groups looks like the start of a phrase, a range or a
+/// regex and is not: a quote inside a word, a range that has already ended, a path no regex. Each
+/// of these ran the stack out, and the node with it.
+#[test]
+fn text_that_only_looks_quoted_does_not_hide_nesting() {
+    let dir = TempDir::new().expect("temp dir");
+    let store = store(&dir);
+
+    for before in [
+        "x\"",
+        "a[",
+        "title:x\"",
+        "[a b",
+        "created:/",
+        "\"a\"~99999999999\"",
+    ] {
+        let query = format!(
+            "{before} {}title:seed{}",
+            "(".repeat(2_000),
+            ")".repeat(2_000)
+        );
+        let verdict = store.validate_query(INDEX, &query).unwrap().unwrap();
+        assert!(!verdict.is_valid(), "{before}");
+        for limit in [0, 10] {
+            let refused = store.search_documents(INDEX, &query, limit, None);
+            assert!(
+                matches!(&refused, Err(StoreError::QueryParser(e)) if e.to_string().contains("past the limit of 64")),
+                "{before}: {refused:?}"
+            );
+        }
+    }
+}

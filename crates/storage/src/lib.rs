@@ -49,6 +49,7 @@ mod leading_wildcard;
 mod matched;
 mod merge;
 mod metrics;
+mod nesting;
 mod projection;
 mod query;
 mod registry;

@@ -9,6 +9,8 @@ use chrono::{SecondsFormat, TimeZone, Utc};
 use tantivy::Index;
 use tantivy::schema::Field;
 
+use crate::nesting::{check_depth, check_rewritten_depth, parse_lenient};
+
 /// Replace every whitespace character the query grammar cannot skip with a plain space.
 ///
 /// Tantivy's lenient set parser (`IN [ ... ]`) advances over inter-element space with nom's
@@ -514,95 +516,6 @@ pub(crate) fn normalize_not_clauses(query: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-/// How deep a query may nest before it is refused. Each `(` — a group or a `field:( ... )` —
-/// is a level until its `)`, and each `NOT` a level until the leaf it negates ends.
-///
-/// Tantivy's grammar, its AST rewrite and the query built from it all recurse once per level,
-/// on a read-pool thread's 2 MiB stack, and running out of it aborts the node rather than
-/// panicking. Through validate, search and count the stack ran out at 186 levels in a debug
-/// build and 468 in release, `field:(` groups and `NOT (` nests reaching it first. 64 keeps a
-/// wide margin under both and is far deeper than any query written by hand.
-pub(crate) const MAX_QUERY_DEPTH: usize = 64;
-
-/// The deepest nesting in `query`, counted as [`MAX_QUERY_DEPTH`] describes.
-///
-/// A `NOT` stays open until the term after it ends or, when it negates a group, until the
-/// group closes: `a AND NOT b AND NOT c` is one level deep and `NOT (NOT (a))` four. Brackets
-/// and `NOT` inside quotes, ranges and `IN` sets are text, not nesting.
-pub(crate) fn query_depth(query: &str) -> usize {
-    let bytes = query.as_bytes();
-    let n = bytes.len();
-    // Per open group, the levels it added: its own and those of the `NOT`s in front of it.
-    let mut groups: Vec<usize> = Vec::new();
-    let mut depth = 0usize;
-    // `NOT`s still waiting on the leaf they negate.
-    let mut pending = 0usize;
-    let mut in_term = false;
-    let mut in_quote = false;
-    let mut value_depth = 0usize;
-    let mut deepest = 0usize;
-    let mut i = 0usize;
-    while i < n {
-        let c = bytes[i];
-        if c == b'\\' {
-            in_term = true;
-            i += 2;
-            continue;
-        }
-        if in_quote {
-            in_quote = c != b'"';
-            i += 1;
-            continue;
-        }
-        match c {
-            b'"' => {
-                in_quote = true;
-                in_term = true;
-            }
-            b'[' | b'{' => {
-                value_depth += 1;
-                in_term = true;
-            }
-            b']' | b'}' => value_depth = value_depth.saturating_sub(1),
-            _ if value_depth > 0 => {}
-            b'(' => {
-                let added = 1 + pending;
-                groups.push(added);
-                depth += added;
-                deepest = deepest.max(depth);
-                pending = 0;
-                in_term = false;
-            }
-            b')' => {
-                depth -= groups.pop().unwrap_or(0);
-                pending = 0;
-                in_term = false;
-            }
-            c if c.is_ascii_whitespace() => {
-                if in_term {
-                    pending = 0;
-                    in_term = false;
-                }
-            }
-            // A sign belongs to the leaf after it, which may be a `NOT`.
-            b'+' | b'-' if !in_term => {}
-            b'N' if !in_term
-                && bytes[i..].starts_with(b"NOT")
-                && i + 3 < n
-                && bytes[i + 3].is_ascii_whitespace() =>
-            {
-                pending += 1;
-                deepest = deepest.max(depth + pending);
-                i += 3;
-                continue;
-            }
-            _ => in_term = true,
-        }
-        i += 1;
-    }
-    deepest
-}
-
 /// Normalize a query the way a search does, and build the parser a search would use.
 ///
 /// Shared by the search path, the count-only path and validation, so that what validation
@@ -610,7 +523,8 @@ pub(crate) fn query_depth(query: &str) -> usize {
 /// a different default field set, a different normalization — would be worse than none: it would
 /// disagree with the search it exists to predict.
 ///
-/// Refuses a query nested past [`MAX_QUERY_DEPTH`] before any pass parses it.
+/// Refuses a query nested past [`MAX_QUERY_DEPTH`](crate::nesting::MAX_QUERY_DEPTH) before any
+/// pass parses it.
 pub(crate) fn prepare_query_parser(
     tantivy_index: &Index,
     fields: &SchemaFields,
@@ -625,16 +539,7 @@ pub(crate) fn prepare_query_parser(
     let query = fold_untokenizable_whitespace(query);
     let query = query.as_ref();
 
-    // Every pass below that parses — and the parser itself — recurses once per level.
-    let depth = query_depth(query);
-    if depth > MAX_QUERY_DEPTH {
-        return Err(StoreError::QueryParser(
-            tantivy::query::QueryParserError::SyntaxError(format!(
-                "query nests {depth} levels deep, past the limit of {MAX_QUERY_DEPTH}; each \
-                 parenthesised group and each NOT is a level"
-            )),
-        ));
-    }
+    check_depth(query)?;
 
     // `AND NOT`, `OR NOT` and a leading `NOT` all parse and all evaluate wrongly — a negated
     // clause under `Must` or `Should` matches nothing. Rewrite them into the `-` and `(* -x)`
@@ -721,6 +626,7 @@ pub(crate) fn prepare_query_parser(
     // Last, so every pass above has seen the ranges it rewrites — a date range's quoted bounds
     // are already bare by now — and only what the grammar cannot carry is held.
     let (text, held) = hold_quoted_ranges(&normalized_query);
+    check_rewritten_depth(&text)?;
     // The json fields, by what a clause can ask of them — see [`screen_clauses`]. Paths are the
     // schema's word, since a json column is built alike with them or without; whether a path can
     // take a range is the built column's, which has a fast column or does not.
@@ -860,7 +766,7 @@ impl PreparedQuery {
         tantivy::query_grammar::UserInputAst,
         Vec<tantivy::query_grammar::LenientError>,
     ) {
-        let (ast, grammar_errors) = tantivy::query_grammar::parse_query_lenient(&self.text);
+        let (ast, grammar_errors) = parse_lenient(&self.text);
         let screen = ScreenFields {
             json: &self.json_fields,
             ip: &self.ip_fields,
@@ -1548,7 +1454,7 @@ fn has_unqualified_clause(query: &str) -> bool {
         }
     }
 
-    walk(&tantivy::query_grammar::parse_query_lenient(query).0)
+    walk(&parse_lenient(query).0)
 }
 
 /// Whether the parser resolved this ambiguity and ran the clause anyway.
@@ -2235,7 +2141,7 @@ fn ignored_wildcards(
         }
     }
 
-    let (ast, _) = tantivy::query_grammar::parse_query_lenient(query);
+    let (ast, _) = parse_lenient(query);
     let mut found = Vec::new();
     walk(&ast, &mut found);
 
@@ -2503,7 +2409,7 @@ fn grammar_bare_prefixes(query: &str) -> Vec<String> {
         }
     }
 
-    let (ast, _) = tantivy::query_grammar::parse_query_lenient(query);
+    let (ast, _) = parse_lenient(query);
     let mut found = Vec::new();
     walk(&ast, &mut found);
     found
@@ -2788,36 +2694,6 @@ mod bare_prefix_tests {
             parsed.sort();
             assert_eq!(scanned, parsed, "{query:?}");
         }
-    }
-}
-
-#[cfg(test)]
-mod query_depth_tests {
-    use super::*;
-
-    /// Groups nest by their parentheses, a `field:( ... )` group like any other.
-    #[test]
-    fn a_group_is_a_level_until_it_closes() {
-        assert_eq!(query_depth("a b"), 0);
-        assert_eq!(query_depth("(a) (b)"), 1);
-        assert_eq!(query_depth("((a) OR title:(b c))"), 2);
-    }
-
-    /// A `NOT` lasts as long as its leaf: a term ends it, a group carries it to its `)`.
-    #[test]
-    fn a_not_is_a_level_until_its_leaf_ends() {
-        assert_eq!(query_depth("a AND NOT b AND NOT c"), 1);
-        assert_eq!(query_depth("NOT NOT a"), 2);
-        assert_eq!(query_depth("NOT (NOT (a))"), 4);
-        assert_eq!(query_depth("x -NOT title:(a)"), 2);
-    }
-
-    /// Inside a phrase, a range or a set, brackets and `NOT` are text.
-    #[test]
-    fn quoted_and_bracketed_text_does_not_nest() {
-        assert_eq!(query_depth("title:\"((NOT a\""), 0);
-        assert_eq!(query_depth("f:[( TO (] g: IN [NOT (]"), 0);
-        assert_eq!(query_depth("a\\(b"), 0);
     }
 }
 

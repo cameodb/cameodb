@@ -24,7 +24,7 @@
 use std::borrow::Cow;
 use std::collections::HashSet;
 
-use tantivy::query_grammar::{UserInputAst, UserInputLeaf, parse_query_lenient};
+use tantivy::query_grammar::{UserInputAst, UserInputLeaf};
 
 use crate::StoreError;
 use crate::query::rewrite_clauses;
@@ -125,7 +125,7 @@ pub(crate) fn check_patterns(text: &str) -> Result<(), StoreError> {
     if !text.contains('/') {
         return Ok(());
     }
-    let (ast, _) = parse_query_lenient(text);
+    let (ast, _) = crate::nesting::parse_lenient(text);
     let mut refusal = None;
     visit(&ast, &mut |pattern| {
         if refusal.is_some() {
