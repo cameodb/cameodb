@@ -211,6 +211,23 @@ async fn a_cluster_search_accounts_for_every_shard() {
         assert_ne!(found["isError"], true, "{found}");
     }
 
+    // A node lists what it holds, under its own id, and the cluster's listing what they all do.
+    for node in [&first, &second] {
+        let (_, health) = node
+            .call(Method::GET, "/_cluster/health", Value::Null)
+            .await;
+        let (status, own) = node.call(Method::GET, "/_indexes", Value::Null).await;
+        assert_eq!(status, 200, "{own}");
+        assert_eq!(own["node_id"], health["node_id"], "{own}");
+        assert_eq!(own["indexes"][0]["name"], "tides", "{own}");
+        assert_eq!(own["indexes"][0]["shard_count"], SHARDS, "{own}");
+        let (_, all) = node
+            .call(Method::GET, "/_cluster/_indexes", Value::Null)
+            .await;
+        assert_eq!(all["nodes_contacted"], 2, "{all}");
+        assert_eq!(all["indexes"][0]["document_count"], DOCS, "{all}");
+    }
+
     // One shard of the second node loses its file: that node answers, without its documents.
     second.stop();
     std::fs::write(one_file_of(&homes[1].join("data")), b"not a database").expect("damage");

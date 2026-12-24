@@ -338,6 +338,30 @@ pub(super) fn push_hits(
     }
 }
 
+/// Whether the node that received `op` answers it, whatever nodes there are.
+///
+/// Schemas and the changes made to them, and what this node holds. `FindSchemaInCluster` is local
+/// in the sense that matters here: it asks the peers itself, so routing it would only add a hop.
+/// `ListIndexes` is this node's own listing, under its own id; sent to every node, one answer was
+/// kept and the rest thrown away. The cluster's is `ListClusterIndexes`, which is broadcast.
+pub(super) fn is_answered_here(op: &ClientOp) -> bool {
+    matches!(
+        op,
+        ClientOp::GetConfig { .. }
+            | ClientOp::GetRawSchema { .. }
+            | ClientOp::ListIndexes { .. }
+            | ClientOp::FindSchemaInCluster { .. }
+            | ClientOp::PrepareSchema { .. }
+            | ClientOp::ApplySchema { .. }
+            | ClientOp::ReleaseSchemaChange { .. }
+            | ClientOp::ReconcileSchema { .. }
+            | ClientOp::FinishDrop { .. }
+            | ClientOp::SchemaRecords
+            | ClientOp::ApplyEdits { .. }
+            | ClientOp::EditsNewerThan { .. }
+    )
+}
+
 impl RouterActor {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn with_config(
@@ -749,23 +773,7 @@ impl RouterActor {
         strip_sort_keys_on_exit: bool,
     ) -> Result<JsonValue, OrchestratorError> {
         let op = op.normalized();
-        // Metadata operations (schema/config) always execute locally - no need to broadcast
-        if matches!(
-            op,
-            ClientOp::GetConfig { .. }
-                | ClientOp::GetRawSchema { .. }
-                // Local in the sense that matters here: it fans out to peers itself, from the
-                // node that received it, so routing it anywhere would only add a hop.
-                | ClientOp::FindSchemaInCluster { .. }
-                | ClientOp::PrepareSchema { .. }
-                | ClientOp::ApplySchema { .. }
-                | ClientOp::ReleaseSchemaChange { .. }
-                | ClientOp::ReconcileSchema { .. }
-                | ClientOp::FinishDrop { .. }
-                | ClientOp::SchemaRecords
-                | ClientOp::ApplyEdits { .. }
-                | ClientOp::EditsNewerThan { .. }
-        ) {
+        if is_answered_here(&op) {
             return self.handle_client_op(op).await;
         }
 

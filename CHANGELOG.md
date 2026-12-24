@@ -313,6 +313,9 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
 
 ### Fixed
 
+- **`GET /_indexes` is answered by the node asked.** On a cluster the request went to every node and
+  all but one answer was thrown away, so a listing took as long as the slowest peer, and could be
+  another node's when this one's failed. `GET /_cluster/_indexes` asks them all, as before.
 - **In the shell, `delete <index> --query` with nothing after it is refused.** The flag was left out
   and the line read as a delete of the whole index, which is what it then asked to confirm.
 - **The audit record of an MCP batch names all of it.** A `search_index` call with several `queries`

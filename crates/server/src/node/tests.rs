@@ -5233,6 +5233,20 @@ fn a_broadcast_merges_each_nodes_metrics_into_one() {
     );
 }
 
+/// `GET /_indexes` is what this node holds, so this node answers it: asked of every node, a hung
+/// peer held it up, and a peer's listing stood in when this node's own failed.
+#[test]
+fn a_nodes_own_listing_is_not_asked_of_its_peers() {
+    use super::router::is_answered_here;
+    for include_data_size in [true, false] {
+        assert!(is_answered_here(&ClientOp::ListIndexes {
+            include_data_size
+        }));
+        let everywhere = ClientOp::ListClusterIndexes { include_data_size };
+        assert!(!is_answered_here(&everywhere));
+    }
+}
+
 /// A cluster's answer accounts for every shard of every node: one that failed on a node that
 /// answered, and all of those on a node that did not (ROADMAP OB34).
 #[test]
