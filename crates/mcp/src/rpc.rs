@@ -16,7 +16,8 @@ use crate::{
     protocol::negotiate_protocol_version,
     texts::{INSTRUCTIONS_TEXT, ORCHESTRATOR_TEXT},
     tools::{
-        ToolCallParams, call_tool, schema::ToolLimits, tool_cost, tool_subject, visible_tools,
+        ToolCallParams, call_tool, schema::ToolLimits, tool_cost, tool_query, tool_subject,
+        visible_tools,
     },
 };
 
@@ -245,7 +246,7 @@ where
 
     // Read off the raw arguments rather than threaded out of `call_tool`, which has a
     // differently-shaped struct per tool. Every tool that names an index calls the field
-    // `index` (or `indexes`), so one reader covers all of them and a tool added later is
+    // `index` (or `indexes`, or gives one per entry of `queries`), so one reader covers all of them and a tool added later is
     // described without being edited here.
     let subject = tool_subject(&params.arguments);
     // Read the same way and for the same reason: what the call costs has to be known before
@@ -253,11 +254,7 @@ where
     let cost = tool_cost(&params.arguments, backend.max_federated_indexes());
     // Owned, because `params` moves into `call_tool` below and the record is written after
     // it returns.
-    let query = params
-        .arguments
-        .get("query")
-        .and_then(JsonValue::as_str)
-        .map(str::to_string);
+    let query = tool_query(&params.arguments);
 
     // Checked before `call_tool` so the refusal precedes both the capability check and the
     // tool body: a caller being rate limited should not learn, from the shape of the refusal,

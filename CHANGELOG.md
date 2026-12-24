@@ -313,6 +313,10 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
 
 ### Fixed
 
+- **The audit record of an MCP batch names all of it.** A `search_index` call with several `queries`
+  was recorded under the call's own `index` alone, with no query text, so a search of an index
+  named by an entry left no trace. The record now names every index searched and, where
+  `record_query_text` is on, every query.
 - **`data load --id <column> --recreate` keeps the whole schema.** The schema rebuilt for the new id
   lost each ghost field's source, a json field's `paths` and `expand_dots`, and which fields a write
   had added, with the documents already deleted. A field is now carried over with all it declares,

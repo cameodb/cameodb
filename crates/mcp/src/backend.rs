@@ -384,10 +384,10 @@ pub trait McpBackend: Clone + Send + Sync + 'static {
 #[derive(Debug, Clone, Copy)]
 pub struct ToolCall<'a> {
     pub tool: &'a str,
-    /// The index the call named, when it named one. `search_across_indexes` names several and they
-    /// arrive comma-joined — the record is for a human reading a trail, not for a parser.
+    /// The index the call named, when it named one. `search_across_indexes`, and a `search_index`
+    /// of several `queries`, name more than one and they arrive comma-joined — the record is for a human reading a trail, not for a parser.
     pub index: Option<&'a str>,
-    /// The query text as sent. Passed regardless of whether the host will keep it; deciding
+    /// The query text as sent, several `queries` as their JSON. Passed regardless of whether the host will keep it; deciding
     /// that is the host's business, and this crate holds no policy about PII.
     pub query: Option<&'a str>,
     /// `None` when the tool ran. Otherwise why it did not — a refusal or a failure.

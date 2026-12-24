@@ -316,20 +316,54 @@ pub(crate) fn visible_tools(
 /// name one, `indexes` for the federated search that names several. A tool added later is
 /// described by this without anyone remembering to edit it — and if it followed neither
 /// convention the answer is `None`, which is the honest result rather than a wrong one.
+///
+/// A search in `queries` may name an index of its own, and the call's is only for those that do
+/// not. Each index searched is named once.
 pub(crate) fn tool_subject(arguments: &JsonValue) -> Option<String> {
-    if let Some(index) = arguments.get("index").and_then(JsonValue::as_str) {
-        return Some(index.to_string());
+    fn own(entry: &JsonValue) -> Option<&str> {
+        entry.get("index").and_then(JsonValue::as_str)
     }
-    let entries = arguments.get("indexes")?.as_array()?;
-    let names: Vec<&str> = entries
-        .iter()
-        .filter_map(|entry| match entry {
+    let call = own(arguments);
+    let named: Vec<Option<&str>> = match (searches_of(arguments), arguments.get("indexes")) {
+        (Some(JsonValue::Array(entries)), _) if !entries.is_empty() => entries
+            .iter()
+            // Past the bound the call is refused, and the record of it stays a line.
+            .take(MAX_QUERIES)
+            .map(|entry| own(entry).or(call))
+            .collect(),
+        (Some(entry @ JsonValue::Object(_)), _) => vec![own(entry).or(call)],
+        (_, Some(JsonValue::Array(entries))) if call.is_none() => entries
+            .iter()
             // `search_across_indexes` accepts both a bare name and an object naming one.
-            JsonValue::String(name) => Some(name.as_str()),
-            other => other.get("index").and_then(JsonValue::as_str),
-        })
-        .collect();
+            .map(|entry| entry.as_str().or_else(|| own(entry)))
+            .collect(),
+        _ => vec![call],
+    };
+    let mut names: Vec<&str> = Vec::new();
+    for name in named.into_iter().flatten() {
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
     (!names.is_empty()).then(|| names.join(","))
+}
+
+/// The query text of a call, as sent: a string as it is, several searches as their JSON.
+pub(crate) fn tool_query(arguments: &JsonValue) -> Option<String> {
+    searches_of(arguments).map(|given| match given {
+        JsonValue::String(query) => query.clone(),
+        several => several.to_string(),
+    })
+}
+
+/// What a call asks to search: `query` and `queries` are one argument written two ways, and either
+/// takes a query string, an entry object or a list of them. A `null` is not given, as decoding
+/// reads it.
+fn searches_of(arguments: &JsonValue) -> Option<&JsonValue> {
+    ["queries", "query"]
+        .iter()
+        .filter_map(|name| arguments.get(*name))
+        .find(|given| !given.is_null())
 }
 
 /// How much work this call is asking for, read from its raw arguments.
@@ -352,10 +386,7 @@ pub(crate) fn tool_cost(arguments: &JsonValue, max_federated_indexes: usize) -> 
     if let Some(entries) = arguments.get("indexes").and_then(JsonValue::as_array) {
         return entries.len().clamp(1, max_federated_indexes) as u32;
     }
-    let batched = ["queries", "query"]
-        .iter()
-        .find_map(|name| arguments.get(*name).and_then(JsonValue::as_array));
-    match batched {
+    match searches_of(arguments).and_then(JsonValue::as_array) {
         Some(entries) => entries.len().clamp(1, MAX_QUERIES) as u32,
         None => 1,
     }
@@ -545,6 +576,41 @@ mod tests {
             .filter_map(|tool| tool.get("name").and_then(|name| name.as_str()))
             .map(str::to_string)
             .collect()
+    }
+
+    /// The audit record of a call names every index it searches, once, and carries every query: a
+    /// batch may name an index per entry, and was recorded under the call's own with no query.
+    #[test]
+    fn a_batch_is_named_by_every_index_and_query_in_it() {
+        let subject = |arguments| tool_subject(&arguments);
+        let named = |names: &str| Some(names.to_string());
+        assert_eq!(subject(json!({"index": "a", "query": "x"})), named("a"));
+        for given in ["queries", "query"] {
+            let entries = json!(["x", {"index": "b", "query": "y"}, {"index": "b", "query": "z"}]);
+            assert_eq!(subject(json!({"index": "a", given: entries})), named("a,b"));
+        }
+        // The call's index is only for the entries that name none.
+        let entries = json!([{"index": "b", "query": "y"}, {"index": "c", "query": "z"}]);
+        assert_eq!(
+            subject(json!({"index": "a", "queries": entries})),
+            named("b,c")
+        );
+        let one = json!({"index": "b", "query": "y"});
+        assert_eq!(subject(json!({"index": "a", "query": one})), named("b"));
+        let across = json!({"indexes": ["a", {"index": "b"}], "query": "x"});
+        assert_eq!(subject(across), named("a,b"));
+        assert_eq!(subject(json!({"index": "a", "queries": []})), named("a"));
+        assert_eq!(subject(json!({"query": "x"})), None);
+
+        let text = |arguments| tool_query(&arguments);
+        assert_eq!(text(json!({"query": "title:x"})), named("title:x"));
+        let batch = json!({"index": "a", "queries": ["x", {"index": "b", "query": "y"}]});
+        assert_eq!(text(batch), named(r#"["x",{"index":"b","query":"y"}]"#));
+        assert_eq!(text(json!({"index": "a"})), None);
+
+        // A `null` is not given, and does not hide a batch from what the call is charged.
+        let hidden = json!({"index": "a", "queries": null, "query": ["x", "y"]});
+        assert_eq!(tool_cost(&hidden, 20), 2);
     }
 
     #[test]

@@ -694,6 +694,38 @@ async fn an_mcp_tool_call_records_the_tool_and_the_index() {
     );
 }
 
+/// A call carrying several searches is one record, naming each index and each query in it.
+#[tokio::test]
+async fn an_mcp_batch_is_recorded_with_every_index_and_query() {
+    let node = TestNode::start("record_query_text = true").await;
+    for index in ["docs", "notes"] {
+        assert!((200..300).contains(&node.write(index, "d1").await));
+    }
+
+    let queries = json!(["id:d1", {"index": "notes", "query": "id:d2"}]);
+    http()
+        .post(format!("{}/mcp", node.url))
+        .bearer_auth(&node.reader_key)
+        .header("accept", "application/json, text/event-stream")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "search_index", "arguments": {"index": "docs", "queries": queries}},
+        }))
+        .send()
+        .await
+        .expect("mcp post");
+
+    let trail = node
+        .trail_until(|t| !records_of(t, "mcp_tool").is_empty())
+        .await;
+    let call = &records_of(&trail, "mcp_tool")[0];
+    assert_eq!(call["index"], "docs,notes", "{call}");
+    let query = call["query"].as_str().expect("query text");
+    assert!(query.contains("id:d1") && query.contains("id:d2"), "{call}");
+}
+
 /// An index outside the key's scope is refused inside the dispatcher, not at the door — so
 /// this is the one place that refusal can be recorded at all.
 #[tokio::test]
