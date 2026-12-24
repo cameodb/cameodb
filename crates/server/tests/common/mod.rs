@@ -25,8 +25,11 @@ const PORT_RANGE: std::ops::Range<u16> = 20000..32000;
 /// is handed out implicitly, so only another listener can collide, and the bind below skips
 /// any port one already holds.
 ///
-/// Within a binary a counter keeps concurrent tests apart; between binaries the start is
-/// offset by the process id and the cross-process file lock serializes the bind check.
+/// Within a binary a counter keeps concurrent tests apart; between binaries the start depends on
+/// the process id and the cross-process file lock serializes the bind check. Binaries run side by
+/// side have ids close to each other, so the ids are spread: any two less than 50 apart start more
+/// than 170 ports from each other. Started one id apart, each took the ports the other had reserved
+/// and not bound yet, and a test talked to another test's node.
 pub fn reserve_port() -> u16 {
     static NEXT: AtomicU16 = AtomicU16::new(0);
 
@@ -34,7 +37,7 @@ pub fn reserve_port() -> u16 {
     let _lock = PortLock::acquire();
 
     let span = PORT_RANGE.end - PORT_RANGE.start;
-    let base = (std::process::id() % u32::from(span)) as u16;
+    let base = (u64::from(std::process::id()) * 7417 % u64::from(span)) as u16;
     for _ in 0..span {
         let offset = (base + NEXT.fetch_add(1, Ordering::Relaxed) % span) % span;
         let port = PORT_RANGE.start + offset;
