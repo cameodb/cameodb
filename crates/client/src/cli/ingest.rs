@@ -601,33 +601,15 @@ pub(crate) fn schema_for_new_id(
         {
             continue;
         }
-        let Some(field_type) = declared
-            .get("type")
-            .and_then(|t| serde_json::from_value::<TantivyFieldType>(t.clone()).ok())
-        else {
-            continue;
-        };
-        let mut field = FieldDef::new(name.to_string(), field_type);
-        field.indexed = declared
-            .get("indexed")
-            .and_then(JsonValue::as_bool)
-            .unwrap_or(true);
-        field.fast = declared.get("fast").and_then(JsonValue::as_bool);
-        field.tokenizer = declared
-            .get("tokenizer")
-            .and_then(JsonValue::as_str)
-            .map(str::to_string);
-        // The record option as the node reports it. A node from before it did reports none, and
-        // this loader writes `raw` columns with `Basic` postings, so that is the reading there.
-        field.index_record_option = declared
-            .get("index_record_option")
-            .and_then(JsonValue::as_str)
-            .map(str::to_string)
-            .or_else(|| (field.tokenizer.as_deref() == Some("raw")).then(|| "Basic".to_string()));
-        field.description = declared
-            .get("description")
-            .and_then(JsonValue::as_str)
-            .map(str::to_string);
+        // Read whole, as the node reads one written back: picked key by key, a ghost field, a json
+        // field's paths and whatever else a field may say came back without them.
+        let mut field: FieldDef = serde_json::from_value(declared.clone())
+            .with_context(|| format!("Cannot read the declaration of field '{name}'"))?;
+        // A node from before it reported the record option says none, and this loader writes `raw`
+        // columns with `Basic` postings, so that is the reading there.
+        if field.index_record_option.is_none() && field.tokenizer.as_deref() == Some("raw") {
+            field.index_record_option = Some("Basic".to_string());
+        }
         fields.insert(
             name.to_string(),
             serde_json::to_value(field).context("Failed to serialize a field")?,
@@ -648,6 +630,15 @@ pub(crate) fn schema_for_new_id(
     if let Some(description) = &existing.description {
         schema["description"] = JsonValue::String(description.clone());
     }
+    // What the node would refuse, said while the documents are still there: a ghost field reads
+    // another field's text, and the new id's own column is no longer one.
+    let mut built: IndexSchema =
+        serde_json::from_value(schema.clone()).context("Failed to read the built schema")?;
+    built.normalize_after_deserialization();
+    built.validate_ghosts().map_err(|why| {
+        let id = analysis.id.spec.columns().join(",");
+        anyhow!("The index's schema cannot be kept with {id} as its id: {why}")
+    })?;
     Ok(schema)
 }
 
@@ -2447,6 +2438,12 @@ pub(crate) async fn load_data_from_source(
             }
         }
         analysis.profiler.warn_about_id(&analysis.id);
+        // Another id than the index records: its schema has to say so before a row is sent. Made
+        // before the documents go, so that a schema that cannot be leaves the index as it was.
+        let rebuilt = match &existing {
+            Some(existing) if new_id => Some(schema_for_new_id(&analysis, existing)?),
+            _ => None,
+        };
         // Asked for by name, since it is the one step here that cannot be undone: the documents
         // go, the schema stays, and the load fills the index again. Only once the source has
         // been read and its id settled, so a load that cannot run leaves the index as it was.
@@ -2457,12 +2454,10 @@ pub(crate) async fn load_data_from_source(
                 .with_context(|| format!("Failed to delete the documents of index '{index}'"))?;
             println!("Deleted the documents of index '{index}'; its schema is kept");
         }
-        let field_types = match &existing {
-            // Another id than the index records: its schema has to say so before a row is sent.
-            // The node rebuilds an index with no documents for it, and refuses one with some —
-            // two keys in one index cannot be told apart.
-            Some(existing) if new_id => {
-                let schema = schema_for_new_id(&analysis, existing)?;
+        let field_types = match (rebuilt, &existing) {
+            // The node rebuilds an index with no documents for another id, and refuses one with
+            // some — two keys in one index cannot be told apart.
+            (Some(schema), _) => {
                 client
                     .put_index_config(index, &schema)
                     .await
@@ -2490,8 +2485,8 @@ pub(crate) async fn load_data_from_source(
                 );
                 schema_field_types(&schema)
             }
-            Some(existing) => existing.field_types.clone(),
-            None => {
+            (None, Some(existing)) => existing.field_types.clone(),
+            (None, None) => {
                 let schema = schema_from_analysis(&analysis)?;
                 client
                     .put_index_config(index, &schema)

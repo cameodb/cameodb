@@ -1405,6 +1405,48 @@ mod detect_tests {
         );
     }
 
+    /// All a declaration says of a field survives a change of id, as the node reports it: what it
+    /// says beyond its type was dropped, with the documents already deleted. A schema the node
+    /// would refuse is refused here, before anything is.
+    #[test]
+    fn a_change_of_id_keeps_all_that_is_declared_of_a_field() {
+        let text = "mac,serial,path,body\nAA,s1,/a/b.rs,x\nBB,s2,/c.rs,y\n";
+        let ext = json!({"source": "path", "fn": "extension"});
+        let existing = ExistingSchema {
+            id_fields: vec!["serial".to_string()],
+            shadow_field: Some("serial".to_string()),
+            fields: vec![
+                json!({"name": "serial", "type": "text", "shadow": true}),
+                json!({"name": "path", "type": "text", "tokenizer": "raw", "fast": true,
+                       "searchable": true, "sortable": true, "default_search": true}),
+                json!({"name": "path_ext", "type": "text", "tokenizer": "raw", "fast": false,
+                       "ghost": ext}),
+                json!({"name": "body", "type": "json", "fast": false, "paths": false,
+                       "paths_sortable": false}),
+                json!({"name": "cells", "type": "json", "paths": true, "expand_dots": true}),
+                json!({"name": "seen", "type": "i64", "indexed": false, "learned": true}),
+            ],
+            ..Default::default()
+        };
+        let rebuilt = |id: &str| {
+            let spec = IdSpec::parse(id).expect("spec");
+            schema_for_new_id(&analysis(text, Some(&spec)), &existing)
+        };
+        let schema = rebuilt("mac").expect("schema");
+        let fields = &schema["fields"];
+        assert_eq!(fields["mac"]["is_shadow"], json!(true));
+        assert_eq!(fields["path"]["fast"], json!(true));
+        assert_eq!(fields["path_ext"]["ghost"], ext);
+        assert_eq!(fields["body"]["paths"], json!(false));
+        assert_eq!(fields["cells"]["expand_dots"], json!(true));
+        assert_eq!(fields["seen"]["learned"], json!(true));
+        assert_eq!(fields["seen"]["indexed"], json!(false));
+
+        // The ghost reads `path`, which as the id is no longer in the stored body.
+        let refused = rebuilt("path").expect_err("refused").to_string();
+        assert!(refused.contains("path_ext"), "{refused}");
+    }
+
     /// A declared list of default fields survives a change of id, less a field the new id makes
     /// its shadow — which a bare term cannot search, so the node would refuse the list.
     #[test]

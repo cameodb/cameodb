@@ -313,6 +313,10 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
 
 ### Fixed
 
+- **`data load --id <column> --recreate` keeps the whole schema.** The schema rebuilt for the new id
+  lost each ghost field's source, a json field's `paths` and `expand_dots`, and which fields a write
+  had added, with the documents already deleted. A field is now carried over with all it declares,
+  and a schema that cannot be kept with the new id is refused before anything is deleted.
 - **A key can be suspended while the node is overloaded.** A node refusing requests for its backlog
   answered `/_keys`, `/_tenants` and `/_groups` with the same `503`, so the caller flooding it could
   not be stopped until the flood was over. These pass now, as `/_admin/*` and Studio do; the limit
