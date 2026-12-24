@@ -133,3 +133,68 @@ function showCode(el, text, kind, known) {
   // `_html` is what `put` left there: nothing, as this did not come from it.
   el._html = null; el._code = text; el._kind = kind; el._lines = next;
 }
+
+// ---------- the keys of an editor
+// As if typed, so that the browser can undo it: setting the value would empty what it remembers.
+// It does not follow the cursor here, as it does for a key of its own: `at` is where to put it, and
+// its line is brought into view.
+let typing = false;
+function typeOver(ta, from, to, text, at) {
+  ta.setSelectionRange(from, to);
+  typing = true;
+  if (!document.execCommand(text ? 'insertText' : 'delete', false, text)) { ta.setRangeText(text, from, to, 'end'); ta.dispatchEvent(new Event('input')); }
+  typing = false;
+  if (at == null) return;
+  ta.setSelectionRange(at, at);
+  ta.previousElementSibling.children[ta.value.slice(0, at).split('\n').length - 1]?.scrollIntoView({ block: 'nearest' });
+}
+const indentAt = (v, at) => /^[ \t]*/.exec(v.slice(v.lastIndexOf('\n', at) + 1))[0];
+// Tab and Shift+Tab move the chosen lines in and out, and Enter keeps the indent. With `braces`, one
+// that opens gives the next line a step more, and one that closes stands under the line that opened
+// it. Esc lets the next Tab leave the field, as it does elsewhere.
+let toldTab = false;
+function editorKeys(ta, braces) {
+  let leave = false;
+  ta.setAttribute('aria-description', 'Tab indents. Escape, then Tab, leaves the text.');
+  ta.addEventListener('blur', () => { leave = false; });
+  ta.addEventListener('keydown', e => {
+    const out = leave;
+    leave = e.key === 'Escape' || (out && e.key === 'Shift');
+    // 229 is a key that ends a composition.
+    if (ta.readOnly || e.isComposing || e.keyCode === 229 || e.ctrlKey || e.metaKey || e.altKey) return;
+    const v = ta.value, a = ta.selectionStart, b = ta.selectionEnd, line = v.slice(0, a).lastIndexOf('\n') + 1, step = /^\t/m.test(v) ? '\t' : '  ';
+    if (e.key === 'Tab' && !out) {
+      e.preventDefault();
+      if (!toldTab) { toldTab = true; toast('Tab indents. Esc, then Tab, leaves the text.', 5000); }
+      if (a === b && !e.shiftKey) { const text = step === '\t' ? step : ' '.repeat(2 - (a - line) % 2); typeOver(ta, a, b, text, a + text.length); return; }
+      // A selection that ends where a line begins has none of that line.
+      const last = v.indexOf('\n', b > a && v[b - 1] === '\n' ? b - 1 : b), end = last < 0 ? v.length : last, was = v.slice(line, end).split('\n');
+      const now = was.map(l => (e.shiftKey ? l.replace(/^(?:\t| {1,2})/, '') : l && step + l)), text = now.join('\n');
+      if (text === was.join('\n')) return;
+      const box = ta.parentElement, top = box.scrollTop;
+      typeOver(ta, line, end, text);
+      const from = a === line ? a : Math.max(line, a + now[0].length - was[0].length);
+      ta.setSelectionRange(from, a === b ? from : Math.max(line + text.lastIndexOf('\n') + 1, b + text.length - (end - line)));
+      box.scrollTop = top;
+    } else if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      const before = v.slice(line, a), indent = /^[ \t]*/.exec(before)[0], opens = braces && /\{[ \t]*$/.test(before);
+      const gap = opens ? /^[ \t]*(?=\})/.exec(v.slice(b)) : null, text = `\n${indent}${opens ? step : ''}`;
+      // A line of blanks alone is left empty.
+      const from = indent === before ? line : a;
+      typeOver(ta, from, b + (gap?.[0].length ?? 0), gap ? `${text}\n${indent}` : text, from + text.length);
+    }
+  });
+  // Told by what was typed and not by the key, which differs between keyboards.
+  if (braces) ta.addEventListener('input', e => {
+    if (typing || e.data !== '}' || e.isComposing) return;
+    const v = ta.value, at = ta.selectionStart - 1, line = v.slice(0, at).lastIndexOf('\n') + 1, open = [];
+    if (v.slice(line, at).trim()) return;
+    CSS_STOP.lastIndex = 0;  // where `matchAll` begins
+    for (const m of v.slice(0, at).matchAll(CSS_STOP)) if (m[0] === '{') open.push(m.index); else if (m[0] === '}') open.pop();
+    if (!open.length) return;
+    const indent = indentAt(v, open[open.length - 1]);
+    if (indent === v.slice(line, at)) return;
+    typeOver(ta, line, at, indent, line + indent.length + 1);
+  });
+}

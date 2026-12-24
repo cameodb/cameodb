@@ -175,6 +175,7 @@ const agents = {
       $('#a-filter').value = this.filter;
       $('#a-filter').addEventListener('input', e => { this.filter = e.target.value; this.drawList(); });
       $('#a-text').addEventListener('input', () => this.typed());
+      editorKeys($('#a-text'), false);
       $('#a-against').addEventListener('change', e => { this.against = e.target.value; this.sync(); });
       this.text = null;
     }

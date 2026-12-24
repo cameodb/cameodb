@@ -36,9 +36,9 @@ const ICON = {
   right: svg('<path d="m9 18 6-6-6-6"/>'),
   refresh: svg('<path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/><path d="M21 3v5h-5"/>'),
 };
-function toast(msg) {
+function toast(msg, ms = 1800) {
   const t = document.createElement('div'); t.className = 'toast'; t.setAttribute('role', 'status'); t.textContent = msg; document.body.appendChild(t);
-  setTimeout(() => t.remove(), 1800);
+  setTimeout(() => t.remove(), ms);
 }
 async function copy(text, what = 'Copied') {
   try { await navigator.clipboard.writeText(text); }

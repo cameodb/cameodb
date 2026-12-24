@@ -75,6 +75,7 @@ const studio = {
           <div class="said" id="f-said"></div><div class="ef" id="f-foot"><span class="small num grow" id="f-size"></span><span class="small">${BUILT_IN ? 'Not shown here: this is the built-in Studio' : 'Shown in this window as you type, and to everyone once saved'}</span></div></section></div>
         <div class="card connect" id="f-cmds"></div>`);
       $('#f-text').addEventListener('input', () => this.typed());
+      editorKeys($('#f-text'), true);
     }
     if (this.refused || !$('#f-list')) return;
     const name = this.file(S.route.file) ? S.route.file : this.file(CUSTOM) ? CUSTOM : this.data.files[0].name;
