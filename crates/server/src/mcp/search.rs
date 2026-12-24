@@ -613,6 +613,7 @@ pub(super) fn search_index(
 
         match result {
             Ok(mut response) => {
+                filled.overlook_missing_fields(&mut response);
                 // Checked before the hits are described, since a dropped clause makes the
                 // rest of this response answer a different query.
                 refuse_if_clauses_discarded(&response).map_err(ToolError::caller)?;
@@ -936,6 +937,7 @@ pub(super) fn search_across_indexes(
                 }
             };
 
+            filled[named_at].overlook_missing_fields(&mut result);
             // One query string covers every index, so a dropped clause affects the whole
             // merge rather than this index alone.
             if let Err(refusal) = refuse_if_clauses_discarded(&result) {

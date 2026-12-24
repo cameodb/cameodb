@@ -5162,6 +5162,26 @@ fn a_values_count_the_engine_cannot_answer_is_refused_before_any_shard_runs() {
     );
 }
 
+/// The notes about a returned field are told from those about the query by what they say, so the
+/// two are kept in step here.
+#[test]
+fn a_note_about_a_returned_field_names_it() {
+    let schema: IndexSchema = serde_json::from_value(json!({"fields": {"title": {"type": "text"},
+            "title_rev": {"type": "text", "ghost": {"source": "title", "fn": "reverse"}}}}))
+    .expect("schema");
+    let asked = ["title", "odd ' name", "title_rev"].map(String::from);
+    let notes = super::search::unknown_projection_fields(&schema, Some(&asked));
+    let named: Vec<_> = notes
+        .iter()
+        .map(|note| super::projected_field(note))
+        .collect();
+    assert_eq!(named, [Some("odd ' name"), Some("title_rev")], "{notes:?}");
+    assert_eq!(
+        super::projected_field("a value did not match its field"),
+        None
+    );
+}
+
 /// Each node's `metrics` fold into one answer as the broadcast merge takes its sources in
 /// (ROADMAP K2): lowest low, highest high, a node that matched nothing changing neither.
 #[test]

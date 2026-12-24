@@ -788,6 +788,13 @@ pub(super) fn unknown_projection_fields(
         .collect()
 }
 
+/// The field a note of [`unknown_projection_fields`] is about; `None` for any other note, which is
+/// about the query's own text.
+pub(crate) fn projected_field(note: &str) -> Option<&str> {
+    let (field, _) = note.strip_prefix("'return ")?.split_once("' names a ")?;
+    Some(field)
+}
+
 /// The projection as the documents can answer it.
 ///
 /// On an index with a shadow field the identifier travels under the shadow name and no hit
