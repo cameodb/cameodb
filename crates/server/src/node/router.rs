@@ -4,7 +4,6 @@ use super::*;
 
 use futures::stream::StreamExt;
 use std::collections::{BTreeMap, HashMap};
-use std::future::Future;
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering as AtomicOrdering},
@@ -93,11 +92,9 @@ pub(crate) struct ShardAffineConfig {
     pub(crate) enabled: bool,
 }
 
-/// Configuration for streaming search behavior.
+/// How many shards and nodes one search asks at a time.
 #[derive(Clone, Debug)]
 pub(crate) struct StreamingSearchConfig {
-    pub(super) enable_streaming_search: bool,
-
     pub(super) max_concurrent_shard_searches: usize,
     pub(super) max_concurrent_remote_searches: usize,
 }
@@ -105,8 +102,6 @@ pub(crate) struct StreamingSearchConfig {
 impl StreamingSearchConfig {
     pub(crate) fn from_search_config(sc: &SearchConfig) -> Self {
         Self {
-            enable_streaming_search: sc.enable_streaming_search,
-
             max_concurrent_shard_searches: sc.max_concurrent_shard_searches,
             max_concurrent_remote_searches: sc.max_concurrent_remote_searches,
         }
@@ -285,16 +280,8 @@ impl Coverage {
     }
 }
 
-/// What a broadcast asks every source and gets back, before the merge differs.
-///
-/// Built once by [`RouterActor::broadcast_fanout`] for both broadcast paths — the counter,
-/// the peer ask, the per-peer timeout, the concurrency cap, the dispatch-ordinal tagging and
-/// the join with the local future were written twice and had already drifted (ROADMAP L16
-/// records what written-twice cost). What stays per-caller is the local future and the
-/// merge.
+/// What a broadcast got back from every source, for the caller to merge.
 pub(super) struct BroadcastFanout {
-    /// The window read off the op before widening — the merge pages through it.
-    pub(super) window: SearchWindow,
     /// The op as fanned out — a `Search` carries `fetch_count` and no offset.
     pub(super) op: ClientOp,
     /// This node's answer.
@@ -303,7 +290,7 @@ pub(super) struct BroadcastFanout {
     /// merge reading ties off source order would leak into the response. The outer `Err`
     /// is the timeout.
     pub(super) remote: Vec<PeerShare>,
-    /// When the local + remote join started — the `took_ms` floor when no source says one.
+    /// When the local + remote join started, which the answer's `took_ms` counts from.
     pub(super) started: Instant,
 }
 
@@ -322,9 +309,11 @@ pub(super) fn push_hits(
     if let Some(total) = value.get("total_hits").and_then(|t| t.as_u64()) {
         stats.total_hits_sum += total as usize;
     }
+    stats.answers += 1;
     for note in collect_discarded(std::slice::from_ref(value)) {
-        if !stats.discarded.contains(&note) {
-            stats.discarded.push(note);
+        match stats.discarded.iter_mut().find(|(said, _)| *said == note) {
+            Some((_, nodes)) => *nodes += 1,
+            None => stats.discarded.push((note, 1)),
         }
     }
     stats.approximate_sort = stats
@@ -346,12 +335,6 @@ pub(super) fn push_hits(
             Some(merged) => storage::grep::merge_report_json(merged, grep),
             None => stats.grep = Some(grep.clone()),
         }
-    }
-    if let Some(t) = value.get("took_ms").and_then(|v| v.as_u64()) {
-        stats.max_took_ms = match stats.max_took_ms {
-            Some(cur) => Some(cur.max(t)),
-            None => Some(t),
-        };
     }
 }
 
@@ -848,12 +831,7 @@ impl RouterActor {
                     });
                 }
 
-                // Use streaming for search operations if enabled
-                if self.streaming.enable_streaming_search && matches!(op, ClientOp::Search { .. }) {
-                    self.handle_broadcast_streaming(op).await
-                } else {
-                    self.handle_broadcast(op).await
-                }
+                self.handle_broadcast(op).await
             }
             Ok(RoutingDecision::Remote { node_id, peer_addr }) => {
                 self.handle_remote(op, node_id, peer_addr).await
@@ -994,28 +972,13 @@ impl RouterActor {
         }
     }
 
-    /// The fan-out both broadcast paths share.
+    /// Ask this node and every peer the same thing at once, and hand back what each said.
     ///
-    /// The broadcasts counter, the `GetBroadcastPeers` ask, the per-peer timeout, the
-    /// remote-concurrency cap, the dispatch-ordinal tagging and the join with the local
-    /// future were all written twice — once here and once in `handle_broadcast_streaming` —
-    /// and had already drifted: the streaming half answered a paged search with page 1
-    /// (ROADMAP OB8) and dropped a source when it thought it could stop early. What stays
-    /// per-caller is the local future and the merge; both callers now pass
-    /// `handle_client_op`, the worker-pool dispatch.
-    ///
-    /// `op` arrives already widened by [`widen_broadcast_op`]; the window it was widened
-    /// from is reported back on [`BroadcastFanout::window`] so the merge can page with it.
-    pub(super) async fn broadcast_fanout<F, Fut>(
-        &self,
-        op: ClientOp,
-        window: SearchWindow,
-        local: F,
-    ) -> BroadcastFanout
-    where
-        F: FnOnce(ClientOp) -> Fut + Send,
-        Fut: Future<Output = Result<JsonValue, OrchestratorError>> + Send,
-    {
+    /// The one fan-out: the counter, the `GetBroadcastPeers` ask, the per-peer timeout and the
+    /// remote-concurrency cap are here, the merge is the caller's. This node's share runs on the
+    /// worker pool, like every other operation. `op` arrives already widened, when it is a paged
+    /// search ([`widen_broadcast_op`]).
+    pub(super) async fn broadcast_fanout(&self, op: ClientOp) -> BroadcastFanout {
         use crate::cluster_coordinator::{GetBroadcastPeers, KnownPeer};
 
         self.broadcasts_total.fetch_add(1, AtomicOrdering::Relaxed);
@@ -1048,7 +1011,7 @@ impl RouterActor {
         );
 
         // Start local operation
-        let local_future = local(op.clone());
+        let local_future = self.handle_client_op(op.clone());
 
         // Fan out to remote peers (up to fanout_limit)
         let remote_limit = self.streaming.max_concurrent_remote_searches.max(1);
@@ -1126,7 +1089,6 @@ impl RouterActor {
         remote_results.sort_by_key(|(dispatch_ordinal, ..)| *dispatch_ordinal);
 
         BroadcastFanout {
-            window,
             op,
             local: local_result,
             remote: remote_results.into_iter().map(|(_, share)| share).collect(),
@@ -1134,130 +1096,141 @@ impl RouterActor {
         }
     }
 
+    /// A search of every node that may hold the index, their answers merged into one page.
+    ///
+    /// Every source is waited for and each contributes: a page assembled from whichever answered
+    /// first is not the page that was asked for. Each was asked for `offset + limit` hits
+    /// ([`widen_broadcast_op`]), and the skip is applied once, to the merged order.
+    async fn broadcast_search(
+        &self,
+        op: ClientOp,
+        index: &str,
+        sort: Option<&SortSpec>,
+    ) -> Result<JsonValue, OrchestratorError> {
+        let window = search_window_for(&op, self.default_search_limit);
+        let top = values_top(&op);
+        let BroadcastFanout {
+            op: _,
+            local,
+            mut remote,
+            started,
+        } = self.broadcast_fanout(widen_broadcast_op(op, window)).await;
+        // This node's hits first, then each peer's by id: a tie between two hits is settled the
+        // same way on every run, whatever order the coordinator listed the peers in.
+        remote.sort_by_key(|share| share.node_id);
+
+        let sources = 1 + remote.len();
+        let mut absent = 0usize;
+        let mut error_count = 0u64;
+        let mut searched = std::collections::BTreeSet::new();
+        let mut stats = BroadcastStats::default();
+        let mut blocks: Vec<Vec<JsonValue>> = Vec::new();
+
+        match local {
+            Ok(mut val) => {
+                searched.extend(searched_schema(&val));
+                stats.coverage.answered(None, &val);
+                push_hits(&mut val, &mut blocks, &mut stats)
+            }
+            Err(e) if holds_no_such_index(&e) => {
+                absent += 1;
+                stats.coverage.holds_none();
+            }
+            // Every node runs the same refusals against the same schema — an unsortable sort, a
+            // metric with no column, a query with nothing left — so this node's is the
+            // cluster's answer, as it would be on one node. Merged, it became a 200 with the
+            // peers' copies of it as failures.
+            Err(e) if is_caller_error(&e) => return Err(e),
+            Err(e) => {
+                error_count += 1;
+                warn!(error = %e, "Broadcast: local search failed");
+                stats.coverage.local_failed(self.live_shard_count(), &e);
+            }
+        }
+
+        for PeerShare {
+            node_id,
+            shards,
+            answer,
+        } in remote
+        {
+            match answer {
+                Ok(Ok(mut val)) => {
+                    searched.extend(searched_schema(&val));
+                    stats.coverage.answered(Some(node_id), &val);
+                    push_hits(&mut val, &mut blocks, &mut stats)
+                }
+                Ok(Err(e)) if holds_no_such_index(&e) => {
+                    absent += 1;
+                    stats.coverage.holds_none();
+                }
+                Ok(Err(e)) => {
+                    error_count += 1;
+                    warn!(error = %e, "Broadcast: remote search failed");
+                    stats.coverage.peer_failed(node_id, shards, &e);
+                }
+                Err(elapsed) => {
+                    error_count += 1;
+                    warn!(error = %elapsed, "Broadcast: remote search timed out");
+                    stats
+                        .coverage
+                        .peer_failed(node_id, shards, &"no answer in time");
+                }
+            }
+        }
+
+        if absent == sources {
+            return Err(OrchestratorError::Storage(StoreError::IndexNotFound(
+                index.to_string(),
+            )));
+        }
+        if error_count > 0 {
+            self.broadcast_failures
+                .fetch_add(error_count, AtomicOrdering::Relaxed);
+        }
+
+        let discarded = stats.discarded_clauses();
+        let hits = order_hit_blocks(blocks, sort, window);
+        let hits_returned = hits.len();
+        let mut response = serde_json::json!({
+            "hits": hits,
+            "hits_returned": hits_returned,
+            "total_hits": stats.total_hits_sum,
+            "limit": window.limit,
+            "offset": window.offset,
+            "took_ms": started.elapsed().as_millis() as u64,
+        });
+        stats.coverage.attach(&mut response);
+        attach_discarded(&mut response, discarded);
+        attach_approximate_sort(&mut response, stats.approximate_sort);
+        attach_narrowed_default_fields(&mut response, stats.narrowed_default_fields);
+        if let Some(metrics) = stats.metrics {
+            response["metrics"] = finish_values(metrics, top);
+        }
+        if let Some(grep) = stats.grep {
+            response["grep"] = grep;
+        }
+        if attach_searched_schema(&mut response, &searched) {
+            self.schemas_diverged(index, &searched);
+        }
+        Ok(response)
+    }
+
     pub(super) async fn handle_broadcast(
         &self,
         op: ClientOp,
     ) -> Result<JsonValue, OrchestratorError> {
-        let window = search_window_for(&op, self.default_search_limit);
-        let top = values_top(&op);
-        let op = widen_broadcast_op(op, window);
-        let fanout = self
-            .broadcast_fanout(op, window, |op| self.handle_client_op(op))
-            .await;
+        if let ClientOp::Search { index, sort, .. } = &op {
+            let (index, sort) = (index.clone(), sort.clone());
+            return self.broadcast_search(op, &index, sort.as_ref()).await;
+        }
         let BroadcastFanout {
-            window,
             op,
             local: local_result,
             remote: remote_results,
-            started: t_start,
-        } = fanout;
+            ..
+        } = self.broadcast_fanout(op).await;
 
-        // If this is a search, prefer fastest/local results and stop after hitting the limit.
-        if let ClientOp::Search { index, sort, .. } = &op {
-            // `window`, not the op's own limit: the op was widened above to `fetch_count` so
-            // that every node returned enough for this merge to page through.
-            let sort = sort.clone();
-            let mut searched = std::collections::BTreeSet::new();
-            let mut error_count = 0u64;
-            let mut stats = BroadcastStats::default();
-
-            // The local node is rank 0, then each peer in the order it was dispatched to.
-            let mut blocks: Vec<Vec<JsonValue>> = Vec::new();
-            let sources = 1 + remote_results.len();
-            let mut absent = 0usize;
-
-            match local_result {
-                Ok(mut val) => {
-                    searched.extend(searched_schema(&val));
-                    stats.coverage.answered(None, &val);
-                    push_hits(&mut val, &mut blocks, &mut stats)
-                }
-                Err(e) if holds_no_such_index(&e) => {
-                    absent += 1;
-                    stats.coverage.holds_none();
-                }
-                // Every node runs the same refusals against the same schema — an unsortable sort, a
-                // metric with no column, a query with nothing left — so this node's is the
-                // cluster's answer, as it would be on one node. Merged, it became a 200 with the
-                // peers' copies of it as failures.
-                Err(e) if is_caller_error(&e) => return Err(e),
-                Err(e) => {
-                    error_count += 1;
-                    warn!(error = %e, "Broadcast: local search failed");
-                    stats.coverage.local_failed(self.live_shard_count(), &e);
-                }
-            }
-
-            for PeerShare {
-                node_id,
-                shards,
-                answer,
-            } in remote_results
-            {
-                match answer {
-                    Ok(Ok(mut val)) => {
-                        searched.extend(searched_schema(&val));
-                        stats.coverage.answered(Some(node_id), &val);
-                        push_hits(&mut val, &mut blocks, &mut stats)
-                    }
-                    Ok(Err(e)) if holds_no_such_index(&e) => {
-                        absent += 1;
-                        stats.coverage.holds_none();
-                    }
-                    Ok(Err(e)) => {
-                        error_count += 1;
-                        warn!(error = %e, "Broadcast: remote search failed");
-                        stats.coverage.peer_failed(node_id, shards, &e);
-                    }
-                    Err(elapsed) => {
-                        error_count += 1;
-                        warn!(error = %elapsed, "Broadcast: remote search timed out");
-                        stats
-                            .coverage
-                            .peer_failed(node_id, shards, &"no answer in time");
-                    }
-                }
-            }
-
-            if absent == sources {
-                return Err(OrchestratorError::Storage(StoreError::IndexNotFound(
-                    index.clone(),
-                )));
-            }
-
-            // Track failures
-            if error_count > 0 {
-                self.broadcast_failures
-                    .fetch_add(error_count, AtomicOrdering::Relaxed);
-            }
-
-            let merged_hits = order_hit_blocks(blocks, sort.as_ref(), window);
-
-            let mut response = serde_json::json!({
-                "hits": merged_hits,
-                "hits_returned": merged_hits.len(),
-                "total_hits": stats.total_hits_sum,
-                "limit": window.limit,
-                "offset": window.offset,
-                "took_ms": stats.max_took_ms.unwrap_or_else(|| t_start.elapsed().as_millis() as u64),
-            });
-            stats.coverage.attach(&mut response);
-            attach_discarded(&mut response, stats.discarded);
-            attach_approximate_sort(&mut response, stats.approximate_sort);
-            attach_narrowed_default_fields(&mut response, stats.narrowed_default_fields);
-            if let Some(metrics) = stats.metrics {
-                response["metrics"] = finish_values(metrics, top);
-            }
-            if let Some(grep) = stats.grep {
-                response["grep"] = grep;
-            }
-            if attach_searched_schema(&mut response, &searched) {
-                self.schemas_diverged(index, &searched);
-            }
-            return Ok(response);
-        }
-
-        // Aggregate results: for search, merge hits; for writes, report success/failure counts
         let mut all_results: Vec<JsonValue> = Vec::new();
         let mut error_count = 0u64;
 
@@ -1519,201 +1492,6 @@ impl RouterActor {
         }
     }
 
-    /// Streaming version of handle_broadcast for improved search performance.
-    ///
-    /// The fan-out is [`broadcast_fanout`](Self::broadcast_fanout) — the same one
-    /// [`handle_broadcast`](Self::handle_broadcast) uses. What is streaming about this path is
-    /// the merge below, which keeps each source's block keyed by the identity it arrived under.
-    ///
-    /// The local half runs on the worker pool, like every other search. It was a direct ask on
-    /// the orchestrator, which put the local half of every clustered search without a routing
-    /// key — streaming is on by default — through the actor's mailbox, one search at a time.
-    ///
-    /// The page is read before the arm below destructures the op — `Search` and `Stream`
-    /// share the arm and only one of them can be paged, so the distinction is drawn in
-    /// `search_window_for` rather than by the pattern.
-    ///
-    /// It used to be drawn by discarding the offset for both (`offset: _`), so a paged search
-    /// on this path silently answered page 1 — hits and count, at every offset, with a 200,
-    /// for every unkeyed search on a clustered node with `enable_streaming_search` on.
-    /// Tracked as ROADMAP OB8. Honouring it took three things and only the third was here:
-    /// the offset had to survive to this point, every source had to be asked for
-    /// `offset + limit` rather than `limit` so the merge has enough to page through, and the
-    /// merge had to be handed the real window. `order_hit_blocks` already applies whatever
-    /// window it is given; the other two are in the shared fan-out.
-    ///
-    /// It could not have been fixed while this merge still terminated early either: a page
-    /// assembled from whichever sources answered first is not the page that was asked for,
-    /// wherever the skip is applied. Every source now always answers (67c73b7).
-    pub(super) async fn handle_broadcast_streaming(
-        &self,
-        op: ClientOp,
-    ) -> Result<JsonValue, OrchestratorError> {
-        tracing::debug!(
-            max_concurrent_shard_searches = self.streaming.max_concurrent_shard_searches,
-            max_concurrent_remote_searches = self.streaming.max_concurrent_remote_searches.max(1),
-            "🚀 Using STREAMING search for improved performance"
-        );
-
-        // Handle search operations with streaming
-        match op {
-            ClientOp::Search { .. } => {
-                // `widen_broadcast_op` gives every source the fetch count — inside the shared
-                // fan-out, as the non-streaming path's own widening also is.
-                let window = search_window_for(&op, self.default_search_limit);
-                let top = values_top(&op);
-                let op = widen_broadcast_op(op, window);
-                let ClientOp::Search { index, sort, .. } = &op else {
-                    unreachable!("matched as a search above")
-                };
-                let sort = sort.clone();
-                let index = index.clone();
-                let mut searched = std::collections::BTreeSet::new();
-
-                let fanout = self
-                    .broadcast_fanout(op, window, |op| self.handle_client_op(op))
-                    .await;
-                let BroadcastFanout {
-                    window,
-                    op: _,
-                    local,
-                    remote,
-                    started,
-                } = fanout;
-
-                // One block per source, keyed by that source's identity: this node's shards
-                // ahead of its peers, each ordered by id. Sources report in the fan-out's
-                // dispatch order; the key is what puts a tie back the same way every time.
-                let mut blocks: Vec<((u8, Uuid), Vec<JsonValue>)> = Vec::new();
-                let mut total_hits_sum = 0usize;
-                let mut coverage = Coverage::default();
-                let sources = 1 + remote.len();
-                let mut absent = 0usize;
-                // Lowest low, highest high across the sources that answered (ROADMAP K2). A source that
-                // failed is in `errors`, so a metric over fewer nodes than the cluster has says so.
-                let mut metrics: Option<JsonValue> = None;
-                // The nodes' grep reports, summed, beside them.
-                let mut grep: Option<JsonValue> = None;
-                let mut take_metrics = |val: &JsonValue| {
-                    if let Some(theirs) = val.get("metrics") {
-                        match metrics.as_mut() {
-                            Some(merged) => storage::merge_metrics_json(merged, theirs),
-                            None => metrics = Some(theirs.clone()),
-                        }
-                    }
-                    if let Some(theirs) = val.get("grep") {
-                        match grep.as_mut() {
-                            Some(merged) => storage::grep::merge_report_json(merged, theirs),
-                            None => grep = Some(theirs.clone()),
-                        }
-                    }
-                };
-
-                match local {
-                    Ok(mut val) => {
-                        searched.extend(searched_schema(&val));
-                        // Taken whole, the way the remote arm takes its blocks — an earlier
-                        // form of this path kept only hits that carried a `_score`, so a
-                        // sorted search's local block could shed hits its peers kept.
-                        if let Some(hits) = val.get_mut("hits").and_then(|h| h.as_array_mut()) {
-                            blocks.push(((0, Uuid::nil()), std::mem::take(hits)));
-                        }
-                        coverage.answered(None, &val);
-                        take_metrics(&val);
-                        if let Some(total) = val.get("total_hits").and_then(|t| t.as_u64()) {
-                            total_hits_sum += total as usize;
-                        }
-                    }
-                    // A refusal is the cluster's answer, as in `handle_broadcast`: every node runs it
-                    // against the same schema. Taken as an empty block it vanished, and the peers'
-                    // copies of it arrived as errors inside a 200.
-                    Err(e) if is_caller_error(&e) => return Err(e),
-                    Err(e) if holds_no_such_index(&e) => {
-                        absent += 1;
-                        coverage.holds_none();
-                    }
-                    Err(e) => {
-                        warn!(error = %e, "Broadcast: local search failed");
-                        coverage.local_failed(self.live_shard_count(), &e);
-                    }
-                }
-
-                for PeerShare {
-                    node_id,
-                    shards,
-                    answer,
-                } in remote
-                {
-                    match answer {
-                        Ok(Ok(mut val)) => {
-                            searched.extend(searched_schema(&val));
-                            // Take mutable reference to array to move items
-                            if let Some(hits) = val.get_mut("hits").and_then(|h| h.as_array_mut()) {
-                                let block: Vec<JsonValue> = std::mem::take(hits);
-                                blocks.push(((1, node_id), block));
-                            }
-                            coverage.answered(Some(node_id), &val);
-                            take_metrics(&val);
-                            if let Some(total) = val.get("total_hits").and_then(|t| t.as_u64()) {
-                                total_hits_sum += total as usize;
-                            }
-                        }
-                        Ok(Err(e)) if holds_no_such_index(&e) => {
-                            absent += 1;
-                            coverage.holds_none();
-                        }
-                        Ok(Err(e)) => coverage.peer_failed(node_id, shards, &e),
-                        Err(_) => coverage.peer_failed(node_id, shards, &"no answer in time"),
-                    }
-                }
-
-                // Ranked by source identity — this node's shards, then each peer — rather than
-                // by which of them streamed in first, so that a tie between two hits is settled
-                // the same way on every run, and so that a page is a function of the query
-                // rather than of the network. Every source contributes: the caveat that used to
-                // stand here, that early termination could change *which* of them did, went
-                // with the early exit itself.
-                if absent == sources {
-                    return Err(OrchestratorError::Storage(StoreError::IndexNotFound(index)));
-                }
-
-                blocks.sort_by_key(|(source, _)| *source);
-                let all_hits = order_hit_blocks(
-                    blocks.into_iter().map(|(_, block)| block).collect(),
-                    sort.as_ref(),
-                    window,
-                );
-
-                let mut response = serde_json::json!({
-                    "hits": all_hits,
-                    "hits_returned": all_hits.len(),
-                    "total_hits": total_hits_sum,
-                    "limit": window.limit,
-                    // Reported for the same reason the non-streaming path reports it: a caller
-                    // that cannot see which page it was given cannot tell a correct answer from
-                    // page 1 returned twice, which is how the bug above stayed invisible.
-                    "offset": window.offset,
-                    "took_ms": started.elapsed().as_millis(),
-                });
-                coverage.attach(&mut response);
-                if let Some(metrics) = metrics {
-                    response["metrics"] = finish_values(metrics, top);
-                }
-                if let Some(grep) = grep {
-                    response["grep"] = grep;
-                }
-                if attach_searched_schema(&mut response, &searched) {
-                    self.schemas_diverged(&index, &searched);
-                }
-                Ok(response)
-            }
-            _ => {
-                // For non-search operations, fall back to broadcast request handling
-                self.handle_broadcast_request(op).await
-            }
-        }
-    }
-
     /// A search found its nodes holding different schemas for `index`: said in the log, and the
     /// cluster asked to agree on one. Not awaited — the answer has already been merged.
     fn schemas_diverged(&self, index: &str, searched: &std::collections::BTreeSet<(u64, String)>) {
@@ -1731,16 +1509,6 @@ impl RouterActor {
                 warn!(error = %err, "Could not ask for a schema reconcile");
             }
         });
-    }
-
-    /// Broadcast request method for non-search operations
-    pub(super) async fn handle_broadcast_request(
-        &self,
-        op: ClientOp,
-    ) -> Result<JsonValue, OrchestratorError> {
-        // Implementation for non-search operations (write, bulk_write, etc.)
-        // This is the existing handle_broadcast logic
-        self.handle_broadcast(op).await
     }
 
     /// Send an operation to the node that owns it, retrying only what is worth retrying.

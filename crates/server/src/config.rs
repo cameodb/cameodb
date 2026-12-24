@@ -796,15 +796,18 @@ pub struct SearchConfig {
     #[serde(default = "default_search_threads")]
     pub search_threads: usize,
 
-    /// Enable streaming search results for improved performance
+    /// Accepted and inert. Kept so a config that sets it still loads.
+    ///
+    /// It chose between two merges of a cluster's answers, which had drifted apart: the default
+    /// one left out the notes that part of a query was dropped. There is one merge now.
     #[serde(default = "default_enable_streaming_search")]
     pub enable_streaming_search: bool,
 
-    /// Maximum concurrent local shard searches when streaming
+    /// Most local shards one search reads at a time
     #[serde(default = "default_max_concurrent_shard_searches")]
     pub max_concurrent_shard_searches: usize,
 
-    /// Maximum concurrent remote node searches when streaming
+    /// Most other nodes one search asks at a time
     #[serde(default = "default_max_concurrent_remote_searches")]
     pub max_concurrent_remote_searches: usize,
 

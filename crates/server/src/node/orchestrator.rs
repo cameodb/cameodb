@@ -1202,10 +1202,11 @@ impl WriteCtx<'_> {
 pub(super) struct BroadcastStats {
     /// The shards and nodes behind the answer.
     pub(super) coverage: Coverage,
-    pub(super) max_took_ms: Option<u64>,
     pub(super) total_hits_sum: usize,
-    /// Distinct dropped clauses across the nodes that answered.
-    pub(super) discarded: Vec<String>,
+    /// How many nodes answered.
+    pub(super) answers: usize,
+    /// Distinct dropped clauses across the nodes that answered, each with how many said so.
+    pub(super) discarded: Vec<(String, usize)>,
     /// The approximated sort field, if any node reported one; see [`APPROXIMATE_SORT_FIELD`].
     pub(super) approximate_sort: Option<String>,
     /// The narrowed default fields, if any node reported them; see [`NARROWED_DEFAULT_FIELDS`].
@@ -1216,6 +1217,23 @@ pub(super) struct BroadcastStats {
     /// The `grep` reports the nodes answered, summed (ROADMAP Y6). `None` until a node answers
     /// with one.
     pub(super) grep: Option<JsonValue>,
+}
+
+impl BroadcastStats {
+    /// What the cluster dropped from the query. A clause is reported when one node dropped it, as
+    /// that node's hits answer another query. A returned field is unknown only when every node
+    /// says so: one learned from a document is on that document's node first.
+    pub(super) fn discarded_clauses(&self) -> Vec<String> {
+        let lacking = |field: &str| {
+            let about = |note: &str| projected_field(note) == Some(field);
+            let said = self.discarded.iter().filter(|(note, _)| about(note));
+            said.map(|(_, nodes)| nodes).sum::<usize>()
+        };
+        let kept = self.discarded.iter().filter(|(note, _)| {
+            projected_field(note).is_none_or(|field| lacking(field) >= self.answers)
+        });
+        kept.map(|(note, _)| note.clone()).collect()
+    }
 }
 
 /// Whether a shard's failure is the request's fault rather than this node's.

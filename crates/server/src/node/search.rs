@@ -1827,17 +1827,6 @@ pub(crate) fn order_hit_blocks(
         .collect()
 }
 
-/// The page a fan-out has to compose, read off the operation that asked for it.
-///
-/// One function because there are two fan-outs — [`RouterActor::handle_broadcast`] and
-/// [`RouterActor::handle_broadcast_streaming`] — and they answered this differently. Both had
-/// their own `match &op`, and the streaming one discarded the offset outright, so a paged search
-/// got page 1 whenever `enable_streaming_search` was on (ROADMAP OB8). They also disagreed about
-/// `Stream`: one read its limit, the other fell through to the node default and ignored it.
-///
-/// A `Stream` has no offset to read. It hands the caller the whole result as it is produced, so
-/// there is no page to take, and the HTTP stream route refuses an `offset` rather than accepting
-/// one it would not honour. Its limit is still its own.
 /// No schema, or only the record of a drop: the index does not exist on this node.
 pub(super) fn holds_no_index(schema: &IndexSchema) -> bool {
     schema.fields.is_empty() || schema.state == storage::SchemaState::Dropped
@@ -1850,6 +1839,7 @@ pub(super) fn holds_no_such_index(err: &OrchestratorError) -> bool {
     matches!(err.verdict(), RemoteVerdict::NotFound)
 }
 
+/// The page a search asks for. Only a search is paged.
 pub(super) fn search_window_for(op: &ClientOp, default_limit: usize) -> SearchWindow {
     match op {
         ClientOp::Search { limit, offset, .. } => SearchWindow {

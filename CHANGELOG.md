@@ -313,6 +313,11 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
 
 ### Fixed
 
+- **A cluster's search answer says what was dropped from the query.** With `enable_streaming_search`
+  on, the default, an answer merged from several nodes left out `_discarded_clauses`,
+  `_approximate_sort` and `_narrowed_default_fields`, so a query that lost a clause looked complete,
+  and MCP, which refuses such a query, returned its hits. There is one merge now, for both values:
+  the setting is still read and changes nothing.
 - **A damaged index file no longer affects the other indexes.** When the `store.redb` of one index
   was damaged, redb could panic reading it, and the panic ended the shard's recovery at start: the
   documents every other index there had written since its last commit stayed out of searches. Each

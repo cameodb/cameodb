@@ -5182,6 +5182,32 @@ fn a_note_about_a_returned_field_names_it() {
     );
 }
 
+/// A clause one node dropped is the cluster's to report. A field to return that one node has not
+/// learned yet is not missing from the index, and MCP would refuse the query over it.
+#[test]
+fn a_broadcast_reports_a_returned_field_only_when_no_node_has_it() {
+    let schema = |fields| serde_json::from_value(json!({"fields": fields})).expect("schema");
+    let (ahead, behind): (IndexSchema, IndexSchema) = (
+        schema(json!({"title": {"type": "text"}, "colour": {"type": "text"}})),
+        schema(json!({"title": {"type": "text"}})),
+    );
+    let asked = ["title", "colour", "nowhere"].map(String::from);
+    let mut stats = BroadcastStats::default();
+    let mut blocks = Vec::new();
+    for (schema, clause) in [(&ahead, None), (&behind, Some("a dropped clause"))] {
+        let mut notes = super::search::unknown_projection_fields(schema, Some(&asked));
+        notes.extend(clause.map(String::from));
+        let mut answer = json!({"hits": [], "total_hits": 1, "_discarded_clauses": notes});
+        super::router::push_hits(&mut answer, &mut blocks, &mut stats);
+    }
+    let reported = stats.discarded_clauses();
+    let fields: Vec<_> = reported
+        .iter()
+        .map(|note| super::projected_field(note))
+        .collect();
+    assert_eq!(fields, [Some("nowhere"), None], "{reported:?}");
+}
+
 /// Each node's `metrics` fold into one answer as the broadcast merge takes its sources in
 /// (ROADMAP K2): lowest low, highest high, a node that matched nothing changing neither.
 #[test]

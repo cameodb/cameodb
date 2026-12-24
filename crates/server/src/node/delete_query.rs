@@ -30,7 +30,7 @@ use uuid::Uuid;
 
 use super::request_started_at;
 use super::router::RouterActor;
-use super::search::{holds_no_index, holds_no_such_index, search_window_for};
+use super::search::{holds_no_index, holds_no_such_index};
 use super::shard::MicroshardActor;
 use super::{ClientOp, OrchestratorError, RemoteVerdict};
 
@@ -437,11 +437,7 @@ impl RouterActor {
             mode,
             refresh,
         };
-        // Nothing here is paged; the window only rides the fan-out.
-        let window = search_window_for(&op, 0);
-        let fanout = self
-            .broadcast_fanout(op, window, |op| self.handle_client_op(op))
-            .await;
+        let fanout = self.broadcast_fanout(op).await;
 
         let mut tally = DeleteTally::default();
         let mut absent = 0usize;

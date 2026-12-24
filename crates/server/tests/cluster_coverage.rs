@@ -28,7 +28,7 @@ impl Drop for Node {
 }
 
 impl Node {
-    async fn start(home: &Path, own: u16, cluster_ports: [u16; 2], streaming: bool) -> Node {
+    async fn start(home: &Path, own: u16, cluster_ports: [u16; 2]) -> Node {
         let data = home.join("data").display().to_string().replace('\\', "/");
         let config_path = home.join("cameodb.toml");
         std::fs::create_dir_all(home.join("data")).expect("data dir");
@@ -58,9 +58,6 @@ psk = "6b1f0c3a5d7e9f2b4c6d8e0f1a3b5c7d9e0f2a4b6c8d0e1f3a5b7c9d1e2f4a6b"
 data_paths = ["{data}"]
 num_shards_init = {SHARDS}
 max_shards_per_node = {SHARDS}
-
-[search]
-enable_streaming_search = {streaming}
 "#
             );
             std::fs::write(&config_path, config).expect("write config");
@@ -109,10 +106,33 @@ enable_streaming_search = {streaming}
     }
 
     async fn search(&self) -> Value {
-        let query = json!({"query": "title:sea", "limit": 1});
+        self.search_for(json!({"query": "title:sea", "limit": 1}))
+            .await
+    }
+
+    async fn search_for(&self, query: Value) -> Value {
         let (status, answer) = self.call(Method::POST, "/api/tides/search", query).await;
         assert_eq!(status, 200, "{answer}");
         answer
+    }
+
+    async fn mcp_search(&self, query: &str) -> Value {
+        let arguments = json!({"index": "tides", "query": query, "limit": 1});
+        let call = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "search_index", "arguments": arguments},
+        });
+        let answer = self
+            .http
+            .post(format!("{}/mcp", self.url))
+            .header("accept", "application/json, text/event-stream")
+            .header("mcp-protocol-version", "2025-06-18")
+            .json(&call)
+            .send()
+            .await
+            .expect("mcp");
+        let mut answer: Value = answer.json().await.expect("mcp json");
+        answer["result"].take()
     }
 
     fn stop(&mut self) {
@@ -137,18 +157,19 @@ fn one_file_of(data: &Path) -> PathBuf {
         .expect("a shard holding the index")
 }
 
-async fn every_shard_is_accounted_for(streaming: bool) {
+#[tokio::test]
+async fn a_cluster_search_accounts_for_every_shard() {
     let dir = tempfile::tempdir().expect("temp dir");
     let homes = ["first", "second"].map(|name| dir.path().join(name));
     let ports = [common::reserve_port(), common::reserve_port()];
     let (first, mut second) = tokio::join!(
-        Node::start(&homes[0], ports[0], ports, streaming),
-        Node::start(&homes[1], ports[1], ports, streaming),
+        Node::start(&homes[0], ports[0], ports),
+        Node::start(&homes[1], ports[1], ports),
     );
     tokio::join!(first.joined(), second.joined());
 
     let docs: Vec<Value> = (0..DOCS)
-        .map(|n| json!({"id": format!("d{n}"), "doc": {"title": format!("sea {n}")}}))
+        .map(|n| json!({"id": format!("d{n}"), "doc": {"title": format!("sea {n}"), "rank": n}}))
         .collect();
     let (status, stored) = first
         .call(Method::POST, "/api/tides/_bulk", json!(docs))
@@ -170,12 +191,30 @@ async fn every_shard_is_accounted_for(streaming: bool) {
             json!({"contacted": 2, "failed": []})
         );
         assert!(whole.get("errors").is_none(), "{whole}");
+
+        // What each node says of the query itself is in the merged answer too: a clause it
+        // dropped, and a sort it could only approximate.
+        assert!(whole.get("_discarded_clauses").is_none(), "{whole}");
+        let part = node
+            .search_for(json!({"query": "title:sea OR rank:deep"}))
+            .await;
+        assert_eq!(part["total_hits"], DOCS, "{part}");
+        let dropped = part["_discarded_clauses"].to_string();
+        assert!(dropped.contains("did not match its field's type"), "{part}");
+        let sorted = json!({"query": "title:sea", "sort": {"field": "title", "order": "asc"}});
+        let sorted = node.search_for(sorted).await;
+        assert_eq!(sorted["_approximate_sort"], "title", "{sorted}");
+        // Over MCP a query that lost a clause is refused, which it can only be by that note.
+        let refused = node.mcp_search("title:sea OR rank:deep").await;
+        assert_eq!(refused["isError"], true, "{refused}");
+        let found = node.mcp_search("title:sea").await;
+        assert_ne!(found["isError"], true, "{found}");
     }
 
     // One shard of the second node loses its file: that node answers, without its documents.
     second.stop();
     std::fs::write(one_file_of(&homes[1].join("data")), b"not a database").expect("damage");
-    let mut second = Node::start(&homes[1], ports[1], ports, streaming).await;
+    let mut second = Node::start(&homes[1], ports[1], ports).await;
     tokio::join!(first.joined(), second.joined());
     for node in [&first, &second] {
         let part = node.search().await;
@@ -205,14 +244,4 @@ async fn every_shard_is_accounted_for(streaming: bool) {
     assert_eq!(shards(&without), [2 * SHARDS, SHARDS, SHARDS], "{without}");
     let lost = without["stats"]["nodes"]["failed"][0].as_str().expect("id");
     assert!(without["errors"].to_string().contains(lost), "{without}");
-}
-
-#[tokio::test]
-async fn a_cluster_search_accounts_for_every_shard() {
-    every_shard_is_accounted_for(true).await;
-}
-
-#[tokio::test]
-async fn a_cluster_search_without_streaming_accounts_for_every_shard() {
-    every_shard_is_accounted_for(false).await;
 }
