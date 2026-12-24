@@ -135,9 +135,28 @@ function showCode(el, text, kind, known) {
 }
 
 // ---------- the keys of an editor
+// Where the cursor of `ta` is on the screen, as the same place in the text in colour under it.
+function cursorBox(ta) {
+  const before = ta.value.slice(0, ta.selectionDirection === 'backward' ? ta.selectionStart : ta.selectionEnd).split('\n');
+  const row = ta.previousElementSibling.children[before.length - 1], walk = document.createTreeWalker(row, NodeFilter.SHOW_TEXT), one = document.createRange();
+  let n = before[before.length - 1].length, last = null;
+  for (let t; (t = walk.nextNode());) {
+    last = t;
+    if (n < t.length) { one.setStart(t, n); one.setEnd(t, n + 1); return one.getBoundingClientRect(); }
+    n -= t.length;
+  }
+  if (!last) return row.getBoundingClientRect();
+  one.setStart(last, last.length - 1); one.setEnd(last, last.length);
+  return one.getBoundingClientRect();
+}
+// What scrolls is around the field, and not every browser moves that after the cursor.
+function follow(ta) {
+  const box = ta.parentElement, view = box.getBoundingClientRect(), at = cursorBox(ta), room = 12;
+  if (at.top < view.top) box.scrollTop -= view.top - at.top + room;
+  else if (at.bottom > view.bottom) box.scrollTop += at.bottom - view.bottom + room;
+}
 // As if typed, so that the browser can undo it: setting the value would empty what it remembers.
-// It does not follow the cursor here, as it does for a key of its own: `at` is where to put it, and
-// its line is brought into view.
+// `at` is where the cursor goes.
 let typing = false;
 function typeOver(ta, from, to, text, at) {
   ta.setSelectionRange(from, to);
@@ -146,20 +165,31 @@ function typeOver(ta, from, to, text, at) {
   typing = false;
   if (at == null) return;
   ta.setSelectionRange(at, at);
-  ta.previousElementSibling.children[ta.value.slice(0, at).split('\n').length - 1]?.scrollIntoView({ block: 'nearest' });
+  follow(ta);
 }
 const indentAt = (v, at) => /^[ \t]*/.exec(v.slice(v.lastIndexOf('\n', at) + 1))[0];
 // Tab and Shift+Tab move the chosen lines in and out, and Enter keeps the indent. With `braces`, one
 // that opens gives the next line a step more, and one that closes stands under the line that opened
 // it. Esc lets the next Tab leave the field, as it does elsewhere.
+const MAC = /^Mac/.test(navigator.platform);
 let toldTab = false;
 function editorKeys(ta, braces) {
   let leave = false;
+  // Once the browser did its part: the cursor in view, or, for a key that moves the view and not the
+  // cursor, a page further where nothing moved.
+  const moved = key => {
+    const box = ta.parentElement, was = [ta.selectionStart, ta.selectionEnd], top = box.scrollTop;
+    const same = () => ta.selectionStart === was[0] && ta.selectionEnd === was[1];
+    requestAnimationFrame(() => { if (!same()) follow(ta); });
+    const by = { PageDown: box.clientHeight - 32, PageUp: 32 - box.clientHeight, ...(MAC && { Home: -box.scrollHeight, End: box.scrollHeight }) }[key];
+    if (by) setTimeout(() => { if (same() && box.scrollTop === top) box.scrollTop += by; }, 100);
+  };
   ta.setAttribute('aria-description', 'Tab indents. Escape, then Tab, leaves the text.');
   ta.addEventListener('blur', () => { leave = false; });
   ta.addEventListener('keydown', e => {
     const out = leave;
     leave = e.key === 'Escape' || (out && e.key === 'Shift');
+    if (/^(Arrow|Page|Home$|End$)/.test(e.key)) moved(e.key);
     // 229 is a key that ends a composition.
     if (ta.readOnly || e.isComposing || e.keyCode === 229 || e.ctrlKey || e.metaKey || e.altKey) return;
     const v = ta.value, a = ta.selectionStart, b = ta.selectionEnd, line = v.slice(0, a).lastIndexOf('\n') + 1, step = /^\t/m.test(v) ? '\t' : '  ';
@@ -185,6 +215,7 @@ function editorKeys(ta, braces) {
       typeOver(ta, from, b + (gap?.[0].length ?? 0), gap ? `${text}\n${indent}` : text, from + text.length);
     }
   });
+  ta.addEventListener('input', e => { if (/^history/.test(e.inputType)) follow(ta); });
   // Told by what was typed and not by the key, which differs between keyboards.
   if (braces) ta.addEventListener('input', e => {
     if (typing || e.data !== '}' || e.isComposing) return;
