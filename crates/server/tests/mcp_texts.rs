@@ -1,6 +1,7 @@
 //! The MCP texts edited through the API and the command line (Z3), through the real binary: two
 //! nodes on loopback, where an edit made on one is what every node sends its clients, a node
-//! that was down takes what it missed, and nobody but an administrator changes one.
+//! that was down takes what it missed, and nobody but an administrator changes one. Studio's
+//! changed files (Z5) go the same way, so they are here too.
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -131,8 +132,11 @@ label = "agent"
 
     /// `cameodb mcp …` against this node, as an operator types it.
     fn cli(&self, key: &str, args: &[&str]) -> (bool, String) {
+        self.run(key, &[&["mcp"], args].concat())
+    }
+
+    fn run(&self, key: &str, args: &[&str]) -> (bool, String) {
         let output = Command::new(env!("CARGO_BIN_EXE_cameodb"))
-            .arg("mcp")
             .args(args)
             .args(["--connect", &self.url])
             .env("CAMEODB_API_KEY", key)
@@ -524,4 +528,72 @@ async fn an_answer_shape_fills_in_what_a_call_leaves_out() {
     assert!(done, "{said}");
     let answer = first.tool(&agent, "search_index", all).await;
     assert_eq!(answer["defaults_applied"], json!(["fields"]), "{answer}");
+}
+
+/// Studio's files changed on one node are served by both, all of them or none, and by a node that
+/// was down as soon as it is back.
+#[tokio::test]
+async fn studio_files_changed_on_one_node_are_served_by_both() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (admin, _) = (keygen(dir.path(), "admin"), keygen(dir.path(), "reader"));
+    let ports = [common::reserve_port(), common::reserve_port()];
+    let (first, second) = tokio::join!(
+        Node::start(dir.path(), "first", ports[0], ports),
+        Node::start(dir.path(), "second", ports[1], ports),
+    );
+    tokio::join!(
+        first.meets_the_other(&admin),
+        second.meets_the_other(&admin)
+    );
+    async fn served(node: &Node, name: &str) -> String {
+        let request = http().get(format!("{}/studio/{name}", node.url));
+        request
+            .send()
+            .await
+            .expect("request")
+            .text()
+            .await
+            .expect("body")
+    }
+    let own = served(&first, "studio.js").await;
+
+    // As large as a set may be, and through the command line on the other node.
+    let folder = dir.path().join("look");
+    let look = folder.to_str().expect("UTF-8");
+    let (done, said) = second.run(&admin, &["studio", "pull", look]);
+    assert!(done, "{said}");
+    let large = format!("/* {} */", "x".repeat(500 * 1024));
+    std::fs::write(folder.join("studio.js"), &large).unwrap();
+    std::fs::write(folder.join("custom.css"), "b {}").unwrap();
+    let (done, said) = second.run(&admin, &["studio", "push", look]);
+    assert!(
+        done && said.contains("\"nodes\": 2") && !said.contains("missed"),
+        "{said}"
+    );
+    for node in [&first, &second] {
+        assert!(served(node, "studio.js").await == large);
+        assert_eq!(served(node, "custom.css").await, "b {}");
+    }
+
+    // Changed ten times more while one is down, which leaves the record as large as it gets.
+    drop(second);
+    for n in 0..10 {
+        let body = json!({"files": {"studio.js": format!("{large} // {n}")}});
+        let (status, answer) = first
+            .call(&admin, "PUT", "/_studio/files", Some(body))
+            .await;
+        assert_eq!((status, &answer["served"]), (200, &json!(true)), "{answer}");
+    }
+    let second = Node::start(dir.path(), "second", ports[1], ports).await;
+    let last = format!("{large} // 9");
+    eventually("the node takes what it missed", async || {
+        served(&second, "studio.js").await == last
+    })
+    .await;
+    let own_sheet = served(&second, "custom.css").await;
+    assert!(own_sheet.starts_with("/*"), "{own_sheet}");
+
+    let (status, _) = second.call(&admin, "DELETE", "/_studio/files", None).await;
+    assert_eq!(status, 200);
+    assert!(served(&first, "studio.js").await == own);
 }

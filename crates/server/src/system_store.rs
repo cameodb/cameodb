@@ -1,6 +1,6 @@
 //! The node's own store, `<primary data path>/_system/store.redb`: what was changed through the
 //! API about the node itself rather than about an index, a table for each [`Kind`]: the MCP texts
-//! (Z3) and the answer shapes (Z4). The defaults of every kind are compiled in.
+//! (Z3), the answer shapes (Z4) and Studio's files (Z5). The defaults of every kind are compiled in.
 //!
 //! It holds changes only. What nobody edited has no record here and is as compiled in, so an
 //! upgrade brings its new defaults; an edit records which default it was made from, so the
@@ -33,6 +33,7 @@ use uuid::Uuid;
 
 use crate::answer_shapes::{self, AnswerShape, AnswerShapes};
 use crate::cluster_state::Opening;
+use crate::studio_files;
 use storage::quiet_catch_unwind;
 
 /// What the store keeps edits of, each in a table of its own: name -> [`Edit`] as JSON.
@@ -44,15 +45,19 @@ pub enum Kind {
     /// What an index answers a call that does not say, by index name, or `*` for all of them:
     /// [`crate::answer_shapes`]. An edit's `text` is the shape as JSON.
     AnswerShapes,
+    /// Studio's changed files, the one record [`studio_files::RECORD`]: an edit's `text` is all
+    /// of them as JSON.
+    Studio,
 }
 
 impl Kind {
-    pub const ALL: [Self; 2] = [Self::McpTexts, Self::AnswerShapes];
+    pub const ALL: [Self; 3] = [Self::McpTexts, Self::AnswerShapes, Self::Studio];
 
     fn table(self) -> TableDefinition<'static, &'static str, &'static [u8]> {
         TableDefinition::new(match self {
             Self::McpTexts => "mcp_texts",
             Self::AnswerShapes => "answer_shapes",
+            Self::Studio => "studio",
         })
     }
 
@@ -61,6 +66,7 @@ impl Kind {
         match self {
             Self::McpTexts => "MCP text",
             Self::AnswerShapes => "answer shape",
+            Self::Studio => "set of Studio files",
         }
     }
 
@@ -72,6 +78,15 @@ impl Kind {
                 .get(name)
                 .map(|default| default.text.as_str()),
             Self::AnswerShapes => Some(""),
+            Self::Studio => (name == studio_files::RECORD).then_some(""),
+        }
+    }
+
+    /// What tells the default an edit is made over from another version's.
+    fn digest_of_default(self, default: &str) -> String {
+        match self {
+            Self::McpTexts | Self::AnswerShapes => digest_of(default),
+            Self::Studio => studio_files::fingerprint().to_string(),
         }
     }
 
@@ -80,6 +95,7 @@ impl Kind {
         match self {
             Self::McpTexts => check_text(name, text),
             Self::AnswerShapes => answer_shapes::check_record(name, text),
+            Self::Studio => studio_files::check_record(text),
         }
     }
 }
@@ -148,6 +164,8 @@ pub enum Change {
     Set(String),
     /// Put back what it was at this revision.
     Restore(u64),
+    /// Keep what stands, over the default there is now and as made by who asks.
+    Accept,
     /// Let the default stand again.
     Reset,
 }
@@ -260,10 +278,13 @@ pub struct SystemStore {
     changing: Mutex<()>,
     texts: ArcSwap<Edits>,
     shapes: ArcSwap<Edits>,
+    studio: ArcSwap<Edits>,
     /// `texts` as the MCP crate takes them: those that pass this build's check.
     served_texts: ArcSwap<McpTexts>,
     /// `shapes` as the tools look them up, likewise.
     served_shapes: ArcSwap<AnswerShapes>,
+    /// `studio` as files; `None` while nothing is changed.
+    changed_studio: ArcSwap<Option<studio_files::Changed>>,
 }
 
 /// Where the store is, under the node's primary data path.
@@ -279,7 +300,7 @@ impl SystemStore {
     /// permission, a file another process holds — is returned, and the file left alone.
     pub fn open(primary: &Path, node: Uuid) -> Result<Self> {
         let file = store_file(primary);
-        let [texts, shapes] = match read_edits(&file) {
+        let [texts, shapes, studio] = match read_edits(&file) {
             Ok(edits) => edits,
             Err(Opening::Failed(err)) => return Err(err),
             Err(Opening::Damaged(damage)) => {
@@ -298,10 +319,9 @@ impl SystemStore {
                     damaged = %file.display(),
                     set_aside = %aside.display(),
                     reason = %damage,
-                    "the node's settings store is damaged: set aside, and the MCP texts and \
-                     answer shapes are the defaults until they are edited again or a peer sends \
-                     them. It holds no \
-                     documents."
+                    "the node's settings store is damaged: set aside, and the MCP texts, the \
+                     answer shapes and Studio are the defaults until they are edited again or a \
+                     peer sends them. It holds no documents."
                 );
                 Default::default()
             }
@@ -312,8 +332,10 @@ impl SystemStore {
             changing: Mutex::new(()),
             texts: ArcSwap::default(),
             shapes: ArcSwap::default(),
+            studio: ArcSwap::default(),
             served_texts: ArcSwap::default(),
             served_shapes: ArcSwap::default(),
+            changed_studio: ArcSwap::default(),
         };
         if !texts.is_empty() {
             let old: Vec<&str> = texts
@@ -328,6 +350,7 @@ impl SystemStore {
         }
         store.swap(Kind::McpTexts, texts);
         store.swap(Kind::AnswerShapes, shapes);
+        store.swap(Kind::Studio, studio);
         Ok(store)
     }
 
@@ -341,10 +364,22 @@ impl SystemStore {
         self.served_shapes.load_full()
     }
 
+    /// The files changed in Studio, served or not; `None` when it is as compiled in.
+    pub fn changed_studio(&self) -> Arc<Option<studio_files::Changed>> {
+        self.changed_studio.load_full()
+    }
+
+    /// The record behind [`Self::changed_studio`], its history included; `None` for one never
+    /// changed.
+    pub fn studio_edit(&self) -> Option<Edit> {
+        self.studio.load().get(studio_files::RECORD).cloned()
+    }
+
     fn edits(&self, kind: Kind) -> &ArcSwap<Edits> {
         match kind {
             Kind::McpTexts => &self.texts,
             Kind::AnswerShapes => &self.shapes,
+            Kind::Studio => &self.studio,
         }
     }
 
@@ -446,6 +481,14 @@ impl SystemStore {
         let text = match change {
             Change::Set(text) => Some(as_saved(&text)),
             Change::Reset => None,
+            Change::Accept => match held.and_then(|edit| edit.text.clone()) {
+                Some(text) => Some(text),
+                None => {
+                    return Err(ChangeError::Refused(
+                        "nothing is changed, so there is nothing to accept".to_string(),
+                    ));
+                }
+            },
             Change::Restore(revision) if revision == current => {
                 held.and_then(|edit| edit.text.clone())
             }
@@ -477,9 +520,14 @@ impl SystemStore {
         // now when an upgrade changes it.
         let text = text.filter(|text| text != default);
 
-        let digest = digest_of(default);
+        let digest = kind.digest_of_default(default);
         let unchanged = match held {
-            Some(held) => held.text == text && (text.is_none() || held.default_digest == digest),
+            Some(held) => {
+                // Studio's files made without a key are off where keys are asked for: the same
+                // ones from a caller with a key are another change.
+                let vouched = kind != Kind::Studio || held.edited_by.is_some() || by.is_none();
+                held.text == text && (text.is_none() || (held.default_digest == digest && vouched))
+            }
             None => text.is_none(),
         };
         if unchanged {
@@ -622,6 +670,11 @@ impl SystemStore {
                 self.served_shapes
                     .store(Arc::new(AnswerShapes::new(shapes)));
             }
+            Kind::Studio => {
+                let changed = edits.get(studio_files::RECORD);
+                self.changed_studio
+                    .store(Arc::new(changed.and_then(studio_files::Changed::of)));
+            }
         }
         self.edits(kind).store(Arc::new(edits));
     }
@@ -629,19 +682,20 @@ impl SystemStore {
 
 /// Every edit in `file`, by [`Kind::ALL`]; none when there is no file. A record that cannot be
 /// read is left out: its default stands.
-fn read_edits(file: &Path) -> Result<[Edits; 2], Opening> {
+fn read_edits(file: &Path) -> Result<[Edits; 3], Opening> {
     if !file.exists() {
         return Ok(Default::default());
     }
-    let read = quiet_catch_unwind(|| -> Result<[Edits; 2], Opening> {
+    let read = quiet_catch_unwind(|| -> Result<[Edits; 3], Opening> {
         let mut db: Database = redb::Builder::new()
             .set_cache_size(CACHE_BYTES)
             .create(file)
             .map_err(|e| Opening::from_db(file, e))?;
         db.check_integrity()
             .map_err(|e| Opening::from_db(file, e))?;
-        let [texts, shapes] = Kind::ALL.map(|kind| load(&db, kind).map_err(Opening::from_load));
-        Ok([texts?, shapes?])
+        let [texts, shapes, studio] =
+            Kind::ALL.map(|kind| load(&db, kind).map_err(Opening::from_load));
+        Ok([texts?, shapes?, studio?])
     });
     read.unwrap_or_else(|panic| {
         Err(Opening::Damaged(format!(
@@ -931,6 +985,71 @@ mod tests {
         assert_eq!(set(&store, "instructions", "Search.").revision, 6);
         let kept = store.text("instructions").unwrap();
         assert!(kept.view.edited && !kept.view.default_changed);
+    }
+
+    /// Studio's files are one record, off after an upgrade and off when no key made them, and on
+    /// again once somebody accepts them.
+    #[test]
+    fn a_change_of_studio_is_accepted() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(dir.path(), 1);
+        let change = |change, by: Option<&str>| {
+            store.change(Kind::Studio, "files", change, None, by.map(str::to_string))
+        };
+        let off = |keys| store.changed_studio().as_ref().as_ref().unwrap().off(keys);
+        assert!(store.changed_studio().is_none());
+        assert!(matches!(
+            change(Change::Accept, None),
+            Err(ChangeError::Refused(_))
+        ));
+
+        let files = r#"{"studio.js":"x"}"#.to_string();
+        change(Change::Set(files.clone()), None).unwrap();
+        assert_eq!(off(false), None);
+        assert!(off(true).is_some());
+        // The same caller again changes nothing; one with a key does, and vouches for them.
+        assert_eq!(change(Change::Accept, None).unwrap().0.unwrap().revision, 1);
+        assert_eq!(
+            change(Change::Accept, Some("k"))
+                .unwrap()
+                .0
+                .unwrap()
+                .revision,
+            2
+        );
+        assert_eq!(off(true), None);
+
+        // One another version's node made, over other files.
+        let older = Edit {
+            revision: 3,
+            default_digest: "of other files".to_string(),
+            node: node(2),
+            ..store.studio_edit().unwrap()
+        };
+        assert_eq!(store.merge(Kind::Studio, vec![older]).unwrap(), 1);
+        assert!(off(true).is_some() && off(false).is_some());
+        assert_eq!(
+            change(Change::Accept, Some("k"))
+                .unwrap()
+                .0
+                .unwrap()
+                .revision,
+            4
+        );
+        assert_eq!(off(true), None);
+
+        // And after a restart, and once reset and restored.
+        let store = open(dir.path(), 1);
+        assert_eq!(store.studio_edit().unwrap().text.as_deref(), Some(&*files));
+        let change = |change| {
+            store
+                .change(Kind::Studio, "files", change, None, None)
+                .unwrap()
+        };
+        change(Change::Reset);
+        assert!(store.changed_studio().is_none());
+        change(Change::Restore(4));
+        assert!(store.changed_studio().is_some());
     }
 
     /// Overwritten, cut short or damaged inside, the file is set aside and the node starts on the

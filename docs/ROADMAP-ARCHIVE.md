@@ -10554,3 +10554,43 @@ Measured before it was built, on this repository's code index (11,339 rows, 52 f
 of ten hits: 20,300 characters on average with no `fields`, 11,700 with texts cut at 300, 1,200 with
 five fields as a table. `describe_index` returned 18,200, about 40% of it hints. The gain is for calls
 that name no fields, on indexes of wide or long documents.
+
+### Z5 — Studio served by the node
+
+✅ **Done 2026-12-24, for 0.4.0.** In three parts.
+
+**Served, 2026-12-23.** Compiled in from `crates/server/studio` and served at `/studio/` from the
+node's own port, so no proxy and no CORS. The page is public and holds no data; the key is pasted and
+kept for the tab. Scripts and requests only from and to the node, by its content policy. `[studio]
+enabled`, left out, follows the profile: off under `external`, on otherwise. Browse (query, filters,
+regex, the record beside the table), Schema, and Node (load, memory, storage, refreshed every 10, 30
+or 60 seconds or by hand).
+
+**The admin pages, 2026-12-24.** An Agents page over `/_mcp/texts` and `/_mcp/shapes`, for a key with
+`node-admin`. Texts: checked as they are typed, compared with the default or a revision, saved against
+the revision they were opened at, restored, and marked when an upgrade changed the default. Answers:
+what every index answers and where each setting comes from, edited beside a search run as an agent
+would run it.
+
+**Its files changed, 2026-12-24.** With `cameodb studio` or `/_studio/files` (`node-admin`), on every
+node, with no build and no restart.
+
+- *Z2's store, for a third kind*, with one record for all files: the page and its scripts belong
+  together, so a change, a restore and the way to the other nodes take all of them or none. Only the
+  files that differ are in it, 512 KB at most, with the ten sets before.
+- *Switched off by an upgrade that brings other files*, until an admin accepts them or puts the
+  changes into the new ones: a script made for another version's page may fail without a word. The
+  fingerprint of the compiled-in files is in the record, so a version with the same files changes
+  nothing. `custom.css`, compiled in empty and loaded last, is not part of it: a change of looks goes
+  there and stays through upgrades.
+- *Switched off when keys come*, if no key made them. Whoever could reach the node without keys could
+  leave a script there that is later handed every user's key.
+- *Not editable:* the content policy, and `/studio-builtin/`, which serves the compiled-in files
+  whatever was changed.
+
+**Checked:** a set of the largest size with ten before it reaches a node that was down; two builds
+with different files on one data directory, forth and back; a folder pulled from one version refused
+by the other.
+
+**Left out:** saved columns and filters for an index, and searches shared between users. Both would
+go in this store or a system index, after 0.4.0 if they are missed.

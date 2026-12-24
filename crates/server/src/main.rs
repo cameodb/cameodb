@@ -34,6 +34,7 @@ mod remote_peer_pool;
 #[cfg(windows)]
 mod service;
 mod state;
+mod studio_files;
 mod swarm;
 mod system_store;
 mod tenants;
@@ -163,6 +164,7 @@ async fn run(args: Vec<String>) -> Result<()> {
                 | "delete"
                 | "admin"
                 | "mcp"
+                | "studio"
         )
     {
         return client::run_cli().await;
@@ -903,7 +905,7 @@ async fn run(args: Vec<String>) -> Result<()> {
             Arc::clone(&keyring),
             node_id.to_string(),
         )),
-        system_store,
+        system_store: Arc::clone(&system_store),
         writer_liveness,
         shard_stores: health_stores,
         read_pool_health,
@@ -1057,6 +1059,17 @@ async fn run(args: Vec<String>) -> Result<()> {
 
     if cameodb_config.studio_enabled() {
         println!("  GET  /studio/ - CameoDB Studio: open {protocol}://{bind_address}/studio/");
+        if let Some(changed) = system_store.changed_studio().as_ref() {
+            let files: Vec<&str> = changed.names().collect();
+            match changed.off(keyring.current().enabled()) {
+                None => tracing::info!(?files, "Studio is served with files changed here"),
+                Some(why) => tracing::warn!(
+                    ?files,
+                    "Studio's changed files are kept and not served: {why} (`cameodb studio \
+                     accept`)"
+                ),
+            }
+        }
     } else {
         println!("  (Studio is not served)");
     }

@@ -2000,6 +2000,29 @@ fn an_mcp_text_is_given_once() {
     assert!(parse(&["show", "instructions", "--default"]).is_err());
 }
 
+#[test]
+fn studio_files_go_through_a_folder() {
+    let parse = |args: &[&str]| {
+        ClientCli::try_parse_from([&["cameodb-client", "studio"], args].concat())
+            .map(|cli| cli.command.expect("a command"))
+    };
+    for args in [
+        &["status"][..],
+        &["pull", "look"],
+        &["pull", "look", "--built-in", "--force"],
+        &["push", "look", "--force"],
+        &["accept", "--if-match", "3"],
+        &["restore", "--revision", "2", "--if-match", "3"],
+        &["reset"],
+    ] {
+        let parsed = parse(args).unwrap_or_else(|err| panic!("{args:?}: {err}"));
+        assert!(matches!(parsed, ClientCommand::Studio { .. }), "{args:?}");
+    }
+    for args in [&["pull"][..], &["push"], &["restore"], &[]] {
+        assert!(parse(args).is_err(), "{args:?}");
+    }
+}
+
 /// `shape set` changes the settings it is given and leaves the rest, for all indexes when none
 /// is named.
 #[test]

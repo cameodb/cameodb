@@ -285,7 +285,7 @@ in [BUILDING.md](BUILDING.md).
 
 | Crate | Contents |
 |---|---|
-| `crates/server` | The `cameodb` binary: HTTP, MCP, orchestrator, auth, config. Binary-only, so its `tests/` drive the built binary as a subprocess. Studio's page is in `studio/`, plain HTML, CSS and JavaScript compiled in with no build step of its own: rebuild to see a change |
+| `crates/server` | The `cameodb` binary: HTTP, MCP, orchestrator, auth, config. Binary-only, so its `tests/` drive the built binary as a subprocess. Studio's page is in `studio/`, plain HTML, CSS and JavaScript compiled in with no build step of its own: rebuild to see a change, or `cameodb studio push crates/server/studio` to a node that runs |
 | `crates/client` | The `CameoClient` SDK, and the `cameodb client` CLI |
 | `crates/storage` | The redb + tantivy hybrid store |
 | `crates/cluster` | Consistent-hash ring, identity, membership |

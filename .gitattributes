@@ -2,3 +2,7 @@
 # crates/storage). Git's core.autocrlf on Windows would turn them into CRLF at checkout and
 # change the bytes, so they are never converted.
 crates/storage/src/analysis/cjk/data/* -text
+
+# Studio is compiled in, and nodes tell by a fingerprint of its files whether they serve the same
+# one: a checkout with other line ends would be another.
+crates/server/studio/* -text

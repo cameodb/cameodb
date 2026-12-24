@@ -554,13 +554,14 @@ storage, and edit [what an agent is told](MCP.md#editing-what-an-agent-is-told) 
 [what an index answers it](MCP.md#setting-what-an-index-answers). It changes no document, schema or
 key. `/` leads to it.
 
-- **The files are public and hold no data.** They are the same on every node. Whatever the page
-  shows, it asks of this API from the browser, with the key its user pastes, and is refused what
-  that key is refused: a `reader` sees the indexes its scope allows and no admin figures. The key is
-  kept for the browser tab and forgotten when the tab closes.
+- **The files are public and hold no data.** They are the same on every node, and an admin may
+  [change them](#changing-studios-files). Whatever the page shows, it asks of this API from the
+  browser, with the key its user pastes, and is refused what that key is refused: a `reader` sees
+  the indexes its scope allows and no admin figures. The key is kept for the browser tab and
+  forgotten when the tab closes.
 - **Without keys, anyone who reaches the port reads the data**, with Studio or without it. Studio
   changes what is convenient there, not what is allowed.
-- **Off means absent.** `false` leaves `/`, `/studio` and everything under it unmounted, as
+- **Off means absent.** `false` leaves `/`, `/studio`, `/_studio` and all under them unmounted, as
   `admin_enabled` does the admin API. Left out, a node of profile `external` does not serve it, and
   any other does; `cameodb check-config` says which, as the `studio` rule, and warns where it is set
   on under `external`.
@@ -574,6 +575,44 @@ key. `/` leads to it.
   searches are refused as [another site's](#web-pages-and-a-node-without-keys).
 - **Its pages load scripts and make requests to this node alone**, by a `Content-Security-Policy`
   that also refuses inline scripts and being framed.
+
+#### Changing Studio's files
+
+Studio's page, scripts and styles can be replaced, and files added, without a build or a restart, on
+every node of a cluster. It needs a key with `node-admin`.
+
+```bash
+cameodb studio pull look              # the files, into the folder look
+$EDITOR look/custom.css               # change them there
+cameodb studio push look              # served by every node from the next request on
+cameodb studio status                 # which are changed, whether they are served, the earlier sets
+cameodb studio restore --revision 1   # an earlier set, whole
+cameodb studio reset                  # the ones the node came with
+```
+
+- **`custom.css` is the place for a change of looks.** It is empty and loaded last, so its rules
+  win: `:root { --accent: #c26d00; }` changes the accent colour of the dark theme, and
+  `:root[data-theme="light"] { … }` is for the light one.
+- **An upgrade that brings other Studio files switches the changed ones off**, since they were made
+  for the page as it was. They are kept, the node says so when it starts and in `status`, and it
+  serves its new files. Put your changes into those, your `custom.css` too, and send them
+  (`cameodb studio pull new --built-in`, then `cameodb studio push new`), or serve the kept ones as
+  they are with `cameodb studio accept`. Where only `custom.css` is changed, or files are only added, they stay on through
+  upgrades. In a rolling upgrade each node decides this for itself.
+- **`/studio-builtin/` always serves the files the node came with**: the way in when a change broke
+  the page.
+- **Whoever may change a script here can act with every user's key**: it runs in the browser of
+  everyone who opens Studio and pastes one. That is why it takes `node-admin`, and why files changed
+  on a node without keys are switched off once it has them, until an admin runs `cameodb studio
+  accept`.
+- **The files are public to anyone who reaches the port**, as Studio's own are. Put no secret in one.
+- **The `Content-Security-Policy` is not among them and stays**: scripts, styles, images and fonts
+  are files of the folder, neither inline nor from elsewhere. `push` warns of an inline script or
+  style in a page, and of a file a page names that is not there.
+- **At most 64 changed files and 512 KB, in one folder**: `html`, `js`, `css`, `svg`, `png`, `ico`
+  and `woff2`. A file that is as the node came with it is not kept. The ten sets before are.
+- **`push` is refused when the node's files changed after the folder was pulled**, by somebody else
+  or by an upgrade. `--force` sends them anyway.
 
 ### Storage Configuration
 

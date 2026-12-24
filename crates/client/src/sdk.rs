@@ -1,8 +1,11 @@
 use anyhow::{Context, Result, bail};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use reqwest::{Client, Response, Url, header};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
 use zeroize::Zeroize;
@@ -1201,6 +1204,76 @@ impl CameoClient {
         Ok(self.base_url.join(&format!("_mcp/texts/{name}"))?)
     }
 
+    /// Studio's files: which are changed, whether those are served, and what was changed before;
+    /// with what they hold when `content` asks for it.
+    pub async fn studio_files(&self, content: Option<StudioContent>) -> Result<StudioFiles> {
+        let mut url = self.base_url.join("_studio/files")?;
+        if let Some(content) = content {
+            url.set_query(Some(match content {
+                StudioContent::Changed => "content=changed",
+                StudioContent::BuiltIn => "content=built_in",
+            }));
+        }
+        self.send_json(self.http.get(url), "Reading Studio's files")
+            .await
+    }
+
+    /// Serve `files` on every node in place of all that was changed before. Those that are as the
+    /// node came with them are left out. `fingerprint` is that of the files they were made from
+    /// ([`StudioFiles::fingerprint`]): refused `409` where the node came with others.
+    pub async fn set_studio_files(
+        &self,
+        files: &BTreeMap<String, Vec<u8>>,
+        fingerprint: Option<&str>,
+        if_match: Option<u64>,
+    ) -> Result<StudioFiles> {
+        let files: BTreeMap<&str, StudioBody> = files
+            .iter()
+            .map(|(name, body)| (name.as_str(), StudioBody::of(body)))
+            .collect();
+        let body = serde_json::json!({ "files": files, "fingerprint": fingerprint });
+        self.put_studio_files(&body, if_match, "Changing Studio's files")
+            .await
+    }
+
+    /// Serve the changed files a node keeps and does not serve ([`StudioFiles::why_not`]).
+    pub async fn accept_studio_files(&self, if_match: Option<u64>) -> Result<StudioFiles> {
+        let body = serde_json::json!({ "accept": true });
+        self.put_studio_files(&body, if_match, "Accepting Studio's files")
+            .await
+    }
+
+    /// Put back the changed files of `revision`, on every node.
+    pub async fn restore_studio_files(
+        &self,
+        revision: u64,
+        if_match: Option<u64>,
+    ) -> Result<StudioFiles> {
+        let body = serde_json::json!({ "restore": revision });
+        self.put_studio_files(&body, if_match, "Restoring Studio's files")
+            .await
+    }
+
+    /// Serve the files the node came with again, on every node.
+    pub async fn reset_studio_files(&self, if_match: Option<u64>) -> Result<StudioFiles> {
+        let builder = self.http.delete(self.base_url.join("_studio/files")?);
+        self.send_json(with_if_match(builder, if_match), "Resetting Studio's files")
+            .await
+    }
+
+    async fn put_studio_files(
+        &self,
+        body: &JsonValue,
+        if_match: Option<u64>,
+        what: &str,
+    ) -> Result<StudioFiles> {
+        let builder = self
+            .http
+            .put(self.base_url.join("_studio/files")?)
+            .json(body);
+        self.send_json(with_if_match(builder, if_match), what).await
+    }
+
     /// Every group the caller's scope covers, and the groups file's revision.
     pub async fn list_groups(&self) -> Result<GroupsResponse> {
         let url = self.base_url.join("_groups")?;
@@ -1570,6 +1643,91 @@ pub struct McpTextResponse {
     pub default: Option<String>,
     #[serde(flatten)]
     pub about: serde_json::Map<String, JsonValue>,
+}
+
+/// Which of Studio's files are sent with what they hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StudioContent {
+    /// The changed ones, served or not, and beside them those that are as the node came with them.
+    Changed,
+    /// The ones the node came with.
+    BuiltIn,
+}
+
+/// The files Studio is made of. What is not read here is shown as the node sent it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StudioFiles {
+    pub revision: u64,
+    /// Tells the files this node came with from another version's.
+    pub fingerprint: String,
+    /// The fingerprint of the files the changed ones were made over, where one is replaced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub made_over: Option<String>,
+    /// Whether the changed files are served. `None` where none is changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub served: Option<bool>,
+    /// Why they are not: `upgraded`, `made_without_key` or `problem`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why_not: Option<String>,
+    /// The same in words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+    pub files: Vec<StudioFile>,
+    #[serde(flatten)]
+    pub about: serde_json::Map<String, JsonValue>,
+}
+
+impl StudioFiles {
+    /// The names of the changed ones.
+    pub fn changed(&self) -> impl Iterator<Item = &str> {
+        self.files
+            .iter()
+            .filter(|file| file.changed)
+            .map(|file| file.name.as_str())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StudioFile {
+    pub name: String,
+    pub bytes: usize,
+    /// Whether the node came with a file of this name.
+    pub built_in: bool,
+    pub changed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    content: Option<StudioBody>,
+}
+
+impl StudioFile {
+    /// What it holds, where it was asked for.
+    pub fn body(&self) -> Result<Vec<u8>> {
+        match &self.content {
+            Some(StudioBody::Text(text)) => Ok(text.as_bytes().to_vec()),
+            Some(StudioBody::Base64 { base64 }) => BASE64
+                .decode(base64)
+                .with_context(|| format!("'{}' did not arrive as base64", self.name)),
+            None => bail!("the node did not send what '{}' holds", self.name),
+        }
+    }
+}
+
+/// What a file holds, in JSON: text as it is, anything else in base64.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+enum StudioBody {
+    Text(String),
+    Base64 { base64: String },
+}
+
+impl StudioBody {
+    fn of(body: &[u8]) -> Self {
+        match std::str::from_utf8(body) {
+            Ok(text) => Self::Text(text.to_string()),
+            Err(_) => Self::Base64 {
+                base64: BASE64.encode(body),
+            },
+        }
+    }
 }
 
 /// What an index answers over MCP to a call that does not say. `None` is not set.

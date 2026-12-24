@@ -776,7 +776,8 @@ integrity check every time it starts, before reading it.
   the file from a backup taken while the node was stopped, or rebuild the node: move its data
   directory aside and start it empty.
 
-`_system/store.redb`, beside it, holds the node's edited MCP texts and answer shapes, and no documents.
+`_system/store.redb`, beside it, holds the node's edited MCP texts, answer shapes and Studio files,
+and no documents.
 Damaged, it is set aside the same way, as `store.redb.damaged-<UTC timestamp>`, on a cluster member
 too: the node starts with the defaults, and takes the edits back from its peers when it connects. On
 a single node, make them again.

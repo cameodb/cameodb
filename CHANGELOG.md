@@ -186,6 +186,12 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
   - Its files are public and hold no data. What the page shows it asks of the API, with the key its
     user pastes, which is kept for the browser tab; `/_admin/*` figures appear for a key with
     `node-admin`.
+  - **Its files can be changed**, on every node, with no build and no restart: `cameodb studio
+    pull|push|status|accept|restore|reset`, `/_studio/files` and the SDK's `studio_files`, with a key
+    holding `node-admin`. `custom.css`, empty and loaded last, is for a change of looks. An upgrade
+    that brings other Studio files switches changed ones off until an admin accepts them, unless only
+    `custom.css` was changed or files only added; and so do keys, on a node where the files were
+    changed without one. `/studio-builtin/` always serves the node's own.
   - **`[studio] enabled`** turns it off, its routes then absent. Left out, a node of profile
     `external` does not serve it and any other does. `check-config` has a `studio` rule.
   - Before, Studio was a page of its own project behind a proxy of its own.

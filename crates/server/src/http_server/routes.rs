@@ -52,7 +52,11 @@ use crate::http_server::shapes::{
     get_shape_handler, list_shapes_handler, put_shape_handler, reset_shape_handler,
 };
 use crate::http_server::shed::{self, ShedLog};
-use crate::http_server::studio::{studio_file_handler, studio_page_handler, to_studio_handler};
+use crate::http_server::studio::{
+    built_in_studio_file_handler, built_in_studio_page_handler, list_files_handler,
+    put_files_handler, reset_files_handler, studio_file_handler, studio_page_handler,
+    to_built_in_studio_handler, to_studio_handler,
+};
 use crate::http_server::tenants::{
     adopt_index_handler, create_key_handler, create_tenant_key_handler, delete_group_handler,
     delete_tenant_handler, get_group_handler, get_tenant_handler, list_groups_handler,
@@ -168,6 +172,7 @@ pub fn create_router(state: AppState, config: &RouterConfig<'_>) -> (Router, Mcp
             // its files cost no worker anything.
             if !path.starts_with("/_admin/")
                 && !path.starts_with("/studio/")
+                && !path.starts_with("/studio-builtin/")
                 && let Some(load) = queue_load.as_ref()
                 && let Some(predicted) = load.would_refuse(OpClass::Any)
             {
@@ -353,8 +358,18 @@ pub fn create_router(state: AppState, config: &RouterConfig<'_>) -> (Router, Mcp
             .route("/studio", get(to_studio_handler))
             .route("/studio/", get(studio_page_handler))
             .route("/studio/{file}", get(studio_file_handler))
+            // The compiled-in ones, whatever was changed.
+            .route("/studio-builtin", get(to_built_in_studio_handler))
+            .route("/studio-builtin/", get(built_in_studio_page_handler))
+            .route("/studio-builtin/{file}", get(built_in_studio_file_handler))
+            .route(
+                "/_studio/files",
+                get(list_files_handler)
+                    .put(put_files_handler)
+                    .delete(reset_files_handler),
+            )
     } else {
-        info!("Studio disabled: /studio is not mounted");
+        info!("Studio disabled: /studio and /_studio are not mounted");
         router
     };
 

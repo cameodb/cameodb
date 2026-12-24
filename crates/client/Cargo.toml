@@ -32,6 +32,8 @@ zip = "9.0"
 # audit and licence surface is unchanged. sha2 computes the key_id the server logs; zeroize
 # scrubs a key from memory on drop.
 sha2 = "0.11"
+# A Studio file that is not text, in the JSON it travels in. The server's own.
+base64 = "0.23"
 zeroize = "1.9"
 
 [dev-dependencies]

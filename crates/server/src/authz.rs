@@ -189,6 +189,14 @@ const ROUTES: &[RouteRule] = &[
     rule("GET",    "/studio",                           Access::Public),
     rule("GET",    "/studio/",                          Access::Public),
     rule("GET",    "/studio/{file}",                    Access::Public),
+    rule("GET",    "/studio-builtin",                   Access::Public),
+    rule("GET",    "/studio-builtin/",                  Access::Public),
+    rule("GET",    "/studio-builtin/{file}",            Access::Public),
+    // Changing them is a node-admin's: a script put there runs in the browser of everyone who
+    // opens Studio, with the key they paste.
+    rule("GET",    "/_studio/files",                    Access::Needs(Capability::NodeAdmin)),
+    rule("PUT",    "/_studio/files",                    Access::Needs(Capability::NodeAdmin)),
+    rule("DELETE", "/_studio/files",                    Access::Needs(Capability::NodeAdmin)),
 
     // OAuth for MCP clients (T1). Mounted only when `[security.oauth]` is on. Public because a
     // client reaches them before it holds anything: discovery and registration hand out

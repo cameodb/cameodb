@@ -8,6 +8,7 @@ mod ingest;
 mod profile;
 mod scan;
 mod shell;
+mod studio;
 
 #[cfg(test)]
 mod tests;
@@ -17,6 +18,7 @@ pub(crate) use ingest::*;
 pub(crate) use profile::*;
 pub(crate) use scan::*;
 pub(crate) use shell::*;
+use studio::StudioCommand;
 
 use crate::sdk::{
     AnswerShape, CameoClient, ClientAuth, Credential, DeleteByQueryOptions, IndexInfo,
@@ -611,6 +613,14 @@ pub enum ClientCommand {
     Mcp {
         #[command(subcommand)]
         subcommand: McpCommand,
+    },
+
+    /// The files of CameoDB Studio, the workbench the node serves at /studio/: taken into a
+    /// folder, changed there, and served on every node in place of the ones it came with, with
+    /// no build and no restart. Those stay reachable at /studio-builtin/. Needs an admin key.
+    Studio {
+        #[command(subcommand)]
+        subcommand: StudioCommand,
     },
 
     /// Keys with no tenant, managed through the node: users and agents, each scoped by its own
@@ -1654,6 +1664,7 @@ pub async fn run_cli() -> Result<()> {
                 print_json(&client.release_index(&tenant, &index).await?)?
             }
         },
+        ClientCommand::Studio { subcommand } => studio::run(&client, subcommand).await?,
         ClientCommand::Mcp { subcommand } => match subcommand {
             McpCommand::List { edited } => {
                 let mut listing = client.list_mcp_texts().await?;

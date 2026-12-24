@@ -14,6 +14,9 @@
 # Since CameoDB is a database system (application), we keep Cargo.lock
 # Cargo.lock
 
+# What `cameodb studio` notes in a folder it pulled or pushed
+.cameodb-studio.json
+
 # IDE and editor files
 # Visual Studio Code
 .vscode/

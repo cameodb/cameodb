@@ -57,6 +57,7 @@ for a `Host` it does not answer to, and `403` for a change carrying another site
 | `POST` | `/_admin/index/{index}/evict-writer` | `node-admin` |
 | `GET` `PUT` `DELETE` | `/_mcp/texts`, `/_mcp/texts/{name}` | `node-admin` |
 | `GET` `PUT` `DELETE` | `/_mcp/shapes`, `/_mcp/shapes/{index}` | `node-admin` |
+| `GET` `PUT` `DELETE` | `/_studio/files` | `node-admin`, with [Studio](#-studios-files) on |
 | `GET` `POST` `PATCH` `DELETE` | `/_keys`, `/_keys/{key_id}` | `key-manage` |
 | `GET` `PUT` `DELETE` | `/_tenants`, `/_tenants/{tenant}` | `key-manage` |
 | `POST` `PATCH` `DELETE` | `/_tenants/{tenant}/keys`, `/_tenants/{tenant}/keys/{key_id}` | `key-manage` |
@@ -66,6 +67,7 @@ for a `Host` it does not answer to, and `403` for a change carrying another site
 | `GET` `POST` | `/mcp/sse` | `read` at the endpoint, then per tool |
 | `POST` | `/mcp/messages` | `read` at the endpoint, then per tool |
 | `GET` | `/`, `/studio`, `/studio/`, `/studio/{file}` | none (public), with [Studio](CONFIGURATION.md#studio-studio) on: a page and its files, no data |
+| `GET` | `/studio-builtin`, `/studio-builtin/`, `/studio-builtin/{file}` | none (public), with Studio on: the files the node came with, whatever was changed |
 | `GET` | `/.well-known/oauth-protected-resource`, `…/mcp`, `/.well-known/oauth-authorization-server` | none (public), with [OAuth](#-oauth-for-mcp-clients) on |
 | `POST` | `/oauth/register`, `/oauth/token` | none (public), with OAuth on |
 | `GET` `POST` | `/oauth/authorize` | none (public) — the page takes a key, with OAuth on |
@@ -2531,6 +2533,54 @@ curl -s -X PUT http://localhost:9480/_mcp/shapes/books \
 `nodes`, `missed`, `If-Match` and two edits made at once are as for the [texts](#-mcp-texts). A
 setting this version does not know, and one out of its range, is `400`. `warnings` names an index
 this node does not have, and fields the index does not have or no hit carries.
+
+#### 🖥 Studio's Files
+
+The files `/studio/` serves, replaced or added to on every node. See
+[Changing Studio's files](CONFIGURATION.md#changing-studios-files) for the commands, when changed files
+are switched off, and what they may hold. Every route needs `node-admin`, and is absent while
+`[studio] enabled = false`.
+
+| Method | Path | |
+|--------|------|---|
+| `GET` | `/_studio/files` | Every file: `name`, `bytes`, `built_in`, `changed`; and the last ten sets as `history`. `?content=changed` adds what each holds, `?content=built_in` gives the files the node came with instead |
+| `PUT` | `/_studio/files` | Replace all changed files, `{"files": {...}}`; put an earlier set back, `{"restore": 3}`; or serve a set that is switched off, `{"accept": true}` |
+| `DELETE` | `/_studio/files` | Serve the files the node came with; the changed ones stay in the history |
+
+```bash
+curl -s -X PUT http://localhost:9480/_studio/files \
+  -H "Authorization: Bearer $ADMIN_KEY" -H 'Content-Type: application/json' \
+  -d '{"files": {"custom.css": ":root { --accent: #c26d00; }"}}'
+```
+
+```json
+{
+  "revision": 1,
+  "served": true,
+  "fingerprint": "5f0c…",
+  "max_bytes": 524288,
+  "files": [
+    {"name": "agents.js", "bytes": 63120, "built_in": true, "changed": false},
+    {"name": "custom.css", "bytes": 28, "built_in": true, "changed": true}
+  ],
+  "history": [],
+  "edited_at": "2026-12-24T09:12:44Z",
+  "edited_by": "6eb82d35",
+  "warnings": [],
+  "nodes": 2
+}
+```
+
+- **`files` is the whole set.** A file left out is the node's own again, one that is as the node came
+  with it is not kept, and none left is a reset. Text goes in as a string, anything else as
+  `{"base64": "…"}`, and comes back the same way.
+- **`served`** is there when files are changed. Where it is `false`, `why_not` is `upgraded`,
+  `made_without_key` or `problem`, and `problem` says it in words.
+- **`fingerprint`** tells the files this node came with from another version's, `custom.css` aside.
+  `made_over`, there when one of them is replaced, is the one the changed files were made over. A
+  `PUT` may carry the `fingerprint` its files were made from, and is `409` on a node with others.
+- `nodes`, `missed`, `If-Match` and two edits made at once are as for the [texts](#-mcp-texts). A set
+  that cannot be served is `400`, with the reason.
 
 #### Key Ring Reload
 Re-resolve `[[security.api_keys]]` — and any `key_hash_file` they name — from the
