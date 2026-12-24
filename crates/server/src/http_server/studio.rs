@@ -34,6 +34,11 @@ const FILES: &[File] = &[
         body: include_bytes!("../../studio/studio.js"),
     },
     File {
+        name: "agents.js",
+        content_type: "text/javascript; charset=utf-8",
+        body: include_bytes!("../../studio/agents.js"),
+    },
+    File {
         name: "studio.css",
         content_type: "text/css; charset=utf-8",
         body: include_bytes!("../../studio/studio.css"),
@@ -136,7 +141,7 @@ mod tests {
     /// page would only look or act wrong. So there is none in the page, nor in what the script writes.
     #[test]
     fn nothing_in_the_page_needs_what_the_policy_refuses() {
-        for name in [INDEX, "studio.js"] {
+        for name in [INDEX, "studio.js", "agents.js"] {
             let text = text(name);
             for inline in [
                 " style=\"",
@@ -148,9 +153,10 @@ mod tests {
                 assert!(!text.contains(inline), "{name} holds {inline:?}");
             }
         }
-        assert_eq!(text(INDEX).matches("<script").count(), 1);
+        assert_eq!(text(INDEX).matches("<script").count(), 2);
+        assert_eq!(text(INDEX).matches("<script src=\"").count(), 2);
         for gone in ["eval(", "new Function"] {
-            assert!(!text("studio.js").contains(gone));
+            assert!(!text("studio.js").contains(gone) && !text("agents.js").contains(gone));
         }
     }
 

@@ -30,9 +30,13 @@ pub(super) struct ShapeBody {
     restore: Option<u64>,
 }
 
-/// `GET /_mcp/shapes` — every shape that is set.
+/// `GET /_mcp/shapes` — every shape that is set, and what holds where neither the index nor `*`
+/// sets anything: whole documents and whole strings otherwise.
 pub(super) async fn list_shapes_handler(State(state): State<AppState>) -> Json<JsonValue> {
-    Json(json!({ "shapes": state.system_store.list_shapes() }))
+    Json(json!({
+        "shapes": state.system_store.list_shapes(),
+        "defaults": { "limit": state.router.default_search_limit(), "hints": true },
+    }))
 }
 
 /// `GET /_mcp/shapes/{index}` — what is set for the index, or for all with `*`, what is in

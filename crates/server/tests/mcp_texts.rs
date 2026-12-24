@@ -240,6 +240,20 @@ async fn an_edited_text_is_what_every_node_sends() {
     let (status, _) = first.call(&agent, "GET", "/_mcp/texts", None).await;
     assert_eq!(status, 403);
 
+    // The bound of each text is told with it, so an editor can say so before it is sent.
+    let (_, listed) = first.call(&admin, "GET", "/_mcp/texts", None).await;
+    let bound = |name: &str| {
+        let texts = listed["texts"].as_array().expect("texts");
+        let text = texts.iter().find(|text| text["name"] == name);
+        text.expect(name)["max_bytes"].as_u64().expect("a bound") as usize
+    };
+    for name in ["instructions", "tool.search_index", LIMIT] {
+        let edit = json!({"text": "x".repeat(bound(name) + 1)});
+        let (status, body) = first.call(&admin, "PUT", &path(name), Some(edit)).await;
+        assert_eq!(status, 400, "{name}: {body}");
+    }
+    assert!(bound("tool.search_index") > bound(LIMIT));
+
     // Refused, with the reason, and nothing changed.
     for (name, body, expected) in [
         ("instructions", json!({"text": "see {{syntaks}}"}), 400),
@@ -336,6 +350,11 @@ async fn an_answer_shape_fills_in_what_a_call_leaves_out() {
     // Nothing set: whole documents, ten of them, and no word of defaults.
     let plain = first.tool(&agent, "search_index", all.clone()).await;
     assert_eq!(plain["hits"].as_array().unwrap().len(), 10, "{plain}");
+    let (_, nothing) = first.call(&admin, "GET", "/_mcp/shapes", None).await;
+    assert_eq!(
+        nothing,
+        json!({"shapes": [], "defaults": {"limit": 10, "hints": true}})
+    );
     assert_eq!(plain["hits"][0]["body"], json!(text));
     let described = json!({"index": "books"});
     let plain_description = first

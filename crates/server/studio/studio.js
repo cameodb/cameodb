@@ -1,5 +1,5 @@
 // CameoDB Studio: the page a node serves at /studio/. It asks that node and nothing else, changes
-// no document, schema or key, and holds no data of its own.
+// no document, schema or key, and holds no data of its own. The Agents page is in agents.js.
 'use strict';
 
 // ======================================================================= helpers
@@ -31,6 +31,8 @@ const ICON = {
   x: svg('<path d="M18 6 6 18M6 6l12 12"/>'),
   up: svg('<path d="m18 15-6-6-6 6"/>'),
   down: svg('<path d="m6 9 6 6 6-6"/>'),
+  left: svg('<path d="m15 18-6-6 6-6"/>'),
+  right: svg('<path d="m9 18 6-6-6-6"/>'),
   refresh: svg('<path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/><path d="M21 3v5h-5"/>'),
 };
 function toast(msg) {
@@ -73,8 +75,8 @@ const auth = {
   get key() { try { return sessionStorage.getItem('cameodb-studio:key') || ''; } catch { return this.held || ''; } },
   set key(k) { this.held = k; try { if (k) sessionStorage.setItem('cameodb-studio:key', k); else sessionStorage.removeItem('cameodb-studio:key'); } catch { /* kept in memory */ } },
 };
-async function api(method, path, body) {
-  const headers = {};
+async function api(method, path, body, more) {
+  const headers = { ...more };
   if (body) headers['Content-Type'] = 'application/json';
   if (auth.key) headers.Authorization = `Bearer ${auth.key}`;
   let r;
@@ -113,12 +115,14 @@ const DEEPEST = 10000;
 
 // ======================================================================= routing
 // #/i/<index>[/schema]?q=&sort=&limit=&offset=&re=&rf=&rc=&rec=  |  #/node
+// #/agents?name=<text>  |  #/agents/answers?index=<index, or * for all>
 function parseHash() {
   const [path, qs] = (location.hash.slice(1) || '/').split(/\?(.*)/s);
   const p = new URLSearchParams(qs || '');
   let seg;
   try { seg = path.split('/').filter(Boolean).map(decodeURIComponent); } catch { return { page: 'bad' }; }
   if (seg[0] === 'node') return { page: 'node' };
+  if (seg[0] === 'agents') return seg[1] === 'answers' ? { page: 'agents', tab: 'answers', index: p.get('index') || '' } : { page: 'agents', tab: 'texts', name: p.get('name') || '' };
   if (seg[0] !== 'i' || !seg[1]) return { page: seg.length ? 'bad' : 'home' };
   const whole = (v, d) => { const n = Math.floor(Number(v)); return Number.isFinite(n) && n > 0 ? n : d; };
   const limit = Math.min(whole(p.get('limit'), 25), 200);
@@ -130,6 +134,7 @@ function parseHash() {
 }
 function hashOf(r) {
   if (r.page === 'node') return '#/node';
+  if (r.page === 'agents') return r.tab === 'answers' ? `#/agents/answers${r.index ? `?index=${enc(r.index)}` : ''}` : `#/agents${r.name ? `?name=${enc(r.name)}` : ''}`;
   if (r.page !== 'index') return '#/';
   const base = `#/i/${enc(r.index)}`;
   if (r.tab === 'schema') return `${base}/schema`;
@@ -157,6 +162,7 @@ async function route() {
   if (!S.loaded) return;
   closePop();
   if (r.page !== 'node') node.leave();
+  if (r.page !== 'agents') agents.leave();
   if (r.page === 'home') {
     const last = store.get('last-index');
     const target = idxByName(last) ? last : S.indexes[0]?.name;
@@ -164,6 +170,7 @@ async function route() {
   }
   renderSide();
   if (r.page === 'node') return node.show();
+  if (r.page === 'agents') return agents.show();
   if (r.page === 'bad') { S.rendered = ''; document.title = 'CameoDB Studio'; $('#main').innerHTML = '<div class="empty"><b>This address does not name a page</b><a href="#/">Open an index</a></div>'; return; }
   const idx = current();
   if (!idx) return renderMissing(r.index);
@@ -204,6 +211,7 @@ async function loadAll() {
   hideLock();
   S.loaded = true; S.rendered = ''; S.configs = {}; S.ranges = {}; S.facets = {}; S.ranked = {};
   route();
+  if (!auth.key) agents.peek();
   // Measuring the documents' files costs the node more, so the sizes come after the page is up.
   if (list.ok && (await listIndexes(true)).ok) {
     renderSide();
@@ -241,11 +249,12 @@ function renderSide() {
       <div class="m">${damageOf(i.name) ? '<span class="bad">damaged</span> · ' : ''}${plural(i.document_count ?? 0, 'doc')} · ${fmtBytes(totalOf(i) ?? i.index_size_bytes)}</div></a>`;
   }).join('') || `<div class="side-empty">${esc(S.listError ? `The indexes could not be listed: ${S.listError}` : S.indexes.length ? 'No index matches.' : 'No indexes yet.')}</div>`);
   $('#nav-node').classList.toggle('on', r.page === 'node');
+  $('#nav-agents').classList.toggle('on', r.page === 'agents');
 }
 
 // ======================================================================= key
 function showLock(why) {
-  auth.key = ''; S.loaded = false;
+  auth.key = ''; S.loaded = false; agents.forget();
   // Several requests may be refused at once; the first one said why.
   if (!why && !$('#lock').classList.contains('hidden')) return;
   node.leave();
@@ -897,6 +906,7 @@ const node = {
       const [mem, wk, l] = await Promise.all([admin('mem'), admin('wk'), sizes]);
       if (seq !== this.seq || !this.on) return;
       this.mem = mem; this.wk = wk; list = l;
+      if (mem?.ok) agents.peek();
       if (l?.ok) this.sizesAt = Date.now();
     }
     if (seq !== this.seq || !this.on) return;
@@ -1039,7 +1049,7 @@ function start() {
   $('#idx-filter').addEventListener('input', renderSide);
   $('#btn-collapse').addEventListener('click', () => setCollapsed(!$('#app').classList.contains('collapsed')));
   $('#btn-theme').addEventListener('click', () => { const t = theme() === 'dark' ? 'light' : 'dark'; store.set('theme', t); setTheme(t); });
-  $('#btn-lock').addEventListener('click', () => showLock(''));
+  $('#btn-lock').addEventListener('click', () => { const n = agents.unsaved(); if (!n || confirm(`Forget the key, and ${plural(n, 'change')} you have not saved?`)) { agents.drop(); showLock(''); } });
   $('#lock-form').addEventListener('submit', e => { e.preventDefault(); const k = $('#lock-key').value.trim(); if (k) { auth.key = k; loadAll(); } });
   window.addEventListener('hashchange', route);
   setTheme(theme()); setCollapsed(store.get('collapsed', false));

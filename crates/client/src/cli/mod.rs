@@ -1658,7 +1658,10 @@ pub async fn run_cli() -> Result<()> {
             McpCommand::List { edited } => {
                 let mut listing = client.list_mcp_texts().await?;
                 if edited && let Some(texts) = listing["texts"].as_array_mut() {
-                    texts.retain(|text| text["edited"] == json!(true));
+                    // An edit the node cannot send any more is not `edited`, and is one to look at.
+                    texts.retain(|text| {
+                        text["edited"] == json!(true) || text["problem"].is_string()
+                    });
                 }
                 print_json(&listing)?
             }

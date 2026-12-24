@@ -85,6 +85,9 @@ command: the node reads no text from a file, and keeps the edits itself.
 - **Upgrades.** A text nobody edited follows the new version. An edited one stays as you wrote it,
   and `list` marks it `default_changed` once the default under it has moved on: compare the two
   with `show`.
+- **In a browser**, [Studio](CONFIGURATION.md#studio-studio)'s Agents page does the same with an
+  `admin` key: it checks a text as you type, compares it with the default or an earlier revision,
+  and says which edited texts have a new default or are not sent any more.
 
 What the data is belongs elsewhere: in the `description` of the index and its fields
 ([below](#shaping-an-index-for-agent-use)).
@@ -130,6 +133,9 @@ cameodb mcp shape reset books                               # nothing set for bo
 - **When it takes effect.** On the next call, on every node, with nothing to reconnect. The HTTP API
   is not affected. A shape stays when its index is dropped, and holds again if one of that name is
   created.
+- **In a browser**, the Answers tab of Studio's Agents page lists what each index answers and where
+  each setting comes from. It runs a search of yours as an agent would, before you save, and shows
+  what comes back and how much less it is than whole documents.
 
 `total_hits`, `errors`, warnings and the marks of a cut answer are always returned, and the node's
 own bounds hold. The commands need an `admin` key; the HTTP API behind them is

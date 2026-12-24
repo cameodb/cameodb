@@ -2436,7 +2436,7 @@ and the commands. Every route needs `node-admin`, and is absent while `[mcp] ena
 
 | Method | Path | |
 |--------|------|---|
-| `GET` | `/_mcp/texts` | Every text: `name`, `kind`, `edited`, `revision`, `bytes`, `default_changed`; and the `placeholders` one may use |
+| `GET` | `/_mcp/texts` | Every text: `name`, `kind`, `edited`, `revision`, `bytes`, `max_bytes`, `default_changed`; and the `placeholders` one may use |
 | `GET` | `/_mcp/texts/{name}` | One in full: the `text` sent now, the `default` it replaces, the last ten revisions as `history` |
 | `PUT` | `/_mcp/texts/{name}` | Replace it, `{"text": "..."}`, or put an earlier revision back, `{"restore": 3}` |
 | `DELETE` | `/_mcp/texts/{name}` | Send the default again; the edit stays in the history |
@@ -2456,6 +2456,7 @@ curl -s -X PUT http://localhost:9480/_mcp/texts/tool.search_index.limit \
   "edited": true,
   "revision": 1,
   "bytes": 48,
+  "max_bytes": 16384,
   "default_changed": false,
   "edited_at": "2026-12-23T10:12:44Z",
   "edited_by": "6eb82d35",
@@ -2468,14 +2469,17 @@ curl -s -X PUT http://localhost:9480/_mcp/texts/tool.search_index.limit \
   those that hold it. A node that could not be reached is named in `missed`, with the reason, and
   takes what it missed when it connects again. Two edits of one text made on two nodes at the
   same moment settle on one, the same on every node.
-- **Checked.** An empty text, one past its bound (16 KB for the instructions or an argument, 32 KB
-  for a tool, 128 KB for a prompt) and an unknown `{{placeholder}}` are `400`, and a name no text
-  has `404` with `"code": "text_not_found"`. `warnings` lists what is allowed and worth a second look: a
-  placeholder of the default left out, a query form that does not work, instructions past 400
-  words.
+- **Checked.** An empty text, one past its bound (`max_bytes`: 16 KB for the instructions or an
+  argument, 32 KB for a tool, 128 KB for a prompt) and an unknown `{{placeholder}}` are `400`, and a
+  name no text has `404` with `"code": "text_not_found"`. `warnings` lists what is allowed and worth
+  a second look: a placeholder of the default left out, a query form that does not work,
+  instructions past 400 words.
+- **An edit this version cannot send**, as one naming a placeholder an upgrade took away, is kept
+  and agents get the default. `problem` says why, and `unsent` is the edit, to be corrected.
 - **Revisions.** Each change adds one; a text never edited is at `0`. Send it as `If-Match` to have
   the change refused with `412` if the text changed in between. Setting a text to what it already
-  is changes nothing.
+  is changes nothing, except where `default_changed` is set: it keeps the text beside the new
+  default and clears the mark.
 - **Rolling upgrade.** A 0.3 node does not take an edit and is reported in `missed`; it has the
   edits once it runs 0.4.
 
@@ -2488,7 +2492,7 @@ how they combine and the commands. Every route needs `node-admin`, and is absent
 
 | Method | Path | |
 |--------|------|---|
-| `GET` | `/_mcp/shapes` | Every shape that is set |
+| `GET` | `/_mcp/shapes` | Every shape that is set, and the node's `defaults` for `limit` and `hints` |
 | `GET` | `/_mcp/shapes/{index}` | One: the `shape` set, the settings `in_effect` with those of `*`, `warnings`, the last ten revisions as `history`. An index with nothing set answers revision 0 |
 | `PUT` | `/_mcp/shapes/{index}` | Replace it whole, `{"shape": {...}}`, or put an earlier revision back, `{"restore": 3}` |
 | `DELETE` | `/_mcp/shapes/{index}` | Set nothing; what was set stays in the history |

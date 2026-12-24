@@ -180,6 +180,8 @@ pub struct TextView {
     pub revision: u64,
     /// The length of the template sent now.
     pub bytes: usize,
+    /// The most an edit of this text may take.
+    pub max_bytes: usize,
     /// The default has changed since this edit was written over it.
     pub default_changed: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -201,6 +203,9 @@ pub struct TextDetail {
     /// The template compiled in; present when `text` is another.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default: Option<String>,
+    /// The edit there is a `problem` with: not sent, and here to be corrected.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unsent: Option<String>,
     pub history: Vec<Past>,
 }
 
@@ -363,8 +368,12 @@ impl SystemStore {
         let text = edit
             .filter(|_| view.edited)
             .and_then(|edit| edit.text.clone());
+        let unsent = edit
+            .filter(|_| view.problem.is_some())
+            .and_then(|edit| edit.text.clone());
         Ok(TextDetail {
             view,
+            unsent,
             default: text.is_some().then(|| default.clone()),
             text: text.unwrap_or_else(|| default.clone()),
             history: edit.map(|edit| edit.history.clone()).unwrap_or_default(),
@@ -705,6 +714,7 @@ fn view(name: &str, edit: Option<&Edit>) -> TextView {
         edited: sent.is_some(),
         revision: edit.map_or(0, |edit| edit.revision),
         bytes: sent.unwrap_or(&default.text).len(),
+        max_bytes: default.kind.max_bytes(),
         default_changed: edit.is_some_and(default_changed),
         edited_at: edit.map(|edit| edit.edited_at.clone()),
         edited_by: edit.and_then(|edit| edit.edited_by.clone()),
@@ -912,8 +922,15 @@ mod tests {
         assert!(!limit.view.edited);
         assert!(limit.view.problem.unwrap().contains("next_version"));
         assert_eq!(limit.text, default_texts()[LIMIT].text);
+        assert_eq!(limit.unsent.as_deref(), Some("{{next_version}}"));
         let instructions = store.text("instructions").unwrap();
         assert!(instructions.view.edited && instructions.view.default_changed);
+        assert_eq!(instructions.unsent, None);
+
+        // The same text saved again is kept, over the default there is now.
+        assert_eq!(set(&store, "instructions", "Search.").revision, 6);
+        let kept = store.text("instructions").unwrap();
+        assert!(kept.view.edited && !kept.view.default_changed);
     }
 
     /// Overwritten, cut short or damaged inside, the file is set aside and the node starts on the

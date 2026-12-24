@@ -549,8 +549,10 @@ enabled = true   # left out, it follows the profile: served, except under "exter
 ```
 
 CameoDB Studio is the browser workbench the node serves at `/studio/`, compiled into the binary:
-search and browse an index, read a record, look through a schema, and watch the node's load, memory
-and storage. It changes no document, schema or key. `/` leads to it.
+search and browse an index, read a record, look through a schema, watch the node's load, memory and
+storage, and edit [what an agent is told](MCP.md#editing-what-an-agent-is-told) and
+[what an index answers it](MCP.md#setting-what-an-index-answers). It changes no document, schema or
+key. `/` leads to it.
 
 - **The files are public and hold no data.** They are the same on every node. Whatever the page
   shows, it asks of this API from the browser, with the key its user pastes, and is refused what
@@ -564,6 +566,8 @@ and storage. It changes no document, schema or key. `/` leads to it.
   on under `external`.
 - **The Node page reads `/_admin/memory` and `/_admin/workers`** where the key may; with
   `admin_enabled = false`, or a key without `node-admin`, it says so in their place.
+- **The Agents page needs a key with `node-admin`**, as `/_mcp/texts` and `/_mcp/shapes` behind it
+  do. With another key, or with `[mcp] enabled = false`, it says so in their place.
 - **Behind a proxy that gives the node a path of its own** (`https://example.com/db/studio/`) it works
   as it is: every address in it is relative. In front of a node without keys the proxy has to pass
   the client's `Host` on, or the page's origin has to be in `cors_allowed_origins`; otherwise its

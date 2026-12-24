@@ -176,7 +176,13 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
 - **CameoDB Studio, served by the node** at `/studio/`, compiled into the binary; `/` leads to it.
   Search and browse an index, narrow it by its values and ranges, match a regular expression where
   the index has a `trigram` field, read a record beside the table, look through a schema, and watch
-  the node's load, memory and storage. Dark or light. It changes nothing on the node.
+  the node's load, memory and storage. Dark or light. It changes no document, schema or key.
+  - **Its Agents page edits what agents are told and what an index answers them**, for a key with
+    `node-admin`: the MCP texts, checked as they are typed and compared with the default or an
+    earlier revision; and the answer shapes, beside what an agent gets with them. Texts whose
+    default an upgrade changed are pointed out, and so are edits it made unusable, opened to be
+    corrected. For it, `/_mcp/texts` gives each text's `max_bytes` and an `unsent` edit, and
+    `/_mcp/shapes` the node's `defaults`.
   - Its files are public and hold no data. What the page shows it asks of the API, with the key its
     user pastes, which is kept for the browser tab; `/_admin/*` figures appear for a key with
     `node-admin`.
