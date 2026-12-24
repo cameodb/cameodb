@@ -9,9 +9,9 @@
 //! Unix only: the reload is SIGHUP, which Windows does not have.
 #![cfg(unix)]
 
-use std::io::Write as _;
+use std::io::{Read, Write as _};
 use std::net::TcpStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -135,16 +135,10 @@ impl Drop for Node {
     }
 }
 
-#[test]
-fn sighup_makes_the_node_present_the_renewed_certificate() {
-    let dir = tempfile::tempdir().expect("temp dir");
-    let certs = dir.path().join("certs");
-    std::fs::create_dir_all(&certs).expect("certs dir");
-    let port = common::reserve_port();
-    let data = dir.path().join("data");
+/// A node's config under `dir`, whose certificate and key are in `dir/certs`.
+fn write_config(dir: &Path, port: u16, tls: bool) -> PathBuf {
+    let data = dir.join("data");
     std::fs::create_dir_all(&data).expect("data dir");
-    let first = write_certificate(&certs);
-
     let config = format!(
         r#"
 [node]
@@ -156,7 +150,7 @@ bind_address = "127.0.0.1"
 port = {port}
 
 [network.http.tls]
-enabled = true
+enabled = {tls}
 cert_file = "{cert}"
 key_file = "{key}"
 
@@ -168,12 +162,24 @@ data_paths = ["{data}"]
 num_shards_init = 1
 max_shards_per_node = 1
 "#,
-        cert = certs.join("cert.pem").display(),
-        key = certs.join("key.pem").display(),
+        cert = dir.join("certs/cert.pem").display(),
+        key = dir.join("certs/key.pem").display(),
         data = data.display(),
     );
-    let config_path = dir.path().join("cameodb.toml");
-    std::fs::write(&config_path, config).expect("write config");
+    let path = dir.join("cameodb.toml");
+    std::fs::write(&path, config).expect("write config");
+    path
+}
+
+#[test]
+fn sighup_makes_the_node_present_the_renewed_certificate() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let certs = dir.path().join("certs");
+    std::fs::create_dir_all(&certs).expect("certs dir");
+    let port = common::reserve_port();
+    let first = write_certificate(&certs);
+
+    let config_path = write_config(dir.path(), port, true);
 
     let node = Node {
         child: Command::new(env!("CARGO_BIN_EXE_cameodb"))
@@ -216,4 +222,48 @@ max_shards_per_node = 1
     let third = write_certificate(&certs);
     node.hangup();
     wait_for(port, &third, "after the repair");
+}
+
+/// A node whose port another program holds stops and says so, over HTTPS as over HTTP. The HTTPS
+/// one ran on and served nobody: a service manager saw a node that was up.
+#[test]
+fn a_node_whose_port_is_taken_stops() {
+    let port = common::reserve_port();
+    let _holder = std::net::TcpListener::bind(("127.0.0.1", port)).expect("hold the port");
+
+    for tls in [true, false] {
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::fs::create_dir_all(dir.path().join("certs")).expect("certs dir");
+        write_certificate(&dir.path().join("certs"));
+        let mut node = Node {
+            child: Command::new(env!("CARGO_BIN_EXE_cameodb"))
+                .arg("-c")
+                .arg(write_config(dir.path(), port, tls))
+                .env("RUST_LOG", "warn")
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn cameodb"),
+        };
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let status = loop {
+            if let Some(status) = node.child.try_wait().expect("poll node") {
+                break status;
+            }
+            assert!(Instant::now() < deadline, "tls {tls}: still running");
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        assert!(!status.success(), "tls {tls}: {status}");
+        let read = |from: &mut dyn Read| {
+            let mut text = String::new();
+            from.read_to_string(&mut text).expect("output");
+            text
+        };
+        let said = read(node.child.stderr.as_mut().expect("stderr"));
+        assert!(said.contains(&format!("127.0.0.1:{port}")), "{said}");
+        assert!(said.contains("Address already in use"), "{said}");
+        let banner = read(node.child.stdout.as_mut().expect("stdout"));
+        assert!(!banner.contains("Server starting on"), "{banner}");
+    }
 }

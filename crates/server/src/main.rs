@@ -988,6 +988,12 @@ async fn run(args: Vec<String>) -> Result<()> {
     let http_config = &cameodb_config.network.http;
     let bind_address = format!("{}:{}", http_config.bind_address, http_config.port);
 
+    // Taken here, before the banner says the node is up, and for HTTPS as for HTTP: bound inside
+    // the server's task, a port in use left an HTTPS node running that served nobody.
+    let listener = tokio::net::TcpListener::bind(&bind_address)
+        .await
+        .with_context(|| format!("Cannot listen on {bind_address}"))?;
+
     // Print startup information
     let protocol = if http_config.tls.enabled {
         "https"
@@ -1134,13 +1140,11 @@ async fn run(args: Vec<String>) -> Result<()> {
     let tls_handle = tls_config.as_ref().map(|_| axum_server::Handle::new());
 
     let server_handle = if let Some(tls_config) = tls_config {
-        let addr: std::net::SocketAddr = bind_address
-            .parse()
-            .map_err(|e| anyhow::anyhow!("Invalid bind address {}: {}", bind_address, e))?;
         let handle = tls_handle.clone().expect("handle created alongside config");
+        let server = axum_server::from_tcp_rustls(listener.into_std()?, tls_config)?;
 
         tokio::spawn(async move {
-            if let Err(e) = axum_server::bind_rustls(addr, tls_config)
+            if let Err(e) = server
                 .handle(handle)
                 .serve(app.into_make_service_with_connect_info::<std::net::SocketAddr>())
                 .await
@@ -1150,8 +1154,6 @@ async fn run(args: Vec<String>) -> Result<()> {
         })
     } else {
         // TLS disabled: use regular axum with TCP listener
-        let listener = tokio::net::TcpListener::bind(&bind_address).await?;
-
         tokio::spawn(async move {
             if let Err(e) = axum::serve(
                 listener,

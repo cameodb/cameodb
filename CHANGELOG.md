@@ -313,6 +313,9 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
 
 ### Fixed
 
+- **An HTTPS node whose port is taken stops.** It printed one line, kept running and served nobody,
+  so a service manager saw a node that was up. The port is now taken before the node says it is
+  starting, for HTTPS as for HTTP, and the error names the address.
 - **A cluster's search answer says what was dropped from the query.** With `enable_streaming_search`
   on, the default, an answer merged from several nodes left out `_discarded_clauses`,
   `_approximate_sort` and `_narrowed_default_fields`, so a query that lost a clause looked complete,
