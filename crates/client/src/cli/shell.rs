@@ -1450,6 +1450,81 @@ pub(crate) fn history_file_path() -> Result<PathBuf> {
     Ok(path)
 }
 
+/// What follows the index in the shell's `delete`: the documents named, the query, or neither,
+/// which means the index.
+#[derive(Debug, Default)]
+pub(crate) struct DeleteLine {
+    /// The `--id` values as typed. [`collect_delete_ids`] splits them and decides whether any id was
+    /// named at all, as it does on the command line, so neither rule can drift between the two.
+    pub(crate) ids: Vec<String>,
+    pub(crate) ids_file: Option<String>,
+    pub(crate) routing_key: Option<String>,
+    pub(crate) delete_schema: bool,
+    pub(crate) query: Option<String>,
+    pub(crate) query_options: DeleteByQueryOptions,
+}
+
+impl DeleteLine {
+    /// Read the flags in one pass. An unfinished flag is refused rather than left out: without its
+    /// `--query` the line means the index.
+    pub(crate) fn parse<'a>(words: impl Iterator<Item = &'a str>) -> Result<Self> {
+        let mut line = Self::default();
+        let mut words = words.peekable();
+        while let Some(token) = words.next() {
+            let mut value = |what: &str| {
+                let value = words
+                    .next()
+                    .ok_or_else(|| anyhow!("{token} needs {what}"))?;
+                Ok::<_, anyhow::Error>(value.to_string())
+            };
+            match token {
+                "--delete-schema" => line.delete_schema = true,
+                "--dry-run" => line.query_options.dry_run = true,
+                "--confirm" => line.query_options.confirm = true,
+                "--refresh" => line.query_options.refresh = true,
+                "--max-docs" => {
+                    let value = value("a number")?;
+                    line.query_options.max_docs = Some(
+                        value
+                            .parse()
+                            .map_err(|_| anyhow!("--max-docs needs a number, not '{value}'"))?,
+                    );
+                }
+                "--id" => line.ids.push(value("a document id")?),
+                "--ids-file" => line.ids_file = Some(value("a path")?),
+                "--routing-key" => line.routing_key = Some(value("a value")?),
+                // The query is every word up to the next flag: it has spaces in it, and the line is
+                // split on them.
+                "--query" => {
+                    let mut query: Vec<&str> = Vec::new();
+                    while let Some(word) = words.next_if(|word| !word.starts_with("--")) {
+                        query.push(word);
+                    }
+                    if query.is_empty() {
+                        return Err(anyhow!("--query needs a query"));
+                    }
+                    line.query = Some(query.join(" "));
+                }
+                other => return Err(anyhow!("Unknown option '{}' for delete", other)),
+            }
+        }
+
+        if line.query.is_some() {
+            if !line.ids.is_empty() || line.ids_file.is_some() || line.delete_schema {
+                return Err(anyhow!(
+                    "--query deletes what it matches; it does not combine with --id, --ids-file \
+                     or --delete-schema"
+                ));
+            }
+        } else if line.query_options != DeleteByQueryOptions::default() {
+            return Err(anyhow!(
+                "--dry-run, --confirm, --max-docs and --refresh go with --query"
+            ));
+        }
+        Ok(line)
+    }
+}
+
 pub(crate) async fn dispatch_interactive_command(
     session: &mut InteractiveSession,
     editor: &mut Editor<IndexCompleter, rustyline::history::DefaultHistory>,
@@ -1660,82 +1735,21 @@ pub(crate) async fn dispatch_interactive_command(
                 )
             })?;
 
-            // Flags, in one pass: --id, --ids-file and --routing-key take values, the rest are
-            // switches. The `--id` values are kept raw and handed to `collect_delete_ids`, which
-            // is what splits them and what decides whether any ids were named at all — the same
-            // function the command line uses, so neither the comma rule nor the refusal below
-            // can drift between the two entry points.
-            let rest: Vec<&str> = parts.collect();
-            let mut raw_ids: Vec<String> = Vec::new();
-            let mut ids_file: Option<String> = None;
-            let mut routing_key: Option<String> = None;
-            let mut delete_schema = false;
-            let mut query_words: Vec<&str> = Vec::new();
-            let mut query_options = DeleteByQueryOptions::default();
-            let mut cursor = rest.iter().peekable();
-            while let Some(token) = cursor.next() {
-                match *token {
-                    "--delete-schema" => delete_schema = true,
-                    // The query is every word up to the next flag: it has spaces in it, and the
-                    // line is split on them.
-                    "--query" => {
-                        while let Some(word) = cursor.next_if(|word| !word.starts_with("--")) {
-                            query_words.push(word);
-                        }
-                    }
-                    "--dry-run" => query_options.dry_run = true,
-                    "--confirm" => query_options.confirm = true,
-                    "--refresh" => query_options.refresh = true,
-                    "--max-docs" => {
-                        let value = cursor
-                            .next()
-                            .ok_or_else(|| anyhow!("--max-docs needs a number"))?;
-                        query_options.max_docs =
-                            Some(value.parse().map_err(|_| {
-                                anyhow!("--max-docs needs a number, not '{value}'")
-                            })?);
-                    }
-                    "--id" => {
-                        let value = cursor
-                            .next()
-                            .ok_or_else(|| anyhow!("--id needs a document id"))?;
-                        raw_ids.push((*value).to_string());
-                    }
-                    "--ids-file" => {
-                        let value = cursor
-                            .next()
-                            .ok_or_else(|| anyhow!("--ids-file needs a path"))?;
-                        ids_file = Some((*value).to_string());
-                    }
-                    "--routing-key" => {
-                        let value = cursor
-                            .next()
-                            .ok_or_else(|| anyhow!("--routing-key needs a value"))?;
-                        routing_key = Some((*value).to_string());
-                    }
-                    other => return Err(anyhow!("Unknown option '{}' for delete", other)),
-                }
-            }
-
-            if !query_words.is_empty() {
-                if !raw_ids.is_empty() || ids_file.is_some() || delete_schema {
-                    return Err(anyhow!(
-                        "--query deletes what it matches; it does not combine with --id, \
-                         --ids-file or --delete-schema"
-                    ));
-                }
-                let query = query_words.join(" ");
+            let DeleteLine {
+                ids,
+                ids_file,
+                routing_key,
+                delete_schema,
+                query,
+                query_options,
+            } = DeleteLine::parse(parts)?;
+            if let Some(query) = query {
                 return delete_by_query(session.client(), index, &query, &query_options).await;
-            }
-            if query_options != DeleteByQueryOptions::default() {
-                return Err(anyhow!(
-                    "--dry-run, --confirm, --max-docs and --refresh go with --query"
-                ));
             }
 
             // Naming documents deletes those; naming none at all still means the index, which is
             // what this command has always meant and what the confirmation below is guarding.
-            if let Some(named) = collect_delete_ids(&raw_ids, ids_file.as_deref())? {
+            if let Some(named) = collect_delete_ids(&ids, ids_file.as_deref())? {
                 if delete_schema {
                     return Err(anyhow!(
                         "--delete-schema deletes the index, which is not what naming documents \

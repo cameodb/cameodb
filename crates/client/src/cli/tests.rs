@@ -1360,6 +1360,34 @@ mod detect_tests {
         ));
     }
 
+    /// A `--query` with nothing after it is refused: left out, the line reads as a delete of the
+    /// index, and that is what the shell asked to confirm.
+    #[test]
+    fn a_shell_delete_without_its_query_is_not_a_delete_of_the_index() {
+        let parse = |line: &str| DeleteLine::parse(line.split_whitespace());
+        for unfinished in ["--query", "--query --dry-run", "--query --confirm --query"] {
+            let refused = parse(unfinished).expect_err(unfinished).to_string();
+            assert!(refused.contains("needs a query"), "{refused}");
+        }
+        for bad in ["--id", "--dry-run", "--query a:1 --id b", "--max-docs x"] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+
+        let line = parse("--query status:old AND year:2020 --max-docs 5 --confirm").expect("line");
+        assert_eq!(line.query.as_deref(), Some("status:old AND year:2020"));
+        assert_eq!(line.query_options.max_docs, Some(5));
+        assert!(line.query_options.confirm && !line.query_options.dry_run);
+
+        let line = parse("--id a,b --id c --routing-key r").expect("line");
+        assert_eq!(line.ids, ["a,b", "c"]);
+        assert_eq!(line.routing_key.as_deref(), Some("r"));
+        assert!(line.query.is_none());
+
+        // With no flag, or --delete-schema alone, it is the index.
+        assert!(parse("").expect("index").query.is_none());
+        assert!(parse("--delete-schema").expect("index").delete_schema);
+    }
+
     /// The schema records how its ids are made, in the order --id named the columns; and a
     /// schema rebuilt for another id keeps every field a person declared.
     #[test]

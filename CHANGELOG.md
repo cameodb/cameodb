@@ -313,6 +313,8 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
 
 ### Fixed
 
+- **In the shell, `delete <index> --query` with nothing after it is refused.** The flag was left out
+  and the line read as a delete of the whole index, which is what it then asked to confirm.
 - **The audit record of an MCP batch names all of it.** A `search_index` call with several `queries`
   was recorded under the call's own `index` alone, with no query text, so a search of an index
   named by an entry left no trace. The record now names every index searched and, where
