@@ -190,6 +190,9 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
     editor's window while it is typed and to everybody once saved. It also shows which files are
     changed, compares them with the node's own, restores an earlier set, and accepts or resets one an
     upgrade switched off.
+  - **Its editors show text in colour**, as it is typed and in comparisons: CSS, JavaScript, HTML and
+    SVG with line numbers, each colour a style sheet names underlined in itself; and in the texts for
+    agents, names in backquotes and placeholders, one that does not exist marked.
   - **Its files can be changed**, on every node, with no build and no restart: `cameodb studio
     pull|push|status|accept|restore|reset`, `/_studio/files` and the SDK's `studio_files`, with a key
     holding `node-admin`. `custom.css`, empty and loaded last, is for a change of looks. An upgrade

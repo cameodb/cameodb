@@ -39,28 +39,44 @@ function pairUp(a, b) {
   return out.concat(a.slice(a.length - e).map(t => [' ', t]));
 }
 const linesBetween = (from, to) => pairUp(from.split('\n'), to.split('\n'));
-// With `around`, that many lines on each side of a difference, and how many alike were left out.
-function compareHtml(from, to, around) {
-  const runs = linesBetween(from, to), out = [];
+// With `around`, that many lines on each side of a difference, and how many alike were left out. Code
+// has the number of each line: its own in `to`, and in `from` for one that is only there.
+function compareHtml(from, to, { around, kind, known } = {}) {
+  const runs = linesBetween(from, to), out = [], was = partsOf(from, kind, known), now = partsOf(to, kind, known), numbered = kind !== 'text';
   const shown = around == null ? null : runs.map((_, i) => runs.slice(Math.max(0, i - around), i + around + 1).some(r => r[0] !== ' '));
-  const line = (sign, html) => out.push(`<div class="dl${sign === '+' ? ' add' : sign === '-' ? ' del' : ''}"><span class="dg">${sign === '-' ? '−' : sign === '+' ? '+' : ''}</span><span class="grow">${html}</span></div>`);
+  let a = 0, b = 0;          // the lines gone by in each
+  const line = (sign, marks) => {
+    const html = lineHtml(sign === '-' ? was[a] : now[b], marks);
+    if (sign !== '+') a++;
+    if (sign !== '-') b++;
+    out.push(`<div class="dl${sign === '+' ? ' add' : sign === '-' ? ' del' : ''}">${numbered ? `<span class="dn" data-n="${sign === '-' ? a : b}"></span>` : ''}<span class="dg">${sign === '-' ? '−' : sign === '+' ? '+' : ''}</span><span class="grow">${html}</span></div>`);
+  };
   for (let k = 0; k < runs.length;) {
     if (shown && !shown[k]) {
       const at = k;
       while (k < runs.length && !shown[k]) k++;
+      a += k - at; b += k - at;
       out.push(`<div class="dl gap">${plural(k - at, 'line')} alike</div>`); continue;
     }
-    if (runs[k][0] === ' ') { line(' ', esc(runs[k++][1])); continue; }
+    if (runs[k][0] === ' ') { line(' '); k++; continue; }
     const del = [], add = [];
     while (k < runs.length && runs[k][0] !== ' ') (runs[k][0] === '-' ? del : add).push(runs[k++][1]);
     // Word by word only where most of the line stayed: otherwise it is another line.
-    const words = del.map((d, n) => {
-      const pairs = d && add[n] ? pairUp(d.split(/(\s+)/), add[n].split(/(\s+)/)) : [], same = pairs.reduce((s, p) => s + (p[0] === ' ' ? p[1].trim().length : 0), 0);
-      return same * 2 > Math.min(d.length, add[n]?.length ?? 0) ? pairs : null;
+    const pairs = del.map((d, n) => {
+      const p = d && add[n] ? pairUp(d.split(/(\s+)/), add[n].split(/(\s+)/)) : [], same = p.reduce((s, x) => s + (x[0] === ' ' ? x[1].trim().length : 0), 0);
+      return same * 2 > Math.min(d.length, add[n]?.length ?? 0) ? p : [];
     });
-    const marked = (pairs, sign, whole) => (pairs ? pairs.filter(p => p[0] === ' ' || p[0] === sign).map(p => (p[0] === sign ? `<mark>${esc(p[1])}</mark>` : esc(p[1]))).join('').replaceAll('</mark><mark>', '') : esc(whole));
-    del.forEach((d, n) => line('-', marked(words[n], '-', d)));
-    add.forEach((a, n) => line('+', marked(words[n], '+', a)));
+    const marks = (n, sign) => {
+      const all = []; let at = 0;
+      for (const [s, t] of pairs[n] || []) {
+        if (s !== ' ' && s !== sign) continue;
+        if (s === sign && t) { if (all.at(-1)?.[1] === at) all.at(-1)[1] += t.length; else all.push([at, at + t.length]); }
+        at += t.length;
+      }
+      return all;
+    };
+    del.forEach((_, n) => line('-', marks(n, '-')));
+    add.forEach((_, n) => line('+', marks(n, '+')));
   }
   return out.join('');
 }
@@ -153,7 +169,7 @@ const agents = {
       $('#a-body').innerHTML = `<section class="card tlist" aria-label="Texts"><div class="top"><input class="field" id="a-filter" aria-label="Filter texts" placeholder="Filter ${this.texts.size} texts"><button class="btn" id="a-edited" data-act="a-edited">Edited</button></div><div class="tl" id="a-list"></div></section>
         <section class="edit"><div class="eh"><h2 id="a-name"></h2><span class="small" id="a-kind"></span><button class="btn" id="a-reset" data-act="a-reset">Reset to default</button><button class="btn" id="a-discard" data-act="a-discard">Discard</button><button class="btn" id="a-save" data-act="a-save"></button></div>
           <div class="et"><button id="a-m-edit" data-act="a-mode" data-m="edit">Edit</button><button id="a-m-diff" data-act="a-mode" data-m="diff">Compare</button><label class="small" id="a-with" for="a-against">with</label><select class="small" id="a-against"></select><span class="small num" id="a-lines"></span></div>
-          <textarea class="ta" id="a-text" spellcheck="false" disabled></textarea><div class="df hidden" id="a-diff" tabindex="0" aria-label="Comparison"></div><div class="said" id="a-checks"></div>
+          <div class="src" id="a-src"><pre class="hl" id="a-code" aria-hidden="true"></pre><textarea class="ta" id="a-text" spellcheck="false" disabled></textarea></div><div class="df hidden" id="a-diff" tabindex="0" aria-label="Comparison"></div><div class="said" id="a-checks"></div>
           <div class="ef"><span class="small num grow" id="a-size"></span><span class="small">Filled in when sent:</span>${Object.entries(this.placeholders).map(([p, d]) => `<button class="ph" data-act="a-put" data-p="${esc(p)}" title="${esc(d)}">${esc(p.replace(/[{}]/g, ''))}</button>`).join('')}</div></section>
         <div class="hist"><section class="card grown"><h2>History</h2><div id="a-hist"></div></section><section class="card"><h2>What an agent holds</h2><dl class="kv" id="a-held"></dl><p class="small">Before the placeholders are filled in. An agent reads these as it connects, so reconnect it to give it a change.</p></section></div>`;
       $('#a-filter').value = this.filter;
@@ -177,7 +193,7 @@ const agents = {
     // What was typed and is now what is sent is no longer a change.
     if (this.drafts.get(name) === this.saved()) this.drafts.delete(name);
     $('#a-name').textContent = name; $('#a-kind').textContent = TEXT_KINDS[r.data.kind] || '';
-    const ta = $('#a-text'); ta.disabled = false; ta.setAttribute('aria-label', name); ta.value = this.draft(); ta.scrollTop = 0;
+    const ta = $('#a-text'); ta.disabled = false; ta.setAttribute('aria-label', name); ta.value = this.draft(); $('#a-src').scrollTop = 0;
     this.sync(); this.drawList(); this.heads();
   },
   // What is kept for this text: an edit the node cannot send is shown to be corrected.
@@ -216,8 +232,9 @@ const agents = {
     const runs = linesBetween(base[2], text), n = s => runs.filter(x => x[0] === s).length;
     $('#a-lines').textContent = base[2] === text ? 'the same' : `−${n('-')} +${n('+')} lines`;
     for (const [id, on] of [['#a-m-edit', !diff], ['#a-m-diff', diff]]) { $(id).classList.toggle('on', on); $(id).setAttribute('aria-pressed', on); }
-    $('#a-text').classList.toggle('hidden', diff); $('#a-diff').classList.toggle('hidden', !diff);
-    if (diff) put($('#a-diff'), compareHtml(base[2], text));
+    showCode($('#a-code'), text, 'text', this.placeholders);
+    $('#a-src').classList.toggle('hidden', diff); $('#a-diff').classList.toggle('hidden', !diff);
+    if (diff) put($('#a-diff'), compareHtml(base[2], text, { kind: 'text', known: this.placeholders }));
     const said = this.said?.of === t.name ? this.said : null;
     put($('#a-checks'), (t.problem ? notice('This edit is not sent, and agents get the default.', `${esc(t.problem)}. Correct it and save it, or reset it.`, 'bad') : '') + (said?.error || '') + (said?.html || '')
       + (t.problem && !dirty ? [] : refuse).map(([a, b]) => notice(esc(a), esc(b), 'bad')).join('') + (said?.html ? '' : warn.map(([a, b]) => notice(esc(a), esc(b))).join('')));

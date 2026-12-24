@@ -10597,6 +10597,9 @@ each file compared with the node's own, the earlier sets, and accept, restore an
   `/studio-builtin/` nothing is put on, so a style that hides the page can be mended there.
 - *Read only while changed files are switched off.* Saving it would send the others along and so
   accept them without a word.
+- *Shown in colour by a script of its own*, `code.js`, there and for the agents' texts: a text field
+  over the same text in colour, so that undo, selection and keys stay the browser's. An editor
+  library would be larger than all of Studio.
 
 **Checked:** a set of the largest size with ten before it reaches a node that was down; two builds
 with different files on one data directory, forth and back; a folder pulled from one version refused

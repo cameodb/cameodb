@@ -582,9 +582,10 @@ Studio's page, scripts and styles can be replaced, and files added, without a bu
 every node of a cluster. It needs a key with `node-admin`.
 
 **In Studio**, the page of the same name shows which files are changed and whether they are served,
-compares each with the node's own, restores an earlier set and resets. `custom.css` is edited there:
-what you type is shown in your own window at once, and to everybody once it is saved. The other files
-are changed in a folder, **with the client**:
+compares each with the node's own, restores an earlier set and resets. `custom.css` is edited there,
+in colour, with each colour it names underlined in itself: what you type is shown in your own window
+at once, and to everybody once it is saved. The other files are changed in a folder, **with the
+client**:
 
 ```bash
 cameodb studio pull look              # the files, into the folder look

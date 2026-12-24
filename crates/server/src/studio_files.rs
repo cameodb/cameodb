@@ -39,6 +39,7 @@ const MAX_FILES: usize = 64;
 const BUILT_IN: &[(&str, &[u8])] = &[
     (INDEX, include_bytes!("../studio/index.html")),
     ("studio.js", include_bytes!("../studio/studio.js")),
+    ("code.js", include_bytes!("../studio/code.js")),
     ("agents.js", include_bytes!("../studio/agents.js")),
     ("files.js", include_bytes!("../studio/files.js")),
     ("studio.css", include_bytes!("../studio/studio.css")),
@@ -434,7 +435,7 @@ mod tests {
     /// write.
     #[test]
     fn nothing_in_the_page_needs_what_the_policy_refuses() {
-        for name in [INDEX, "studio.js", "agents.js", "files.js"] {
+        for name in [INDEX, "studio.js", "code.js", "agents.js", "files.js"] {
             let text = text(name);
             for inline in [
                 " style=\"",
@@ -448,8 +449,8 @@ mod tests {
                 assert!(!text.contains(inline), "{name} holds {inline:?}");
             }
         }
-        assert_eq!(text(INDEX).matches("<script").count(), 3);
-        assert_eq!(text(INDEX).matches("<script src=\"").count(), 3);
+        assert_eq!(text(INDEX).matches("<script").count(), 4);
+        assert_eq!(text(INDEX).matches("<script src=\"").count(), 4);
     }
 
     /// Everything the page loads is one of the files served beside it, and its own sheet is last.
@@ -460,7 +461,7 @@ mod tests {
         for name in &named {
             assert!(built_in(name).is_some(), "{name}");
         }
-        assert!(named.len() >= 7, "read {named:?} of the page's files");
+        assert!(named.len() >= 8, "read {named:?} of the page's files");
         let sheets: Vec<_> = named.iter().filter(|name| name.ends_with(".css")).collect();
         assert_eq!(sheets.last(), Some(&&CUSTOM_CSS));
         // What is compiled in passes the check a change does.

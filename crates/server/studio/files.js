@@ -71,7 +71,7 @@ const studio = {
         <section class="edit"><div class="eh"><h2 id="f-name"></h2><span class="small" id="f-kind"></span><button class="btn" id="f-discard" data-act="f-discard">Discard</button><button class="btn" id="f-save" data-act="f-save">Save</button></div>
           <div class="et"><button id="f-m-edit" data-act="f-mode" data-m="edit"></button><button id="f-m-diff" data-act="f-mode" data-m="diff"></button><span class="small num" id="f-lines"></span></div>
           <div class="onote" id="f-note"></div>
-          <textarea class="ta" id="f-text" spellcheck="false" aria-label="${CUSTOM}"></textarea><pre class="whole" id="f-whole" tabindex="0"></pre><div class="df" id="f-diff" tabindex="0" aria-label="Comparison"></div>
+          <div class="src nums" id="f-src"><pre class="hl" id="f-code" aria-hidden="true"></pre><textarea class="ta" id="f-text" spellcheck="false" aria-label="${CUSTOM}"></textarea></div><pre class="whole hl" id="f-whole" tabindex="0"></pre><div class="df" id="f-diff" tabindex="0" aria-label="Comparison"></div>
           <div class="said" id="f-said"></div><div class="ef" id="f-foot"><span class="small num grow" id="f-size"></span><span class="small">${BUILT_IN ? 'Not shown here: this is the built-in Studio' : 'Shown in this window as you type, and to everyone once saved'}</span></div></section></div>
         <div class="card connect" id="f-cmds"></div>`);
       $('#f-text').addEventListener('input', () => this.typed());
@@ -80,7 +80,7 @@ const studio = {
     const name = this.file(S.route.file) ? S.route.file : this.file(CUSTOM) ? CUSTOM : this.data.files[0].name;
     if (name !== this.name) { this.name = name; this.mode = this.file(name).changed && name !== CUSTOM ? 'diff' : 'edit'; if (this.said?.error) this.said = null; $('#f-text').value = this.draft ?? this.saved(); }
     this.sync();
-    for (const id of ['#f-text', '#f-whole', '#f-diff']) $(id).scrollTop = 0;
+    for (const id of ['#f-src', '#f-whole', '#f-diff']) $(id).scrollTop = 0;
   },
   explain() {
     const r = this.refused, [title, say] = r.status === 403 ? ['This page needs an admin key', 'The key you gave may not change what Studio is made of.'] : ['The node did not answer', esc(errorOf(r))];
@@ -197,12 +197,15 @@ const studio = {
     if (can) { const runs = linesBetween(noLastBreak(base), noLastBreak(text)), c = s => runs.filter(x => x[0] === s).length; $('#f-lines').textContent = `−${c('-')} +${c('+')} lines`; } else $('#f-lines').textContent = '';
     const note = custom && off ? 'It can be edited here once the kept files are served or reset.' : diff && this.data.why_not === 'upgraded' ? 'Lines marked − are in this version only, lines marked + in yours only. What the upgrade changed shows here beside your own changes.' : '';
     $('#f-note').textContent = note; $('#f-note').classList.toggle('hidden', !note);
-    $('#f-text').classList.toggle('hidden', !edits || diff); $('#f-text').readOnly = this.busy;
+    if (edits) showCode($('#f-code'), mine ? this.draft : f.content, kindOf(CUSTOM));
+    $('#f-src').classList.toggle('hidden', !edits || diff); $('#f-text').readOnly = this.busy;
     $('#f-whole').classList.toggle('hidden', edits || diff); $('#f-diff').classList.toggle('hidden', !diff);
-    if (diff) put($('#f-diff'), compareHtml(noLastBreak(base), noLastBreak(text), 3));
+    if (diff) put($('#f-diff'), compareHtml(noLastBreak(base), noLastBreak(text), { around: 3, kind: kindOf(f.name) }));
     if (!edits && !diff) {
       const where = f.changed ? 'studio' : 'studio-builtin';
-      put($('#f-whole'), isText(f) ? esc(f.content) : PICTURE.test(f.name) && !(f.changed && off) ? `<img alt="${esc(f.name)}" src="${esc(new URL(`${where}/${enc(f.name)}?${this.data.revision}`, BASE).href)}">` : '<span class="small">Not text, so it is not shown here.</span>');
+      $('#f-whole').classList.toggle('nums', isText(f));
+      if (isText(f)) showCode($('#f-whole'), noLastBreak(f.content), kindOf(f.name));
+      else put($('#f-whole'), PICTURE.test(f.name) && !(f.changed && off) ? `<img alt="${esc(f.name)}" src="${esc(new URL(`${where}/${enc(f.name)}?${this.data.revision}`, BASE).href)}">` : '<span class="small">Not text, so it is not shown here.</span>');
     }
     $('#f-foot').classList.toggle('hidden', !edits);
     if (edits) $('#f-size').textContent = fmtBytes(bytesOf(mine ? this.draft : f.content));

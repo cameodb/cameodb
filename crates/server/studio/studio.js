@@ -1,6 +1,6 @@
 // CameoDB Studio: the page a node serves at /studio/. It asks that node and nothing else, changes
 // no document, schema or key, and holds no data of its own. The Agents page is in agents.js,
-// and the page over these files in files.js.
+// the page over these files in files.js, and the colours of a text shown as code in code.js.
 'use strict';
 
 // ======================================================================= helpers
@@ -45,8 +45,12 @@ async function copy(text, what = 'Copied') {
   catch { const ta = document.createElement('textarea'); ta.value = text; document.body.appendChild(ta); ta.select(); document.execCommand('copy'); ta.remove(); }
   toast(what);
 }
-// Widths that come from data. The page's policy allows no style attribute, so they are set here.
-function paint(root) { root.querySelectorAll('[data-w]').forEach(e => { e.style.width = `${e.dataset.w}%`; }); }
+// Widths that come from data, and the colours a style sheet names, each under its own name. The
+// page's policy allows no style attribute, so they are set here.
+function paint(root) {
+  root.querySelectorAll('[data-w]').forEach(e => { e.style.width = `${e.dataset.w}%`; });
+  root.querySelectorAll('.c-h').forEach(e => { e.style.textDecorationColor = e.textContent; });
+}
 // Replaces what an element shows only when it changed, so a refresh leaves a selection alone.
 function put(el, html) { if (el && el._html !== html) { el._html = html; el.innerHTML = html; paint(el); } }
 

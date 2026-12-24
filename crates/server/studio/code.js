@@ -1,0 +1,135 @@
+// Text shown and edited as code: its parts coloured, line by line. By colour alone, since anything
+// that moved a letter would part the coloured text from the one the cursor is in.
+'use strict';
+
+const CODE = { css: 'css', js: 'js', html: 'html', svg: 'html' };
+const kindOf = name => CODE[name.split('.').pop()] || '';
+// Longer than this, a text is shown in one colour: it is painted again at every key.
+const MOST_PAINTED = 2e5;
+
+const words = s => new Set(s.split(' '));
+const KEYWORDS = words('async await break case catch class const continue debugger default delete do else export extends finally for function if import in instanceof let new of return static super switch this throw try typeof var void while with yield');
+const LITERALS = words('true false null undefined NaN Infinity');
+
+const CSS_PART = /(\/\*[^]*?(?:\*\/|$))|("(?:\\[^]|[^"\\\n])*"?|'(?:\\[^]|[^'\\\n])*'?|url\(\s*[^\s"')][^)]*\)?)|(@[\w-]+)|(#[\da-f]{3,8}(?![\w-])|(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch)\([^()]*\))|([+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:e[+-]?\d+)?(?:%|[a-z]+)?)|(!\s*important)|(--[\w-]+|-?[a-z_\u0080-\uffff][\w\u0080-\uffff-]*)|([{};:])|\s+|[^]/giy;
+const CSS_STOP = /\/\*[^]*?\*\/|"(?:\\[^]|[^"\\\n])*"|'(?:\\[^]|[^'\\\n])*'|[{};]/g;
+const JS_PART = /(\/\/[^\n]*|\/\*[^]*?(?:\*\/|$))|("(?:\\[^]|[^"\\\n])*"?|'(?:\\[^]|[^'\\\n])*'?)|((?:0[xob][\da-f_]+|\d[\d_]*(?:\.\d[\d_]*)?(?:e[+-]?\d+)?|\.\d+)n?)|([a-z_$\u0080-\uffff][\w$\u0080-\uffff]*)|(\s+)|\.{3}|\?\.(?!\d)|[^]/giy;
+const JS_REGEX = /^\/(?![*/])(?:\\.|\[(?:\\.|[^\]\\\n])*\]|[^/\\[\n])+\/[a-z]*/;
+const JS_TEMPLATE = /(?:\\[^]|\$(?!\{)|[^`\\$])*/y;
+const HTML_TEXT = /(<!--[^]*?(?:-->|$)|<![^>]*>?)|(<\/?[a-z][\w:.-]*)|(&#?\w+;)|[^<&]+|[^]/giy;
+const HTML_TAG = /(\/?>)|("[^"]*"?|'[^']*'?)|([^\s"'=<>/]+)|\s+|[^]/gy;
+const TEXT_PART = /(\{\{\s*\w+\s*\}\})|(`[^`\n]+`)|^(#{1,6} [^\n]*)/gm;
+
+const exec = (re, s, at) => { re.lastIndex = at; return re.exec(s); };
+// What ends the statement at `at`: a brace that opens a rule, or the end of a declaration.
+const cssStop = (s, at) => { let m = exec(CSS_STOP, s, at); while (m && m[0].length > 1) m = CSS_STOP.exec(s); return m?.[0]; };
+
+// Each gives its text to `add`, whole and in order, with the class of each part: c comment, s string,
+// n number, k keyword, l literal, p property, f function, selector or tag, h colour, v placeholder,
+// x one there is not.
+const LANGS = {
+  css(s, add) {
+    let where = '';
+    for (let at = 0, m; at < s.length; at += m[0].length) {
+      m = exec(CSS_PART, s, at);
+      const [t, comment, str, rule, colour, num, important, name, mark] = m;
+      if (comment) { add('c', t); continue; }
+      if (!where && t.trim()) where = rule ? 'at' : cssStop(s, at) === '{' ? 'selector' : 'name';
+      if (mark && mark !== ':') { add('', t); where = ''; }
+      else if (where === 'selector') add(str ? 's' : num ? 'n' : name || colour || /[.#:*&]/.test(t) ? 'f' : '', t);
+      else if (where === 'name') { add(name ? 'p' : '', t); if (mark) where = 'value'; }
+      else add(str ? 's' : colour ? 'h' : num ? 'n' : rule || important ? 'k' : name?.startsWith('--') ? 'p' : name && s[at + t.length] === '(' ? 'f' : '', t);
+    }
+  },
+  js(s, add) {
+    const open = [];         // the braces open within each `${`
+    let last = '', kind = ''; // the part before, blanks and comments aside
+    const template = at => {
+      const t = exec(JS_TEMPLATE, s, at)[0], end = at + t.length;
+      if (s[end] === '$') { add('s', t); add('', '${'); open.push(0); last = '{'; kind = ''; return end + 2; }
+      add('s', t + (s[end] ?? '')); last = '`'; kind = 's'; return end + 1;
+    };
+    for (let at = 0; at < s.length;) {
+      const [t, comment, str, num, name, blank] = exec(JS_PART, s, at);
+      if (comment || blank) { add(comment ? 'c' : '', t); at += t.length; continue; }
+      if (t === '`') { add('s', t); at = template(at + 1); continue; }
+      if (t === '}' && open.at(-1) === 0) { open.pop(); add('', t); at = template(at + 1); continue; }
+      if (open.length && (t === '{' || t === '}')) open[open.length - 1] += t === '{' ? 1 : -1;
+      // A slash divides what stands before it; where nothing does, it opens an expression.
+      const re = t === '/' && (kind === 'k' ? !/^(this|super)$/.test(last) : !kind && !/[)\]]/.test(last)) && JS_REGEX.exec(s.slice(at, at + 500));
+      const next = name && /^\s*([(:])/.exec(s.slice(at + t.length, at + t.length + 40))?.[1];
+      const cls = re ? 'l' : str ? 's' : num ? 'n' : !name ? ''
+        : last === '.' || last === '?.' ? (next === '(' ? 'f' : 'i')
+          : next === ':' && /^[{,]$/.test(last) ? 'p' : KEYWORDS.has(t) ? 'k' : LITERALS.has(t) ? 'l' : next === '(' ? 'f' : 'i';
+      const part = re ? re[0] : t;
+      add(cls === 'i' ? '' : cls, part); last = part; kind = cls; at += part.length;
+    }
+  },
+  html(s, add) {
+    for (let at = 0; at < s.length;) {
+      const [t, comment, tag, entity] = exec(HTML_TEXT, s, at);
+      add(comment ? 'c' : tag ? 'f' : entity ? 'l' : '', t); at += t.length;
+      if (!tag) continue;
+      for (let end = ''; at < s.length && !end;) {
+        const [p, close, str, name] = exec(HTML_TAG, s, at);
+        add(close ? 'f' : str ? 's' : name ? 'p' : '', p); at += p.length; end = close;
+        const of = tag.slice(1).toLowerCase(), within = close === '>' && { script: 'js', style: 'css' }[of];
+        if (within) { const to = s.toLowerCase().indexOf(`</${of}`, at), inner = s.slice(at, to < 0 ? undefined : to); LANGS[within](inner, add); at += inner.length; }
+      }
+    }
+  },
+  // What an agent is told: prose with names in backquotes, and placeholders.
+  text(s, add, known) {
+    let at = 0;
+    for (const m of s.matchAll(TEXT_PART)) {
+      add('', s.slice(at, m.index));
+      add(m[1] ? (known?.[`{{${m[1].slice(2, -2).trim()}}}`] ? 'v' : 'x') : m[2] ? 'p' : 'k', m[0]);
+      at = m.index + m[0].length;
+    }
+    add('', s.slice(at));
+  },
+};
+
+// The lines of `text`, each as its parts: [class, text].
+function partsOf(text, kind, known) {
+  const lines = [[]];
+  const add = (cls, str) => str.split('\n').forEach((t, n) => {
+    if (n) lines.push([]);
+    const line = lines[lines.length - 1], end = line[line.length - 1];
+    if (!t) return;
+    if (end?.[0] === cls) end[1] += t; else line.push([cls, t]);
+  });
+  if (LANGS[kind] && text.length <= MOST_PAINTED) LANGS[kind](text, add, known); else add('', text);
+  return lines;
+}
+// One line. `marks` are the stretches of it that differ, as [from, to].
+function lineHtml(parts, marks = []) {
+  let out = '', at = 0, k = 0;
+  for (const [cls, text] of parts) {
+    for (let i = 0; i < text.length;) {
+      const m = marks[k], within = m && m[0] <= at, end = Math.min(text.length, i + (m ? (within ? m[1] : m[0]) - at : Infinity));
+      const t = esc(text.slice(i, end));
+      out += `${m && m[0] === at ? '<mark>' : ''}${cls ? `<span class="c-${cls}">${t}</span>` : t}`;
+      at += end - i; i = end;
+      if (within && at === m[1]) { out += '</mark>'; k++; }
+    }
+  }
+  return out;
+}
+
+// Shows `text` in `el`, a `.hl`, replacing only the lines that changed.
+function showCode(el, text, kind, known) {
+  if (el._html === null && el._code === text && el._kind === kind) return;
+  const next = partsOf(text, kind, known).map(p => `<div>${lineHtml(p) || '<br>'}</div>`), was = el._html === null && el._kind === kind ? el._lines : [];
+  let s = 0, e = 0;
+  while (s < was.length && s < next.length && was[s] === next[s]) s++;
+  while (e < was.length - s && e < next.length - s && was[was.length - 1 - e] === next[next.length - 1 - e]) e++;
+  if (!was.length) el.textContent = '';
+  const after = el.children[was.length - e] ?? null, fresh = document.createElement('template');
+  for (let k = was.length - e - 1; k >= s; k--) el.children[k].remove();
+  fresh.innerHTML = next.slice(s, next.length - e).join('');
+  paint(fresh.content);
+  el.insertBefore(fresh.content, after);
+  // `_html` is what `put` left there: nothing, as this did not come from it.
+  el._html = null; el._code = text; el._kind = kind; el._lines = next;
+}
