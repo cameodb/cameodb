@@ -41,7 +41,7 @@ use crate::http_server::catalogue::{
     create_config_handler, delete_index_handler, get_config_handler, list_cluster_indexes_handler,
     list_indexes_handler, update_schema_handler,
 };
-use crate::http_server::door::{DoorClass, DoorPermits, drain_refused_body};
+use crate::http_server::door::{DoorClass, DoorPermits, drain_refused_body, is_for_the_operator};
 use crate::http_server::health::health_handler;
 use crate::http_server::oauth::{
     authorization_server_handler, authorize_page_handler, authorize_submit_handler,
@@ -164,15 +164,9 @@ pub fn create_router(state: AppState, config: &RouterConfig<'_>) -> (Router, Mcp
             if path == HEALTH_PATH {
                 return next.run(req).await;
             }
-            // `/_admin/*` is exempt from the backlog gate, though not from the semaphore. It
-            // is how an operator reads `refused_at_admission` and the queue depth, and a node
-            // that stops answering the endpoint explaining why it is refusing is a node that
-            // cannot be diagnosed at the one moment it needs to be — the same mistake OB13
-            // was, arrived at from the other direction. Studio is the page those are read on, and
-            // its files cost no worker anything.
-            if !path.starts_with("/_admin/")
-                && !path.starts_with("/studio/")
-                && !path.starts_with("/studio-builtin/")
+            // What an operator needs in an overload passes the backlog gate, though not the
+            // permits: see `is_for_the_operator`.
+            if !is_for_the_operator(path)
                 && let Some(load) = queue_load.as_ref()
                 && let Some(predicted) = load.would_refuse(OpClass::Any)
             {

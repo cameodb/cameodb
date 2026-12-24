@@ -313,6 +313,10 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
 
 ### Fixed
 
+- **A key can be suspended while the node is overloaded.** A node refusing requests for its backlog
+  answered `/_keys`, `/_tenants` and `/_groups` with the same `503`, so the caller flooding it could
+  not be stopped until the flood was over. These pass now, as `/_admin/*` and Studio do; the limit
+  of `max_concurrent_requests` still counts them.
 - **An HTTPS node whose port is taken stops.** It printed one line, kept running and served nobody,
   so a service manager saw a node that was up. The port is now taken before the node says it is
   starting, for HTTPS as for HTTP, and the error names the address.

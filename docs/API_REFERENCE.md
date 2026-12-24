@@ -193,8 +193,9 @@ answers, up to the size limit again and for at most five seconds, so a client st
 the answer; past that the answer carries `Connection: close`.
 
 `408` under load is the outcome worth alerting on: a `503` costs the node almost nothing, while
-a `408` means a client waited its whole budget. `/_cluster/health` and `/_admin/*` are exempt
-from the backlog gate, so a node stays diagnosable while it is shedding.
+a `408` means a client waited its whole budget. `/_cluster/health`, `/_admin/*` and `/studio/` are
+exempt from the backlog gate, so a node stays diagnosable while it is shedding, and so are `/_keys`,
+`/_tenants` and `/_groups`, so that the key causing the load can be suspended or limited.
 
 ### 🔍 Search Operations
 

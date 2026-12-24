@@ -48,6 +48,22 @@ impl DoorClass {
     }
 }
 
+/// Whether the request is one an operator has to be able to make while the node is overloaded,
+/// and so is not refused for the backlog.
+///
+/// Two kinds. What an overload is read on: `/_admin/*` holds the queue depth and the count of
+/// refusals, and Studio is the page that shows them, its files costing no worker anything. And what
+/// ends one: a key, a tenant or a group is suspended or limited under `/_keys`, `/_tenants` and
+/// `/_groups`. Refused with the rest, the caller flooding the node could not be stopped until its
+/// flood was over.
+pub(crate) fn is_for_the_operator(path: &str) -> bool {
+    let first = path.trim_start_matches('/').split('/').next();
+    matches!(
+        first,
+        Some("_admin" | "_keys" | "_tenants" | "_groups" | "studio" | "studio-builtin")
+    )
+}
+
 /// Why the door turned a request away.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DoorFull {
@@ -327,5 +343,31 @@ mod tests {
         let started = std::time::Instant::now();
         assert!(!drain_refused_body(request(stalled, None)).await);
         assert!(started.elapsed() < REFUSED_BODY_DRAIN_TIME * 4);
+    }
+
+    /// Keys, tenants and groups are changed while the node refuses other work for its backlog:
+    /// suspending the key that floods it is how the flood ends.
+    #[test]
+    fn what_ends_an_overload_passes_the_backlog() {
+        for path in [
+            "/_admin/workers",
+            "/studio/app.js",
+            "/_keys",
+            "/_keys/ab12",
+            "/_tenants/acme/keys/ab12",
+            "/_groups/logs",
+        ] {
+            assert!(is_for_the_operator(path), "{path}");
+        }
+        for path in [
+            "/api/books/search",
+            "/api/_keys/search",
+            "/mcp",
+            "/_keysx",
+            "/_indexes",
+            "/",
+        ] {
+            assert!(!is_for_the_operator(path), "{path}");
+        }
     }
 }
