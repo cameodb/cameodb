@@ -445,6 +445,13 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
   such a query is not run. A bracket inside a single-quoted phrase or a regex is no longer counted
   as a level.
 
+- **`CAMEODB_SECURITY_ENABLED=on` turned authentication off.** A switch given by a flag or an
+  environment variable was on for `true`, `1` and `yes`, and off for anything else, a misspelling
+  included, without a word. `on` is now on; `false`, `0`, `no` and `off` are off; and any other
+  value, an empty one included, stops the node at start, naming the setting. The same for
+  `CAMEODB_STORAGE_WAL_SYNC`, `CAMEODB_STORAGE_QUICK_REPAIR`, `CAMEODB_CLUSTER_ENABLED` and the
+  rest. **Check before upgrading:** a unit file or a compose file that passes a switch empty.
+
 - **A web page can no longer use a node without keys.** With authentication off, which is the
   default on loopback, any page open in a browser on the machine could reach the node: read
   everything through DNS rebinding, a name of its own pointed at `127.0.0.1`; and, with no

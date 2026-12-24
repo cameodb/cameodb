@@ -2,7 +2,7 @@
 //! and unknown-key reporting.
 
 use super::*;
-use anyhow::Result;
+use anyhow::{Result, bail};
 
 /// Whether a flag carries a value or is a bare switch.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -32,13 +32,14 @@ pub(crate) struct Override {
     pub(crate) apply: fn(&mut CameoDbConfig, &str) -> Result<()>,
 }
 
-/// Parse the boolean spellings the environment layer has always accepted; anything else is
-/// false. Kept lenient, and identical for flags, so `FOO=yes` and `--foo=yes` agree.
-fn parse_bool(raw: &str) -> bool {
-    matches!(
-        raw.trim().to_ascii_lowercase().as_str(),
-        "true" | "1" | "yes"
-    )
+/// Read a switch, the same for a flag and its environment variable. Any other spelling is refused:
+/// taken as false, `CAMEODB_SECURITY_ENABLED=on` turned authentication off.
+fn parse_bool(raw: &str) -> Result<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Ok(true),
+        "false" | "0" | "no" | "off" => Ok(false),
+        _ => bail!("expected true or false (or 1/0, yes/no, on/off)"),
+    }
 }
 
 /// Split a comma- or semicolon-separated list, dropping empty entries.
@@ -107,12 +108,12 @@ pub(crate) const OVERRIDES: &[Override] = &[
     Override {
         flag: "--storage-wal-sync", env: "CAMEODB_STORAGE_WAL_SYNC", kind: FlagKind::Switch,
         placeholder: "", help: "fsync the WAL on every write",
-        apply: |c, v| { c.storage.wal_sync = parse_bool(v); Ok(()) },
+        apply: |c, v| { c.storage.wal_sync = parse_bool(v)?; Ok(()) },
     },
     Override {
         flag: "--storage-quick-repair", env: "CAMEODB_STORAGE_QUICK_REPAIR", kind: FlagKind::Switch,
         placeholder: "", help: "Record allocator state per commit so a crash restart skips the redb repair (=false to disable)",
-        apply: |c, v| { c.storage.quick_repair = parse_bool(v); Ok(()) },
+        apply: |c, v| { c.storage.quick_repair = parse_bool(v)?; Ok(()) },
     },
     Override {
         flag: "--storage-document-compression", env: "CAMEODB_STORAGE_DOCUMENT_COMPRESSION", kind: FlagKind::Value,
@@ -157,7 +158,7 @@ pub(crate) const OVERRIDES: &[Override] = &[
     Override {
         flag: "--match-elements-first", env: "CAMEODB_MATCH_ELEMENTS_FIRST", kind: FlagKind::Switch,
         placeholder: "", help: "A cut array leads with the elements the query matched (=false to keep its head)",
-        apply: |c, v| { c.search.match_elements_first = parse_bool(v); Ok(()) },
+        apply: |c, v| { c.search.match_elements_first = parse_bool(v)?; Ok(()) },
     },
     Override {
         flag: "--delete-max-docs", env: "CAMEODB_DELETE_MAX_DOCS", kind: FlagKind::Value,
@@ -205,7 +206,7 @@ pub(crate) const OVERRIDES: &[Override] = &[
     Override {
         flag: "--security-enabled", env: "CAMEODB_SECURITY_ENABLED", kind: FlagKind::Switch,
         placeholder: "", help: "Require an API key on HTTP and MCP requests",
-        apply: |c, v| { c.security.enabled = parse_bool(v); Ok(()) },
+        apply: |c, v| { c.security.enabled = parse_bool(v)?; Ok(()) },
     },
     // A *hash*, never a key: the server has no use for a key and nothing that holds one can
     // leak it. This is also why there is no `CAMEODB_API_KEY` here — that name belongs to
@@ -226,7 +227,7 @@ pub(crate) const OVERRIDES: &[Override] = &[
     Override {
         flag: "--cluster-enabled", env: "CAMEODB_CLUSTER_ENABLED", kind: FlagKind::Switch,
         placeholder: "", help: "Join a cluster instead of running single-node",
-        apply: |c, v| { c.network.cluster.enabled = parse_bool(v); Ok(()) },
+        apply: |c, v| { c.network.cluster.enabled = parse_bool(v)?; Ok(()) },
     },
     Override {
         flag: "--cluster-bind-address", env: "CAMEODB_CLUSTER_BIND_ADDRESS", kind: FlagKind::Value,

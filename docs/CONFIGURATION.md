@@ -1978,6 +1978,9 @@ domain, and a key that does not match its certificate is refused.
 
 CameoDB supports environment variable overrides for all major settings. Prefix variable names with `CAMEODB_`.
 
+A switch, given by a variable or a flag, takes `true`, `1`, `yes` or `on`, and `false`, `0`, `no` or
+`off`. Any other value, an empty one included, stops the node at start.
+
 ### Node Configuration
 - `CAMEODB_NODE_LABEL`: Node label
 - `CAMEODB_NODE_ZONE`: Topology zone

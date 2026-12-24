@@ -1505,6 +1505,37 @@ max_response_bytes = 16777216
         assert!(CameoDbConfig::apply_overrides(CameoDbConfig::default(), &bad).is_err());
     }
 
+    /// Every switch reads the usual spellings, and refuses any other rather than taking it as
+    /// off: that is how authentication was turned off by `=on`.
+    #[test]
+    fn a_switch_is_refused_unless_it_says_on_or_off() {
+        let switches = OVERRIDES.iter().filter(|o| o.kind == FlagKind::Switch);
+        assert!(switches.clone().any(|o| o.flag == "--security-enabled"));
+        let read = |cli: CliOverrides| CameoDbConfig::apply_overrides(Default::default(), &cli);
+        for switch in switches {
+            for bad in ["", "enabled", "ture", "2", "y"] {
+                for given in [
+                    cli(&[]).with_environment(&[(switch.env, bad)]),
+                    cli(&[&format!("{}={bad}", switch.flag)]).with_environment(&[]),
+                ] {
+                    let refused = format!("{:#}", read(given).expect_err(bad));
+                    assert!(refused.contains("expected true or false"), "{refused}");
+                }
+            }
+        }
+
+        let secured = |value| {
+            let given = cli(&[]).with_environment(&[("CAMEODB_SECURITY_ENABLED", value)]);
+            read(given).expect(value).security.enabled
+        };
+        for on in ["true", "1", "yes", "on", "ON", " True "] {
+            assert!(secured(on), "{on}");
+        }
+        for off in ["false", "0", "no", "off", "Off"] {
+            assert!(!secured(off), "{off}");
+        }
+    }
+
     fn storage_with_init(n: usize) -> StorageConfig {
         let mut storage = CameoDbConfig::default().storage;
         storage.num_shards_init = n;
