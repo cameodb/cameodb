@@ -8340,7 +8340,7 @@ the field's analyzer, and is useful on exactly the fields where a term is a whol
 
 **Needed with it.** A cap on the pattern (length, and the automaton size the `tantivy-fst` regex
 builder already bounds), answered with `400` when exceeded; the trap
-[J3](docs/ROADMAP-ARCHIVE.md#j3--the-flattening-lane-and-the-reference-that-describes-neither-lane-correctly) records — a
+[J3](#j3--the-flattening-lane-and-the-reference-that-describes-neither-lane-correctly) records — a
 path-shaped value `f:/a/b` read as a regex — resolved by the grammar: a regex literal ends where
 the clause ends (a space, `)` or the end of the query), so in `f:/electronics/phones` the closing
 slash is followed by more value, the clause is not a regex, and it is reported as today; the regex
@@ -10607,3 +10607,40 @@ by the other.
 
 **Left out:** saved columns and filters for an index, and searches shared between users. Both would
 go in this store or a system index, after 0.4.0 if they are missed.
+
+## AA. Pre-0.4.0 whole-code review — delivered items
+
+The open items are in [ROADMAP.md](../ROADMAP.md#aa-pre-040-whole-code-review--partial).
+
+### AA1 — Nine defects in what 0.4.0 carries
+
+✅ **Done 2026-12-25**, one commit each with a test, filed and fixed together. All nine are in 0.3.11 as
+well.
+
+- **A short query stopped a node.** The nesting limit (64 levels) was counted by a scan that took any `"`
+  or `[` for the start of a phrase or a range, where the grammar does so only at the start of a value.
+  After `x"` it stopped counting, and 4,000 brackets overflowed the stack and ended the process.
+  `nesting.rs` counts what the grammar nests, before and after the rewrites, and `parse_lenient` is the
+  only way to the grammar. *Checked:* 250,000 random texts, each beginning of each, against the open
+  groups the grammar itself reports. *A smaller limit was no answer:* the count was wrong, not the
+  limit.
+- **A cluster's search lost its marks.** There were two merges, and the one in use by default
+  (`enable_streaming_search`) left out `_discarded_clauses`, `_approximate_sort` and
+  `_narrowed_default_fields`, so MCP returned the hits of a query it would have refused on one node.
+  One merge now; the setting is read and changes nothing.
+- **`CAMEODB_SECURITY_ENABLED=on` turned authentication off**, as did any misspelling. A switch that says
+  neither on nor off now stops the node at start.
+- **An HTTPS node whose port was taken kept running** and served nobody. One listener, bound first.
+- **Keys could not be suspended while the node shed load**, by the very backlog a key was causing.
+- **`data load --id X --recreate` rewrote the schema**: ghost fields became plain ones, and `paths`,
+  `expand_dots` and `learned` were lost, after the documents were deleted.
+- **The audit record of an MCP batch** named one index and no query.
+- **A shell `delete books --query` with nothing after it** offered to delete the index.
+- **`GET /_indexes` asked every node** and kept one answer, possibly another node's.
+
+**Two things the fixes brought out.** With the marks kept, an answer shape (Z4) naming a field its index
+lacks had every agent search of that index refused on a cluster, as it already was on one node,
+though setting it says the field "adds nothing": such a note is now overlooked where the shape named
+the field. And a field just learned from a document was reported missing by the nodes that had not
+heard of it, for under 3 s on two nodes: a field to return is reported only when no node has it,
+while a dropped clause is reported when one node dropped it, as that node's hits are the wrong ones.
