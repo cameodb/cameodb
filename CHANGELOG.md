@@ -333,6 +333,11 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
   few documents gave `200`, no hits and the reason in `errors`, where a larger one gave `400`. The
   shards that hold some of the index decide now. When each of those is damaged, or refused the search
   for its backlog, the answer is `503`.
+- **A write whose connection to its node closed is not confirmed, rather than failed.** The node that
+  stores a document may have stored it before the connection went, but the answer said the node could
+  not be reached, and the write was sent again while the first might still run. It is a `503` saying
+  that the write may have taken effect, as one that ran out of time already was. A search is asked
+  again, as before.
 - **`GET /_indexes` is answered by the node asked.** On a cluster the request went to every node and
   all but one answer was thrown away, so a listing took as long as the slowest peer, and could be
   another node's when this one's failed. `GET /_cluster/_indexes` asks them all, as before.

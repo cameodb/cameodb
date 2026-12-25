@@ -201,35 +201,48 @@ pub(crate) fn request_spent_ms() -> Option<u64> {
 // Remote Actor Naming Constants
 // ============================================================================
 
-/// Generate the remote actor name for a NodeOrchestrator.
-/// A reply from a remote peer, with the verdict of a handler error kept.
+/// A reply from a remote peer, by what is known of the message it answers.
 ///
-/// The distinction every caller needs and none of them used to make: `HandlerError` means the
-/// peer received the message, ran it, and answered with an error — its answer, already carrying
-/// the verdict that decides the caller's status. Every other variant is the message not getting
-/// there.
-///
-/// Stringifying the whole `SendError` collapsed the two, so a document whose type a peer's schema
-/// will never accept was indistinguishable from a peer that had gone away: retried, wrapped as a
-/// routing failure, answered `500`, and reported to the coordinator as grounds to redial the
-/// cluster. Four call sites each wrote that same `map_err` by hand, which is why they all had the
-/// same bug and why this is one function now.
+/// - `HandlerError`: the peer ran it and answered with an error — its answer, carrying the
+///   verdict that decides the caller's status.
+/// - A reply lost, cut off or unreadable: the peer may have run it. [`OrchestratorError::Unanswered`],
+///   so that nobody reports it as not done or sends a write twice.
+/// - Anything else: it did not run there.
 pub(crate) fn remote_answer<T>(
     reply: Result<T, kameo::error::RemoteSendError<OrchestratorError>>,
 ) -> Result<T, OrchestratorError> {
+    use kameo::error::RemoteSendError as Sent;
     reply.map_err(|err| match err {
-        kameo::error::RemoteSendError::HandlerError(answered) => answered,
-        never_arrived => OrchestratorError::Io(std::io::Error::other(never_arrived.to_string())),
+        Sent::HandlerError(answered) => answered,
+        Sent::ActorStopped
+        | Sent::ReplyTimeout
+        | Sent::NetworkTimeout
+        | Sent::ConnectionClosed
+        | Sent::Io(_)
+        | Sent::SerializeReply(_)
+        | Sent::SerializeHandlerError(_)
+        | Sent::DeserializeHandlerError(_) => OrchestratorError::Unanswered {
+            message: err.to_string(),
+        },
+        Sent::ActorNotRunning
+        | Sent::UnknownActor { .. }
+        | Sent::UnknownMessage { .. }
+        | Sent::BadActorType
+        | Sent::MailboxFull
+        | Sent::SerializeMessage(_)
+        | Sent::DeserializeMessage(_)
+        | Sent::SwarmNotBootstrapped
+        | Sent::DialFailure
+        | Sent::UnsupportedProtocols => {
+            OrchestratorError::Io(std::io::Error::other(err.to_string()))
+        }
     })
 }
 
+/// The name a node's orchestrator is registered under.
 pub fn orchestrator_remote_name(node_id: &Uuid) -> String {
     format!("orchestrator-{}", node_id)
 }
-
-// ============================================================================
-// Date Parsing Helper Functions
-// ============================================================================
 
 // ============================================================================
 // Schema Validation Types

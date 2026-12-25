@@ -1536,7 +1536,8 @@ impl RouterActor {
     /// peer, which may be running it still: a second attempt sent while the first runs doubles
     /// the load on a node that is slow already, and the first can land after the second. It is
     /// answered [`OrchestratorError::Unanswered`] — not confirmed — and with no redial, since
-    /// a slow answer says nothing about the connection.
+    /// a slow answer says nothing about the connection. A write whose connection closed before
+    /// the answer is the same; a read is asked again, as nothing comes of running it twice.
     pub(super) async fn handle_remote(
         &self,
         mut op: ClientOp,
@@ -1574,6 +1575,13 @@ impl RouterActor {
                         error = %err,
                         "RouterActor: remote attempt failed"
                     );
+                    if let OrchestratorError::Unanswered { message } = &err
+                        && is_write_operation(&op)
+                    {
+                        return Err(OrchestratorError::Unanswered {
+                            message: format!("node {node_id} gave no answer: {message}"),
+                        });
+                    }
                     last_err = Some(err);
                 }
                 Err(_) => {
@@ -1652,15 +1660,15 @@ impl RouterActor {
                 }
             })?;
 
-        // A failure kameo reports is the message not arriving — including an old ref to a peer
-        // that restarted, which answers "actor not running" until the peer's departure is
-        // noticed. Drop the peer's refs so the next call looks it up afresh. Not on this
-        // router's own timers: those fire on a slow answer as readily as on a lost one.
+        // A failure kameo reports can come of an old ref to a peer that restarted, which answers
+        // "actor not running" until the peer's departure is noticed. Drop the peer's refs so the
+        // next call looks it up afresh. Not on this router's own timers: those fire on a slow
+        // answer as readily as on a lost one.
         // Stamped per attempt, so a retry tells the peer how much less time is left (O4).
         op.stamp_spent();
         let answer = remote_answer(remote.ask(&*op).await);
-        if let Err(never_arrived) = &answer
-            && !matches!(never_arrived, OrchestratorError::Remote { .. })
+        if let Err(unheard) = &answer
+            && !matches!(unheard, OrchestratorError::Remote { .. })
         {
             self.remote_peer_pool.invalidate_peer(node_id);
         }

@@ -123,13 +123,13 @@ impl RemotePeerPool {
     /// them had no bound at all. Now the whole conversation gets the remote timeout once.
     ///
     /// A peer that answered — with a result or with its own error, which arrives as
-    /// [`OrchestratorError::Remote`] — is returned as it is. Anything else means the message
-    /// never got there: the cached ref may be the problem (a restarted peer answers an old ref
-    /// with "actor not running" until something notices it left), so it is dropped and the next
-    /// call looks the peer up afresh, and the caller hears `PeerUnreachable` — "not now", a
-    /// retryable `503`, rather than a failure of this node. A conversation cut off by the
-    /// deadline is answered [`OrchestratorError::Unanswered`] instead: it may have reached the
-    /// peer, so what it carried is not confirmed either way.
+    /// [`OrchestratorError::Remote`] — is returned as it is. A message that did not run there may
+    /// have the cached ref to blame (a restarted peer answers an old ref with "actor not running"
+    /// until something notices it left), so the ref is dropped and the next call looks the peer
+    /// up afresh, and the caller hears `PeerUnreachable` — "not now", a retryable `503`, rather
+    /// than a failure of this node. A conversation cut off by the deadline, or by a connection
+    /// that closed under it, is answered [`OrchestratorError::Unanswered`] instead: it may have
+    /// reached the peer, so what it carried is not confirmed either way.
     pub(crate) async fn converse<T>(
         &self,
         node_id: Uuid,
@@ -145,6 +145,12 @@ impl RemotePeerPool {
         match tokio::time::timeout(self.peer_timeout, conversation).await {
             Ok(Ok(answer)) => Ok(answer),
             Ok(Err(answered @ OrchestratorError::Remote { .. })) => Err(answered),
+            Ok(Err(OrchestratorError::Unanswered { message })) => {
+                self.invalidate_peer(node_id);
+                Err(OrchestratorError::Unanswered {
+                    message: format!("node {node_id} gave no answer: {message}"),
+                })
+            }
             Ok(Err(never_arrived)) => {
                 self.invalidate_peer(node_id);
                 Err(OrchestratorError::PeerUnreachable {
@@ -401,6 +407,39 @@ mod tests {
         ));
     }
 
+    /// A connection that closed under the message says nothing of whether it ran, so what it
+    /// carried is not confirmed. As "could not be reached" a stored write was reported as failed.
+    #[tokio::test]
+    async fn a_message_whose_answer_was_lost_is_unconfirmed() {
+        use kameo::error::RemoteSendError as Sent;
+        let pool = RemotePeerPool::new();
+        let converse = |sent| {
+            pool.converse(peer(), async {
+                crate::node::remote_answer::<()>(Err(sent))
+            })
+        };
+
+        for lost in [
+            Sent::ConnectionClosed,
+            Sent::NetworkTimeout,
+            Sent::ReplyTimeout,
+            Sent::ActorStopped,
+        ] {
+            let answer = converse(lost).await;
+            assert!(
+                matches!(answer, Err(OrchestratorError::Unanswered { .. })),
+                "{answer:?}"
+            );
+        }
+        for refused in [Sent::DialFailure, Sent::ActorNotRunning, Sent::MailboxFull] {
+            let answer = converse(refused).await;
+            assert!(
+                matches!(answer, Err(OrchestratorError::PeerUnreachable { .. })),
+                "{answer:?}"
+            );
+        }
+    }
+
     /// Anything else is the message not getting there — "not now", which the caller can retry.
     #[tokio::test]
     async fn a_message_that_never_arrived_is_peer_unreachable() {
@@ -408,13 +447,13 @@ mod tests {
         let lost = pool
             .converse(peer(), async {
                 Err::<(), _>(OrchestratorError::Io(std::io::Error::other(
-                    "network timeout",
+                    "dialing failed",
                 )))
             })
             .await;
         match lost {
             Err(OrchestratorError::PeerUnreachable { message }) => {
-                assert!(message.contains("network timeout"), "{message}");
+                assert!(message.contains("dialing failed"), "{message}");
             }
             other => panic!("expected PeerUnreachable, got {other:?}"),
         }
