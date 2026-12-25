@@ -13,6 +13,10 @@ use libp2p::{
 };
 use tracing::{info, warn};
 
+/// The protocol a node names in identify. For people reading a peer's introduction: nothing
+/// compares it.
+const IDENTIFY_PROTOCOL: &str = "/cameodb/1";
+
 /// Network behaviour for distributed peer discovery and routing
 ///
 /// This behaviour provides:
@@ -43,8 +47,6 @@ impl DhtBehaviour {
         local_peer_id: PeerId,
         kad_mode: Option<KadMode>,
         local_public_key: libp2p::identity::PublicKey,
-        local_node_uuid: uuid::Uuid,
-        local_node_name: String,
         remote_message_size_bytes: usize,
         remote_timeout_secs: u64,
     ) -> Result<Self, anyhow::Error> {
@@ -70,14 +72,12 @@ impl DhtBehaviour {
             .with_request_timeout(std::time::Duration::from_secs(remote_timeout_secs));
         let kameo = remote::Behaviour::new(local_peer_id, messaging_config);
 
-        // Embed Node UUID and name in agent version for immediate identification during handshake
-        // Format: "cameodb/1.0.0/{NAME}/{UUID}"
-        let agent_version = format!("cameodb/1.0.0/{}/{}", local_node_name, local_node_uuid);
         // A change of address goes to the connected peers at once. Without the push they learn of it
         // with the next periodic exchange, five minutes later, and until then a peer that was met
         // before this node had an address cannot find its actors.
         let identify = identify::Behaviour::new(
-            identify::Config::new(agent_version, local_public_key)
+            identify::Config::new(IDENTIFY_PROTOCOL.to_string(), local_public_key)
+                .with_agent_version(format!("cameodb/{}", env!("CARGO_PKG_VERSION")))
                 .with_push_listen_addr_updates(true),
         );
 
@@ -95,8 +95,10 @@ impl DhtBehaviour {
         self
     }
 
-    /// Publish node UUID to DHT so peers can discover it
-    /// Uses local peer ID as the key to ensure uniqueness
+    /// Publish this node's UUID to the DHT, under its peer id, for peers on 0.3.
+    ///
+    /// A 0.3 node learns who a peer is from this record alone, and in a rolling upgrade it meets
+    /// this one. Later nodes derive the UUID from the peer id and never ask.
     pub fn publish_node_uuid(
         &mut self,
         local_peer_id: &PeerId,
@@ -129,17 +131,6 @@ impl DhtBehaviour {
                 Err(anyhow::anyhow!("Failed to publish node UUID: {:?}", e))
             }
         }
-    }
-
-    /// Query DHT for a peer's node UUID
-    pub fn query_peer_uuid(&mut self, peer_id: &PeerId) -> kad::QueryId {
-        let key_str = format!("cameodb-peer-{}", peer_id);
-        let key = kad::RecordKey::new(&key_str);
-        info!(
-            "Querying DHT for peer {} node UUID with key {}",
-            peer_id, key_str
-        );
-        self.kademlia.get_record(key)
     }
 
     /// Bootstrap the Kademlia DHT

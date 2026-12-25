@@ -59,26 +59,16 @@ pub enum CoordinatorEvent {
         #[allow(dead_code)]
         address_count: usize,
     },
-    PeerDiscovered {
-        peer_id: String,
-        address: Option<String>,
-    },
-    PeerLost {
-        peer_id: String,
-        node_uuid: Option<String>,
-        address: Option<String>,
-    },
+    /// A connected peer introduced itself, so its actors can be looked up.
+    PeerDiscovered { node_id: Uuid, address: String },
+    /// The last connection to this peer closed.
+    PeerLost { node_id: Uuid },
     DialFailed {
         peer_id: Option<String>,
         error: String,
     },
     /// A connection to this peer failed a liveness ping and was closed.
     PeerUnresponsive { peer_id: String, error: String },
-    PeerUuidDiscovered {
-        peer_id: String,
-        node_uuid: String,
-        address: Option<String>,
-    },
 }
 
 /// Handle used to manage the background swarm runtime task
@@ -184,10 +174,21 @@ impl SwarmRuntimeMetrics {
     }
 }
 
-#[derive(Default)]
-struct PeerBook {
-    uuid_by_peer: HashMap<String, String>,
-    addr_by_peer: HashMap<String, String>, // last known good address (from established conn or identify)
+/// A peer this node is connected to.
+struct MetPeer {
+    /// Where it was met: the address of its first connection.
+    address: String,
+    /// Whether the coordinator has heard of it. Identify runs on every connection and again every
+    /// five minutes, and each `PeerDiscovered` runs the whole exchange of shard maps.
+    announced: bool,
+}
+
+/// The peers this node is connected to, until the last connection to each closes.
+type PeerBook = HashMap<PeerId, MetPeer>;
+
+/// The node behind a peer. Its UUID is derived from its key, as its peer id is.
+fn node_of(peer: &PeerId) -> Uuid {
+    NodeIdentity::uuid_of_peer(&peer.to_bytes())
 }
 
 /// Whether a seed address is this node's own listener: the same IP — written out, or what its
@@ -264,7 +265,6 @@ fn select_preferred_address(addrs: &[Multiaddr]) -> Option<Multiaddr> {
 pub async fn init_distributed_swarm(
     config: &ClusterConfig,
     node_uuid: Uuid,
-    node_name: String,
     keypair: Keypair,
     remote_message_size_bytes: usize,
     remote_timeout_secs: u64,
@@ -286,7 +286,6 @@ pub async fn init_distributed_swarm(
     let startup = create_production_swarm(
         config,
         node_uuid,
-        node_name,
         keypair,
         remote_message_size_bytes,
         remote_timeout_secs,
@@ -307,7 +306,6 @@ pub async fn init_distributed_swarm(
 async fn create_production_swarm(
     config: &ClusterConfig,
     node_uuid: Uuid,
-    node_name: String,
     keypair: Keypair,
     remote_message_size_bytes: usize,
     remote_timeout_secs: u64,
@@ -328,8 +326,6 @@ async fn create_production_swarm(
         peer_id,
         Some(libp2p::kad::Mode::Server), // Server mode for stable operation
         keypair.public(),
-        node_uuid,
-        node_name,
         remote_message_size_bytes,
         remote_timeout_secs,
     )?
@@ -889,19 +885,12 @@ fn handle_swarm_event(
                 established_in.as_millis(),
                 num_established
             );
-            // A peer is discovered once, on its first connection. Two nodes dialing each other
-            // at once always open a second one, and each extra `PeerDiscovered` re-ran the whole
-            // discovery exchange against the same peer.
-            if num_established.get() == 1 {
-                let addr = Some(endpoint.get_remote_address().to_string());
-                peer_book
-                    .addr_by_peer
-                    .insert(peer_id.to_string(), addr.clone().unwrap_or_default());
-                let _ = event_tx.send(CoordinatorEvent::PeerDiscovered {
-                    peer_id: peer_id.to_string(),
-                    address: addr,
-                });
-            }
+            // Two nodes dialing each other at once always open a second connection; the address
+            // of the first stands for the peer.
+            peer_book.entry(peer_id).or_insert_with(|| MetPeer {
+                address: endpoint.get_remote_address().to_string(),
+                announced: false,
+            });
 
             // Trigger bootstrap on first non-self peer connection
             if !metrics.bootstrapped && peer_id != *swarm.local_peer_id() {
@@ -948,12 +937,9 @@ fn handle_swarm_event(
             if num_established > 0 {
                 return;
             }
-            let node_uuid = peer_book.uuid_by_peer.remove(&peer_id.to_string());
-            let address = peer_book.addr_by_peer.remove(&peer_id.to_string());
+            peer_book.remove(&peer_id);
             let _ = event_tx.send(CoordinatorEvent::PeerLost {
-                peer_id: peer_id.to_string(),
-                node_uuid,
-                address,
+                node_id: node_of(&peer_id),
             });
         }
         SwarmEvent::Dialing {
@@ -1028,13 +1014,13 @@ fn handle_behaviour_event(
 ) {
     match event {
         DhtBehaviourEvent::Kademlia(kad_event) => {
-            handle_kademlia_event(kad_event, metrics, event_tx, swarm, peer_book)
+            handle_kademlia_event(kad_event, metrics, event_tx, swarm)
         }
         DhtBehaviourEvent::Kameo(kameo_event) => {
             handle_kameo_event(kameo_event, swarm);
         }
         DhtBehaviourEvent::Identify(identify_event) => {
-            handle_identify_event(identify_event, metrics, event_tx, swarm, peer_book);
+            handle_identify_event(identify_event, event_tx, swarm, peer_book);
         }
         DhtBehaviourEvent::Ping(ping_event) => {
             handle_ping_event(ping_event, event_tx, swarm);
@@ -1104,7 +1090,6 @@ fn handle_kademlia_event(
     metrics: &mut SwarmRuntimeMetrics,
     event_tx: &UnboundedSender<CoordinatorEvent>,
     swarm: &mut libp2p::Swarm<DhtBehaviour>,
-    peer_book: &mut PeerBook,
 ) {
     match event {
         kad::Event::RoutingUpdated {
@@ -1138,12 +1123,7 @@ fn handle_kademlia_event(
                         .addresses(vec![addr.clone()])
                         .build();
                     match swarm.dial(opts) {
-                        Ok(_) => {
-                            peer_book
-                                .addr_by_peer
-                                .insert(peer.to_string(), addr.to_string());
-                            info!("Dialing Kademlia-discovered peer: {} at {}", peer, addr);
-                        }
+                        Ok(_) => info!("Dialing Kademlia-discovered peer: {} at {}", peer, addr),
                         Err(e) => {
                             debug!("Failed to dial peer {}: {}", peer, e);
                         }
@@ -1160,39 +1140,12 @@ fn handle_kademlia_event(
         }
         kad::Event::OutboundQueryProgressed {
             id, result, stats, ..
-        } => match result {
-            kad::QueryResult::GetRecord(Ok(kad::GetRecordOk::FoundRecord(kad::PeerRecord {
-                record,
-                ..
-            }))) => {
-                let key_str = String::from_utf8_lossy(record.key.as_ref());
-                if key_str.starts_with("cameodb-peer-") {
-                    let peer_id_str = key_str.trim_start_matches("cameodb-peer-");
-                    let uuid_str = String::from_utf8_lossy(&record.value);
-
-                    peer_book
-                        .uuid_by_peer
-                        .insert(peer_id_str.to_string(), uuid_str.to_string());
-
-                    info!(
-                        "DHT Record Found: Peer {} -> UUID {}",
-                        peer_id_str, uuid_str
-                    );
-
-                    let _ = event_tx.send(CoordinatorEvent::PeerUuidDiscovered {
-                        peer_id: peer_id_str.to_string(),
-                        node_uuid: uuid_str.to_string(),
-                        address: None,
-                    });
-                }
-            }
-            _ => {
-                debug!(
-                    "Kademlia query {:?} progressed: result={:?}, stats={:?}",
-                    id, result, stats
-                );
-            }
-        },
+        } => {
+            debug!(
+                "Kademlia query {:?} progressed: result={:?}, stats={:?}",
+                id, result, stats
+            );
+        }
         kad::Event::InboundRequest { request } => {
             debug!("Kademlia inbound request: {:?}", request);
         }
@@ -1217,7 +1170,6 @@ fn handle_kameo_event(event: kameo::remote::Event, _swarm: &mut libp2p::Swarm<Dh
 
 fn handle_identify_event(
     event: identify::Event,
-    _metrics: &mut SwarmRuntimeMetrics,
     event_tx: &UnboundedSender<CoordinatorEvent>,
     swarm: &mut libp2p::Swarm<DhtBehaviour>,
     peer_book: &mut PeerBook,
@@ -1244,66 +1196,19 @@ fn handle_identify_event(
                 .add_address(&peer_id, addr.clone());
         }
 
-        // Try to extract Node name and UUID from agent version string: "cameodb/1.0.0/{NAME}/{UUID}"
-        let parts: Vec<&str> = info.agent_version.split('/').collect();
-        if parts.len() >= 4 {
-            let node_name = parts[2];
-            let uuid_str = parts[3];
-            if let Ok(uuid) = uuid::Uuid::parse_str(uuid_str) {
-                peer_book
-                    .uuid_by_peer
-                    .insert(peer_id.to_string(), uuid.to_string());
-                if let Some(addr) = select_preferred_address(&info.listen_addrs) {
-                    peer_book
-                        .addr_by_peer
-                        .insert(peer_id.to_string(), addr.to_string());
-                }
-
-                info!(
-                    "Discovered Node identity from Identify protocol: {} ({})",
-                    node_name, uuid
-                );
-
-                // Trigger peer resolution immediately without waiting for DHT
-                let _ = event_tx.send(CoordinatorEvent::PeerUuidDiscovered {
-                    peer_id: peer_id.to_string(),
-                    node_uuid: uuid.to_string(),
-                    address: select_preferred_address(&info.listen_addrs).map(|a| a.to_string()),
-                });
-            } else {
-                warn!("Invalid UUID in agent version: {}", uuid_str);
-            }
-        } else if parts.len() >= 3 {
-            // Fallback for old format without node name: "cameodb/1.0.0/{UUID}"
-            let uuid_str = parts[2];
-            if let Ok(uuid) = uuid::Uuid::parse_str(uuid_str) {
-                peer_book
-                    .uuid_by_peer
-                    .insert(peer_id.to_string(), uuid.to_string());
-                if let Some(addr) = select_preferred_address(&info.listen_addrs) {
-                    peer_book
-                        .addr_by_peer
-                        .insert(peer_id.to_string(), addr.to_string());
-                }
-
-                info!(
-                    "Discovered Node UUID from Identify protocol (legacy format): {}",
-                    uuid
-                );
-
-                let _ = event_tx.send(CoordinatorEvent::PeerUuidDiscovered {
-                    peer_id: peer_id.to_string(),
-                    node_uuid: uuid.to_string(),
-                    address: select_preferred_address(&info.listen_addrs).map(|a| a.to_string()),
-                });
-            } else {
-                warn!("Invalid UUID in agent version: {}", uuid_str);
-            }
+        let Some(peer) = peer_book.get_mut(&peer_id) else {
+            return;
+        };
+        if peer.announced {
+            return;
         }
-
-        // Fallback: Query the peer's UUID from the DHT (just in case Identify didn't have it or parsing failed)
-        // This is now redundant if Identify succeeds, but harmless as a backup.
-        swarm.behaviour_mut().query_peer_uuid(&peer_id);
+        // Without an address the peer is known and its actors are not found yet: it is announced
+        // again when it has one.
+        peer.announced = !info.listen_addrs.is_empty();
+        let _ = event_tx.send(CoordinatorEvent::PeerDiscovered {
+            node_id: node_of(&peer_id),
+            address: peer.address.clone(),
+        });
     }
 }
 
@@ -1403,8 +1308,6 @@ mod tests {
             PeerId::from(keypair.public()),
             Some(libp2p::kad::Mode::Server),
             keypair.public(),
-            Uuid::new_v4(),
-            "test".to_string(),
             1024 * 1024,
             5,
         )
@@ -1479,6 +1382,74 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(10), routable)
             .await
             .expect("the seed can route to the late node");
+    }
+
+    /// Who a peer is comes from its connection, under the id the peer gave itself from its key. It
+    /// is announced once, whatever identify repeats, and lost by the same id.
+    #[tokio::test]
+    async fn a_peer_is_announced_once_by_the_id_its_key_gives() {
+        let (mut here, mut there) = (dht_swarm(), dht_swarm());
+        let own_id = NodeIdentity::from_peer_id_bytes(&there.local_peer_id().to_bytes()).uuid;
+        for swarm in [&mut here, &mut there] {
+            listen(swarm, "/ip4/127.0.0.1/tcp/0".parse().unwrap())
+                .await
+                .expect("listen");
+        }
+        let at = here.listeners().next().expect("an address").clone();
+        let (event_tx, mut events) = unbounded_channel();
+        let mut metrics = SwarmRuntimeMetrics::default();
+        let mut peer_book = PeerBook::default();
+        // Two connections, as when two nodes dial each other at once: two introductions.
+        for _ in 0..2 {
+            let dial = DialOpts::unknown_peer_id()
+                .address(at.clone())
+                .allocate_new_port()
+                .build();
+            there.dial(dial).expect("dial");
+        }
+        let there_peer = *there.local_peer_id();
+        let mut introductions = 0;
+        let mut left = false;
+        let met_and_lost = async {
+            loop {
+                select! {
+                    event = here.select_next_some() => {
+                        introductions += usize::from(matches!(
+                            event,
+                            SwarmEvent::Behaviour(DhtBehaviourEvent::Identify(
+                                identify::Event::Received { .. }
+                            ))
+                        ));
+                        let gone = matches!(
+                            event,
+                            SwarmEvent::ConnectionClosed { num_established: 0, .. }
+                        );
+                        handle_swarm_event(event, &mut metrics, &event_tx, &mut here, &mut peer_book);
+                        if gone {
+                            break;
+                        }
+                        if introductions == 2 && !left {
+                            left = true;
+                            here.disconnect_peer_id(there_peer).expect("connected");
+                        }
+                    }
+                    _ = there.select_next_some() => {}
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), met_and_lost)
+            .await
+            .expect("met twice, then lost");
+        drop(event_tx);
+        let mut heard = Vec::new();
+        while let Some(event) = events.recv().await {
+            match event {
+                CoordinatorEvent::PeerDiscovered { node_id, .. } => heard.push(("met", node_id)),
+                CoordinatorEvent::PeerLost { node_id } => heard.push(("lost", node_id)),
+                _ => {}
+            }
+        }
+        assert_eq!(heard, [("met", own_id), ("lost", own_id)]);
     }
 
     /// A file that is there and cannot be used stops the start, and is left as it was for an

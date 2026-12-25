@@ -179,12 +179,20 @@ impl NodeIdentity {
         }
     }
 
+    /// The UUID of the node with this libp2p PeerId.
+    ///
+    /// A connection proves the peer's PeerId, so this is also who the peer is: nothing it says of
+    /// itself has to be asked for, or believed.
+    pub fn uuid_of_peer(peer_id_bytes: &[u8]) -> Uuid {
+        Uuid::new_v5(&NAMESPACE_CAMEODB, peer_id_bytes)
+    }
+
     /// Creates a deterministic NodeIdentity from libp2p PeerId bytes.
     ///
     /// This ensures the node's UUID and consistent hashing tokens are
     /// deterministically tied to its cryptographic identity (libp2p keypair).
     pub fn from_peer_id_bytes(peer_id_bytes: &[u8]) -> Self {
-        let uuid = Uuid::new_v5(&NAMESPACE_CAMEODB, peer_id_bytes);
+        let uuid = Self::uuid_of_peer(peer_id_bytes);
         let name = humanize_uuid(&uuid);
         let vnode_tokens = generate_tokens(uuid);
 

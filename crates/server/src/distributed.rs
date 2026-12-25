@@ -131,7 +131,6 @@ impl DistributedCluster {
         } = swarm::init_distributed_swarm(
             &self.cluster_config,
             self.local_node_id,
-            self.local_node_name.clone(),
             self.keypair.clone(),
             self.remote_message_size_bytes,
             self.remote_timeout_secs,
@@ -164,7 +163,7 @@ impl DistributedCluster {
         // The swarm runtime automatically handles:
         // 1. Bootstrapping via Identify protocol (adds peers to DHT)
         // 2. DHT RoutingUpdated events (triggers dialing)
-        // 3. PeerUuidDiscovered events (updates peer_nodes map)
+        // 3. PeerDiscovered events (updates peer_nodes map)
 
         // Return currently known connected peers
         let known_peers: Vec<NodeInfo> = self.peer_nodes.values().cloned().collect();

@@ -549,6 +549,12 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
   ("remote orchestrator for node … not found"), while each node's health said `green`. A node
   dials once it has its address now, and one that gets an address later tells its peers at once.
   0.3 nodes can meet this too; restarting the node that is not found clears it.
+- **A node knows its peers from their connections.** A peer's UUID was looked up in the DHT at every
+  introduction, since the field that was meant to carry it was never filled in. It is derived from
+  the key the connection was made with, as the peer derives it, so nothing is asked and nothing a
+  peer says of itself is relied on. A peer is announced once per connection to it, where every
+  repeat of the introduction ran the whole exchange of shard maps. A node's log shows the version
+  each peer runs. 0.3 nodes still find a 0.4 node as before, for an upgrade one node at a time.
 
 ### Security
 

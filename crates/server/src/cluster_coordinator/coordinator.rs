@@ -995,12 +995,6 @@ impl Message<InitSwarm> for ClusterCoordinator {
 
                 if let Some(mut rx) = events {
                     let coordinator = self_ref.clone();
-                    #[derive(Default)]
-                    struct PeerMeta {
-                        uuid: Option<Uuid>,
-                        address: Option<String>,
-                    }
-                    let mut peer_meta: HashMap<String, PeerMeta> = HashMap::new();
 
                     task::spawn(async move {
                         while let Some(event) = rx.recv().await {
@@ -1010,102 +1004,16 @@ impl Message<InitSwarm> for ClusterCoordinator {
                                         warn!(error = %err, "ClusterCoordinator: failed to forward routing update");
                                     }
                                 }
-                                CoordinatorEvent::PeerDiscovered { peer_id, address } => {
-                                    // Cache address for later UUID resolution
-                                    let entry = peer_meta.entry(peer_id.clone()).or_default();
-                                    entry.address = address;
-                                    info!(peer_id = %peer_id, "ClusterCoordinator: connected to raw peer, waiting for identity exchange");
-                                }
-                                CoordinatorEvent::PeerUuidDiscovered {
-                                    peer_id,
-                                    node_uuid,
-                                    address,
-                                } => {
-                                    // This event contains the actual node UUID from DHT or Identify
-                                    if let Ok(uuid) = Uuid::parse_str(&node_uuid) {
-                                        let meta = peer_meta.entry(peer_id.clone()).or_default();
-                                        meta.uuid = Some(uuid);
-                                        if address.is_some() {
-                                            meta.address = address.clone();
-                                        }
-                                        let resolved_addr = meta
-                                            .address
-                                            .clone()
-                                            .unwrap_or_else(|| "unknown".to_string());
-
-                                        if let Err(err) = coordinator
-                                            .ask(PeerDiscovered {
-                                                node_id: uuid,
-                                                address: resolved_addr.clone(),
-                                            })
-                                            .await
-                                        {
-                                            warn!(error = %err, "ClusterCoordinator: failed to forward peer UUID discovered");
-                                        } else {
-                                            // also persist preferred address for future losses
-                                            let meta_entry =
-                                                peer_meta.entry(peer_id.clone()).or_default();
-                                            if meta_entry.address.as_deref() != Some(&resolved_addr)
-                                            {
-                                                debug!(
-                                                    peer_id = %peer_id,
-                                                    addr = %resolved_addr,
-                                                    "ClusterCoordinator: updating preferred address from swarm event"
-                                                );
-                                            }
-                                            meta_entry.address = Some(resolved_addr);
-                                        }
-                                    } else {
-                                        warn!(node_uuid = %node_uuid, "Failed to parse node UUID from DHT");
+                                CoordinatorEvent::PeerDiscovered { node_id, address } => {
+                                    if let Err(err) =
+                                        coordinator.ask(PeerDiscovered { node_id, address }).await
+                                    {
+                                        warn!(error = %err, "ClusterCoordinator: failed to forward peer discovered");
                                     }
                                 }
-                                CoordinatorEvent::PeerLost {
-                                    peer_id,
-                                    node_uuid,
-                                    address,
-                                } => {
-                                    let event_addr = address.unwrap_or_default();
-                                    if let Some(mut meta) = peer_meta.remove(&peer_id) {
-                                        if meta.address.is_none() && !event_addr.is_empty() {
-                                            debug!(
-                                                peer_id = %peer_id,
-                                                addr = %event_addr,
-                                                "ClusterCoordinator: adopting swarm-supplied address on loss"
-                                            );
-                                            meta.address = Some(event_addr.clone());
-                                        }
-                                        if let Some(uuid) = meta.uuid {
-                                            if let Err(err) =
-                                                coordinator.ask(PeerLost { node_id: uuid }).await
-                                            {
-                                                warn!(error = %err, "ClusterCoordinator: failed to forward peer lost with uuid");
-                                            }
-                                        } else if let Some(uuid_str) = node_uuid {
-                                            if let Ok(uuid) = Uuid::parse_str(&uuid_str) {
-                                                if let Err(err) = coordinator
-                                                    .ask(PeerLost { node_id: uuid })
-                                                    .await
-                                                {
-                                                    warn!(error = %err, "ClusterCoordinator: failed to forward peer lost with uuid (from swarm)");
-                                                }
-                                            } else {
-                                                warn!(peer_id = %peer_id, uuid = %uuid_str, "ClusterCoordinator: invalid uuid supplied for peer lost");
-                                            }
-                                        } else {
-                                            debug!(peer_id = %peer_id, address = %meta.address.clone().unwrap_or_default(), "ClusterCoordinator: peer lost before UUID resolution");
-                                        }
-                                    } else if let Some(uuid_str) = node_uuid {
-                                        if let Ok(uuid) = Uuid::parse_str(&uuid_str) {
-                                            if let Err(err) =
-                                                coordinator.ask(PeerLost { node_id: uuid }).await
-                                            {
-                                                warn!(error = %err, address = %event_addr, "ClusterCoordinator: failed to forward peer lost with uuid (uncached)");
-                                            }
-                                        } else {
-                                            warn!(peer_id = %peer_id, uuid = %uuid_str, "ClusterCoordinator: invalid uuid supplied for uncached peer");
-                                        }
-                                    } else {
-                                        debug!(peer_id = %peer_id, address = %event_addr, "ClusterCoordinator: peer lost with no cached metadata");
+                                CoordinatorEvent::PeerLost { node_id } => {
+                                    if let Err(err) = coordinator.ask(PeerLost { node_id }).await {
+                                        warn!(error = %err, "ClusterCoordinator: failed to forward peer lost");
                                     }
                                 }
                                 CoordinatorEvent::DialFailed { peer_id, error } => {
