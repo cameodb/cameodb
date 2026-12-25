@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Cluster validation: three nodes in Docker, and the properties only a real cluster has.
+# Cluster validation: nodes in Docker, and the properties only a real cluster has. Three of them;
+# CLUSTER_SIZE says how many, two or more. The text below is for three: with another size node3
+# stands for the last node, and what two nodes cannot show is skipped.
 #
 #   peer down   two of three nodes, the third never started, hold each other's shards within
 #               seconds: a node that is down does not hold the exchange up (OB26)
@@ -9,6 +11,8 @@
 #   formation   nodes started together find each other and agree on one ring, one of them held
 #               up for seconds in the middle of it too (AA16, AA17); a node started before its
 #               seeds joins once they are up
+#   moved seeds every node but the last goes away and comes back at another address: the last,
+#               alone meanwhile, looks their names up again and finds them (AA15)
 #   storm       new-index writes and index deletes on every node at once leave every node
 #               answering — the load that once deadlocked orchestrator and coordinator mailboxes
 #               across nodes (OB19)
@@ -39,6 +43,7 @@
 # Not part of the default `all.sh` run — it needs Docker and takes several minutes:
 #   scripts/validate/all.sh cluster
 #   CLUSTER_IMAGE=cameodb:pre scripts/validate/cluster.sh     # an image already built
+#   CLUSTER_SIZE=2 scripts/validate/cluster.sh                # two nodes, or four
 
 set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -48,12 +53,26 @@ source "$SCRIPT_DIR/lib.sh"
 ROOT="$(repo_root)"
 PROBE="$SCRIPT_DIR/cluster_probe.py"
 PORT_BASE="${CLUSTER_PORT_BASE:-19481}"
-PORTS=("$PORT_BASE" "$((PORT_BASE + 1))" "$((PORT_BASE + 2))")
+SIZE="${CLUSTER_SIZE:-3}"
+case "$SIZE" in
+    [2-9]) ;;
+    *) echo "cluster.sh: CLUSTER_SIZE is '$SIZE'; it takes 2 to 9 nodes" >&2; exit 2 ;;
+esac
+# The node that is taken away, held up, frozen and moved, and the others.
+LAST="node$SIZE"
+PORTS=()
+OTHERS=()
+for n in $(seq 1 "$SIZE"); do
+    PORTS+=("$((PORT_BASE + n - 1))")
+    [ "$n" -lt "$SIZE" ] && OTHERS+=("node$n")
+done
+LAST_PORT="${PORTS[$((SIZE - 1))]}"
+OTHER_PORTS=("${PORTS[@]:0:$((SIZE - 1))}")
 FORM_SECS="${CLUSTER_FORM_SECS:-60}"
 FORM_ROUNDS="${CLUSTER_FORM_ROUNDS:-3}"
 LATE_SEED_SECS=10
 PEER_DOWN_SECS="${CLUSTER_PEER_DOWN_SECS:-8}"
-# Where in the start of three nodes node3 is held up, in seconds after they are started: around
+# Where in the start of the nodes the last one is held up, in seconds after they are started: around
 # the moment they meet and trade maps, some 0.15 s in.
 FORM_FREEZE_AT="${CLUSTER_FORM_FREEZE_AT:-0.12 0.15 0.18}"
 FORM_FREEZE_SECS=7
@@ -68,9 +87,17 @@ CROSS_WRITERS="${CLUSTER_CROSS_WRITERS:-2}"
 SAMEMINT_ROUNDS="${CLUSTER_SAMEMINT_ROUNDS:-20}"
 SURVIVORS=30
 PROJECT="cameodb-validate"
+# Its own name for another size, so that two sizes can run beside each other, each with a
+# CLUSTER_PORT_BASE of its own.
+[ "$SIZE" -eq 3 ] || PROJECT="cameodb-validate-$SIZE"
 WORK=""
 
-export CLUSTER_NODES="http://127.0.0.1:${PORTS[0]},http://127.0.0.1:${PORTS[1]},http://127.0.0.1:${PORTS[2]}"
+# urls <port...> — the nodes a probe asks, as it takes them.
+urls() { printf 'http://127.0.0.1:%s\n' "$@" | paste -sd, -; }
+# members <node...> — a cluster_nodes list.
+members() { printf '%s:9580\n' "$@" | paste -sd, -; }
+CLUSTER_NODES="$(urls "${PORTS[@]}")"
+export CLUSTER_NODES
 
 for tool in docker python3 curl; do
     if ! command -v "$tool" > /dev/null 2>&1; then
@@ -123,14 +150,17 @@ check_cmd() {
 collect_logs() {
     local tag="$1" n
     mkdir -p "$WORK/logs"
-    for n in 1 2 3 3b; do
+    for n in $(seq 1 "$SIZE") "${SIZE}b"; do
         run_bounded 10 docker inspect "$PROJECT-node$n" > /dev/null 2>&1 || continue
         run_bounded 30 docker logs "$PROJECT-node$n" 2>&1 \
             | sed $'s/\x1b\\[[0-9;]*m//g' > "$WORK/logs/$tag-node$n.log"
     done
 }
 
+# Containers that hold an address in the moved-seeds phase; compose knows nothing of them.
+holders=()
 cleanup() {
+    [ "${#holders[@]}" -eq 0 ] || run_bounded 60 docker rm -f "${holders[@]}" > /dev/null 2>&1
     [ -n "$WORK" ] && [ -f "$WORK/compose.yml" ] && compose down -t 5 > /dev/null 2>&1
     if [ -n "${CLUSTER_KEEP:-}" ] && [ -n "$WORK" ]; then
         printf '\nKept for inspection (CLUSTER_KEEP): %s\n' "$WORK" >&2
@@ -194,12 +224,12 @@ esac
 write_compose() {
     local data="$1" n
     CURRENT_DATA="$data"
-    mkdir -p "$data/node1" "$data/node2" "$data/node3"
-    local members="${CLUSTER_MEMBERS:-node1:9580,node2:9580,node3:9580}"
+    for n in $(seq 1 "$SIZE"); do mkdir -p "$data/node$n"; done
+    local members="${CLUSTER_MEMBERS:-$(members "${OTHERS[@]}" "$LAST")}"
     chmod -R 777 "$data"
     {
         echo "services:"
-        for n in 1 2 3; do
+        for n in $(seq 1 "$SIZE"); do
             cat <<EOF
   node$n:
     image: $IMAGE
@@ -241,64 +271,67 @@ wait_nodes() {
     done
 }
 
-section "a peer down from the start (node3 never started)"
-# Two of three configured nodes, fresh. They trade shard maps the moment they connect, a node
+section "a peer down from the start ($LAST never started)"
+# All but one of the configured nodes, fresh. They trade shard maps the moment they connect, a node
 # down or not. Until 0.3.10 they waited for every configured node first and learned each other's
-# shards only from the 10 s pull, 12.7 and 14.8 s in (OB26). The bound is under the first pull,
-# which fires 10–15 s after start, so only the exchange on connecting can meet it.
-write_compose "$WORK/data-peer-down"
-compose up -d node1 node2 > /dev/null 2>&1
-wait_nodes "${PORTS[0]}" "${PORTS[1]}"
-if ! CLUSTER_NODES="http://127.0.0.1:${PORTS[0]},http://127.0.0.1:${PORTS[1]}" \
-    check_cmd "node1 and node2 hold each other's shards with node3 down, before any pull" \
-    probe converge "$PEER_DOWN_SECS"; then
-    collect_logs peer-down
+# shards only from a 10 s pull, 12.7 and 14.8 s in (OB26).
+if [ "$SIZE" -gt 2 ]; then
+    write_compose "$WORK/data-peer-down"
+    compose up -d "${OTHERS[@]}" > /dev/null 2>&1
+    wait_nodes "${OTHER_PORTS[@]}"
+    if ! CLUSTER_NODES="$(urls "${OTHER_PORTS[@]}")" \
+        check_cmd "the other nodes hold each other's shards with $LAST down" \
+        probe converge "$PEER_DOWN_SECS"; then
+        collect_logs peer-down
+    fi
+    compose down -t 5 > /dev/null 2>&1
+else
+    skip "with one of two nodes down there is nobody to exchange with"
 fi
-compose down -t 5 > /dev/null 2>&1
 
-section "a newcomer while the cluster holds data (node3 started empty after writes)"
-# node1 and node2 are the configured members; node3, not in their list, is started empty once
+section "a newcomer while the cluster holds data ($LAST started empty after writes)"
+# The other nodes are the configured members; the last, not in their list, is started empty once
 # they hold documents. It brings shards they never knew. Taken in, their tokens would own key
-# ranges whose documents stay where they are: a later write of an existing id lands on node3
-# and the old copy stays behind (V1). The members leave node3's shards out and tell it; node3,
-# holding no documents, stops with the reason, and the two members answer as before. On a
-# build without the refusal this phase reproduces V1: node3 joins and the ring takes it in.
-TWO="http://127.0.0.1:${PORTS[0]},http://127.0.0.1:${PORTS[1]}"
-CLUSTER_MEMBERS="node1:9580,node2:9580" write_compose "$WORK/data-newcomer"
-compose up -d node1 node2 > /dev/null 2>&1
-wait_nodes "${PORTS[0]}" "${PORTS[1]}"
-CLUSTER_NODES="$TWO" check_cmd "the two configured members form" probe converge "$FORM_SECS"
-CLUSTER_NODES="$TWO" check_cmd "documents written to the two-node cluster" \
+# ranges whose documents stay where they are: a later write of an existing id lands on it
+# and the old copy stays behind (V1). The members leave its shards out and tell it; holding no
+# documents, it stops with the reason, and the members answer as before. On a build without the
+# refusal this phase reproduces V1: it joins and the ring takes it in.
+MEMBERS="$(urls "${OTHER_PORTS[@]}")"
+CLUSTER_MEMBERS="$(members "${OTHERS[@]}")" write_compose "$WORK/data-newcomer"
+compose up -d "${OTHERS[@]}" > /dev/null 2>&1
+wait_nodes "${OTHER_PORTS[@]}"
+CLUSTER_NODES="$MEMBERS" check_cmd "the $((SIZE - 1)) configured member(s) form" probe converge "$FORM_SECS"
+CLUSTER_NODES="$MEMBERS" check_cmd "documents written to the cluster without $LAST" \
     probe seed newcomer "$SURVIVORS"
-compose up -d node3 > /dev/null 2>&1
+compose up -d "$LAST" > /dev/null 2>&1
 # Started again on the directory it now has, as a service that restarts a failed node does, it is
 # refused again: told once per member, it used to join on its second start.
 for start in 1 2; do
-    [ "$start" -eq 1 ] || run_bounded 30 docker start "$PROJECT-node3" > /dev/null 2>&1
+    [ "$start" -eq 1 ] || run_bounded 30 docker start "$PROJECT-$LAST" > /dev/null 2>&1
     stopped=""
     for _ in $(seq 1 30); do
-        state="$(run_bounded 10 docker inspect -f '{{.State.Running}} {{.State.ExitCode}}' "$PROJECT-node3" 2>/dev/null)"
+        state="$(run_bounded 10 docker inspect -f '{{.State.Running}} {{.State.ExitCode}}' "$PROJECT-$LAST" 2>/dev/null)"
         if [ "${state%% *}" = "false" ]; then stopped="$state"; break; fi
         sleep 1
     done
-    refusals="$(run_bounded 10 docker logs "$PROJECT-node3" 2>&1 | grep -c "refused by the cluster")"
+    refusals="$(run_bounded 10 docker logs "$PROJECT-$LAST" 2>&1 | grep -c "refused by the cluster")"
     if [ -n "$stopped" ] && [ "${stopped##* }" != "0" ] && [ "$refusals" -ge "$start" ]; then
-        pass "node3 stopped with the refusal, start $start (exit ${stopped##* })"
+        pass "$LAST stopped with the refusal, start $start (exit ${stopped##* })"
     else
-        fail "node3 stopped with the refusal, start $start" "state '${stopped:-running}' after 30s"
+        fail "$LAST stopped with the refusal, start $start" "state '${stopped:-running}' after 30s"
         collect_logs newcomer
     fi
 done
-CLUSTER_NODES="$TWO" check_cmd "the members' ring is their own shards alone" probe converge 10
-CLUSTER_NODES="$TWO" check_cmd "every document still found through both members" \
+CLUSTER_NODES="$MEMBERS" check_cmd "the members' ring is their own shards alone" probe converge 10
+CLUSTER_NODES="$MEMBERS" check_cmd "every document still found through every member" \
     probe count newcomer "$SURVIVORS"
-# The damage V1 is about: a write of an existing id that the ring now places on node3 lands
+# The damage V1 is about: a write of an existing id that the ring now places on the newcomer lands
 # there, and the old version stays where it was, still found by what it used to say.
-CLUSTER_NODES="$TWO" check_cmd "every document rewritten: the new version found, never the old" \
+CLUSTER_NODES="$MEMBERS" check_cmd "every document rewritten: the new version found, never the old" \
     probe rewrite newcomer "$SURVIVORS"
 compose down -t 5 > /dev/null 2>&1
 
-section "formation ($FORM_ROUNDS rounds, all three nodes started together)"
+section "formation ($FORM_ROUNDS rounds, all $SIZE nodes started together)"
 # Several rounds, because what goes wrong here is a race: on a fresh start the nodes exchange
 # shard maps in one burst of a few tens of milliseconds, and a node that misses one peer's map
 # in that burst has been seen to keep a partial ring for good. One round passing proves little.
@@ -307,7 +340,7 @@ for r in $(seq 1 "$FORM_ROUNDS"); do
     [ "$r" -gt 1 ] && compose down -t 5 > /dev/null 2>&1
     write_compose "$WORK/data-together-$r"
     compose up -d > /dev/null 2>&1
-    wait_nodes "${PORTS[@]}" || fail "round $r: all three nodes start" "a node never answered /_cluster/health"
+    wait_nodes "${PORTS[@]}" || fail "round $r: every node starts" "a node never answered /_cluster/health"
     if check_cmd "round $r: every node sees every node and the same ring" probe converge "$FORM_SECS"; then
         formed=1
     else
@@ -316,7 +349,7 @@ for r in $(seq 1 "$FORM_ROUNDS"); do
     fi
 done
 
-section "formation with node3 held up for ${FORM_FREEZE_SECS}s"
+section "formation with $LAST held up for ${FORM_FREEZE_SECS}s"
 # An exchange whose peer stalls in the middle of it used to be given up, and the ring stayed
 # partial until a timer asked again: every write to a new index then answered 503. The bound is
 # far under what any such timer had.
@@ -324,29 +357,29 @@ for at in $FORM_FREEZE_AT; do
     compose down -t 5 > /dev/null 2>&1
     write_compose "$WORK/data-held-up-$at"
     compose create > /dev/null 2>&1
-    run_bounded 60 docker start "$PROJECT-node1" "$PROJECT-node2" "$PROJECT-node3" > /dev/null &
+    run_bounded 60 docker start $(printf "$PROJECT-%s " "${OTHERS[@]}" "$LAST") > /dev/null &
     starting=$!
     sleep "$at"
-    run_bounded 60 docker pause "$PROJECT-node3" > /dev/null 2>&1 && held=1 || held=0
+    run_bounded 60 docker pause "$PROJECT-$LAST" > /dev/null 2>&1 && held=1 || held=0
     wait "$starting"
     sleep "$FORM_FREEZE_SECS"
-    [ "$held" -eq 1 ] && run_bounded 60 docker unpause "$PROJECT-node3" > /dev/null 2>&1
-    wait_nodes "${PORTS[@]}" || fail "held up at ${at}s: all three nodes start" "a node never answered /_cluster/health"
+    [ "$held" -eq 1 ] && run_bounded 60 docker unpause "$PROJECT-$LAST" > /dev/null 2>&1
+    wait_nodes "${PORTS[@]}" || fail "held up at ${at}s: every node starts" "a node never answered /_cluster/health"
     check_cmd "held up at ${at}s (paused: $held): every node has the whole ring once it is back" \
         probe converge 5 || collect_logs "held-up-$at"
 done
 
-section "late seeds (node3 started ${LATE_SEED_SECS}s before the seeds)"
-# Every dial node3 makes at startup is refused. Nothing dials a node that is not a seed, so it
+section "late seeds ($LAST started ${LATE_SEED_SECS}s before the others)"
+# Every dial it makes at startup is refused. Nothing dials a node that is not a seed, so it
 # joins only if it keeps redialing the seeds itself. Deterministic, unlike the rounds above.
 compose down -t 5 > /dev/null 2>&1
 write_compose "$WORK/data-late-seeds"
-compose up -d node3 > /dev/null 2>&1
-wait_nodes "${PORTS[2]}"
+compose up -d "$LAST" > /dev/null 2>&1
+wait_nodes "$LAST_PORT"
 sleep "$LATE_SEED_SECS"
-compose up -d node1 node2 > /dev/null 2>&1
-wait_nodes "${PORTS[0]}" "${PORTS[1]}"
-if check_cmd "node3 started first joins once the seeds are up" probe converge "$FORM_SECS"; then
+compose up -d "${OTHERS[@]}" > /dev/null 2>&1
+wait_nodes "${OTHER_PORTS[@]}"
+if check_cmd "$LAST started first joins once the seeds are up" probe converge "$FORM_SECS"; then
     formed=1
 else
     formed=0
@@ -359,9 +392,9 @@ if [ "$formed" -eq 0 ]; then
     # does not hide the others.
     compose down -t 5 > /dev/null 2>&1
     write_compose "$WORK/data-staggered"
-    compose up -d node1 > /dev/null 2>&1; wait_nodes "${PORTS[0]}"
-    compose up -d node2 > /dev/null 2>&1; wait_nodes "${PORTS[1]}"
-    compose up -d node3 > /dev/null 2>&1; wait_nodes "${PORTS[2]}"
+    for n in $(seq 1 "$SIZE"); do
+        compose up -d "node$n" > /dev/null 2>&1; wait_nodes "${PORTS[$((n - 1))]}"
+    done
     if ! check_cmd "started seeds first, every node sees every node and the same ring" \
         probe converge "$FORM_SECS"; then
         collect_logs formation-staggered
@@ -369,6 +402,30 @@ if [ "$formed" -eq 0 ]; then
         exit 1
     fi
 fi
+
+section "moved seeds (every node but $LAST back at another address)"
+# The nodes $LAST knows are gone, and their names lead elsewhere when they return: what it
+# looked up before is no use. Something else holds each address they had, so none comes back to it.
+address_of() {
+    run_bounded 10 docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$1" 2> /dev/null
+}
+before="$(for node in "${OTHERS[@]}" "$LAST"; do address_of "$PROJECT-$node"; done)"
+compose rm -s -f "${OTHERS[@]}" > /dev/null 2>&1
+for node in "${OTHERS[@]}"; do
+    holders+=("$PROJECT-holder-$node")
+    run_bounded 60 docker run -d --rm --name "$PROJECT-holder-$node" --network "${PROJECT}_validate" \
+        -e CAMEODB_CLUSTER_ENABLED=false "$IMAGE" > /dev/null 2>&1
+done
+compose up -d "${OTHERS[@]}" > /dev/null 2>&1
+wait_nodes "${OTHER_PORTS[@]}"
+moved=0
+for node in "${OTHERS[@]}"; do
+    printf '%s\n' "$before" | grep -qx "$(address_of "$PROJECT-$node")" || moved=$((moved + 1))
+done
+check_eq "every node but $LAST has an address no node had" "$((SIZE - 1))" "$moved"
+check_cmd "$LAST finds them where they are now" probe converge "$FORM_SECS" || collect_logs moved-seeds
+run_bounded 60 docker rm -f "${holders[@]}" > /dev/null 2>&1
+holders=()
 
 section "storm (${STORM_SECS}s: $STORM_WRITERS new-index writers and $STORM_DELETERS create+delete loop per node)"
 probe storm "$STORM_SECS" "$STORM_WRITERS" "$STORM_DELETERS"
@@ -400,7 +457,7 @@ if check_cmd "one new index written through every node at the same moment ($SAME
     probe samemint "$SAMEMINT_ROUNDS" "$CROSS_WRITERS"; then :; fi
 samemint_prefix="$(probe_last_prefix)"
 if [ -n "$samemint_prefix" ]; then
-    minted="$(for n in 1 2 3; do
+    minted="$(for n in $(seq 1 "$SIZE"); do
         run_bounded 30 docker logs "$PROJECT-node$n" 2>&1 | sed $'s/\x1b\\[[0-9;]*m//g' \
             | grep -o "Minting the index's schema from this batch index=${samemint_prefix}[0-9]*x" | sort -u
     done | sort | uniq -c)"
@@ -432,18 +489,25 @@ check_cmd "each of those changes was made on every node or on none" probe alike 
 check_cmd "every node writes and deletes right after the cross-node load" probe probe 30
 check_cmd "the ring is still converged after the cross-node load" probe converge 10
 
-section "restart (node2 and node3 together, $ROUNDS rounds)"
+# The last two, but never node1, whose log is read against a known number of departures.
+RESTARTED=("$LAST")
+RESTARTED_PORTS=("$LAST_PORT")
+if [ "$SIZE" -gt 2 ]; then
+    RESTARTED=("node$((SIZE - 1))" "$LAST")
+    RESTARTED_PORTS=("${PORTS[$((SIZE - 2))]}" "$LAST_PORT")
+fi
+section "restart (${RESTARTED[*]}, at once, $ROUNDS rounds)"
 check_cmd "seed documents written" probe seed survivor "$SURVIVORS"
 # Past the idle commit (3s by default), so every one of them is durable before a restart.
 sleep 6
 check_cmd "seed documents visible from every node" probe count survivor "$SURVIVORS"
 check_cmd "min and max merged across the nodes, through every node" probe metrics survivor "$SURVIVORS"
 for r in $(seq 1 "$ROUNDS"); do
-    if ! run_bounded 120 docker restart -t 5 "$PROJECT-node2" "$PROJECT-node3" > /dev/null; then
+    if ! run_bounded 120 docker restart -t 5 $(printf "$PROJECT-%s " "${RESTARTED[@]}") > /dev/null; then
         fail "round $r: docker restart returned" "docker did not restart the nodes"
         continue
     fi
-    wait_nodes "${PORTS[1]}" "${PORTS[2]}" || fail "round $r: restarted nodes answer" "no /_cluster/health"
+    wait_nodes "${RESTARTED_PORTS[@]}" || fail "round $r: restarted nodes answer" "no /_cluster/health"
     t0=$(date +%s)
     if check_cmd "round $r: rejoined and converged" probe converge "$FORM_SECS"; then
         printf 'METRIC restart round %s converged %ss after HTTP answered\n' "$r" "$(( $(date +%s) - t0 ))"
@@ -452,7 +516,7 @@ for r in $(seq 1 "$ROUNDS"); do
 done
 check_cmd "no committed document lost across $ROUNDS restarts" probe count survivor "$SURVIVORS"
 
-section "frozen peer (node3 paused ${FREEZE_SECS}s)"
+section "frozen peer ($LAST paused ${FREEZE_SECS}s)"
 # A process that stops without closing its connections — hung, swapped out, paused — is the
 # failure a node cannot see from a closed socket. The kernel keeps its TCP up, so what the
 # others notice, and how long each request waits on it, is up to the cluster layer.
@@ -466,17 +530,17 @@ fault_to=$((fault_from + FREEZE_SECS))
 probe fault $((fault_to + 20)) "$fault_from" "$fault_to" frozen > "$WORK/fault.txt" 2>&1 &
 fault_pid=$!
 sleep "$fault_from"
-run_bounded 60 docker pause "$PROJECT-node3" > /dev/null || fail "docker paused node3" "docker pause failed"
-# Late enough for node3 to be known lost. A build that does not notice it answers after the thaw.
+run_bounded 60 docker pause "$PROJECT-$LAST" > /dev/null || fail "docker paused $LAST" "docker pause failed"
+# Late enough for its loss to be known. A build that does not notice it answers after the thaw.
 before_miss=$((FREEZE_SECS * 4 / 5))
 sleep "$before_miss"
 probe missed gone-frozen > "$WORK/missed.txt" 2>&1 &
 missed_pid=$!
 sleep "$((FREEZE_SECS - before_miss))"
-run_bounded 60 docker unpause "$PROJECT-node3" > /dev/null || fail "docker resumed node3" "docker unpause failed"
+run_bounded 60 docker unpause "$PROJECT-$LAST" > /dev/null || fail "docker resumed $LAST" "docker unpause failed"
 wait "$fault_pid"
-wait "$missed_pid" && pass "a drop and an edit made without node3: $(tail -1 "$WORK/missed.txt")" \
-    || fail "a drop and an edit made without node3" "$(tail -1 "$WORK/missed.txt")"
+wait "$missed_pid" && pass "a drop and an edit made without $LAST: $(tail -1 "$WORK/missed.txt")" \
+    || fail "a drop and an edit made without $LAST" "$(tail -1 "$WORK/missed.txt")"
 grep '^METRIC' "$WORK/fault.txt"
 while IFS= read -r line; do
     case "$line" in
@@ -485,48 +549,48 @@ while IFS= read -r line; do
     esac
 done < <(grep '^RESULT' "$WORK/fault.txt")
 grep -q '^RESULT' "$WORK/fault.txt" || fail "the fault probe reported" "$(tail -3 "$WORK/fault.txt" | tr '\n' ' ')"
-check_cmd "node3 resumed: every node sees every node and the same ring" probe converge "$FORM_SECS"
-check_cmd "node3 resumed: it has the drop and the edit it was not told of" probe alike 10
-check_cmd "node3 resumed: every node writes and deletes" probe probe 30
+check_cmd "$LAST resumed: every node sees every node and the same ring" probe converge "$FORM_SECS"
+check_cmd "$LAST resumed: it has the drop and the edit it was not told of" probe alike 10
+check_cmd "$LAST resumed: every node writes and deletes" probe probe 30
 check_cmd "no committed document lost across the freeze" probe count survivor "$SURVIVORS"
 
-section "moved disks (node3's data directory started on another host)"
+section "moved disks ($LAST's data directory started on another host)"
 # A machine fails and its disks go into another, with another address: the recovery a
-# partitioned cluster relies on when its HA is in the hardware (V13). node3 is stopped and its
+# partitioned cluster relies on when its HA is in the hardware (V13). The last node is stopped and its
 # data directory started as node3b — another hostname, so another address — while every other
-# node's configuration still names node3. It must come back as itself: the same identity and
-# shards, every committed document found, writes and deletes through every node, three nodes
-# counted rather than four, and a member restarted afterwards finds it at its new address.
+# node's configuration still names it as it was. It must come back as itself: the same identity and
+# shards, every committed document found, writes and deletes through every node, no node
+# counted twice, and a member restarted afterwards finds it at its new address.
 node_id_on() {
     curl -s --max-time 5 "http://127.0.0.1:$1/_cluster/health" \
         | python3 -c 'import json, sys; print(json.load(sys.stdin).get("node_id", ""))' 2>/dev/null
 }
-before_id="$(node_id_on "${PORTS[2]}")"
-compose stop -t 10 node3 > /dev/null 2>&1
+before_id="$(node_id_on "$LAST_PORT")"
+compose stop -t 10 "$LAST" > /dev/null 2>&1
 cat >> "$WORK/compose.yml" <<YAML
-  node3b:
+  ${LAST}b:
     image: $IMAGE
-    container_name: $PROJECT-node3b
-    hostname: node3b
+    container_name: $PROJECT-${LAST}b
+    hostname: ${LAST}b
     user: "65532:65532"
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     environment:
       - RUST_LOG=info
-      - CAMEODB_NODE_LABEL=validate-node-3
+      - CAMEODB_NODE_LABEL=validate-node-$SIZE
       - CAMEODB_CLUSTER_NAME=cameodb-validate
       - CAMEODB_CLUSTER_ENABLED=true
-      - CAMEODB_HTTP_BIND_ADDRESS=node3b
+      - CAMEODB_HTTP_BIND_ADDRESS=${LAST}b
       - CAMEODB_HTTP_PORT=9480
-      - CAMEODB_CLUSTER_BIND_ADDRESS=node3b
+      - CAMEODB_CLUSTER_BIND_ADDRESS=${LAST}b
       - CAMEODB_CLUSTER_PORT=9580
       - CAMEODB_SEED_NODES=node1:9580,node2:9580
-      - CAMEODB_CLUSTER_NODES=node1:9580,node2:9580,node3:9580
+      - CAMEODB_CLUSTER_NODES=$(members "${OTHERS[@]}" "$LAST")
       - CAMEODB_CLUSTER_PSK=$PSK
     ports:
-      - "127.0.0.1:${PORTS[2]}:9480"
+      - "127.0.0.1:$LAST_PORT:9480"
     volumes:
-      - $CURRENT_DATA/node3:/data/cameodb
+      - $CURRENT_DATA/$LAST:/data/cameodb
     networks: [validate]
 YAML
 # The networks block was written last; move it back to the end so the file stays valid.
@@ -537,20 +601,20 @@ text = open(path).read()
 block = "networks:\n  validate:\n    driver: bridge\n"
 open(path, "w").write(text.replace(block, "", 1).rstrip("\n") + "\n" + block)
 PY
-compose up -d node3b > /dev/null 2>&1
-if ! wait_nodes "${PORTS[2]}"; then
-    fail "node3b starts on node3's data directory" "it never answered /_cluster/health"
+compose up -d "${LAST}b" > /dev/null 2>&1
+if ! wait_nodes "$LAST_PORT"; then
+    fail "${LAST}b starts on $LAST's data directory" "it never answered /_cluster/health"
     collect_logs moved
 fi
-after_id="$(node_id_on "${PORTS[2]}")"
-check_eq "node3b is node3: the same node id" "$before_id" "$after_id"
+after_id="$(node_id_on "$LAST_PORT")"
+check_eq "${LAST}b is $LAST: the same node id" "$before_id" "$after_id"
 check_cmd "moved: every node sees every node and the same ring" probe converge "$FORM_SECS"
-check_cmd "moved: three nodes counted, not the old address as a fourth" probe nodes 3
+check_cmd "moved: $SIZE nodes counted, not the old address as one more" probe nodes "$SIZE"
 check_cmd "moved: no committed document lost" probe count survivor "$SURVIVORS"
 check_cmd "moved: every node writes and deletes" probe probe 30
 compose restart -t 10 node1 > /dev/null 2>&1
 wait_nodes "${PORTS[0]}"
-check_cmd "moved, node1 restarted: it finds node3b at its new address" probe converge "$FORM_SECS"
+check_cmd "moved, node1 restarted: it finds ${LAST}b at its new address" probe converge "$FORM_SECS"
 check_cmd "moved, node1 restarted: no committed document lost" probe count survivor "$SURVIVORS"
 
 section "alike"
@@ -560,14 +624,14 @@ section "logs"
 collect_logs final
 panics=$(cat "$WORK"/logs/*.log | grep -c 'panicked' || true)
 check_eq "no panic in any node log" 0 "$panics"
-# Node1 is never restarted, so what it logged is an exact count against a known truth: two
-# real peer departures per round.
+# Node1 is never restarted, so what it logged is an exact count against a known truth: the
+# real peer departures of each round.
 n1="$WORK/logs/final-node1.log"
 printf 'METRIC node1 peer-lost %s for %s real peer restarts and 1 freeze, connections closed %s\n' \
-    "$(grep -c 'ClusterCoordinator: peer lost' "$n1")" "$((2 * ROUNDS))" \
+    "$(grep -c 'ClusterCoordinator: peer lost' "$n1")" "$((${#RESTARTED[@]} * ROUNDS))" \
     "$(grep -c 'Connection closed with' "$n1")"
-# Two peers each, so anything past two connections per node is a duplicate dial.
-for n in 1 2 3; do
+# Anything past one connection per peer is a duplicate dial.
+for n in $(seq 1 "$SIZE"); do
     f="$WORK/logs/final-node$n.log"
     printf 'METRIC node%s connections established %s, ERROR %s, WARN %s\n' "$n" \
         "$(grep -c 'Connection established with' "$f")" \
