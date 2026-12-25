@@ -984,6 +984,10 @@ pub struct SearchKeysReply {
     /// What the grep did on this shard; `None` when none was asked.
     #[serde(default)]
     pub grep: Option<storage::grep::GrepReport>,
+    /// The shard has nothing of the index and did not look at the query; see
+    /// [`storage::KeyOutcome::holds_nothing`]. Absent reads as "the query ran".
+    #[serde(default)]
+    pub holds_nothing: bool,
 }
 
 /// Phase 2 of a two-phase search: the documents behind a set of keys, in key order.

@@ -901,7 +901,10 @@ impl HybridStore {
                 // Normal for an index with no commits yet, and emitted once per shard per
                 // search — four lines for one query against an empty index at `warn`.
                 debug!(index = %index, "No tantivy reader found for index");
-                return Ok(KeyOutcome::default());
+                return Ok(KeyOutcome {
+                    holds_nothing: true,
+                    ..KeyOutcome::default()
+                });
             }
         };
 
@@ -1687,6 +1690,7 @@ impl HybridStore {
             timings,
             metrics,
             grep,
+            holds_nothing: false,
         })
     }
 

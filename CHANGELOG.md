@@ -328,6 +328,11 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
   - **A date is read with a space after its colon, in single quotes and with a boost**:
     `created: 2024-06-15` and `created:2024-06-15^2` were dropped as invalid.
   - `path:/a OR path:/b`, two paths that need quotes, is reported as two dropped clauses, not one.
+- **A query that cannot run is refused on a small index too.** A shard that holds nothing of an index
+  answered no hits, and that counted as an answer beside the other shards' refusals: an index of a
+  few documents gave `200`, no hits and the reason in `errors`, where a larger one gave `400`. The
+  shards that hold some of the index decide now. When each of those is damaged, or refused the search
+  for its backlog, the answer is `503`.
 - **`GET /_indexes` is answered by the node asked.** On a cluster the request went to every node and
   all but one answer was thrown away, so a listing took as long as the slowest peer, and could be
   another node's when this one's failed. `GET /_cluster/_indexes` asks them all, as before.

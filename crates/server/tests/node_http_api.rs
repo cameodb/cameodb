@@ -1698,6 +1698,34 @@ async fn an_ip_field_sorts_finds_and_refuses_by_address() {
     assert!(error.contains("\"n/a\""), "the element named: {body}");
 }
 
+/// A query that cannot run is refused on an index only some of the node's shards hold, as it is on
+/// one they all do. The shard with nothing of the index answered no hits, which counted as an
+/// answer beside the refusal and made the search a `200` that matched nothing.
+#[tokio::test]
+async fn a_refused_query_is_refused_whatever_the_number_of_shards_holding_the_index() {
+    let node = TestNode::start("").await;
+    let client = node.client();
+    let too_deep = format!("{}title:x{}", "(".repeat(100), ")".repeat(100));
+
+    for (index, documents) in [("one", 1), ("many", 40)] {
+        let batch: Vec<_> = (0..documents)
+            .map(|i| json!({"id": format!("d{i}"), "doc": {"id": format!("d{i}"), "title": "x"}}))
+            .collect();
+        client.bulk_index(index, &batch).await.expect("write");
+        client.admin_index_commit(index).await.expect("commit");
+
+        let path = format!("/api/{index}/search");
+        let (status, body) = post_json(&node, &path, json!({"query": too_deep})).await;
+        assert_eq!(status, 400, "{index}: {body}");
+        assert!(body.to_string().contains("levels deep"), "{index}: {body}");
+
+        let (status, body) = post_json(&node, &path, json!({"query": "title:x"})).await;
+        assert_eq!(status, 200, "{index}: {body}");
+        assert_eq!(body["total_hits"], documents, "{index}: {body}");
+        assert_eq!(body["stats"]["shards"]["responded"], 2, "{index}: {body}");
+    }
+}
+
 /// Two range shapes the index cannot run are refused as emptied, naming what was wrong: an
 /// unbounded range, which the parser dropped without a word so the search answered zero, and a
 /// range on a json field, which a shard refused to build so the search failed with a 500. A json

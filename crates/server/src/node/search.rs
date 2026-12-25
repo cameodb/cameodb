@@ -294,6 +294,8 @@ impl ScatterCtx<'_> {
         // that was, is decided from the errors themselves once the gather is complete.
         let mut failures: Vec<(Uuid, OrchestratorError)> = Vec::new();
         let mut shard_success = 0usize;
+        // Of those, the ones that hold some of the index, and so ran the query.
+        let mut ran = 0usize;
         let mut total_hits_sum = 0usize;
         // Every shard parses the same query string, so collect the distinct set.
         let mut discarded: Vec<String> = Vec::new();
@@ -347,6 +349,7 @@ impl ScatterCtx<'_> {
                     approximate_sort = approximate_sort.or(r.approximate_sort);
                     narrowed_default_fields = narrowed_default_fields.or(r.narrowed_default_fields);
                     shard_success += 1;
+                    ran += usize::from(!r.holds_nothing);
                 }
                 Err(err) => {
                     warn!(%shard_id, error = %err, "Scatter search shard failed");
@@ -377,8 +380,9 @@ impl ScatterCtx<'_> {
         // page a partial outage would produce. This is where the one refusal the sort guard above
         // cannot make lands — `fast` is a declaration and the column is written from it when the
         // index is built, so a field declared fast after the fact has no column to order by, and
-        // only the built index knows that.
-        if let Some(refusal) = no_shard_answered(index, shard_success, &failures) {
+        // only the built index knows that. A shard holding nothing of the index has not run the
+        // query, and an index of a few documents leaves most shards so.
+        if let Some(refusal) = no_shard_answered(index, ran, &failures) {
             return Err(refusal);
         }
 
@@ -611,12 +615,15 @@ pub(super) const SORT_KEY_FIELD: &str = "_sort_key";
 /// The reasons are deduplicated and the shard ids dropped: every shard runs the same query
 /// against the same schema, so they fail the same way, and repeating one reason per shard reads
 /// as several different problems.
+///
+/// `ran` counts the shards that ran the query, which one holding nothing of the index did not: were
+/// it counted, a query every other shard refused would be answered with no hits.
 pub(super) fn no_shard_answered(
     index: &str,
-    shard_success: usize,
+    ran: usize,
     failures: &[(Uuid, OrchestratorError)],
 ) -> Option<OrchestratorError> {
-    if shard_success > 0 || failures.is_empty() {
+    if ran > 0 || failures.is_empty() {
         return None;
     }
 

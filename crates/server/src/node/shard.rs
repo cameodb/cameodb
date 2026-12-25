@@ -2073,6 +2073,7 @@ impl MicroshardActor {
             timings: outcome.timings,
             metrics: outcome.metrics,
             grep: outcome.grep,
+            holds_nothing: outcome.holds_nothing,
         })
     }
 

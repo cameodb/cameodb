@@ -439,6 +439,9 @@ pub struct KeyOutcome {
     pub metrics: Option<FieldMetrics>,
     /// What the grep asked with [`SearchOptions::grep`] did; `None` when none was asked.
     pub grep: Option<grep::GrepReport>,
+    /// The shard has no built index of this name, so the query was not looked at: no hits, and no
+    /// word on whether it could run.
+    pub holds_nothing: bool,
 }
 
 /// What `fetch_documents` answers: the documents behind a list of document keys, in
