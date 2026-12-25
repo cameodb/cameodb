@@ -7,6 +7,7 @@ use cameodb_mcp::{McpAuthzRef, ToolError};
 
 use crate::answer_shapes::AnswerShape;
 use crate::authz::retain_visible_indexes;
+use crate::cluster_coordinator::OperationType;
 use crate::mcp::diagnostics::{analyze_query, cameodb_syntax_reference, left_open, tool_error};
 use crate::mcp::schema::{
     absent_index_reason, catalogue_entry, enrich_index_entry, enrich_index_entry_owned,
@@ -15,6 +16,33 @@ use crate::mcp::schema::{
 use crate::node::ClientOp;
 use crate::state::AppState;
 
+/// Every index of the cluster, each node's part of it added up: what `search_index` reaches. This
+/// node's own listing left out an index only its peers held, and counted a part of the documents.
+async fn catalogue(state: &AppState, include_data_size: bool) -> Result<JsonValue, ToolError> {
+    state
+        .router
+        .route_and_handle(
+            ClientOp::ListClusterIndexes { include_data_size },
+            None,
+            OperationType::Read,
+        )
+        .await
+        .map_err(tool_error)
+}
+
+/// What to say of a listing some nodes gave no part of; `None` when every one did.
+fn missing_nodes(listing: &JsonValue) -> Option<String> {
+    let nodes = |key: &str| listing[key].as_u64().unwrap_or(0);
+    let failed = nodes("nodes_failed");
+    (failed > 0).then(|| {
+        format!(
+            "{failed} of {} nodes did not answer: an index only they hold is missing here, and \
+             counts are without theirs.",
+            failed + nodes("nodes_contacted")
+        )
+    })
+}
+
 pub(super) fn describe_index(
     state: AppState,
     index: String,
@@ -22,13 +50,8 @@ pub(super) fn describe_index(
     fields: Option<Vec<String>>,
 ) -> BoxFuture<'static, Result<JsonValue, ToolError>> {
     Box::pin(async move {
-        let listing = state
-            .router
-            .handle_client_op(ClientOp::ListIndexes {
-                include_data_size: false,
-            })
-            .await
-            .map_err(tool_error)?;
+        let listing = catalogue(&state, false).await?;
+        let missing = missing_nodes(&listing);
 
         // The listing entry *is* the description. It used to be half of one — statistics here,
         // field definitions from a second `GetConfig`, stitched together by this function in a
@@ -43,7 +66,13 @@ pub(super) fn describe_index(
                     .find(|item| item.get("name").and_then(|v| v.as_str()) == Some(index.as_str()))
             })
             .cloned()
-            .ok_or_else(|| ToolError::caller(format!("Index '{index}' not found")))?;
+            .ok_or_else(|| {
+                let missing = missing.as_ref().map(|said| format!(". {said}"));
+                ToolError::caller(format!(
+                    "Index '{index}' not found{}",
+                    missing.unwrap_or_default()
+                ))
+            })?;
 
         // One part of a json field listed in full, in place of the capped listing the entry
         // carries for it.
@@ -71,10 +100,14 @@ pub(super) fn describe_index(
             _ => entry,
         };
 
-        Ok(with_answer_shape(
+        let mut entry = with_answer_shape(
             enrich_index_entry(entry),
             &state.system_store.shapes().of(&index),
-        ))
+        );
+        if let Some(missing) = missing {
+            entry["_warning"] = JsonValue::from(missing);
+        }
+        Ok(entry)
     })
 }
 
@@ -108,13 +141,8 @@ pub(super) fn list_indexes(
     authz: McpAuthzRef,
 ) -> BoxFuture<'static, Result<JsonValue, ToolError>> {
     Box::pin(async move {
-        let mut listing = state
-            .router
-            .handle_client_op(ClientOp::ListIndexes {
-                include_data_size: false,
-            })
-            .await
-            .map_err(tool_error)?;
+        let started = std::time::Instant::now();
+        let mut listing = catalogue(&state, false).await?;
         retain_visible_indexes(&mut listing, authz.as_ref());
 
         // One request. Each entry already describes its fields, so the schema read this used to
@@ -132,14 +160,24 @@ pub(super) fn list_indexes(
 
         let total_indexes = entries.len();
 
-        Ok(serde_json::json!({
+        let nodes = listing["nodes"].as_array().map_or(&[][..], Vec::as_slice);
+        let total_shards: u64 = nodes
+            .iter()
+            .filter_map(|node| node["total_shards"].as_u64())
+            .sum();
+
+        let mut response = serde_json::json!({
             "indexes": entries,
             "total_indexes": total_indexes,
-            "node_id": listing.get("node_id").cloned().unwrap_or(JsonValue::Null),
-            "node_name": listing.get("node_name").cloned().unwrap_or(JsonValue::Null),
-            "total_shards": listing.get("total_shards").cloned().unwrap_or(JsonValue::Null),
-            "took_ms": listing.get("took_ms").cloned().unwrap_or(JsonValue::Null),
-        }))
+            "node_id": state.node_id,
+            "node_name": state.node_name,
+            "total_shards": total_shards,
+            "took_ms": started.elapsed().as_millis() as u64,
+        });
+        if let Some(missing) = missing_nodes(&listing) {
+            response["_warning"] = JsonValue::from(missing);
+        }
+        Ok(response)
     })
 }
 
@@ -358,13 +396,7 @@ pub(super) fn index_stats(
         // the shared listing does not do — an aggregate built on it can only ever sum a key
         // that is absent. An explicit statistics request is the one place the redb size
         // computation is worth paying for.
-        let mut listing = state
-            .router
-            .handle_client_op(ClientOp::ListIndexes {
-                include_data_size: true,
-            })
-            .await
-            .map_err(tool_error)?;
+        let mut listing = catalogue(&state, true).await?;
         // Already scoped: the aggregate is over the indexes this caller can see, so
         // the totals it reports do not count documents it cannot read.
         retain_visible_indexes(&mut listing, authz.as_ref());
@@ -402,14 +434,18 @@ pub(super) fn index_stats(
                 .unwrap_or(0) as usize;
         }
 
-        Ok(serde_json::json!({
+        let mut response = serde_json::json!({
             "scope": "all_indexes",
             "total_indexes": indexes.len(),
             "total_documents": total_documents,
             "total_size_bytes": total_size_bytes,
             "total_fields": total_fields,
             "indexes": indexes,
-        }))
+        });
+        if let Some(missing) = missing_nodes(&listing) {
+            response["_warning"] = JsonValue::from(missing);
+        }
+        Ok(response)
     })
 }
 

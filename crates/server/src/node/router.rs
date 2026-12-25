@@ -1274,6 +1274,12 @@ impl RouterActor {
                 .fetch_add(error_count, AtomicOrdering::Relaxed);
         }
 
+        if all_results.is_empty() {
+            return Err(OrchestratorError::Io(std::io::Error::other(
+                "broadcast failed: no successful responses",
+            )));
+        }
+
         // Merge results based on operation type
         match &op {
             ClientOp::ListClusterIndexes { .. } => {
@@ -1336,16 +1342,8 @@ impl RouterActor {
                     "nodes": node_details,
                 }))
             }
-            _ => {
-                // For other operations, return first successful result or error
-                if let Some(first) = all_results.first() {
-                    Ok(first.clone())
-                } else {
-                    Err(OrchestratorError::Io(std::io::Error::other(
-                        "broadcast failed: no successful responses",
-                    )))
-                }
-            }
+            // For other operations, the first result
+            _ => Ok(all_results.swap_remove(0)),
         }
     }
 

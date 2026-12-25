@@ -117,10 +117,24 @@ max_shards_per_node = {SHARDS}
     }
 
     async fn mcp_search(&self, query: &str) -> Value {
-        let arguments = json!({"index": "tides", "query": query, "limit": 1});
+        self.mcp(
+            "search_index",
+            json!({"index": "tides", "query": query, "limit": 1}),
+        )
+        .await
+    }
+
+    /// What a tool answers, read from its text.
+    async fn mcp_said(&self, tool: &str, arguments: Value) -> Value {
+        let answer = self.mcp(tool, arguments).await;
+        let text = answer["content"][0]["text"].as_str().expect("text");
+        serde_json::from_str(text).unwrap_or_else(|_| json!(text))
+    }
+
+    async fn mcp(&self, tool: &str, arguments: Value) -> Value {
         let call = json!({
             "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-            "params": {"name": "search_index", "arguments": arguments},
+            "params": {"name": tool, "arguments": arguments},
         });
         let answer = self
             .http
@@ -228,6 +242,40 @@ async fn a_cluster_search_accounts_for_every_shard() {
         assert_eq!(all["indexes"][0]["document_count"], DOCS, "{all}");
     }
 
+    // Over MCP an index is what a search of it reaches, whichever node is asked: one document of
+    // `buoys` is on one node alone, which the other said it could not find.
+    let (status, stored) = first
+        .call(
+            Method::PUT,
+            "/api/buoys/document",
+            json!({"id": "b1", "doc": {"title": "red"}}),
+        )
+        .await;
+    assert_eq!(status, 200, "{stored}");
+    // A commit is of the node it is sent to, and this does not know which one has the document.
+    for node in [&first, &second] {
+        let (status, done) = node
+            .call(Method::POST, "/_admin/index/buoys/commit", json!({}))
+            .await;
+        assert_eq!(status, 200, "{done}");
+    }
+    for node in [&first, &second] {
+        let tides = node
+            .mcp_said("describe_index", json!({"index": "tides"}))
+            .await;
+        assert_eq!(tides["document_count"], DOCS, "{tides}");
+        assert!(tides.get("_warning").is_none(), "{tides}");
+        let buoys = node
+            .mcp_said("describe_index", json!({"index": "buoys"}))
+            .await;
+        assert_eq!(buoys["document_count"], 1, "{buoys}");
+        let listed = node.mcp_said("list_indexes", json!({})).await;
+        assert_eq!(listed["total_indexes"], 2, "{listed}");
+        assert_eq!(listed["total_shards"], 2 * SHARDS, "{listed}");
+        let totals = node.mcp_said("get_catalog_stats", json!({})).await;
+        assert_eq!(totals["total_documents"], DOCS + 1, "{totals}");
+    }
+
     // One shard of the second node loses its file: that node answers, without its documents.
     second.stop();
     std::fs::write(one_file_of(&homes[1].join("data")), b"not a database").expect("damage");
@@ -261,4 +309,17 @@ async fn a_cluster_search_accounts_for_every_shard() {
     assert_eq!(shards(&without), [2 * SHARDS, SHARDS, SHARDS], "{without}");
     let lost = without["stats"]["nodes"]["failed"][0].as_str().expect("id");
     assert!(without["errors"].to_string().contains(lost), "{without}");
+
+    // And a description says it is without that node's part.
+    let part = first
+        .mcp_said("describe_index", json!({"index": "tides"}))
+        .await;
+    let said = part["_warning"].as_str().unwrap_or_default();
+    assert!(said.starts_with("1 of 2 nodes did not answer"), "{part}");
+    let absent = first
+        .mcp_said("describe_index", json!({"index": "wrecks"}))
+        .await;
+    let said = absent.as_str().unwrap_or_default();
+    assert!(said.starts_with("Index 'wrecks' not found."), "{absent}");
+    assert!(said.contains("1 of 2 nodes"), "{absent}");
 }

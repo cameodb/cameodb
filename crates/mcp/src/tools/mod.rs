@@ -475,7 +475,7 @@ const CATALOG_STATS_DESCRIPTION: &str = "Totals across every CameoDB index this 
 ///
 /// The hints are the same for every tool here because every tool here is a read. `readOnlyHint`
 /// says so, and `openWorldHint: false` says the domain is closed: these tools reach nothing but
-/// this node's own indexes. That the documents inside them arrive from elsewhere does not open
+/// the indexes of the node's cluster. That the documents inside them arrive from elsewhere does not open
 /// the world the tool interacts with, any more than it does for a memory tool — the spec's own
 /// example of a closed one.
 ///
@@ -704,11 +704,11 @@ mod tests {
         for tool in mcp_tools(ToolLimits::default(), &McpTexts::default()) {
             let name = tool["name"].as_str().unwrap_or("?");
             let annotations = &tool["annotations"];
-            // The domain is this node's own indexes, whatever is ingested into them.
+            // The domain is the cluster's own indexes, whatever is ingested into them.
             assert_eq!(
                 annotations["openWorldHint"],
                 json!(false),
-                "{name} claims an open world; these tools reach nothing but local indexes"
+                "{name} claims an open world; these tools reach nothing but the indexes here"
             );
 
             if annotations["readOnlyHint"] == json!(true) {

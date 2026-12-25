@@ -59,7 +59,7 @@ This means an agent can go from zero knowledge to well-formed queries in **two t
 
 All tools follow MCP naming conventions (verb-first `snake_case`) and include a display name in both places a client looks for one — the top-level `title` and `annotations.title` — plus property descriptions and annotations.
 
-Every tool is annotated `readOnlyHint: true` and `openWorldHint: false`. The closed world is deliberate: these tools reach nothing but this node's own indexes, and documents arriving in them from external ingestion does not change what the tool interacts with. `destructiveHint` and `idempotentHint` are absent because the spec reads them only on tools whose `readOnlyHint` is false; a test requires them the moment a tool is added that is not a read.
+Every tool is annotated `readOnlyHint: true` and `openWorldHint: false`. The closed world is deliberate: these tools reach nothing but the indexes of the node's cluster, and documents arriving in them from external ingestion does not change what the tool interacts with. `destructiveHint` and `idempotentHint` are absent because the spec reads them only on tools whose `readOnlyHint` is false; a test requires them the moment a tool is added that is not a read.
 
 Every tool takes the arguments listed below and no others. Each `inputSchema` says `additionalProperties: false`, and a call carrying an argument its tool does not take is refused by name rather than run without it — a misspelled `limit` would otherwise return the default ten hits and read as the whole answer. Tools whose arguments are all optional may be called with `arguments` omitted entirely.
 
@@ -349,6 +349,8 @@ A field marked `shadow` is the document identifier under the name the source dat
 ### 4. `list_indexes`
 
 List every CameoDB index this key can see, with enough about each to choose between them. **A new index appears here automatically** — no configuration needed.
+
+On a cluster this, `describe_index` and `get_catalog_stats` describe what a search reaches: every node's part of an index, whichever node is asked. When a node does not answer, `_warning` says the answer is without its part.
 
 **Parameters:** None
 

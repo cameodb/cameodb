@@ -2036,7 +2036,8 @@ curl -s -X POST 'http://localhost:9480/_admin/memory/purge?force=true'
 > **Note:** `purge_result` is `0` on success, non-zero jemalloc `mallctl` error code on failure. `process_after_purge` shows memory state after the purge. On non-Linux platforms, jemalloc and `purge_result` are omitted.
 
 #### Index Commit
-Force an index writer commit across all shards for the given index.
+Force an index writer commit across all of the node's shards for the given index. On a cluster, send
+it to each node.
 
 ```bash
 POST /_admin/index/{index}/commit
