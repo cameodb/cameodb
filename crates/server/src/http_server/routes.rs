@@ -626,7 +626,10 @@ mod tests {
     async fn a_page_on_a_configured_origin_may_send_and_read_what_the_api_uses() {
         use tower::ServiceExt as _;
         let app = axum::Router::new()
-            .route("/_keys/k1", axum::routing::patch(|| async { "patched" }))
+            .route(
+                "/_keys/{key_id}",
+                axum::routing::patch(|| async { "patched" }),
+            )
             .layer(super::cors_layer(
                 &["https://app.example".to_string()],
                 false,
