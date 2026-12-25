@@ -10739,3 +10739,43 @@ quotes, escapes, brackets and operators through every pass, and by named cases a
   damaged. Only the reads are inside. *Checked* with a directory that panics.
 - **A registry that cannot be read was "no such index".** It is the error it is.
 - **The warm-up order** read a directory for each comparison.
+
+### AA12 — The checks before 0.4.0 is cut
+
+✅ **Done 2026-12-25**, at `4144797`: the code with Z1–Z5, OB32–OB34 and AA1–AA8. The version still reads
+0.3.11, so the release build repeats the host suites, as RELEASE-CHECKLIST says.
+
+- **Tests:** `cargo test --workspace`, 1,834 passed, none failed. Each of the 40 commits since `ae78850`
+  compiles by itself, tests included, without a warning.
+- **Suites:** deps 9, posture 47, auth 118, provisioning 162, tls 9, remote-sources 5, artifact 17 with
+  one skip (position independence), provisioning-linux 40 on an arm64 DEB of that code, cluster 59/59
+  on an image built from it.
+- **Upgrade of one node from the 0.3.11 image,** after a clean stop and after a kill during bulk writes:
+  59,000 documents in three indexes — rewritten, deleted, routed by a field, with a ghost and a json
+  field — read back one by one and equal; 16 queries count the same; the schemas are the same; a deleted
+  index stays deleted. Of 92,440 writes acknowledged before the kill, none is missing.
+- **Upgrade of a cluster, one node at a time:** three 0.3.11 nodes replaced in turn. At each step every
+  node took bulk and single writes and a new index, and all three gave the same count, page, metrics
+  and listing.
+- **Against the 0.3.11 image,** four rounds in alternating order, medians. One node on 8 cores, the client
+  outside the container:
+
+  | Arm | 0.3.11 | this code | |
+  |---|---|---|---|
+  | single writes, concurrency 16 | 2,475/s | 2,412/s | −2.5% |
+  | bulk of 4,000, concurrency 8 | 263,874 docs/s | 262,445 docs/s | −0.5% |
+  | search over 500,000 documents, concurrency 12 | 1,292/s | 1,282/s | −0.8% |
+
+  Three nodes, `cluster_probe.py`'s loads through every node at once:
+
+  | Load | 0.3.11 | this code | |
+  |---|---|---|---|
+  | single writes | 1,582/s | 1,503/s | −5.0% |
+  | bulk of 30 | 255/s | 242/s | −5.4% |
+  | searches | 3,669/s | 3,646/s | −0.6% |
+
+  The cluster's writes are slower in every round. AA1–AA8 are not why: against an image of `66a50a5`, the
+  code just before them, the same loads give +1.0%, −1.6% and −0.2%. So it came with what 0.4.0 carried by
+  then; which part was not measured.
+
+Not run: Windows, an amd64 package, and `remote-sources` on musl. They belong to the release build.
