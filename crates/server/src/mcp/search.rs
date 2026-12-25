@@ -16,8 +16,8 @@ use crate::mcp::diagnostics::{
 use crate::mcp::schema::{extract_field_info, index_schema};
 use crate::mcp::shapes::{DEFAULTS_APPLIED, Filled, fill};
 use crate::node::{
-    APPROXIMATE_SORT_FIELD, ClientOp, NARROWED_DEFAULT_FIELDS, SORT_KINDS_FIELD, SearchWindow,
-    order_hit_blocks, strip_sort_keys,
+    APPROXIMATE_SORT_FIELD, ClientOp, NARROWED_DEFAULT_FIELDS, SCHEMA_DIVERGENCE_FIELD,
+    SORT_KINDS_FIELD, SearchWindow, order_hit_blocks, strip_sort_keys,
 };
 use crate::query::parse_query_keywords;
 use crate::state::AppState;
@@ -764,8 +764,9 @@ pub(super) fn search_across_indexes(
         // refused here rather than dropped — `search_index` takes it.
         if inline.metrics.is_some() {
             return Err(ToolError::caller(format!(
-                "search_across_indexes does not take min(...) or max(...) clauses: its rows \
-                 come from different indexes. Call search_index on one index for '{query}'."
+                "search_across_indexes does not take min(...), max(...) or values(...) clauses: \
+                 its rows come from different indexes. Call search_index on one index for \
+                 '{query}'."
             )));
         }
         // A grep names one index's field and its trigram column, so it is one index's search.
@@ -798,13 +799,23 @@ pub(super) fn search_across_indexes(
         let requested_limit = window.limit;
         let requested_offset = window.offset;
 
-        // Determine the global sort spec (if any) for the final merge.
-        // Per-index sort takes precedence; fall back to query-parsed sort.
-        let global_sort: Option<storage::SortSpec> = indexes
-            .iter()
-            .find_map(|req| req.sort.clone())
-            .map(to_storage_sort)
-            .or_else(|| parsed_sort.clone());
+        // The answer is one list, so it has one order: an index's own sort, else the query's, and
+        // the same for all. Merged under one index's sort, the hits of an index with another, or
+        // with none, landed where neither puts them, and an agent cannot see that.
+        let mut sorts = indexes.iter().map(|asked| {
+            let own = asked.sort.clone().map(to_storage_sort);
+            own.or_else(|| parsed_sort.clone())
+        });
+        let global_sort = sorts.next().flatten();
+        if sorts.any(|sort| sort != global_sort) {
+            return Err(ToolError::caller(
+                "search_across_indexes merges its indexes into one order, and they were given \
+                 different ones. Give every index the same `sort`, or write it once in the query \
+                 ('sort field:desc'); for an order of each index's own, call search_index with \
+                 `queries`."
+                    .to_string(),
+            ));
+        }
 
         // Fields and characters are each index's own: what the call says, else what is set for
         // that index. In the order the indexes were named; a search that gives up the fields
@@ -829,19 +840,16 @@ pub(super) fn search_across_indexes(
                 let McpIndexSearchRequest {
                     index,
                     fields: _,
-                    sort,
+                    sort: _,
                     metrics: _,
                     grep: _,
                 } = index_request;
                 let index_name = index.clone();
                 let state = state.clone();
                 let cleaned_query = cleaned_query.clone();
-                let parsed_sort = parsed_sort.clone();
+                let sort = global_sort.clone();
 
                 async move {
-                    // Merge MCP-provided sort with parsed values
-                    let storage_sort = sort.map(to_storage_sort).or(parsed_sort);
-
                     // The merge below orders by `_sort_key`, so this is the one caller that
                     // needs it to survive the routing path. The strip after the merge is what
                     // keeps it off the response.
@@ -862,7 +870,7 @@ pub(super) fn search_across_indexes(
                                 limit: Some(window.fetch_count()),
                                 offset: None,
                                 fields,
-                                sort: storage_sort.clone(),
+                                sort: sort.clone(),
                                 array_limit: Some(array_limit),
                                 match_elements,
                                 metrics: None,
@@ -904,6 +912,7 @@ pub(super) fn search_across_indexes(
         // Per index, unlike the approximate sort: each index has its own schema and its own
         // declared list, so which default fields a bare term reached differs between them.
         let mut narrowed_default_fields = JsonMap::new();
+        let mut schema_divergence = JsonMap::new();
 
         while let Some((named_at, index_name, used, result)) = search_futures.next().await {
             filled[named_at] = used;
@@ -965,6 +974,9 @@ pub(super) fn search_across_indexes(
             });
             if let Some(narrowed) = result.get(NARROWED_DEFAULT_FIELDS) {
                 narrowed_default_fields.insert(index_name.clone(), narrowed.clone());
+            }
+            if let Some(divergence) = result.get(SCHEMA_DIVERGENCE_FIELD) {
+                schema_divergence.insert(index_name.clone(), divergence.clone());
             }
 
             // The hits move out of the response rather than being copied out of it. On this
@@ -1056,6 +1068,14 @@ pub(super) fn search_across_indexes(
             obj.insert(
                 NARROWED_DEFAULT_FIELDS.to_string(),
                 JsonValue::Object(narrowed_default_fields),
+            );
+        }
+        if !schema_divergence.is_empty()
+            && let Some(obj) = response.as_object_mut()
+        {
+            obj.insert(
+                SCHEMA_DIVERGENCE_FIELD.to_string(),
+                JsonValue::Object(schema_divergence),
             );
         }
 

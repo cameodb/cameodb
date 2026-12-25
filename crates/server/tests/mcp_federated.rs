@@ -421,6 +421,42 @@ async fn a_federated_sort_honours_ascending_order() {
     );
 }
 
+/// One list has one order. With a sort on one index alone, or one the other way round, the hits of
+/// the other index landed after all of the first one's, or in the wrong order, and nothing in the
+/// answer said so.
+#[tokio::test]
+async fn a_federated_search_is_refused_sorts_that_differ() {
+    let node = two_seeded_indexes().await;
+    let ask = |indexes: Value, query: &str| {
+        node.call_tool(
+            "search_across_indexes",
+            json!({"indexes": indexes, "query": query}),
+        )
+    };
+    let by = |index: &str, order: &str| json!({"index": index, "sort": {"field": "created", "order": order}});
+
+    for indexes in [
+        json!([by("alpha", "desc"), "beta"]),
+        json!(["alpha", by("beta", "desc")]),
+        json!([by("alpha", "desc"), by("beta", "asc")]),
+    ] {
+        let (is_error, result) = ask(indexes.clone(), "title:record").await;
+        assert!(is_error, "{indexes}: {result}");
+        assert!(
+            result.as_str().unwrap_or_default().contains("same `sort`"),
+            "the refusal says what to do: {result}"
+        );
+    }
+
+    // An index that names none takes the query's, which makes them one again.
+    let (is_error, result) = ask(
+        json!([by("alpha", "desc"), "beta"]),
+        "title:record sort created:desc",
+    )
+    .await;
+    assert!(!is_error, "{result}");
+}
+
 /// `_sort_key` is internal. It has to survive the routing path far enough to drive the merge,
 /// and it must not reach the caller.
 #[tokio::test]

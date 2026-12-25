@@ -574,7 +574,7 @@ pub(crate) fn search_across_indexes_input_schema(limits: ToolLimits) -> JsonValu
                 "type": "array",
                 "minItems": 1,
                 "maxItems": max_federated_indexes,
-                "description": "The indexes to search, at least one and at most {{max_federated_indexes}}. An entry is either a bare index name, or an object naming one with a field projection and a sort of its own. Naming the same index twice is refused rather than searched twice.",
+                "description": "The indexes to search, at least one and at most {{max_federated_indexes}}. An entry is either a bare index name, or an object naming one with a field projection of its own and a `sort`. The answer is one list, so every index is given the same `sort`, here or once in `query`; sorts that differ are refused. Naming the same index twice is refused rather than searched twice.",
                 "items": {
                     "oneOf": [
                         {
