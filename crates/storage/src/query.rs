@@ -9,6 +9,7 @@ use chrono::{SecondsFormat, TimeZone, Utc};
 use tantivy::Index;
 use tantivy::schema::Field;
 
+use crate::lexer::{Join, Leaf, Lexer, Operand, Piece};
 use crate::nesting::{check_depth, check_rewritten_depth, parse_lenient};
 
 /// Replace every whitespace character the query grammar cannot skip with a plain space.
@@ -38,6 +39,38 @@ pub(crate) fn fold_untokenizable_whitespace(query: &str) -> Cow<'_, str> {
     )
 }
 
+/// The whitespace beside the space that the grammar can step over.
+const LINE_BREAKS: [char; 3] = ['\t', '\n', '\r'];
+
+/// Replace each tab and line break outside a value with a space.
+///
+/// The grammar has the space alone where a query is laid out over lines: it reads `rust⏎title:go` as
+/// one field name with a line break in it, and `AND` or `NOT` before a line break as a word to
+/// search for. In a phrase or a pattern the character is the caller's, and stays.
+pub(crate) fn fold_line_breaks(query: &str) -> Cow<'_, str> {
+    if !query.contains(LINE_BREAKS) {
+        return Cow::Borrowed(query);
+    }
+    let mut out = String::with_capacity(query.len());
+    let mut fold = |from: usize, kept: std::ops::Range<usize>| {
+        out.push_str(&query[from..kept.start].replace(LINE_BREAKS, " "));
+        out.push_str(&query[kept]);
+    };
+    let mut copied = 0;
+    for piece in Lexer::new(query) {
+        if let Piece::Operand(operand) = piece {
+            // A name or a word can hold one too, behind a `\`.
+            for kept in operand.name.into_iter().chain([operand.value]) {
+                let end = kept.end;
+                fold(copied, kept);
+                copied = end;
+            }
+        }
+    }
+    fold(copied, query.len()..query.len());
+    Cow::Owned(out)
+}
+
 /// Convert a date literal into RFC3339 Z string using the same rules as indexing.
 /// Returns None if the literal cannot be parsed as a date.
 pub(crate) fn normalize_date_literal(lit: &str) -> Option<String> {
@@ -46,7 +79,7 @@ pub(crate) fn normalize_date_literal(lit: &str) -> Option<String> {
     }
 
     // Strip surrounding quotes (e.g. ""2026.07.01"" -> "2026.07.01")
-    let stripped = lit.trim_matches('"');
+    let stripped = lit.trim_matches(['"', '\'']);
     let (_, _, clamped) = parse_date_str_to_tantivy(stripped)?;
     let dt = Utc.timestamp_opt(clamped, 0).single()?;
     Some(dt.to_rfc3339_opts(SecondsFormat::Secs, true))
@@ -57,15 +90,14 @@ pub(crate) fn normalize_date_literal(lit: &str) -> Option<String> {
 /// Clauses are found by [`field_references`], so a name is a clause's only where the grammar
 /// reads one: at the start of a clause, never inside a phrase, a range or a set, and never as the
 /// tail of a longer name — `update:2024` is not a clause of a field named `date`. `rewrite` is
-/// given the field's name and the query from just after its colon, and answers the replacement
-/// for the value it reads there with the bytes that value took, or `None` to leave the clause as
-/// written. Everything outside a replaced value is copied as it was.
+/// given the field's name and the clause's value, and answers what to write for the value, or
+/// `None` to leave the clause as written. Everything else, a boost included, is copied as it was.
 fn rewrite_clause_values(
     query: &str,
-    mut rewrite: impl FnMut(&str, &str) -> Option<(String, usize)>,
+    mut rewrite: impl FnMut(&str, &str) -> Option<String>,
 ) -> String {
-    rewrite_clauses(query, |name, rest| {
-        rewrite(name, rest).map(|(value, consumed)| (None, value, consumed))
+    rewrite_clauses(query, |name, value| {
+        rewrite(name, value).map(|value| (None, value))
     })
 }
 
@@ -73,115 +105,82 @@ fn rewrite_clause_values(
 /// answers the field name to write, already escaped, or `None` to keep the name as written.
 pub(crate) fn rewrite_clauses(
     query: &str,
-    mut rewrite: impl FnMut(&str, &str) -> Option<(Option<String>, String, usize)>,
+    mut rewrite: impl FnMut(&str, &str) -> Option<(Option<String>, String)>,
 ) -> String {
     let mut out = String::with_capacity(query.len());
     let mut cursor = 0;
     for reference in field_references(query) {
-        // A name inside a value an earlier clause's rewrite consumed is part of that value.
-        if reference.span.start < cursor {
-            continue;
-        }
-        let value_start = reference.span.end + ':'.len_utf8();
-        if let Some((field, replacement, consumed)) =
-            rewrite(&reference.name, &query[value_start..])
-        {
+        let value = &query[reference.value.clone()];
+        if let Some((field, replacement)) = rewrite(&reference.name, value) {
             match field {
                 Some(field) => {
                     out.push_str(&query[cursor..reference.span.start]);
                     out.push_str(&field);
                     out.push(':');
                 }
-                None => out.push_str(&query[cursor..value_start]),
+                None => out.push_str(&query[cursor..reference.value.start]),
             }
             out.push_str(&replacement);
-            cursor = value_start + consumed;
+            cursor = reference.value.end;
         }
     }
     out.push_str(&query[cursor..]);
     out
 }
 
-/// Bytes of the value `rest` opens with: a quoted value to its closing quote, an unquoted one to
-/// the next whitespace or to the `)` that closes the group it sits in.
-pub(crate) fn clause_value_len(rest: &str) -> usize {
-    if let Some(inner) = rest.strip_prefix('"') {
-        return inner.find('"').map_or(rest.len(), |close| close + 2);
-    }
-    rest.find(|ch: char| ch.is_whitespace() || ch == ')')
-        .unwrap_or(rest.len())
-}
-
 /// A date range value — `[a TO b]`, `{a TO b}` or a mixed pair — with both bounds in RFC3339.
 /// The delimiters are kept, since they carry the inclusive and exclusive meaning.
-fn date_range_value(rest: &str) -> Option<(String, usize)> {
-    let open = rest.chars().next().filter(|ch| matches!(ch, '[' | '{'))?;
-    let inner_start = open.len_utf8();
-    // Either closing form may end the range, so whichever comes first.
-    let end = inner_start + rest[inner_start..].find([']', '}'])?;
-    let close = rest[end..].chars().next()?;
-    let (lower, upper) = rest[inner_start..end].split_once(" TO ")?;
-    let bound =
-        |literal: &str| normalize_date_literal(literal).unwrap_or_else(|| literal.to_string());
-    Some((
-        format!("{open}{} TO {}{close}", bound(lower), bound(upper)),
-        end + close.len_utf8(),
-    ))
+fn date_range_value(value: &str) -> Option<String> {
+    let open = value.chars().next().filter(|ch| matches!(ch, '[' | '{'))?;
+    let close = value.chars().last().filter(|ch| matches!(ch, ']' | '}'))?;
+    let bounds = value[1..value.len() - 1].replace(LINE_BREAKS, " ");
+    let (lower, upper) = bounds.split_once(" TO ")?;
+    let bound = |literal: &str| {
+        let literal = literal.trim();
+        normalize_date_literal(literal).unwrap_or_else(|| literal.to_string())
+    };
+    Some(format!("{open}{} TO {}{close}", bound(lower), bound(upper)))
 }
 
-/// A date set value — ` IN [a b c]`, space allowed around `IN` — with every element in RFC3339.
-fn date_set_value(rest: &str) -> Option<(String, usize)> {
-    let after_in = rest.trim_start().strip_prefix("IN")?;
-    let elements = after_in.trim_start().strip_prefix('[')?;
-    let elements_at = rest.len() - elements.len();
-    let close = elements_at + rest[elements_at..].find(']')?;
+/// A date set value — `IN [a b c]` — with every element in RFC3339.
+fn date_set_value(value: &str) -> Option<String> {
+    let set = value.strip_prefix("IN")?.trim_start();
+    let elements = set.strip_prefix('[')?.strip_suffix(']')?;
     // Quoted, as a bare literal is: RFC3339 carries colons the grammar would read as a field.
-    let normalized: Vec<String> = rest[elements_at..close]
+    let normalized: Vec<String> = elements
         .split_whitespace()
         .map(|element| match normalize_date_literal(element) {
             Some(norm) => format!("\"{norm}\""),
             None => element.to_string(),
         })
         .collect();
-    Some((
-        format!(" IN [{}]", normalized.join(" ")),
-        close + ']'.len_utf8(),
-    ))
+    Some(format!("IN [{}]", normalized.join(" ")))
 }
 
 /// A date comparison value — `>v`, `<v`, `>=v`, `<=v` — with `v` in RFC3339.
-fn date_comparison_value(rest: &str) -> Option<(String, usize)> {
-    let operator = if rest.starts_with(">=") || rest.starts_with("<=") {
-        2
-    } else if rest.starts_with(['>', '<']) {
-        1
-    } else {
-        return None;
-    };
-    let end = operator + clause_value_len(&rest[operator..]);
-    let value = &rest[operator..end];
-    let norm = normalize_date_literal(value).unwrap_or_else(|| value.to_string());
-    Some((format!("{}{norm}", &rest[..operator]), end))
+fn date_comparison_value(value: &str) -> Option<String> {
+    let (operator, literal) = [">=", "<=", ">", "<"]
+        .iter()
+        .find_map(|op| value.strip_prefix(op).map(|rest| (*op, rest.trim_start())))?;
+    let norm = normalize_date_literal(literal).unwrap_or_else(|| literal.to_string());
+    Some(format!("{operator}{norm}"))
 }
 
 /// A single date literal, in RFC3339 and quoted — RFC3339 contains colons, and the grammar would
 /// otherwise read `2024-06-15T00` as a field name. `None` for the shapes the range, set and
 /// comparison readers own, and for a literal that is not a date.
-fn date_literal_value(rest: &str) -> Option<(String, usize)> {
-    let end = clause_value_len(rest);
-    let value = &rest[..end];
+fn date_literal_value(value: &str) -> Option<String> {
     if value.is_empty() || value.starts_with(['[', '{', '<', '>']) {
         return None;
     }
-    normalize_date_literal(value).map(|norm| (format!("\"{norm}\""), end))
+    normalize_date_literal(value).map(|norm| format!("\"{norm}\""))
 }
 
-/// The clause context a `NOT` keyword sits in, which decides the rewrite.
+/// What a `NOT` follows, which decides its rewrite.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum NotContext {
-    /// Nothing a leaf follows precedes it: the start of the query, `(`, or a `+`/`-` sign that
-    /// is itself at a leaf boundary — the sign is copied through, so `+NOT b` rewrites like a
-    /// bare `NOT b`.
+    /// Nothing a leaf follows: the start of the query or of a group, or a `+`/`-` sign, which is
+    /// copied through, so `+NOT b` rewrites like a bare `NOT b`.
     Bare,
     /// After `AND`.
     And,
@@ -191,169 +190,21 @@ enum NotContext {
     AfterLeaf,
 }
 
-/// The context of the `NOT` starting at `not_pos`, or `None` when `NOT` is not an operator
-/// there — mid-term (`aNOT b`) or behind a sign that is part of a term (`a-NOT b`).
-fn not_context(bytes: &[u8], not_pos: usize) -> Option<NotContext> {
-    /// Whether a `+`/`-` at `sign` begins a leaf rather than sitting inside one.
-    fn sign_is_occur(bytes: &[u8], sign: usize) -> bool {
-        sign == 0 || bytes[sign - 1].is_ascii_whitespace() || matches!(bytes[sign - 1], b'(' | b')')
-    }
-
-    if not_pos > 0 {
-        match bytes[not_pos - 1] {
-            c if c.is_ascii_whitespace() || c == b'(' => {}
-            b'+' | b'-' => {
-                return sign_is_occur(bytes, not_pos - 1).then_some(NotContext::Bare);
-            }
-            _ => return None,
-        }
-    }
-    let mut end = not_pos;
-    while end > 0 && bytes[end - 1].is_ascii_whitespace() {
-        end -= 1;
-    }
-    if end == 0 {
-        return Some(NotContext::Bare);
-    }
-    match bytes[end - 1] {
-        b'(' => Some(NotContext::Bare),
-        b'+' | b'-' => Some(if sign_is_occur(bytes, end - 1) {
-            NotContext::Bare
-        } else {
-            // `x- NOT b` — the sign belongs to the leaf before it.
-            NotContext::AfterLeaf
-        }),
-        b')' => Some(NotContext::AfterLeaf),
-        _ => {
-            let mut start = end;
-            while start > 0
-                && !bytes[start - 1].is_ascii_whitespace()
-                && !matches!(bytes[start - 1], b'(' | b')')
-            {
-                start -= 1;
-            }
-            Some(match &bytes[start..end] {
-                b"AND" => NotContext::And,
-                b"OR" => NotContext::Or,
-                _ => NotContext::AfterLeaf,
-            })
-        }
-    }
+/// The query's text on its way through [`normalize_not_clauses`]: what is changed is written, and the
+/// rest copied up to it.
+struct Rewrite<'a> {
+    query: &'a str,
+    out: String,
+    copied: usize,
 }
 
-/// Every bracket of the query that opens a leaf's span — `(`, `[` or `{` outside quotes — paired
-/// with the bracket that closes it, or with the query's length when none does. Ordered by the
-/// opening offset.
-///
-/// Brackets pair by nesting alone, whatever their kind, which is how [`not_leaf_end`] counts
-/// them. Found in one pass, so that a leaf scan steps over a group instead of walking it again:
-/// without it `NOT (NOT (NOT ...` scans the rest of the query once per level.
-fn bracket_pairs(bytes: &[u8]) -> Vec<(usize, usize)> {
-    let n = bytes.len();
-    let mut pairs = Vec::new();
-    // Indexes into `pairs` of the brackets still open.
-    let mut open = Vec::new();
-    let mut in_quote = false;
-    let mut i = 0usize;
-    while i < n {
-        let c = bytes[i];
-        if c == b'\\' {
-            i += 2;
-            continue;
-        }
-        if in_quote {
-            in_quote = c != b'"';
-            i += 1;
-            continue;
-        }
-        match c {
-            b'"' => in_quote = true,
-            b'(' | b'[' | b'{' => {
-                open.push(pairs.len());
-                pairs.push((i, n));
-            }
-            b')' | b']' | b'}' => {
-                if let Some(k) = open.pop() {
-                    pairs[k].1 = i;
-                }
-            }
-            _ => {}
-        }
-        i += 1;
+impl Rewrite<'_> {
+    /// Write `text` in place of `query[from..to]`.
+    fn replace(&mut self, from: usize, to: usize, text: &str) {
+        self.out.push_str(&self.query[self.copied..from]);
+        self.out.push_str(text);
+        self.copied = to;
     }
-    pairs
-}
-
-/// Byte offset one past the leaf a `NOT` negates, `start` pointing at its first byte.
-///
-/// A leaf is a parenthesised group, a quoted phrase, a `field:value` — where the value may
-/// itself be quoted, a bracketed range or `field:( ... )` group, all of which can contain
-/// spaces — a `field: IN [ ... ]` set, which whitespace alone would otherwise split after the
-/// colon, or a bare term. It ends at the first space or `)` outside all of those. `pairs` is
-/// [`bracket_pairs`] of the same query, so a bracket inside the leaf is stepped over in one jump.
-fn not_leaf_end(query: &str, start: usize, pairs: &[(usize, usize)]) -> usize {
-    let bytes = query.as_bytes();
-    let n = bytes.len();
-    let mut i = start;
-    let mut in_quote = false;
-    while i < n {
-        let c = bytes[i];
-        if c == b'\\' {
-            i += 2;
-            continue;
-        }
-        if in_quote {
-            in_quote = c != b'"';
-            i += 1;
-            continue;
-        }
-        match c {
-            b'"' => in_quote = true,
-            // Past the bracket that closes it — or to the end, which is where an unclosed one
-            // keeps the leaf open to.
-            b'(' | b'[' | b'{' => {
-                let close = pairs
-                    .binary_search_by_key(&i, |&(open, _)| open)
-                    .map_or(n, |k| pairs[k].1);
-                i = close.saturating_add(1);
-                continue;
-            }
-            b')' => return i,
-            c if c.is_ascii_whitespace() => break,
-            _ => {}
-        }
-        i += 1;
-    }
-    // A trailing `\` steps past the end.
-    let i = i.min(n);
-
-    // `field: IN [a b]` — the set sits behind the whitespace after the colon.
-    if i > start && bytes[i - 1] == b':' {
-        let mut p = i;
-        while p < n && bytes[p].is_ascii_whitespace() {
-            p += 1;
-        }
-        if bytes[p..].starts_with(b"IN") {
-            let mut q = p + 2;
-            while q < n && bytes[q].is_ascii_whitespace() {
-                q += 1;
-            }
-            if q < n && bytes[q] == b'[' {
-                let mut set_quote = false;
-                while q < n {
-                    match bytes[q] {
-                        b'\\' => q += 1,
-                        b'"' => set_quote = !set_quote,
-                        b']' if !set_quote => return q + 1,
-                        _ => {}
-                    }
-                    q += 1;
-                }
-                return n;
-            }
-        }
-    }
-    i
 }
 
 /// Rewrite `NOT` clauses into the boolean shapes Tantivy actually evaluates.
@@ -376,142 +227,101 @@ fn not_leaf_end(query: &str, start: usize, pairs: &[(usize, usize)]) -> usize {
 /// refused — so only the `-` rewrites apply there, and a `NOT` needing `(* -x)` is left for
 /// the parser to report.
 ///
-/// `NOT` is the operator only in uppercase at a leaf boundary, outside quotes and outside
-/// `[]`/`{}` ranges and sets, matching where the grammar reads it as one: `notes:x`,
-/// `a-NOT b` and `title:"a NOT b"` are all left alone.
+/// The operators are found by [`Lexer`], where the grammar has a leaf start: `notes:x`, `a-NOT b`,
+/// `\(NOT b` and `title:'a NOT b'` are all left alone.
 pub(crate) fn normalize_not_clauses(query: &str) -> Cow<'_, str> {
+    /// A `(` still open.
+    struct Group {
+        /// Whether a `field:(` is open here, this one or one around it.
+        in_field: bool,
+        /// Whether a `(* -` was written before it, whose `)` goes after its own.
+        negated: bool,
+    }
+
     if !query.contains("NOT") {
         return Cow::Borrowed(query);
     }
+    let mut text = Rewrite {
+        query,
+        out: String::new(),
+        copied: 0,
+    };
+    let mut groups: Vec<Group> = Vec::new();
+    let mut context = NotContext::Bare;
 
-    let bytes = query.as_bytes();
-    let n = bytes.len();
-    let mut out = String::with_capacity(query.len() + 8);
-    let mut copied = 0usize;
-    let mut i = 0usize;
-    let mut in_quote = false;
-    // Depth of `[` and `{` — inside a range or an `IN` set a `NOT` is a literal element.
-    let mut value_depth = 0usize;
-    // Per open `(`, whether it opened a `field:(` group, and how many of those are open.
-    let mut groups: Vec<bool> = Vec::new();
-    let mut field_groups = 0usize;
-    // Where each open `(* -` rewrite's `)` belongs. Its leaf is scanned in place, and leaves
-    // nest, so the innermost — the nearest end — is on top.
-    let mut closes: Vec<usize> = Vec::new();
-    // Built at the first `NOT` that needs a leaf's extent.
-    let mut pairs: Option<Vec<(usize, usize)>> = None;
+    for piece in Lexer::new(query) {
+        let operand = match piece {
+            Piece::Operand(operand) => operand,
+            Piece::Close { end } => {
+                if groups.pop().is_some_and(|group| group.negated) {
+                    text.replace(end, end, ")");
+                }
+                context = NotContext::AfterLeaf;
+                continue;
+            }
+        };
+        let Operand {
+            join,
+            signed,
+            start,
+            nots,
+            leaf,
+            span,
+            ..
+        } = operand;
+        context = match join {
+            _ if signed => NotContext::Bare,
+            Some(Join::And) => NotContext::And,
+            Some(Join::Or) => NotContext::Or,
+            None => context,
+        };
+        let written = &query[span.clone()];
 
-    while i < n {
-        while let Some(&end) = closes.last()
-            && end <= i
+        let in_field = groups.last().is_some_and(|group| group.in_field);
+        let needs_positive = matches!(context, NotContext::Bare | NotContext::Or);
+        let odd = nots % 2 == 1;
+        let mut negated = false;
+        if nots > 0
+            && leaf != Leaf::Not
+            && !matches!(written, "" | "AND" | "OR" | "IN")
+            && !written.starts_with(['+', '-'])
+            && !(in_field && needs_positive && odd)
         {
-            closes.pop();
-            out.push_str(&query[copied..end]);
-            out.push(')');
-            copied = end;
+            negated = needs_positive && odd;
+            let instead = match context {
+                _ if negated => "(* -",
+                _ if odd => "-",
+                // `NOT NOT` is the clause alone — after a leaf it needs an operator to keep its
+                // conjunction.
+                NotContext::AfterLeaf => "AND ",
+                _ => "",
+            };
+            text.replace(start, span.start, instead);
         }
-        let c = bytes[i];
-        if c == b'\\' {
-            i += 2;
-            continue;
-        }
-        if in_quote {
-            in_quote = c != b'"';
-            i += 1;
-            continue;
-        }
-        let mut advanced = false;
-        match c {
-            b'"' => in_quote = true,
-            b'[' | b'{' => value_depth += 1,
-            b']' | b'}' => value_depth = value_depth.saturating_sub(1),
-            b'(' if value_depth == 0 => {
-                let field_group = i > 0 && bytes[i - 1] == b':';
-                field_groups += usize::from(field_group);
-                groups.push(field_group);
+
+        context = NotContext::AfterLeaf;
+        match leaf {
+            Leaf::Group { field } => {
+                groups.push(Group {
+                    in_field: in_field || field,
+                    negated,
+                });
+                context = NotContext::Bare;
             }
-            b')' if value_depth == 0 => {
-                if groups.pop() == Some(true) {
-                    field_groups -= 1;
-                }
-            }
-            b'N' if value_depth == 0
-                && bytes[i..].starts_with(b"NOT")
-                && i + 3 < n
-                && bytes[i + 3].is_ascii_whitespace() =>
-            {
-                if let Some(ctx) = not_context(bytes, i) {
-                    // A run of `NOT`s negates by parity; each one must be followed by
-                    // whitespace to be the keyword at all.
-                    let mut count = 1usize;
-                    let mut p = i + 3;
-                    while p < n && bytes[p].is_ascii_whitespace() {
-                        p += 1;
-                    }
-                    while bytes[p..].starts_with(b"NOT")
-                        && p + 3 < n
-                        && bytes[p + 3].is_ascii_whitespace()
-                    {
-                        count += 1;
-                        p += 3;
-                        while p < n && bytes[p].is_ascii_whitespace() {
-                            p += 1;
-                        }
-                    }
-                    let pairs = pairs.get_or_insert_with(|| bracket_pairs(bytes));
-                    let leaf_end = not_leaf_end(query, p, pairs);
-                    let leaf = &query[p..leaf_end];
-                    let needs_positive = matches!(ctx, NotContext::Bare | NotContext::Or);
-                    if leaf.is_empty()
-                        || matches!(leaf, "AND" | "OR" | "NOT" | "IN")
-                        || leaf.starts_with(['+', '-'])
-                    {
-                        // Every `NOT` of the run negates this same leaf and is refused for the
-                        // same reason, so none is worth recounting the run from.
-                        i = p;
-                        advanced = true;
-                    } else if !(needs_positive && field_groups > 0 && count % 2 == 1) {
-                        out.push_str(&query[copied..i]);
-                        if count.is_multiple_of(2) {
-                            // `NOT NOT` is the clause alone — after a leaf it needs an
-                            // operator to keep its conjunction.
-                            if ctx == NotContext::AfterLeaf {
-                                out.push_str("AND ");
-                            }
-                        } else {
-                            match ctx {
-                                NotContext::And | NotContext::AfterLeaf => out.push('-'),
-                                _ => {
-                                    out.push_str("(* -");
-                                    closes.push(leaf_end);
-                                }
-                            }
-                        }
-                        // The leaf is scanned where it stands rather than rewritten on its own,
-                        // so a group's `NOT`s — `NOT (a AND NOT b)` — rewrite by the same rules
-                        // in the scope they sit in, and nesting costs neither stack nor a rescan.
-                        copied = p;
-                        i = p;
-                        advanced = true;
-                    }
-                }
-            }
+            _ if negated => text.replace(span.end, span.end, ")"),
             _ => {}
         }
-        if !advanced {
-            i += 1;
-        }
     }
 
-    while let Some(end) = closes.pop() {
-        out.push_str(&query[copied..end]);
-        out.push(')');
-        copied = end;
+    for _ in groups.iter().filter(|group| group.negated) {
+        text.replace(query.len(), query.len(), ")");
     }
-
-    if copied == 0 {
+    if text.copied == 0 {
         return Cow::Borrowed(query);
     }
+    let Rewrite {
+        mut out, copied, ..
+    } = text;
     out.push_str(&query[copied..]);
     Cow::Owned(out)
 }
@@ -537,6 +347,7 @@ pub(crate) fn prepare_query_parser(
     // later pass — and above all `parse_query_lenient` — is handed a character that makes its
     // element loop spin without consuming input.
     let query = fold_untokenizable_whitespace(query);
+    let query = fold_line_breaks(&query);
     let query = query.as_ref();
 
     check_depth(query)?;
@@ -817,20 +628,17 @@ fn hold_quoted_ranges(query: &str) -> (String, Vec<HeldRange>) {
     let mut out = String::with_capacity(query.len());
     let mut copied = 0usize;
     for reference in field_references(query) {
-        let start = reference.span.end + 1;
-        if start <= copied || query.as_bytes().get(reference.span.end) != Some(&b':') {
-            continue;
-        }
-        let Some((lower, upper, len)) = quoted_range_at(&query[start..]) else {
+        let value = &query[reference.value.clone()];
+        let Some((lower, upper, _)) = quoted_range_at(value) else {
             continue;
         };
         let placeholder = format!("cameoheldrange{}", held.len());
-        out.push_str(&query[copied..start]);
+        out.push_str(&query[copied..reference.value.start]);
         out.push_str(&placeholder);
-        copied = start + len;
+        copied = reference.value.end;
         held.push(HeldRange {
             placeholder,
-            written: query[start..start + len].to_string(),
+            written: value.to_string(),
             lower,
             upper,
         });
@@ -841,7 +649,7 @@ fn hold_quoted_ranges(query: &str) -> (String, Vec<HeldRange>) {
 
 /// The range opening `text` — `[a TO b]`, `{a TO b}` or the mixed pairs, or `>a`, `>=a`, `<a`,
 /// `<=a` — with its byte length, when a bound of it is quoted. A bare `*` is unbounded.
-fn quoted_range_at(
+pub(crate) fn quoted_range_at(
     text: &str,
 ) -> Option<(
     tantivy::query_grammar::UserInputBound,
@@ -1674,7 +1482,7 @@ pub(crate) fn first_unescaped_colon(token: &str) -> Option<usize> {
     None
 }
 
-/// One field name a query references, and where it sits in the query string.
+/// One field name a query references, and where it and its value sit in the query string.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FieldReference<'a> {
     /// Byte range of the name as written, escapes included.
@@ -1684,120 +1492,74 @@ pub struct FieldReference<'a> {
     pub span: std::ops::Range<usize>,
     /// The name to look the schema up by, with the query's escapes resolved.
     pub name: Cow<'a, str>,
+    /// Byte range of the value, from past the colon and any space, quotes and brackets included and
+    /// a boost left out. Empty for a `field:( ... )` group.
+    pub value: std::ops::Range<usize>,
 }
 
 /// Every field name a query references, in the order they appear.
 ///
-/// Shared so the readers of this question cannot disagree about what a query says: the shadow
-/// rewriter splices over the span, [`unresolvable_fields`] classifies the name against the
-/// schema, and the MCP layer lists the names for an agent.
+/// Shared so the readers of this question cannot disagree about what a query says: the passes
+/// that rewrite a clause splice over its spans, [`unresolvable_fields`] classifies the name against
+/// the schema, and the MCP layer lists the names for an agent.
 ///
-/// A reference is the text before the first unescaped colon of a segment, after any leading
-/// `+`, `-` or `!`, and a segment yields at most one. The rules that are not obvious:
+/// A reference is what [`Lexer`] reads as a name before a colon, so nothing inside a phrase, a
+/// range or a set is one, and of `created:2024-06-15T00:00:00Z` only `created` is.
 ///
-/// - **Only the first colon splits.** A colon occurs inside values too, so taking every
-///   name-then-colon run would read `2024-06-15T00` out of `created:2024-06-15T00:00:00Z` and
-///   `https` out of `url:https://x`.
-/// - **A segment is a whitespace token split again at `(` and `)`,** since a parenthesis ends
-///   one clause and begins another without needing a space: `AND(sha1:x)` references `sha1`.
-/// - **Only *leading* occurrence operators are stripped** — `content-type` is a name a `-` sits
-///   inside.
-/// - **Phrases, ranges and sets hold values, so nothing inside one is read.** Depth is tracked
-///   for `[`/`{` only; parentheses group clauses and deliberately do not count.
+/// Two texts the grammar searches as plain words are read here as naming a field too, so that the
+/// field is checked and the clause does not pass for one that ran: `AND(sha1:x)`, where the
+/// parenthesis hides the name, and `!title:x`, whose `!` is no operator.
 ///
 /// The result borrows from `query`, and `name` allocates only for a name that was escaped.
 pub fn field_references(query: &str) -> Vec<FieldReference<'_>> {
     let mut found = Vec::new();
-    let mut inside_phrase = false;
-    // Depth of `[ ]` and `{ }` only. Parentheses group clauses and do contain field references.
-    let mut value_depth = 0i32;
-
-    for (token_start, token) in whitespace_tokens(query) {
-        // Read before the token's own delimiters are counted, so a token that opens a range
-        // still offers the field name in front of it: `created:[2024-01-01` names `created`.
-        let readable_position = !inside_phrase && value_depth == 0;
-
-        for (offset, segment) in clause_segments(token) {
-            if readable_position
-                && let Some(reference) = leading_field_reference(segment, token_start + offset)
-            {
-                found.push(reference);
+    for piece in Lexer::new(query) {
+        let Piece::Operand(operand) = piece else {
+            continue;
+        };
+        match operand.name {
+            Some(span) => found.push(field_reference(query, span, operand.value)),
+            None if operand.leaf == Leaf::Word => {
+                found.extend(names_in_word(query, operand.value));
             }
-        }
-
-        // Then track what this token opened or closed for the tokens after it.
-        let mut escaped = false;
-        for ch in token.chars() {
-            match ch {
-                _ if escaped => escaped = false,
-                '\\' => escaped = true,
-                '"' => inside_phrase = !inside_phrase,
-                '[' | '{' => value_depth += 1,
-                ']' | '}' => value_depth = (value_depth - 1).max(0),
-                _ => {}
-            }
+            None => {}
         }
     }
-
     found
 }
 
-/// Whitespace-separated tokens with their byte offsets, which `split_whitespace` drops.
-pub(crate) fn whitespace_tokens(query: &str) -> impl Iterator<Item = (usize, &str)> {
-    query.split_whitespace().scan(0usize, |cursor, token| {
-        // The gap between tokens is whitespace alone, so the token's first occurrence at or
-        // after the cursor is its position.
-        let start = *cursor
-            + query[*cursor..]
-                .find(token)
-                .expect("tokens come from this string");
-        *cursor = start + token.len();
-        Some((start, token))
-    })
-}
-
-/// A token split at its parentheses, each piece with its offset within the token.
-///
-/// A parenthesis ends one clause and begins another without needing a space, so the pieces
-/// either side of it are separate candidates for a field reference.
-pub(crate) fn clause_segments(token: &str) -> impl Iterator<Item = (usize, &str)> {
-    let mut offset = 0;
-    token
-        .split_inclusive(['(', ')'])
-        .map(move |piece| {
-            let start = offset;
-            offset += piece.len();
-            (start, piece.trim_end_matches(['(', ')']))
-        })
-        .filter(|(_, piece)| !piece.is_empty())
-}
-
-/// The field reference a segment opens with, if it opens with one.
-///
-/// `at` is the segment's byte offset in the whole query, so the returned span is absolute.
-pub(crate) fn leading_field_reference(segment: &str, at: usize) -> Option<FieldReference<'_>> {
-    let sigils = segment.len() - segment.trim_start_matches(['+', '-', '!']).len();
-    let segment = &segment[sigils..];
-
-    // A field reference never opens a phrase, a range or a set.
-    if segment.starts_with(['"', '[', '{']) {
-        return None;
-    }
-    let colon = first_unescaped_colon(segment)?;
-    let name = &segment[..colon];
-    if name.is_empty() {
-        return None;
-    }
-
-    let start = at + sigils;
-    Some(FieldReference {
-        span: start..start + name.len(),
+fn field_reference(
+    query: &str,
+    span: std::ops::Range<usize>,
+    value: std::ops::Range<usize>,
+) -> FieldReference<'_> {
+    let written = &query[span.clone()];
+    FieldReference {
+        span,
         // Escapes are the query's, not the field's: `k8s\.node` names the field `k8s.node`.
-        name: if name.contains('\\') {
-            Cow::Owned(name.replace('\\', ""))
+        name: if written.contains('\\') {
+            Cow::Owned(written.replace('\\', ""))
         } else {
-            Cow::Borrowed(name)
+            Cow::Borrowed(written)
         },
+        value,
+    }
+}
+
+/// The references in a word the grammar reads no name in: at most one in each part between its
+/// parentheses, before the part's first colon and after any leading sign, `!` or comparison.
+fn names_in_word(
+    query: &str,
+    word: std::ops::Range<usize>,
+) -> impl Iterator<Item = FieldReference<'_>> {
+    const NOT_IN_NAME: &[char] = &['+', '-', '!', '<', '>', '=', ' '];
+    let mut end = word.start;
+    query[word].split('(').filter_map(move |part| {
+        let start = end + part.len() - part.trim_start_matches(NOT_IN_NAME).len();
+        let part_end = end + part.len();
+        end = part_end + 1;
+        let colon = start + first_unescaped_colon(&query[start..part_end])?;
+        (colon > start).then(|| field_reference(query, start..colon, colon + 1..part_end))
     })
 }
 
@@ -1894,8 +1656,11 @@ pub(crate) fn parse_exact_id_query(query: &str, schema: &IndexSchema) -> Option<
     let field_part = query[..colon].trim();
     let value_part = query[colon + 1..].trim();
 
-    // A range is the parser's: `id:>9000` names no key.
-    if value_part.contains(QUERY_SYNTAX_IN_VALUE) || value_part.starts_with(['>', '<', '[', '{']) {
+    // A range is the parser's, `id:>9000` naming no key, and so is a phrase in single quotes.
+    if value_part.contains(QUERY_SYNTAX_IN_VALUE)
+        || value_part.contains(char::is_whitespace)
+        || value_part.starts_with(['>', '<', '[', '{', '\''])
+    {
         return None;
     }
 
@@ -2019,20 +1784,21 @@ pub(crate) fn prefix_upper_bound(
     None
 }
 
-/// Split a single-term prefix clause into its term and any trailing boost.
+/// The term of a value that is a single-term prefix, `pre*`.
 ///
 /// None for the values this rewrite does not claim: a quoted value is a phrase prefix, a bare `*`
 /// a presence test, and a range or group is not a term.
-pub(crate) fn single_term_prefix(value: &str) -> Option<(&str, &str)> {
-    let (head, boost) = match value.find('^') {
-        Some(at) => value.split_at(at),
-        None => (value, ""),
-    };
-    let term = head.strip_suffix('*')?;
-    if term.contains('*') || matches!(term.chars().next()?, '"' | '[' | '{' | '(') {
+pub(crate) fn single_term_prefix(value: &str) -> Option<&str> {
+    let term = value.strip_suffix('*')?;
+    // An odd run of `\` before the `*` escapes it: a star the value holds.
+    let escapes = term.len() - term.trim_end_matches('\\').len();
+    if escapes % 2 == 1
+        || term.contains('*')
+        || matches!(term.chars().next()?, '"' | '\'' | '[' | '{' | '(')
+    {
         return None;
     }
-    Some((term, boost))
+    Some(term)
 }
 
 /// Note for a prefix clause left as the bare term because no bound was available.
@@ -2216,7 +1982,7 @@ pub(crate) fn normalize_prefix_query(
     let tantivy_schema = tantivy_index.schema();
     let mut notes = Vec::new();
 
-    let mut normalized = rewrite_clause_values(query, |name, rest| {
+    let mut normalized = rewrite_clause_values(query, |name, value| {
         let field = tantivy_schema.get_field(name).ok()?;
         let FieldType::Str(ref options) = *tantivy_schema.get_field_entry(field).field_type()
         else {
@@ -2229,9 +1995,7 @@ pub(crate) fn normalize_prefix_query(
         }
         let mut analyzer = tantivy_index.tokenizers().get(indexing.tokenizer())?;
 
-        let end = clause_value_len(rest);
-        let value = &rest[..end];
-        let (term, boost) = single_term_prefix(value)?;
+        let term = single_term_prefix(value)?;
         noted.insert((Some(name.to_string()), format!("{term}*")));
         match single_token(&mut analyzer, term) {
             // Counted after analysis, in characters: what the range walks is terms.
@@ -2244,7 +2008,7 @@ pub(crate) fn normalize_prefix_query(
                 None
             }
             Some(lower) => match prefix_upper_bound(&lower, &mut analyzer) {
-                Some(upper) => Some((format!("[{lower} TO {upper}}}{boost}"), end)),
+                Some(upper) => Some(format!("[{lower} TO {upper}}}")),
                 None => {
                     notes.push(unrewritable_prefix_note(name, value));
                     None
@@ -2293,96 +2057,43 @@ struct BarePrefix<'a> {
 ///
 /// A prefix is *qualified* by a `field:` in front of it or by an enclosing `field:( … )` group,
 /// and both are skipped: the first is the field-qualified rewrite's, the second belongs to the
-/// group's field and must not be sent to the default fields. Quotes, range and set brackets, and
-/// anything escaped are skipped too. This is a scan of the text, which is what the rewrite needs
-/// to know *where* to write; [`expand_unqualified_prefixes`] checks it against the grammar's own
-/// parse before trusting it.
+/// group's field and must not be sent to the default fields. This is a scan of the text, which is
+/// what the rewrite needs to know *where* to write; [`expand_unqualified_prefixes`] checks it
+/// against the grammar's own parse before trusting it.
 fn bare_prefixes(query: &str) -> Vec<BarePrefix<'_>> {
-    const STOPS: &[char] = &['(', ')', '[', ']', '{', '}', '"', '\''];
-
     let mut found = Vec::new();
-    // One entry per open parenthesis: whether it opened a `field:( … )` group.
+    // Per open group, whether a `field:( … )` is open there.
     let mut groups: Vec<bool> = Vec::new();
-    let mut brackets = 0usize;
-    let mut chars = query.char_indices().peekable();
-
-    while let Some(&(at, ch)) = chars.peek() {
-        match ch {
-            '"' | '\'' => {
-                chars.next();
-                let mut escaped = false;
-                for (_, inner) in chars.by_ref() {
-                    match inner {
-                        _ if escaped => escaped = false,
-                        '\\' => escaped = true,
-                        _ if inner == ch => break,
-                        _ => {}
-                    }
-                }
-            }
-            '(' => {
-                groups.push(false);
-                chars.next();
-            }
-            ')' => {
+    for piece in Lexer::new(query) {
+        let operand = match piece {
+            Piece::Operand(operand) => operand,
+            Piece::Close { .. } => {
                 groups.pop();
-                chars.next();
+                continue;
             }
-            '[' | '{' => {
-                brackets += 1;
-                chars.next();
-            }
-            ']' | '}' => {
-                brackets = brackets.saturating_sub(1);
-                chars.next();
-            }
-            _ if ch.is_whitespace() => {
-                chars.next();
-            }
-            _ => {
-                let mut end = at;
-                while let Some(&(pos, next)) = chars.peek() {
-                    if next.is_whitespace() || STOPS.contains(&next) {
-                        break;
-                    }
-                    end = pos + next.len_utf8();
-                    chars.next();
-                }
-                let token = &query[at..end];
-
-                // `field:(` opens a group whose field every literal inside it belongs to.
-                if token.ends_with(':') && query[end..].starts_with('(') {
-                    groups.push(true);
-                    chars.next();
-                    continue;
-                }
-                if brackets > 0 || groups.contains(&true) {
-                    continue;
-                }
-
-                let sign = usize::from(token.starts_with(['+', '-']));
-                let body = &token[sign..];
-                let (core, boost) = match body.find('^') {
-                    Some(caret) => body.split_at(caret),
-                    None => (body, ""),
-                };
-                let Some(term) = core.strip_suffix('*') else {
-                    continue;
-                };
-                if term.is_empty()
-                    || term.contains(['*', ':', '\\'])
-                    || term.starts_with(['!', '~', '^'])
-                {
-                    continue;
-                }
-                found.push(BarePrefix {
-                    start: at + sign,
-                    end,
-                    term,
-                    boost,
-                });
-            }
+        };
+        let in_field = groups.last() == Some(&true);
+        if let Leaf::Group { field } = operand.leaf {
+            groups.push(in_field || field);
         }
+        if in_field || operand.name.is_some() || operand.leaf != Leaf::Word {
+            continue;
+        }
+        let Some(term) = query[operand.value.clone()].strip_suffix('*') else {
+            continue;
+        };
+        if term.is_empty()
+            || term.contains(['*', ':', '\\'])
+            || term.starts_with(['!', '~', '<', '>'])
+        {
+            continue;
+        }
+        found.push(BarePrefix {
+            start: operand.value.start,
+            end: operand.span.end,
+            term,
+            boost: &query[operand.value.end..operand.span.end],
+        });
     }
     found
 }
@@ -2534,12 +2245,8 @@ pub(crate) fn normalize_facet_query(query: &str, schema: &IndexSchema) -> String
     if !schema.fields.keys().any(|name| is_facet(name)) {
         return query.to_string();
     }
-    rewrite_clause_values(query, |field, rest| {
-        if !is_facet(field) || !rest.starts_with('/') {
-            return None;
-        }
-        let end = clause_value_len(rest);
-        Some((format!("\"{}\"", &rest[..end]), end))
+    rewrite_clause_values(query, |field, value| {
+        (is_facet(field) && value.starts_with('/')).then(|| format!("\"{value}\""))
     })
 }
 
@@ -2563,15 +2270,15 @@ pub(crate) fn normalize_date_query(query: &str, schema: &IndexSchema) -> String 
     if !schema.fields.keys().any(|name| is_date(name)) {
         return query.to_string();
     }
-    rewrite_clause_values(query, |field, rest| {
+    rewrite_clause_values(query, |field, value| {
         if !is_date(field) {
             return None;
         }
         // The single literal takes whatever the other shapes leave, so it is asked last.
-        date_range_value(rest)
-            .or_else(|| date_set_value(rest))
-            .or_else(|| date_comparison_value(rest))
-            .or_else(|| date_literal_value(rest))
+        date_range_value(value)
+            .or_else(|| date_set_value(value))
+            .or_else(|| date_comparison_value(value))
+            .or_else(|| date_literal_value(value))
     })
 }
 
@@ -2698,6 +2405,29 @@ mod bare_prefix_tests {
 }
 
 #[cfg(test)]
+mod line_break_tests {
+    use super::*;
+
+    /// Between clauses, names and operators a line break is a space; in a value it is the caller's.
+    #[test]
+    fn a_line_break_is_a_space_outside_a_value() {
+        assert_eq!(
+            fold_line_breaks("rust\ntitle:go AND\r\nNOT\ttag:\nx"),
+            "rust title:go AND  NOT tag: x"
+        );
+        for query in [
+            "title:\"a\tb\"",
+            "title:'a\nb'",
+            "title:/a\tb/",
+            "title:a\\\tb",
+            "title: IN [a\nb]",
+        ] {
+            assert_eq!(fold_line_breaks(query), query);
+        }
+    }
+}
+
+#[cfg(test)]
 mod not_clause_tests {
     use super::*;
 
@@ -2736,6 +2466,70 @@ mod not_clause_tests {
     fn a_trailing_escape_ends_the_leaf_at_the_query_end() {
         assert!(normalize_not_clauses("NOT a\\").starts_with("(* -a\\"));
         assert_eq!(normalize_not_clauses("x AND NOT a\\"), "x AND -a\\");
+    }
+
+    /// After an escape a `NOT` is in the middle of a term. Read as the keyword, it opened a leaf
+    /// inside the one before it, and the rewrite cut the query backwards.
+    #[test]
+    fn a_not_behind_an_escape_is_part_of_a_term() {
+        assert_eq!(normalize_not_clauses(r"NOT \(NOT cat:"), r"(* -\(NOT) cat:");
+        assert_eq!(normalize_not_clauses(r"NOT \ NOT x"), r"(* -\ NOT) x");
+        assert_eq!(normalize_not_clauses(r"a\ AND NOT b"), r"a\ AND -b");
+        assert_eq!(normalize_not_clauses(r"\( NOT b"), r"\( -b");
+    }
+
+    /// A quote opens a phrase where a value starts, whichever quote it is, and is a letter inside
+    /// a word.
+    #[test]
+    fn a_not_is_text_in_a_phrase_and_a_keyword_after_a_quote_in_a_word() {
+        for query in [
+            "title:'a NOT b'",
+            "title:\"a NOT b\"",
+            "title: 'a NOT b'",
+            r#"title:"a \" NOT b""#,
+        ] {
+            assert_eq!(normalize_not_clauses(query), query);
+        }
+        assert_eq!(
+            normalize_not_clauses("5\" pipe NOT steel"),
+            "5\" pipe -steel"
+        );
+        assert_eq!(normalize_not_clauses("don't NOT b"), "don't -b");
+    }
+
+    /// Any text comes through every pass that reads one, and what the operators' pass leaves
+    /// is read by the grammar.
+    #[test]
+    fn no_text_breaks_the_passes() {
+        const PIECES: &[&str] = &[
+            "NOT ", "NOT ", "NOT\t", "NOT", "\\", "\\", "\"", "'", "(", "(", ")", "[", "]", "{",
+            "}", " ", " ", "\n", "a", "é", "f:", "f:(", "+", "-", "*", "/", "^2", ">", "AND ",
+            "OR ", "IN [", " TO ",
+        ];
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut below = |n: usize| {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            (state.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 33) as usize % n
+        };
+        for _ in 0..20_000 {
+            let query: String = (0..1 + below(12))
+                .map(|_| PIECES[below(PIECES.len())])
+                .collect();
+            let folded = fold_line_breaks(&query);
+            assert_eq!(folded.len(), query.len(), "{query:?}");
+            let rewritten = normalize_not_clauses(&folded);
+            for text in [query.as_str(), &rewritten] {
+                bare_prefixes(text);
+                hold_quoted_ranges(text);
+                for reference in field_references(text) {
+                    assert!(reference.span.end < reference.value.start, "{text:?}");
+                    assert!(text.get(reference.value).is_some(), "{text:?}");
+                }
+            }
+            parse_lenient(&rewritten);
+        }
     }
 
     /// A group negated by a rewrite keeps the scope it sits in: inside `field:( ... )` its own

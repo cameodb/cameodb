@@ -350,6 +350,20 @@ fn a_bare_shadow_lookup_stays_on_the_fast_path() {
     assert!(outcome.discarded.is_empty());
 }
 
+/// The lookup by key takes a bare value alone. A phrase in single quotes and a query that goes on
+/// over a line break are the parser's, as they are with `"` and a space.
+#[test]
+fn a_quoted_or_continued_shadow_clause_is_left_to_the_parser() {
+    let temp = TempDir::new().unwrap();
+    let store = store_with_shadow(&temp, "files");
+
+    for query in ["sha1:'d1'", "sha1:d1\nOR sha1:d2", "sha1:d1\tAND sha1:d1"] {
+        let outcome = store.search_documents("files", query, 10, None).unwrap();
+        assert!(outcome.discarded.is_empty(), "{:?}", outcome.discarded);
+        assert_eq!(outcome.total_hits, 1, "{query:?}");
+    }
+}
+
 /// A shadow index whose one document is keyed by `id`, so a test can choose an identifier
 /// whose spelling is the point — one carrying a colon, say.
 fn store_with_shadow_keyed(temp: &TempDir, index: &str, id: &str) -> HybridStore {

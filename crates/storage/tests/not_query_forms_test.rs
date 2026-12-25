@@ -222,6 +222,47 @@ fn not_inside_a_field_group_negates_in_its_scope() {
     );
 }
 
+/// A query laid out over lines is the query it is on one line. The grammar takes a line break for a
+/// letter of a field's name, and an operator in front of one for a word to search for.
+#[test]
+fn a_query_over_several_lines_is_the_query_on_one() {
+    let temp = TempDir::new().unwrap();
+    let store = store_with_docs(&temp, "docs");
+
+    for query in [
+        "title:rust AND tag:systems",
+        "tag:draft OR title:go",
+        "title:rust NOT tag:draft",
+        "title:rust AND NOT tag:draft",
+        "cookbook title:go",
+        "(title:rust OR title:go) AND tag:systems",
+    ] {
+        let expected = hits(&store, query);
+        for line_break in ["\n", "\r\n", "\t"] {
+            assert_eq!(
+                hits(&store, &query.replace(' ', line_break)),
+                expected,
+                "{query:?} with {line_break:?} for its spaces"
+            );
+        }
+    }
+}
+
+/// A `'` opens a phrase as a `"` does, and a quote inside a word opens nothing.
+#[test]
+fn a_not_is_told_from_text_by_the_grammars_quotes() {
+    let temp = TempDir::new().unwrap();
+    let store = store_with_docs(&temp, "docs");
+
+    assert_eq!(
+        normalized(&store, "title:'a NOT b'"),
+        "title:'a NOT b'",
+        "a phrase in single quotes holds text"
+    );
+    assert_eq!(hits(&store, "rust\" NOT tag:draft"), ["d1"]);
+    assert_eq!(hits(&store, "rust' AND NOT tag:draft"), ["d1"]);
+}
+
 /// What the pass must not touch: `NOT` inside a phrase is a word, inside a set a literal
 /// element, mid-token part of a term, and lowercase none of this at all.
 #[test]

@@ -1,10 +1,8 @@
 //! The query path must not panic — or hang — on anything a client can send.
 //!
-//! Release builds carry `panic = "abort"`, so a panic here is not a 500 — it takes the process
-//! down, and a scatter-gather sends the same query to every node holding the index. That makes
-//! the query parsers the one place where an unhandled panic is a cluster-wide outage triggered
-//! by an HTTP body. A non-terminating parse is worse still: it never panics, so nothing aborts,
-//! but it pins a search thread and grows memory without bound until the node is out of it.
+//! A panic here is caught and answered as a 500, for a query that is the caller's to write. A
+//! non-terminating parse is worse: it pins a search thread and grows memory without bound until the
+//! node is out of it, and a scatter-gather sends the same query to every node holding the index.
 //!
 //! Query text reaches three surfaces that slice it by byte offset: `field_references` hands
 //! back spans for a rewriter to splice over, and `validate_query` and `search_documents` both
@@ -289,6 +287,10 @@ fn no_hand_written_edge_case_panics_any_parser() {
         "created: IN [\u{a0}",
         "created: IN [\u{2028}2024-06-15",
         "title:\u{a0}IN[\u{3000}",
+        // A `NOT` behind an escaped bracket or space, once read as a leaf of its own.
+        "NOT \\(NOT title:",
+        "NOT \\ NOT x",
+        "NOT \\\"NOT \"a",
     ];
 
     let total_iterations = cases.len() + 1;

@@ -174,6 +174,25 @@ fn every_documented_date_literal_works_in_a_range_a_comparison_and_a_set() {
     );
 }
 
+/// The spacing, the quotes and the boost the grammar allows around a date do not keep it from
+/// being read as one.
+#[test]
+fn a_date_is_read_however_the_clause_is_laid_out() {
+    let dir = TempDir::new().unwrap();
+    let store = store_with_events(&dir);
+
+    for query in [
+        "created: 1718452800",
+        "created:1718452800^2",
+        "created:'2024-06-15T12:00:00Z'",
+        "created:> 2024-06-02 AND created:< 2024-06-30",
+        "created:[2024-06-02  TO  2024-06-30]",
+        "created:[2024-06-02\nTO 2024-06-30]",
+    ] {
+        assert_eq!(matches(&store, query), vec!["2024-06-15"], "{query:?}");
+    }
+}
+
 /// A bare date is an instant, not a day — which is why the reference says to use a range.
 ///
 /// The trap this pins is silent: `created:2024-06-15` parses, discards nothing, and returns

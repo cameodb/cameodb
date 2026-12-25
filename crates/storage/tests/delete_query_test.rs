@@ -164,6 +164,31 @@ fn a_text_clause_deletes_only_the_exact_stored_value() {
     );
 }
 
+/// A value in single quotes is that value: an operator or a colon in it is not the query's.
+#[test]
+fn a_value_in_single_quotes_is_deleted_as_written() {
+    let temp = TempDir::new().unwrap();
+    let store = store_with(
+        &temp,
+        &[
+            ("not", json!({"status": "a NOT b"})),
+            ("minus", json!({"status": "a -b"})),
+            ("colon", json!({"status": "see sha1:x"})),
+        ],
+    );
+    for (query, expected) in [
+        ("status:'a NOT b'", "not"),
+        ("status:'a -b'", "minus"),
+        ("status:'see sha1:x'", "colon"),
+    ] {
+        assert_eq!(
+            matched(&store, query),
+            (vec![expected.to_string()], 0),
+            "{query}"
+        );
+    }
+}
+
 #[test]
 fn what_a_delete_cannot_run_is_refused() {
     let temp = TempDir::new().unwrap();

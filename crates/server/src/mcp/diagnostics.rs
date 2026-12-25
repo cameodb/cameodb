@@ -139,21 +139,20 @@ pub(super) struct WholeValueClause {
     pub set: bool,
 }
 
-/// The values of an `IN [...]` set as written, quoted or bare, and the byte length of the set
-/// from its `[` to its `]`; `None` when the set does not close.
-fn set_values(set: &str) -> Option<(Vec<String>, usize)> {
+/// The values of an `IN [...]` set as written, quoted or bare; `None` when the set does not close.
+fn set_values(set: &str) -> Option<Vec<String>> {
     let mut values = Vec::new();
-    let mut chars = set.char_indices().skip(1).peekable();
-    while let Some((at, ch)) = chars.next() {
+    let mut chars = set.chars().skip(1).peekable();
+    while let Some(ch) = chars.next() {
         match ch {
-            ']' => return Some((values, at + 1)),
-            '"' => {
+            ']' => return Some(values),
+            quote @ ('"' | '\'') => {
                 let mut value = String::new();
                 loop {
                     match chars.next()? {
-                        (_, '"') => break,
-                        (_, '\\') => value.push(chars.next()?.1),
-                        (_, other) => value.push(other),
+                        end if end == quote => break,
+                        '\\' => value.push(chars.next()?),
+                        other => value.push(other),
                     }
                 }
                 values.push(value);
@@ -161,7 +160,7 @@ fn set_values(set: &str) -> Option<(Vec<String>, usize)> {
             _ if ch.is_whitespace() => {}
             _ => {
                 let mut value = ch.to_string();
-                while let Some(&(_, next)) = chars.peek() {
+                while let Some(&next) = chars.peek() {
                     if next.is_whitespace() || next == ']' {
                         break;
                     }
@@ -188,45 +187,38 @@ pub(super) fn string_value_clauses(query: &str, fields: &[FieldInfo]) -> Vec<Who
         {
             continue;
         }
-        let after_name = reference.span.end;
-        let Some(rest) = query[after_name..].strip_prefix(':') else {
+        if query[reference.value.end..].starts_with('^') {
             continue;
-        };
-        let (values, len, set) = if let Some(set) = rest
-            .trim_start()
+        }
+        let value = &query[reference.value.clone()];
+        let (values, set) = if let Some(set) = value
             .strip_prefix("IN")
             .map(str::trim_start)
             .filter(|set| set.starts_with('['))
         {
-            let Some((values, set_len)) = set_values(set) else {
+            let Some(values) = set_values(set) else {
                 continue;
             };
-            let offset = rest.len() - set.len();
-            (values, offset + set_len, true)
-        } else if let Some(quoted) = rest.strip_prefix('"') {
-            let Some(end) = quoted.find('"') else {
-                continue;
-            };
-            (vec![quoted[..end].to_string()], end + 2, false)
+            (values, true)
         } else {
-            let end = rest
-                .find(|ch: char| ch.is_whitespace() || ch == ')')
-                .unwrap_or(rest.len());
-            (vec![rest[..end].to_string()], end, false)
+            let phrase = ['"', '\'']
+                .iter()
+                .find_map(|&quote| value.strip_prefix(quote)?.strip_suffix(quote));
+            (vec![phrase.unwrap_or(value).to_string()], false)
         };
         if values.is_empty()
             || values.iter().any(|value| {
                 value.is_empty()
                     || (!set
-                        && (value.contains(['*', '^', '\\'])
-                            || value.starts_with(['[', '{', '<', '>', '(', '='])))
+                        && (value.contains(['*', '^', '\\', '"'])
+                            || value.starts_with(['[', '{', '<', '>', '=', '/', '\''])))
             })
         {
             continue;
         }
         let clause = WholeValueClause {
             field: reference.name.to_string(),
-            text: query[reference.span.start..after_name + 1 + len].to_string(),
+            text: query[reference.span.start..reference.value.end].to_string(),
             values,
             set,
         };

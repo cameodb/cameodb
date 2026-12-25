@@ -313,6 +313,21 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
 
 ### Fixed
 
+- **A query is read one way from end to end.** The passes that prepare a query found its phrases,
+  names and values each by rules of their own, which were not the search grammar's. They share one
+  reading now, the grammar's:
+  - **A query can be written over several lines.** A line break or a tab was taken for a letter of the
+    field name after it, so `rust` and `title:go` on two lines asked for a field that does not
+    exist, and an `AND`, `OR` or `NOT` at the end of a line was searched for as a word.
+  - **A value in single quotes is that value.** `title:'a NOT b'` was changed to `title:'a -b'`, for a
+    delete by query too; a name and a colon inside one were taken for a field; and `id:'x'` looked
+    for a document whose id has the quotes in it.
+  - **A quote inside a word opens nothing.** In `5" pipe NOT steel` everything after the `"` was
+    taken for a phrase, and the `NOT` with it.
+  - **A `NOT` behind an escaped bracket or space is part of the term.** `NOT \(NOT x` was a `500`.
+  - **A date is read with a space after its colon, in single quotes and with a boost**:
+    `created: 2024-06-15` and `created:2024-06-15^2` were dropped as invalid.
+  - `path:/a OR path:/b`, two paths that need quotes, is reported as two dropped clauses, not one.
 - **`GET /_indexes` is answered by the node asked.** On a cluster the request went to every node and
   all but one answer was thrown away, so a listing took as long as the slowest peer, and could be
   another node's when this one's failed. `GET /_cluster/_indexes` asks them all, as before.

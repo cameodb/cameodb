@@ -67,6 +67,22 @@ fn regex_len(rest: &str) -> Option<usize> {
     None
 }
 
+/// Bytes of the path `text` opens with, or `None` when that is a regex literal: one whose closing
+/// slash is followed by whitespace, a `)` or the end. A path is a word, and ends as one does.
+pub(crate) fn path_len(text: &str) -> Option<usize> {
+    let ends = |c: char| c.is_whitespace() || c == ')';
+    if regex_len(text).is_some_and(|end| text[end..].chars().next().is_none_or(ends)) {
+        return None;
+    }
+    let mut escaped = false;
+    let end = text.find(|c: char| {
+        let end = !escaped && ends(c);
+        escaped = !escaped && c == '\\';
+        end
+    });
+    Some(end.unwrap_or(text.len()))
+}
+
 /// Find each value that opens with `/` and is not a regex literal: its closing slash is followed
 /// by more value, or it has none.
 pub(crate) fn separate_path_values(query: &str, schema: &IndexSchema) -> PathValues {
@@ -76,8 +92,8 @@ pub(crate) fn separate_path_values(query: &str, schema: &IndexSchema) -> PathVal
         return out;
     }
     let mut next = 0usize;
-    let text = rewrite_clauses(query, |field, rest| {
-        if !rest.starts_with('/') {
+    let text = rewrite_clauses(query, |field, value| {
+        if !value.starts_with('/') || path_len(value).is_none() {
             return None;
         }
         // A facet is a path, `cat:/electronics/phones`, and has its own rewrite.
@@ -88,21 +104,6 @@ pub(crate) fn separate_path_values(query: &str, schema: &IndexSchema) -> PathVal
         {
             return None;
         }
-        let end = match regex_len(rest) {
-            Some(end) => {
-                let after = &rest[end..];
-                if after.is_empty() || after.starts_with(|c: char| c.is_whitespace() || c == ')') {
-                    return None;
-                }
-                end + after
-                    .find(|c: char| c.is_whitespace() || c == ')')
-                    .unwrap_or(after.len())
-            }
-            None => rest
-                .find(|c: char| c.is_whitespace() || c == ')')
-                .unwrap_or(rest.len()),
-        };
-        let value = &rest[..end];
         next += 1;
         let placeholder = format!("pathvalue{next}");
         out.notes.push(format!(
@@ -112,7 +113,7 @@ pub(crate) fn separate_path_values(query: &str, schema: &IndexSchema) -> PathVal
         ));
         out.dropped.insert((field.to_string(), placeholder.clone()));
         out.written.push((placeholder.clone(), value.to_string()));
-        Some((None, placeholder, end))
+        Some((None, placeholder))
     });
     out.text = text;
     out

@@ -127,6 +127,39 @@ fn spans_locate_the_name_within_the_whole_query() {
     assert_eq!(&query[references[1].span.clone()], "created");
 }
 
+/// A value is what follows the colon and any space, as the grammar reads it: to the quote that
+/// closes it, through a range or a set, and without a boost.
+#[test]
+fn a_value_ends_where_the_grammar_ends_it() {
+    let values = |query| -> Vec<&str> {
+        field_references(query)
+            .into_iter()
+            .map(|reference| &query[reference.value])
+            .collect()
+    };
+    assert_eq!(values("a:x^2 AND b: y"), ["x", "y"]);
+    assert_eq!(
+        values(r#"a:"x \" y:z" b:'it NOT c:d'"#),
+        [r#""x \" y:z""#, "'it NOT c:d'"]
+    );
+    assert_eq!(
+        values("a:[1 TO 2} b: IN [x 'y ]'] c:>=3"),
+        ["[1 TO 2}", "IN [x 'y ]']", ">=3"]
+    );
+    assert_eq!(
+        values("a:/x y/ b:/usr/lib c:(d)"),
+        ["/x y/", "/usr/lib", ""]
+    );
+}
+
+/// A quote inside a word is a letter, so what follows is read on.
+#[test]
+fn a_quote_inside_a_word_opens_no_phrase() {
+    assert_eq!(names("5\" title:rust \"a\" body:x"), ["title", "body"]);
+    assert_eq!(names("don't title:rust"), ["title"]);
+    assert_eq!(names("title:'see sha1:x'"), ["title"]);
+}
+
 /// Degenerate shapes yield nothing rather than an empty name or a panic.
 #[test]
 fn a_colon_with_no_name_in_front_of_it_is_not_a_reference() {

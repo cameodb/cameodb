@@ -24,9 +24,7 @@ use tantivy::schema::FieldType;
 
 use crate::QueryPolicy;
 use crate::ghost_fn::GhostFn;
-use crate::query::{
-    TRIGRAM, TRIGRAM_WIDTH, clause_value_len, prefix_upper_bound, rewrite_clauses, single_token,
-};
+use crate::query::{TRIGRAM, TRIGRAM_WIDTH, prefix_upper_bound, rewrite_clauses, single_token};
 use crate::schema::{FieldDef, IndexSchema, TantivyFieldType};
 
 /// What the pass made of a query.
@@ -50,17 +48,13 @@ enum Wildcard<'a> {
     Infix(&'a str),
 }
 
-/// Read `value` as a leading wildcard: `*suffix` or `*infix*`, with an optional `^boost`.
+/// Read `value` as a leading wildcard: `*suffix` or `*infix*`.
 ///
 /// `None` for anything else, left to the passes after this one: a value not opening with `*`, `*`
 /// alone (a presence test), an inner `*` (`*a*b`), a quoted, grouped or bracketed value, an escape,
 /// and a fuzzy `~`.
-fn leading_wildcard(value: &str) -> Option<(Wildcard<'_>, &str)> {
-    let (core, boost) = match value.find('^') {
-        Some(at) => value.split_at(at),
-        None => (value, ""),
-    };
-    let rest = core.strip_prefix('*')?;
+fn leading_wildcard(value: &str) -> Option<Wildcard<'_>> {
+    let rest = value.strip_prefix('*')?;
     if rest.contains(['\\', '~', '"', '\'', '(', ')', '[', ']', '{', '}', ':']) {
         return None;
     }
@@ -71,7 +65,7 @@ fn leading_wildcard(value: &str) -> Option<(Wildcard<'_>, &str)> {
     let text = match shape {
         Wildcard::Suffix(text) | Wildcard::Infix(text) => text,
     };
-    (!text.is_empty() && !text.contains('*')).then_some((shape, boost))
+    (!text.is_empty() && !text.contains('*')).then_some(shape)
 }
 
 /// The tokenizer a built text or string column is analysed by.
@@ -236,10 +230,8 @@ pub(crate) fn answer_leading_wildcards(
             dropped,
         };
     }
-    let text = rewrite_clauses(query, |field, rest| {
-        let end = clause_value_len(rest);
-        let value = &rest[..end];
-        let (shape, boost) = leading_wildcard(value)?;
+    let text = rewrite_clauses(query, |field, written| {
+        let shape = leading_wildcard(written)?;
         let def = schema.fields.get(field)?;
         if !matches!(
             def.field_type,
@@ -251,9 +243,8 @@ pub(crate) fn answer_leading_wildcards(
         if def.tokenizer.as_deref() == Some(TRIGRAM) && matches!(shape, Wildcard::Suffix(_)) {
             return None;
         }
-        let written = value.strip_suffix(boost).unwrap_or(value);
         match answer(schema, index, policy, field, def, written, shape) {
-            Ok((target, clause)) => Some((Some(target), format!("{clause}{boost}"), end)),
+            Ok((target, clause)) => Some((Some(target), clause)),
             Err(note) => {
                 if !notes.contains(&note) {
                     notes.push(note);
@@ -347,16 +338,10 @@ mod tests {
     fn a_leading_wildcard_is_read_from_its_value() {
         assert_eq!(
             leading_wildcard("*Reloader"),
-            Some((Wildcard::Suffix("Reloader"), ""))
+            Some(Wildcard::Suffix("Reloader"))
         );
-        assert_eq!(
-            leading_wildcard("*load*^2"),
-            Some((Wildcard::Infix("load"), "^2"))
-        );
-        assert_eq!(
-            leading_wildcard("*.rs"),
-            Some((Wildcard::Suffix(".rs"), ""))
-        );
+        assert_eq!(leading_wildcard("*load*"), Some(Wildcard::Infix("load")));
+        assert_eq!(leading_wildcard("*.rs"), Some(Wildcard::Suffix(".rs")));
         for not_one in [
             "*", "**", "*a*b", "a*", "*a\\*", "\"*a\"", "*a~1", "*a:b", "",
         ] {

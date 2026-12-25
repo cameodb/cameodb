@@ -46,6 +46,7 @@ mod index_state;
 mod json_sort;
 mod layout;
 mod leading_wildcard;
+mod lexer;
 mod matched;
 mod merge;
 mod metrics;
