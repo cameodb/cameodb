@@ -10766,16 +10766,49 @@ quotes, escapes, brackets and operators through every pass, and by named cases a
   | bulk of 4,000, concurrency 8 | 263,874 docs/s | 262,445 docs/s | −0.5% |
   | search over 500,000 documents, concurrency 12 | 1,292/s | 1,282/s | −0.8% |
 
-  Three nodes, `cluster_probe.py`'s loads through every node at once:
+  Three nodes, `cluster_probe.py`'s loads through every node at once, eight rounds with each image first
+  as often as the other, each node on a disk of its own (6 GB on a loop device):
 
-  | Load | 0.3.11 | this code | |
-  |---|---|---|---|
-  | single writes | 1,582/s | 1,503/s | −5.0% |
-  | bulk of 30 | 255/s | 242/s | −5.4% |
-  | searches | 3,669/s | 3,646/s | −0.6% |
+  | Load | File system | 0.3.11 | this code, with AA14 | |
+  |---|---|---|---|---|
+  | single writes | ext4 | 1,390/s | 1,409/s | +1.4% |
+  | bulk of 30 | ext4 | 199/s | 200/s | +0.4% |
+  | single writes | XFS | 1,315/s | 1,380/s | +4.9% |
+  | bulk of 30 | XFS | 200/s | 198/s | −0.8% |
+  | single writes | memory, four rounds | 5,339/s | 5,351/s | +0.2% |
+  | bulk of 30 | memory, four rounds | 2,129/s | 2,127/s | −0.1% |
 
-  The cluster's writes are slower in every round. AA1–AA8 are not why: against an image of `66a50a5`, the
-  code just before them, the same loads give +1.0%, −1.6% and −0.2%. So it came with what 0.4.0 carried by
-  then; which part was not measured.
+  No difference shows: on ext4 the rounds of the two images cover the same range, 1,359–1,439/s and
+  1,380–1,435/s, and on XFS both spread by about 25%. Flushes per operation are the same (1.86 and
+  8.4 on ext4). Searches, over four rounds: 3,669/s and 3,646/s, −0.6%.
+
+  This entry first said that a cluster's writes were 5% slower and bulks 5.4%. That was four rounds on
+  Docker volumes, which are btrfs on the machine used, and there every version runs at one of two
+  speeds, near 1,600 or near 1,200 writes a second, for a round at a time. Four rounds of that do not
+  tell versions apart. The one-node figures above come from the same kind of volume. **A write
+  benchmark belongs on ext4 or XFS,** which are also what to run the database on.
 
 Not run: Windows, an amd64 package, and `remote-sources` on musl. They belong to the release build.
+
+### AA14 — A node its peers could not find
+
+✅ **Done 2026-12-25**, `37a9ca1`. Found while looking for a difference AA12 had measured: in one round the
+cluster refused every write to a new index with `503`, "remote orchestrator for node … not found",
+and every node's health said `green`.
+
+- **Cause:** a node dialed its seeds right after `listen_on`, which only starts the listener; the address is
+  known when the swarm is first driven. With a connection up before that, identify told the peer an
+  empty address list. A peer cannot route to a node without an address, so its lookup of the node's
+  orchestrator found nothing until identify ran again after its five minutes. The cluster failed when
+  both peers were told none; with one of them told, the other finds the node through it.
+- **How often:** of clusters of three started together, 1 of 268 on this code before the change and 1 of
+  1,157 on 0.3.11, which has the same fault. That one refused writes for 299.5 s.
+- **Change:** the start waits for the listener's address, five seconds at most, and then dials; and
+  identify pushes a change of the listen addresses to the connected peers.
+- **Checked:** a test in which a peer is met before the node listens fails without the push. In
+  containers, a node restarted over and over with a seed list of 61, which widens the window: 4 of 89
+  introductions without an address before the change, 4 of 38 on 0.3.11, 0 of 162 after it. The cluster
+  suite passes, 59 of 59.
+
+What was seen beside it, an identity sent in the wrong field and a health that does not see such a peer, is
+[AA15](../ROADMAP.md#aa15--what-a-node-says-of-itself-and-health-of-its-peers).
