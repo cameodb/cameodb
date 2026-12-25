@@ -39,7 +39,7 @@ engine fit source code and other structured text: Y1 (the `code` analyzers), Y2 
 What 0.4.0 carries was set on 2026-12-22, under
 [After 0.3.11](#after-0311-2026-12-07): F13 and R4–R12, without the mirror, which follows in 0.4.x.
 [Z. The system store](#z-the-system-store-and-what-it-serves--partial), opened 2026-12-23, joined it that day: editable MCP texts and answers, and Studio served by the node.
-[AA. Pre-0.4.0 whole-code review](#aa-pre-040-whole-code-review--partial), taken 2026-12-24, filed twelve items: AA1, nine defects, is done, and AA2 and AA12 are proposed for 0.4.0.
+[AA. Pre-0.4.0 whole-code review](#aa-pre-040-whole-code-review--partial), taken 2026-12-24, filed twelve items: what answered wrongly (AA1–AA8) is fixed, and AA12, the suites and the benchmark run again, is left for 0.4.0.
 
 ## How to read this file
 
@@ -92,7 +92,7 @@ on one.
 | V — Cluster HA | ◐ Partial | V1–V13, opened 2026-11-08; V1 (a node bringing new shards refused) and V13 (a node moved to another machine) done 2026-11-09, with OB26, O4 and N17's cluster items, in 0.3.10. A cluster is partitioned (`replication_factor = 1`, today's behaviour, for systems that are not critical or whose HA is in the hardware) or replicated; two nodes are partitioned or a mirror. Phase 1, HA: the mirror — document versions, the change stream, the copy operation (V2–V5), with the schema round working with a peer down (OB26's bootstrap is done); no shard placement needed. Phase 2, a robust partitioned cluster: N11, then cluster metadata on a quorum of voters with a single-key compare-and-set, no Raft log, and shards owned by the cluster (V6–V8). Phase 3: move, drain, rebalance (V10) and replication with fewer copies than nodes (V9). Phase 4: online reindex and splitting (V11, V12) |
 | U — Post-0.3.9 features | ✅ Done, released in 0.3.10 on 2026-11-15 | U3, `raw_fold` — a whole value matched in any case, diacritics folded — done 2026-11-09, in 0.3.10. U1, CJK analyzers — `cjk` (characters and character pairs, so Chinese, Japanese and Korean are searchable by word) and `cjk_fold` (traditional Chinese folded to simplified first, so a query in either script finds both) — done 2026-11-06. U2, Japanese and Korean folds — `cjk_ja_fold` (old-style kanji to new) and `cjk_ko_fold` (Hanja to Hangul, with the initial-sound rule) — done 2026-11-06 |
 | Z — The system store, and what it serves | ◐ Partial | Z1–Z7, opened 2026-12-23. Done the same day: Z1 (a web page kept off a node without keys), Z2 (the system indexes and the node's own settings store), Z3 (MCP texts edited with `cameodb mcp`) and Z4 (answer shapes set for all indexes, and per index where one differs, with `cameodb mcp shape`). Z5 (Studio served by the node, with pages for the MCP texts and answer shapes, its files changed with `cameodb studio`) done 2026-12-24. Z6 (saved queries as MCP tools) is later; Z7 (a notebook) is an experiment in its own repository first |
-| AA — Pre-0.4.0 whole-code review | ◐ Partial | AA1–AA12, opened 2026-12-24. AA1, nine defects in what 0.4.0 carries, done 2026-12-25: a short query that stopped a node, a cluster's search that lost its marks, a switch set to `on` read as off, and six more. Proposed for 0.4.0: AA2, two queries answered with the wrong status, and AA12, the suites and the benchmark run again on the final code. After it: AA10, the large files split in commits that only move code, then one lexer for the query text (AA3) and the smaller defects and copies by area — MCP and SDK answers, the cluster, key files, routes, storage, the shell (AA4–AA9); AA11, the documents |
+| AA — Pre-0.4.0 whole-code review | ◐ Partial | AA1–AA13, opened 2026-12-24. Done 2026-12-25: AA1, nine defects in what 0.4.0 carries — a short query that stopped a node, a cluster's search that lost its marks, a switch set to `on` read as off, and six more — and AA2–AA8, everything else the review found that answered wrongly: queries read by one lexer, lost answers of a peer, MCP describing one node of a cluster, key files checked before they are written, refusals in one form, damage and sizes said wrongly. For 0.4.0: AA12, the suites and the benchmark run again on the final code. After it: AA10, the large files split in commits that only move code; the shell (AA9), the documents (AA11) and the copies that are left (AA13) |
 | X — Stored documents, compressed | ✅ Done, released in 0.3.10 on 2026-11-15 | X1 done 2026-11-13: a document row in a shard's `store.redb` is LZ4-compressed against a 64 KB dictionary of the index's first documents, append-only so every row stays readable as it fills. Text rows take 29–61% of their bytes, bulk ingest +20%, search and single writes unchanged; `cameodb compact --rewrite` compresses what a node wrote before. 0.3.9 cannot read what 0.3.10 then writes. X2 done 2026-11-14: `[storage] document_compression = "lz4"` (default) or `"zstd"` (level 1), per node, for writes only — rows of both kinds are always read; prose rows 45% of their bytes against LZ4's 61%; dictionary size, level, frame and trained dictionaries measured |
 | Y — Indexing posture: code, substrings, regex and JSON | ✅ Done, released in 0.3.11 on 2026-11-30 | Y1, the `code`, `code_ident` and `code_stem` analyzers, done 2026-11-28. Y2, the `trigram` and `default_fold` analyzers, done 2026-11-28. Y3, ghost functions — `reverse`, `basename`, `dirname`, `extension`, `host` — done 2026-11-28. Y4, leading wildcards answered from ghosts, done 2026-11-28. Y5, term regex, and Y6, grep over stored text, done 2026-11-29. Y8, a wide json field listed a part at a time, done 2026-11-28. Y7, the code index loader with C and C++, done 2026-11-29. Y9, MCP search answers shaped for the agent, and Y10, several searches per call and `chars`, done 2026-11-29; the group archived 2026-11-30. |
 | W — Mixed-workload review | ✅ Done, released in 0.3.10 on 2026-11-15 | W1–W7 done 2026-11-13: a review of one node taking searches, bulk and single writes and deletes by query together. One bug (an index lost its idle commit when its shard's writer thread was replaced), one cadence regression (the operation backstop committed ahead of the interval under bulk), a delete by query that paid a store lookup per match on any index under ingestion, unserialized reader reloads, admission at the door that let one kind of request take every permit, and a worker that stopped serving reads behind its limit of set-aside writes |
@@ -645,17 +645,18 @@ first written down here, so the chronology stays visible under the cost ordering
 | [Z6](#z6--saved-queries-as-mcp-tools) | Saved queries as MCP tools — not in 0.4.0 | — | 2026-12-23 | 📋 |
 | [Z7](#z7--a-notebook-on-the-system-store) | A notebook on the system store — an experiment first | — | 2026-12-23 | 📋 |
 | [AA1](docs/ROADMAP-ARCHIVE.md#aa1--nine-defects-in-what-040-carries) | Nine defects in what 0.4.0 carries — found by the review, one commit each; done 2026-12-25 | — | 2026-12-24 | ✅ |
-| [AA2](#aa2--two-queries-answered-with-the-wrong-status) | Two queries answered with the wrong status — a `NOT` after an escaped bracket, and a refusal on an index only some shards hold; proposed for 0.4.0 | — | 2026-12-24 | 📋 |
-| [AA3](#aa3--the-query-text-read-by-one-lexer) | The query text read by one lexer | — | 2026-12-24 | 📋 |
-| [AA4](#aa4--answers-that-say-less-than-the-node-knows) | Answers that say less than the node knows — MCP, the HTTP search body, the SDK's types | — | 2026-12-24 | 📋 |
-| [AA5](#aa5--the-cluster-says-what-is-confirmed) | The cluster says what is confirmed — with N11 | — | 2026-12-24 | 📋 |
-| [AA6](#aa6--a-key-file-is-validated-then-written) | A key file is validated, then written | — | 2026-12-24 | 📋 |
-| [AA7](#aa7--one-place-for-what-a-route-is-and-how-it-refuses) | One place for what a route is and how it refuses | — | 2026-12-24 | 📋 |
-| [AA8](#aa8--storage-sizes-recovery-and-reading-rows) | Storage: sizes, recovery and reading rows | — | 2026-12-24 | 📋 |
+| [AA2](docs/ROADMAP-ARCHIVE.md#aa2--two-queries-answered-with-the-wrong-status) | Two queries answered with the wrong status — a `NOT` after an escaped bracket, and a refusal on an index only some shards hold; done 2026-12-25 | — | 2026-12-24 | ✅ |
+| [AA3](docs/ROADMAP-ARCHIVE.md#aa3--the-query-text-read-by-one-lexer) | The query text read by one lexer; done 2026-12-25 | — | 2026-12-24 | ✅ |
+| [AA4](docs/ROADMAP-ARCHIVE.md#aa4--answers-that-say-less-than-the-node-knows) | Answers that say less than the node knows — MCP, the HTTP search body, the SDK's types; done 2026-12-25 | — | 2026-12-24 | ✅ |
+| [AA5](docs/ROADMAP-ARCHIVE.md#aa5--the-cluster-says-what-is-confirmed) | The cluster says what is confirmed — with N11; done 2026-12-25 | — | 2026-12-24 | ✅ |
+| [AA6](docs/ROADMAP-ARCHIVE.md#aa6--a-key-file-is-validated-then-written) | A key file is validated, then written; done 2026-12-25 | — | 2026-12-24 | ✅ |
+| [AA7](docs/ROADMAP-ARCHIVE.md#aa7--one-place-for-what-a-route-is-and-how-it-refuses) | One place for what a route is and how it refuses; done 2026-12-25 | — | 2026-12-24 | ✅ |
+| [AA8](docs/ROADMAP-ARCHIVE.md#aa8--storage-sizes-recovery-and-reading-rows) | Storage: sizes, recovery and reading rows; done 2026-12-25 | — | 2026-12-24 | ✅ |
 | [AA9](#aa9--the-shell-reads-the-command-lines-grammar) | The shell reads the command line's grammar | — | 2026-12-24 | 📋 |
 | [AA10](#aa10--the-large-files-split-in-commits-that-only-move-code) | The large files, split in commits that only move code — right after the release | — | 2026-12-24 | 📋 |
 | [AA11](#aa11--what-the-documents-and-comments-say) | What the documents and comments say | — | 2026-12-24 | 📋 |
 | [AA12](#aa12--the-checks-before-040-is-cut) | The checks before 0.4.0 is cut — proposed for 0.4.0 | — | 2026-12-24 | 📋 |
+| [AA13](#aa13--the-copies-aa4-to-aa8-left) | The copies AA4 to AA8 left — after the release | — | 2026-12-25 | 📋 |
 
 ---
 
@@ -3440,197 +3441,28 @@ and the key ring as the only authority on keys at start, on reload and in `check
 **N and O, read against the code on the same day.** Nothing open there was closed unrecorded. N11 is
 partly closed: an index delete now has a deadline and the shared lookup, but the lookup, ask and
 answer are still written at six sites, and the router and the coordinator have a way of their own
-each. N13's `run_change` has grown, to 424 lines of code and 19 releases by hand, and two of its
-exits do not release at all. N14, N15's node, writer-thread and bulk halves, N17's client items and
+each. N13's `run_change` has grown, to 424 lines of code and 19 releases by hand; two of its exits
+release nothing, which is right, as a node lets go of the index when it applies the change. N14, N15's node, writer-thread and bulk halves, N17's client items and
 O6 stand as filed. The slice N15 names in the writer thread is gone. Two rules of its *Smaller
 owners* have since drifted: with two or more nodes missing, one of the three health rules says
 `Degraded` where the others say `Failed`.
 
-**The order.** AA2 is small and answers a query wrongly, so it is proposed for 0.4.0, with AA12.
-AA10's moves come right after the release, while nothing else is open on those files. AA3 to AA9
-follow on the smaller files, and those that touch a write path (N11, N15's bulk half, AA5) before the
+**The order.** What answered wrongly in AA2 to AA8 is fixed, one commit each, and archived; what those
+items listed as copies and structure is [AA13](#aa13--the-copies-aa4-to-aa8-left). AA12 is what is left
+before 0.4.0. AA10's moves come right after the release, while nothing else is open on those files.
+AA9 and AA13 follow on the smaller files, and what touches a write path (N11, N15's bulk half) before the
 mirror (V2–V5), which would otherwise be written into both copies. N15's engine as the single owner of
 the node's state is the one step with real risk: it gets the full cluster suite and a write
 benchmark of its own.
 
 - ✅ [**AA1 — Nine defects in what 0.4.0 carries**](docs/ROADMAP-ARCHIVE.md#aa1--nine-defects-in-what-040-carries)
-
-### AA2 — Two queries answered with the wrong status
-
-📋 **Planned, proposed for 0.4.0.** Both checked on a running node; both were there before this cycle.
-
-- **A `NOT` after an escaped bracket or space is a `500`.** `NOT \(NOT cat:` and `NOT \ NOT x` panic in
-  `normalize_not_clauses`: `not_context` takes the escaped character for the end of a clause, so
-  the second `NOT` opens a leaf inside the first one's and a slice runs backwards. The panic is
-  caught and the node goes on. **Change:** a `NOT` right after an escape is in the middle of a term,
-  and is not the keyword. A few lines, and a test over random texts of quotes, escapes, brackets and
-  `NOT`, which is what found it.
-- **A refused query is a `200` with no hits, on an index that only some of a node's shards hold.** A
-  shard without the index answers "nothing found" and counts as one that ran the query, so
-  `no_shard_answered` sees a success beside the refusals. An index of one document asked a query 100
-  levels deep answers `200`, `failed: 1`, the reason in `errors`; the same query on an index in both
-  shards is a `400`. **Change:** a shard that holds nothing of the index says so, and the refusal is
-  decided among those that do.
-
-### AA3 — The query text read by one lexer
-
-📋 **Planned.** The query is read by hand in seven places in `query.rs` beside `nesting.rs`:
-`clause_value_len`, `bracket_pairs`, `not_leaf_end`, `normalize_not_clauses`, `field_references`,
-`hold_quoted_ranges` and `bare_prefixes`. They disagree with the grammar and with each other
-(reported, but for AA2's panic):
-
-- *Single quotes.* The grammar reads `'…'` as a phrase; of these only `bare_prefixes` does. So
-  `title:'a NOT b'` is rewritten to `title:'a -b'`, another value on a `string` field, for a delete by
-  query too, and `title:'see sha1:x'` is refused there for a field `sha1`.
-- *A quote inside a word.* They open a phrase at any `"`; the grammar only where a value starts. In
-  `5" pipe NOT steel` the `NOT` is left as it was, and a clause like that matches nothing.
-- *Escapes.* `clause_value_len` ends a value at `\"`.
-
-`nesting.rs`, new with AA1, reads the text by the grammar's own rules and is held to it by a test over
-random texts. **Change:** make its scan the lexer: phrases, ranges, sets, regexes, groups, operators
-and words, each with its place in the text. Every pass reads those, one pass moved per commit.
-First decide how a `'` inside a word (`don't`) is read. About 200 lines new and 200 gone.
-
-### AA4 — Answers that say less than the node knows
-
-📋 **Planned.** MCP, the HTTP search body and the SDK's types.
-
-- **MCP describes one node and searches all of them** (checked). `list_indexes`, `describe_index` and
-  the catalogue totals read this node's own listing, and `search_index` asks the cluster, so an
-  index can be "not found" to one and answered by the other, and `document_count` is one node's
-  share. **Change:** the three read the cluster's listing, once AA5 has it carry every field; or the
-  tool descriptions say whose numbers these are.
-- **`search_across_indexes` with a different sort for each index merges under the first one**
-  (checked), so an index without a sort lands behind all the others and can fall off the page.
-  **Change:** refuse sorts that differ, since an agent cannot see that the order is wrong. The
-  federated answer also loses `schema_divergence` (reported).
-- **The two MCP searches are copies** that have drifted apart in this way (reported): the retry with
-  whole documents, the suggestions for a missing field, and "an argument wins over the inline
-  clause", which the two HTTP handlers write as well. **Change:** one struct for what a search asks,
-  filled in once, so a new option has one place to go.
-- **A misspelt option in an HTTP search is ignored** (checked: `{"limt": 1}` is a `200`), where MCP
-  refuses it. **Change:** `deny_unknown_fields` on types of the request alone, as storage's own also
-  travel between nodes of different versions. A client that sends extra keys will get a `400`:
-  a note in the changelog.
-- **`validate_query` contradicts the parser it calls** (checked). Any word `return` or `limit` is taken
-  for the clause, and quotes and brackets are counted raw, so a phrase holding a `(` is
-  "unbalanced" beside `parses: true`. **Change:** read what `parse_query_keywords` found, and say
-  nothing of balance where the engine parsed the query.
-- **The SDK's types drop fields the node sends** (checked for the first), so the client cannot print them:
-  `HealthResponse` lacks `degraded`, which is what names the reason for a yellow; the dispatch and
-  memory reports, the listing (`tenant`, `default_fields`) and the config (`thumbprint`) lack others.
-  **Change:** now, keep unknown fields with `#[serde(flatten)]`, as the newer types do; then
-  [N14](#n14--typed-boundaries-the-wire-the-errors-the-index-name)'s shared types, which gain
-  `RateLimits`, `AnswerShape`, the key, tenant and group views, `MetricsSpec` and `GrepSpec`.
-- **Discovery reads more than it is asked for** (reported): `describe_index` lists every index to find
-  one, `get_catalog_stats` returns every field of every index as "totals", and `validate_query` can
-  read the schema twice.
-- **A malformed JSON-RPC request** is answered with an error inside an error, without its id
-  (reported).
-
-### AA5 — The cluster says what is confirmed
-
-📋 **Planned**, with [N11](#n11--one-way-to-reach-a-peer), which most of these are cases of.
-
-- **A send with no answer is reported as never sent** (checked). `remote_answer` turns every error but the
-  peer's own into "could not be reached", while a connection closed or timed out after the message
-  left says nothing about whether it ran; the router then sends the operation again. **Change:** those
-  are `Unanswered`, as a peer that runs out of time is, and are not sent twice.
-- **An index delete goes to the peers met since this start** (checked), and a search counts the expected
-  ones too (OB25). A node restarted while a peer is down answers that the index is deleted
-  everywhere it was held. **Change:** one list of members for both, and the delete is not confirmed
-  without all of them.
-- **The first write to a new index loses its request clock** (checked): the task that asks the peers for a
-  schema is spawned outside the request's scope, so what it forwards carries a fresh budget (O4).
-- **One error, two verdicts** (checked). `is_caller_error` calls every `NoShardAnswered` the caller's fault,
-  `verdict()` only those that are. When every shard of the receiving node fails, the whole cluster's
-  search fails, where a peer in that state is counted and the rest is answered. **Change:** the first
-  asks the second.
-- **The cluster's listing drops what a node's has** (checked): `tenant`, `default_fields` and
-  `default_fields_truncated`, as the merge builds each index again by hand. **Change:** one type with
-  a `merge`, for both listings.
-- **Who owns a shard** (checked): each write forwarded alone copies the whole shard map to read one entry,
-  a coordinator that does not answer reads as "nobody owns it", and both refusals are a `500` though
-  one says to retry. **Change:** ask for the owners of the shards at hand; answer `503`.
-- **The worker gauges are raised after the job is sent** (checked in the code, not seen happen). A job that
-  is done first leaves `outstanding`, which admission reads, one too high for good. **Change:** count
-  first, take back on failure; and `try_send` is `try_send_affine` without a shard.
-- **`broadcasts_total` and `broadcast_failures` are counted and shown nowhere** (checked). Report them in
-  `/_admin/workers`, or drop them.
-- **Reading a schema on the actor's lane** does not ask the peers, where the worker's lane does
-  (reported); it answers when the pool is closed or full.
-
-### AA6 — A key file is validated, then written
-
-📋 **Planned.** The managed key, tenant and group files (R2, R6).
-
-- **Written first, validated after** (checked). `commit` writes the file, reloads, and puts the old one back
-  if the reload refuses it; a node that stops in between does not start again. `delete_tenant` has a
-  copy of the same that has drifted. **Change:** one `edit` for the eight methods that open, check
-  the revision, change and commit, with the reload's checks run on the candidate before the disk
-  is touched. This and the next are one change.
-- **The file's shape is defined twice** (reported): the loader refuses an unknown field and a key of
-  another tenant, the API does neither, and rewrites the file without the field.
-- **What a caller may grant is checked before the lock** (reported): a tenant or a group widened in between
-  makes the new key reach further than its maker could grant. **Change:** the checks run in the
-  store, under its lock.
-- **A pattern no index can match is refused in groups and overrides, and loads in `allowed_indexes`**
-  (checked), where `"acme docs"` reaches nothing without a word. A warning first, as such files load
-  today.
-- **One change builds the key ring four times** (checked): twice in a reload, and again when the watcher
-  sees the node's own write. The reads and the fsync run on the async runtime. **Change:** validation
-  returns the ring it built, the watcher skips what is loaded already, and the edit runs under
-  `spawn_blocking`, as the system store's does.
-
-### AA7 — One place for what a route is and how it refuses
-
-📋 **Planned.** The error bodies change what a client reads, so with a release that says so.
-
-- **CORS** (checked): a page on a configured origin cannot send `If-Match`, which six routes take, nor
-  read `Retry-After` and `ETag`. Two lines and a preflight test.
-- **Error bodies** (reported, beyond N14's list): the door answers plain text where the same overload from
-  the pool is JSON, and a body axum refuses is plain text on the key, tenant, group, text and Studio
-  routes. `Retry-After` is built in three places. **Change:** one JSON extractor and one constructor
-  for an overload.
-- **What a route is** is decided in six places (reported): the route table, the door's class, the
-  operator's list (AA1), the health path, the open OAuth paths and the audit's roll-up. **Change:** a
-  column in the route table, which its test then covers.
-- **The start of a cluster-wide change** is copied into six handlers (reported), and a coordinator
-  that does not answer is a `500` in five and a `503` in one. **Change:** one helper, `503`.
-- **The gate's work on every request** (checked for the first): a key without a list of indexes builds
-  one to be asked about, the route table is scanned two or three times, and the audit record is
-  built in three places.
-- **Edit helpers that live with one feature and serve four** (reported): `if_match`, `audited_json`,
-  `change_everywhere`. A missing Studio file is reported as a missing MCP text.
-- **The banner's count of tools, resources and prompts** is written by hand. Derive it, or drop it.
-
-### AA8 — Storage: sizes, recovery and reading rows
-
-📋 **Planned.** Each stands alone.
-
-- **`tantivy_bytes` leaves out files** (checked): `.fieldnorm` and the delete files are not in its list, so
-  the listing and a merge's before and after are too low. **Change:** `index_size_bytes`, which counts
-  them all, for both.
-- **The WAL replay runs inside the damage gate** (checked), Tantivy's part included. A panic there marks the
-  redb file damaged and tells the operator to restore a backup. **Change:** only the reads run inside.
-- **A registry that cannot be read is "no such index"** (checked) in `index_exists` and
-  `index_was_dropped`. **Change:** both return the error.
-- **The id of a hit is found three ways** (reported). A delete by query reads one term at a time, which
-  the search's own comment calls slower than reading the document, and a grep reads the
-  document. **Change:** the search's batch, for all three.
-- **Stored rows have four readers** (reported), and grep's never grows the index's cache. **Change:**
-  one, with the deadline, the dictionary and the cache in it.
-- **Parse, note what was dropped, decide whether anything is left** is written five times (reported), and
-  `validate_query` can note what the search does not. **Change:** one plan, which all five read.
-- **A listing opens a closed index twice** and registers every analyzer to read field names; a first
-  open reads it up to three times (reported).
-- **Refusals dressed as other errors** (reported): an unsortable field is an `io::Error`, and our own
-  refusals print "Syntax Error". **Change:** `InvalidQuery` and `NotSortable`.
-- **`apply_batch_attempt`** is 531 lines, with states that cannot be (reported): an enum for a put and a
-  delete, the stages as functions, and O5's loop.
-- **Copies in `compact.rs`** of storage's table names, dictionary and row copy (reported). They are the
-  storage format, and belong there.
-- **`sort_by_key`** still reads a directory for each comparison (N17). `sort_by_cached_key`.
+- ✅ [**AA2 — Two queries answered with the wrong status**](docs/ROADMAP-ARCHIVE.md#aa2--two-queries-answered-with-the-wrong-status)
+- ✅ [**AA3 — The query text read by one lexer**](docs/ROADMAP-ARCHIVE.md#aa3--the-query-text-read-by-one-lexer)
+- ✅ [**AA4 — Answers that say less than the node knows**](docs/ROADMAP-ARCHIVE.md#aa4--answers-that-say-less-than-the-node-knows)
+- ✅ [**AA5 — The cluster says what is confirmed**](docs/ROADMAP-ARCHIVE.md#aa5--the-cluster-says-what-is-confirmed)
+- ✅ [**AA6 — A key file is validated, then written**](docs/ROADMAP-ARCHIVE.md#aa6--a-key-file-is-validated-then-written)
+- ✅ [**AA7 — One place for what a route is and how it refuses**](docs/ROADMAP-ARCHIVE.md#aa7--one-place-for-what-a-route-is-and-how-it-refuses)
+- ✅ [**AA8 — Storage: sizes, recovery and reading rows**](docs/ROADMAP-ARCHIVE.md#aa8--storage-sizes-recovery-and-reading-rows)
 
 ### AA9 — The shell reads the command line's grammar
 
@@ -3651,11 +3483,11 @@ N15's engine, and can go first.
 
 | File | Lines | Into |
 |---|---|---|
-| `node/orchestrator.rs` | 7,925 | `placement`, `schema_cache`, `worker_pool` now; `catalog` with AA5's listing; `canvass` after N11; `write_path` after N15's bulk half; `engine` after its node half; then `schema_authority` and `lifecycle` |
+| `node/orchestrator.rs` | 7,925 | `placement`, `schema_cache`, `worker_pool` now; `catalog`, beside `node/listing.rs`; `canvass` after N11; `write_path` after N15's bulk half; `engine` after its node half; then `schema_authority` and `lifecycle` |
 | `auth.rs` | 4,508 | `role`, `key`, `scope`, `config`, `managed_file`, `load`, `ring`, `reload`, `keygen` |
 | `store.rs` | 4,464 | `tables`, `index_file`, `open`, `write`, `commit`, `recovery`, `warmup`, `clear`, `tantivy_schema`, `schema_store` |
 | `tenants.rs` | 3,198 | `key_admin/`: `types`, `store`, `file`, `policy` |
-| `query.rs` | 2,828 | `lexer` (AA3), `rewrite`, `discard`, `prepare` |
+| `query.rs` | 2,828 | `rewrite`, `discard`, `prepare` |
 | `sdk.rs` | 2,771 | `auth`, `transport`, `stream`, `admin`, `keys`, `types` |
 | `search.rs` in storage | 2,640 | `plan`, `collect`, `resolve`, `fetch`; `reader`, `stats` and `json_paths` beside it |
 | `config.rs` | 2,256 | `model`, `derived`, `load`, `validate`, `psk`, `sample` |
@@ -3677,10 +3509,61 @@ last reconciled as a whole on 2026-12-07, so a pass is due with the release.
 ### AA12 — The checks before 0.4.0 is cut
 
 📋 **Planned, for 0.4.0.** What was recorded on 2026-12-22 (every suite, the cluster suite, the upgrade
-from 0.3.11 and the benchmark) was run before Z1–Z5, OB32–OB34 and AA1. Run again on the final
+from 0.3.11 and the benchmark) was run before Z1–Z5, OB32–OB34 and AA1–AA8. Run again on the final
 code: `scripts/validate/all.sh`, the cluster suite on an image built from that code, the upgrade, and
 the benchmark against the 0.3.11 image. AA1 replaces the merge of every cluster's search and counts a
 query's depth again after its rewrites, so the search numbers are the ones to compare.
+
+### AA13 — The copies AA4 to AA8 left
+
+📋 **Planned, after the release.** What the review listed under those items as structure or cost: each works,
+and is written twice or does more than it has to. (reported) but where marked.
+
+*MCP and the SDK.*
+
+- One struct for what a search asks, filled in once: the two MCP searches and the two HTTP handlers each
+  fill in the retry with whole documents, the suggestions for a missing field, and "an argument wins
+  over the inline clause".
+- `describe_index` lists every index to find one, `get_catalog_stats` returns every field of every index
+  as totals, and `validate_query` can read the schema twice.
+- [N14](#n14--typed-boundaries-the-wire-the-errors-the-index-name)'s shared types gain `RateLimits`,
+  `AnswerShape`, the key, tenant and group views, `MetricsSpec` and `GrepSpec`.
+
+*Key files.*
+
+- One change builds the key ring four times (checked): twice in a load, and again when the watcher sees
+  the node's own write. Validation can return the ring it built, and the watcher skip what is loaded.
+- The reads and the fsync of a change run on the async runtime (checked). `spawn_blocking`, as the system
+  store's do.
+- What a caller may grant is decided partly in the routes, partly in the store. One module, `policy`.
+- A scope entry no index can match is a warning; refuse it once a release has said so.
+
+*Routes.*
+
+- What a route is, is decided in six places: the route table, the door's class, the operator's list, the
+  health path, the open OAuth paths and the audit's roll-up. A column in the table, which its test
+  then covers.
+- A key without a list of indexes builds one to be asked about on every request (checked), the route table
+  is scanned two or three times, and the audit record is built in three places.
+- `if_match`, `audited_json` and `change_everywhere` live with one feature and serve four.
+
+*Storage.*
+
+- The id of a hit is found three ways. A delete by query reads one term at a time, which the search's own
+  comment calls slower than reading the document, and a grep reads the document. The search's batch,
+  for all three.
+- Stored rows have four readers, and grep's never grows the index's cache. One, with the deadline, the
+  dictionary and the cache in it.
+- Parse, note what was dropped, decide whether anything is left: written five times, and `validate_query`
+  can note what the search does not. One plan, which all five read.
+- A listing opens a closed index twice and registers every analyzer to read field names; a first open
+  reads it up to three times.
+- An unsortable field is an `io::Error`, and our own refusals print "Syntax Error". `InvalidQuery` and
+  `NotSortable`.
+- `apply_batch_attempt` is 531 lines, with states that cannot be: an enum for a put and a delete, the
+  stages as functions, and O5's loop.
+- `compact.rs` has copies of storage's table names, dictionary and row copy. They are the storage format,
+  and belong there.
 
 ---
 

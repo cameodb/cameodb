@@ -10644,3 +10644,98 @@ though setting it says the field "adds nothing": such a note is now overlooked w
 the field. And a field just learned from a document was reported missing by the nodes that had not
 heard of it, for under 3 s on two nodes: a field to return is reported only when no node has it,
 while a dropped clause is reported when one node dropped it, as that node's hits are the wrong ones.
+
+### AA2 — Two queries answered with the wrong status
+
+✅ **Done 2026-12-25.** Both were checked on a running node, and both were there before the cycle.
+
+- **A `NOT` after an escaped bracket or space was a `500`.** `NOT \(NOT cat:` cut the text backwards and
+  panicked; the panic was caught and the node went on. The rewrite reads AA3's lexer now.
+- **A refused query was a `200` with no hits** on an index that only some of a node's shards hold: a shard
+  with nothing of the index counted as one that had run the query. The shard says `holds_nothing`, and
+  the refusal is decided among those that hold it.
+
+### AA3 — The query text read by one lexer
+
+✅ **Done 2026-12-25.** Seven passes found phrases, names, values and operators each by a scan of their own.
+`title:'a NOT b'` became `title:'a -b'`, for a delete by query too; `5" pipe NOT steel` matched nothing;
+a line break became part of a field's name. `lexer.rs`, grown from the scan AA1 wrote to count a
+query's depth, answers pieces with their places in the text, and every pass reads those. *A `'` inside a
+word* (`don't`) is part of the word, as the grammar has it. *Checked* by 20,000 generated texts of
+quotes, escapes, brackets and operators through every pass, and by named cases against the grammar.
+
+### AA4 — Answers that say less than the node knows
+
+✅ **Done 2026-12-25**; the copies it named are [AA13](../ROADMAP.md#aa13--the-copies-aa4-to-aa8-left).
+
+- **MCP described one node and searched all of them.** `list_indexes`, `describe_index` and
+  `get_catalog_stats` read the cluster's listing, and say in `_warning` when a node gave no part of it.
+- **`search_across_indexes` with sorts that differ** merged under the first one. It is refused, and
+  `schema_divergence` is carried into the answer.
+- **A misspelt option in an HTTP search was ignored.** It is a `400` that names the key. The types that also
+  travel between nodes stay lenient, so nodes of two versions still understand each other.
+- **`validate_query` contradicted the parser it calls**: a phrase holding a `(` was "unbalanced" beside
+  `parses: true`.
+- **The SDK dropped fields the node sends**, `degraded` among them, which says why health is yellow. Its
+  answers keep in `about` what they have no field for.
+- **A malformed JSON-RPC request** was answered with an error inside an error, without its id.
+
+### AA5 — The cluster says what is confirmed
+
+✅ **Done 2026-12-25.** N11, one way to reach a peer, stands.
+
+- **A send with no answer was reported as never sent**, and a single write was sent again while the first
+  might still run. It is "not confirmed", and not sent twice.
+- **An index delete went to the peers met since this start.** It counts the members not met again yet, and
+  names them as not having confirmed.
+- **The first write to a new index lost its request's clock** while the peers were asked for a schema.
+- **A node whose shards all failed ended the whole cluster's search.** One rule now says whose fault an
+  error is.
+- **The cluster's listing dropped what a node's has.** `node/listing.rs` merges by adding up counts and
+  keeping everything else, so a key a listing gains needs no change there.
+- **A shard with no known owner, or a coordinator that did not answer,** was a `500`. It is a `503`, and says
+  which.
+- **A job was counted after it was sent**, so one done first left the count admission reads one too high
+  for good.
+- **The broadcast counters** were shown nowhere; `/_admin/workers` has them.
+- **A schema read on the actor's lane** did not ask the peers, as the worker's lane does.
+
+### AA6 — A key file is validated, then written
+
+✅ **Done 2026-12-25**; what it named as cost and structure is AA13.
+
+- **A change was written, loaded, and put back if the loader refused it**, so a node that stopped in between
+  did not start again. The loader reads the configuration with the change made in memory
+  (`PlannedFile`), and only then is the file written and the ring it built put in force. There is
+  nothing to undo, and the delete of a tenant takes the same way.
+- **The file's shape was defined twice**, and a hand edit the loader refuses was written over without a
+  word. `KeyFile::parse` is the one reader; such a file is a `409` with the loader's reason.
+- **What a caller may grant, checked before the lock.** Read again, a tenant or a group widened between the
+  check and the mint ends where minting first and widening after would, which is allowed. One case did
+  not: a tenant deleted in between was made again with a default scope nobody had checked. The store
+  checks that under its lock.
+- **A scope entry no index can match** in `allowed_indexes` or `read_shares` is a warning, as files that hold
+  one load today.
+
+### AA7 — One place for what a route is and how it refuses
+
+✅ **Done 2026-12-25** as far as a client sees it; the rest is AA13.
+
+- **A page on a configured origin** could not send `If-Match` or `MCP-Protocol-Version`, nor read
+  `Retry-After` and `ETag`.
+- **A refusal is JSON wherever it is made**: at the door, and for a body that cannot be read, which is `400`
+  and was `422` in part.
+- **A coordinator that does not answer** is a `503` that says nothing was done, from every route that changes
+  the whole cluster; it was a `500` in five of six.
+- **The banner's count of tools** was written by hand, and is gone.
+
+### AA8 — Storage: sizes, recovery and reading rows
+
+✅ **Done 2026-12-25** for what was wrong; the copies are AA13.
+
+- **`index_size_bytes` left out files**, the field norms and the delete files, in the listings, a merge's
+  before and after, and a tenant's byte quota.
+- **The WAL replay ran whole inside the damage gate**, so a panic of Tantivy's marked a sound redb file
+  damaged. Only the reads are inside. *Checked* with a directory that panics.
+- **A registry that cannot be read was "no such index".** It is the error it is.
+- **The warm-up order** read a directory for each comparison.
