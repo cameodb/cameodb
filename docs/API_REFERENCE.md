@@ -217,6 +217,9 @@ curl -s -X POST http://localhost:9480/api/books/search \
   }'
 ```
 
+> **An option the node does not know is a `400`** that names it, in the body, in `sort`, `grep` and
+> `metrics` alike: a misspelt `limt` is not a search without a limit.
+
 > **An index that does not exist is a `404`.** Searching a name no node holds — never created, or
 > deleted with `delete_schema=true` — answers
 > `{"error": "index 'books' does not exist", "details": …, "code": "index_not_found"}`, on this

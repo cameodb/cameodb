@@ -379,6 +379,9 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
 - **A web page on a configured origin can edit keys, tenants and texts, and speak MCP.** Browsers refused
   to send `If-Match` and `MCP-Protocol-Version`, and hid `Retry-After` and `ETag`, unless
   `cors_allowed_origins` was `["*"]`.
+- **A search refuses an option it does not know.** `{"limt": 1}` and a `sort` with `ordr` were answered as
+  if the option had not been given, and are a `400` that names the key. A client that sends keys of
+  its own beside the options has to leave them out. `PATCH /_schema` does the same.
 - **`GET /_indexes` is answered by the node asked.** On a cluster the request went to every node and
   all but one answer was thrown away, so a listing took as long as the slowest peer, and could be
   another node's when this one's failed. `GET /_cluster/_indexes` asks them all, as before.

@@ -32,6 +32,7 @@ pub(crate) fn validate_index_name(index: &str) -> Result<(), AppError> {
 
 /// Schema update request payload for maintenance API
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SchemaUpdatePayload {
     /// Map of field_name -> indexed (true/false)
     #[serde(default)]

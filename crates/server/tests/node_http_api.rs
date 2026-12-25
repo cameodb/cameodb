@@ -5858,6 +5858,93 @@ fn config_field<'a>(config: &'a serde_json::Value, name: &str) -> &'a serde_json
         .unwrap_or_else(|| panic!("no field {name}: {config}"))
 }
 
+/// A body the API cannot take is refused in JSON with the reason, as everything else is, and an
+/// option it does not know is one of those: ignored, `{"limt": 1}` was a search of ten hits.
+#[tokio::test]
+async fn a_body_with_an_unknown_option_is_refused_and_says_which() {
+    let node = TestNode::start("").await;
+    let client = node.client();
+    client
+        .write_document("books", "b1", &json!({"title": "Dune", "year": 1965}), None)
+        .await
+        .expect("write");
+    let http = reqwest::Client::new();
+    let send = async |method: reqwest::Method, path: &str, body: String| {
+        let answer = http
+            .request(method, format!("{}{path}", node.url))
+            .header("content-type", "application/json")
+            .body(body)
+            .send()
+            .await
+            .expect("an answer");
+        let status = answer.status().as_u16();
+        let body: serde_json::Value = answer.json().await.expect("a JSON body");
+        (
+            status,
+            body["error"].as_str().unwrap_or_default().to_string(),
+        )
+    };
+
+    let search = "/api/books/search";
+    for (path, body, named) in [
+        (search, r#"{"query": "*", "limt": 1}"#, "`limt`"),
+        (
+            search,
+            r#"{"query": "*", "sort": {"field": "year", "ordr": "desc"}}"#,
+            "`ordr`",
+        ),
+        (
+            search,
+            r#"{"query": "*", "grep": {"field": "title", "pattern": "D", "case": true}}"#,
+            "`case`",
+        ),
+        (search, r#"{"limit": 1}"#, "`query`"),
+        (search, r#"{"query": "#, "EOF"),
+        (
+            "/api/books/search/stream",
+            r#"{"query": "*", "limt": 1}"#,
+            "`limt`",
+        ),
+    ] {
+        let (status, error) = send(reqwest::Method::POST, path, body.to_string()).await;
+        assert_eq!(status, 400, "{body}: {error}");
+        assert!(error.contains(named), "{body}: {error}");
+    }
+    let (status, error) = send(
+        reqwest::Method::PATCH,
+        "/api/books/_schema",
+        r#"{"default_feilds": ["title"]}"#.to_string(),
+    )
+    .await;
+    assert_eq!(status, 400, "{error}");
+    assert!(error.contains("`default_feilds`"), "{error}");
+
+    // Every option the SDK has is one the node knows.
+    let every = client::sdk::SearchRequest {
+        query: "*".to_string(),
+        limit: Some(1),
+        offset: Some(0),
+        fields: Some(vec!["title".to_string()]),
+        sort: Some(storage::SortSpec {
+            field: "year".to_string(),
+            order: storage::SortOrder::Desc,
+        }),
+        array: Some(5),
+        chars: Some(2),
+        matches: Some(true),
+        metrics: Some(storage::MetricsSpec {
+            min: vec!["year".to_string()],
+            ..storage::MetricsSpec::default()
+        }),
+        grep: None,
+    };
+    let answer = client
+        .search_request("books", &every)
+        .await
+        .expect("search");
+    assert_eq!(answer["limit"], json!(1), "{answer}");
+}
+
 /// Declared, read back and restored; written, searched, projected and sorted on.
 #[tokio::test]
 async fn a_ghost_field_is_searched_through_and_never_written_or_returned() {

@@ -7,7 +7,7 @@ use axum::{
     http::{HeaderValue, header},
     response::{IntoResponse, Response},
 };
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use tracing::debug;
 
 use crate::cluster_coordinator::OperationType;
@@ -18,10 +18,12 @@ use crate::node::{ClientOp, SearchWindow};
 use crate::query::parse_query_keywords;
 use crate::ratelimit::{Caller, Verdict};
 use crate::state::AppState;
-use storage::SortSpec;
+use storage::{SortOrder, SortSpec, grep::GrepSpec};
 
-/// Search request payload
+/// Search request payload. A key it does not know is refused: a misspelt option, taken for one not
+/// given, answered another search than the one asked for.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SearchPayload {
     pub query: String,
     pub limit: Option<usize>,
@@ -33,6 +35,7 @@ pub struct SearchPayload {
     /// Optional list of fields to return (field projection)
     pub fields: Option<Vec<String>>,
     /// Optional sort specification
+    #[serde(default, deserialize_with = "asked_sort")]
     pub sort: Option<SortSpec>,
     /// Most elements kept of each array in a hit. Absent is the node's
     /// `[search] default_array_limit`; past `[security.limits] max_array_limit` is refused.
@@ -50,7 +53,40 @@ pub struct SearchPayload {
     /// A regex over one field's stored text (ROADMAP Y6): `{"field", "pattern",
     /// "case_sensitive"}`. The hits are the query's documents whose text matches, each with its
     /// matching lines under `_grep`, and the answer says what was verified under `grep`.
-    pub grep: Option<storage::grep::GrepSpec>,
+    #[serde(default, deserialize_with = "asked_grep")]
+    pub grep: Option<GrepSpec>,
+}
+
+/// [`SortSpec`] as a request gives it. The type itself also travels between nodes, where one built
+/// before a key was added has to read a peer's.
+#[derive(Deserialize)]
+#[serde(remote = "SortSpec", deny_unknown_fields)]
+struct AskedSort {
+    field: String,
+    #[serde(default)]
+    order: SortOrder,
+}
+
+/// [`GrepSpec`] as a request gives it; see [`AskedSort`].
+#[derive(Deserialize)]
+#[serde(remote = "GrepSpec", deny_unknown_fields)]
+struct AskedGrep {
+    field: String,
+    pattern: String,
+    #[serde(default)]
+    case_sensitive: bool,
+}
+
+fn asked_sort<'de, D: Deserializer<'de>>(body: D) -> Result<Option<SortSpec>, D::Error> {
+    #[derive(Deserialize)]
+    struct Asked(#[serde(with = "AskedSort")] SortSpec);
+    Ok(Option::<Asked>::deserialize(body)?.map(|asked| asked.0))
+}
+
+fn asked_grep<'de, D: Deserializer<'de>>(body: D) -> Result<Option<GrepSpec>, D::Error> {
+    #[derive(Deserialize)]
+    struct Asked(#[serde(with = "AskedGrep")] GrepSpec);
+    Ok(Option::<Asked>::deserialize(body)?.map(|asked| asked.0))
 }
 
 /// Handler for standard search operations
