@@ -521,8 +521,8 @@ pub const RULES: &[&str] = &[
     "A field name containing a dot is written as it is, unescaped: `k8s.node:worker-1`. Escaping \
      the dot makes the lookup miss.",
     "A field that is not `searchable` cannot be queried, unless it is marked `shadow`. Fields \
-     discovered from a document are added unindexed, and stay that way until a schema update \
-     promotes them, so check the `searchable` flag before naming a field. Whether a hit carries \
+     discovered from a document are added unindexed, and stay that way until the schema marks \
+     them indexed and the documents are loaded again, so check the `searchable` flag before naming a field. Whether a hit carries \
      a field is a separate question: every field is `returned` but a ghost.",
     "Values are read from the data, not guessed from the question. A `string` field matches only \
      its whole value as written, so a value in another case, or a part of one, finds nothing — \
@@ -1132,7 +1132,8 @@ pub fn compact_reference() -> String {
          exception is a `shadow` field, which is the identifier under another name: `field:VALUE` \
          on its own is the key-value fast path, inside a larger query it is rewritten to `id`, \
          and results carry it in place of `id`.\n  \
-         Sorting a text or string field is approximate, and sets every `_score` to 1.0.\n  \
+         Sorting a text or string field that is not `sortable` is approximate. Any sort sets every \
+         `_score` to 1.0.\n  \
          `metrics` gives the min and max of numeric and date fields over every match, not the \
          page; any other field is refused, and a field no match holds is null, not 0. Its \
          `values` counts each value of a string, boolean, numeric or date field over every match.\n  \

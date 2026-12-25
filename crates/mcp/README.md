@@ -15,21 +15,20 @@ This is the caller-facing reference — the tools, the paging rules and the quer
 - **Transport**: Streamable HTTP (2025-03-26+) on `/mcp`, plus legacy HTTP+SSE (2024-11-05) for already-configured clients
 - **Protocol**: JSON-RPC 2.0, negotiated at `initialize` — `2025-06-18`, `2025-03-26`, or `2024-11-05`
 - **Session Management**: Automatic session registry; idle timeout, cap and keep-alive are set under `[mcp]` (defaults: 30 minutes, 1024 sessions, 15 seconds)
-- **Asynchronous Processing**: Non-blocking POST requests with background task execution
+- **Processing**: `POST /mcp` answers on its own response; the legacy transport answers `202` and sends the result over its SSE stream
 
 ### Key Features
 
 - ✅ **6 MCP Tools** for search, metadata, and query validation
 - ✅ **1 MCP Prompt** (`cameodb-orchestrator`) — universal data retrieval & orchestration skill injected into agent context
-- ✅ **4 Resource URIs** for index exploration (indexes, index metadata, schema, stats)
+- ✅ **5 Resource URIs**: the query syntax, the index catalogue, and one index, its schema or its statistics
 - ✅ **Field-Type-Aware Query Validation** with syntax reference
 - ✅ **Federated Search** across multiple indexes
 - ✅ **Per-Index Field Projection** for efficient data retrieval
 - ✅ **Read-Only Operations** (all tools are annotated as `readOnlyHint: true`)
 - ✅ **MCP Spec Compliant** (2025-06-18, negotiable down to 2024-11-05) with proper SSE event handling
-- ✅ **Asynchronous Processing** - non-blocking POST with 202 Accepted response
 - ✅ **Automatic Session Cleanup**, idle timeout configurable under `[mcp]` (default 30 minutes)
-- ✅ **Self-Contained Schema Discovery** — every index response includes per-field query hints
+- ✅ **Self-Contained Schema Discovery** — `describe_index` says what each field type and tokenizer can do
 
 ### Self-Contained Discovery
 
@@ -53,7 +52,7 @@ Schema and field structures are optimized to return only relevant information fo
 
 Each `fields` entry from `describe_index` carries the `searchable`, `sortable`, `returned`, `default_search` and `shadow` flags that decide whether a field can be queried, sorted and projected — written only where they differ from `field_defaults`, since on a wide index the same five values on every field were a fifth of the description — `query_hints` names the operators each type supports, and `tokenizer_hints` says how each tokenizer matches. `describe_index` with `fields` describes only the ones named, with the hints their types need. The hints are rendered from [`src/syntax.rs`](src/syntax.rs), so they cannot disagree with the reference.
 
-This means an agent can go from zero knowledge to well-formed queries in **two tool calls** (`list_indexes` → `search_index`), with the schema metadata providing all the guidance needed for operator selection.
+This means an agent goes from knowing nothing to a well-formed query in three calls: `list_indexes` to choose, `describe_index` to learn its fields and their operators, `search_index` to ask.
 
 ## MCP Tools
 
@@ -130,8 +129,8 @@ Execute full-text search on a single CameoDB index.
 
 **Error Handling:**
 - A query whose clause was dropped fails, naming the clause — results that would answer a different question are never returned
-- Errors naming a missing field are appended with the index's field list
-- Zero results carry a `_warning` naming what narrowed the query — a phrase, an `AND`, a required `+clause` or an exclusion — and nothing when the query contains none of them, since bare terms are ORed and were never narrowed
+- An error naming a missing field carries up to ten field names that resemble it, with their types, or points at `describe_index` when none do
+- Zero results carry a `_warning` naming what narrowed the query — a phrase, an `AND`, a required `+clause` or an exclusion — or a value that a whole-value field (`string`, or `text` under `raw`) does not hold as written, with spellings to try. A query of bare terms gets none, since they are ORed and were never narrowed
 
 **Parameters:**
 - `index` (string, required): Name of the CameoDB index to search
@@ -140,7 +139,7 @@ Execute full-text search on a single CameoDB index.
   **Default search fields**: a query with no `field:` prefix searches only `text`, `string` and `json` fields. Numeric, date, boolean, ip and facet fields must be named explicitly.
 
   **Dropped clauses**: a clause the engine cannot interpret is dropped and whatever is left runs, which widens a conjunction, narrows a disjunction, disables a negation, and matches nothing at all when the dropped clause was the only one. This tool fails rather than returning those results, naming the clause it could not use.
-- `limit` (integer, optional): Maximum number of results to return, up to the node's configured ceiling (`[security.limits] max_search_limit`, 10000 by default). The tool's own `inputSchema` carries that number as its `maximum`, so read it there rather than assuming the default. Pass `0` for count-only mode (returns `total_hits` without document data). If omitted, defaults to 10. A larger value is refused, whether it arrives as this argument or as an inline `limit` modifier in the query.
+- `limit` (integer, optional): Maximum number of results to return, up to the node's configured ceiling (`[security.limits] max_search_limit`, 10000 by default). The tool's own `inputSchema` carries that number as its `maximum`, so read it there rather than assuming the default. Pass `0` for count-only mode (returns `total_hits` without document data). If omitted, what the operator set for the index applies, else the node's `[search] default_search_limit`, 10 unless changed. A larger value is refused, whether it arrives as this argument or as an inline `limit` modifier in the query.
 - `offset` (integer, optional): How many hits to skip before the first one returned. With `limit` as the page size, page N is `offset = N * limit`; there are more results when `offset` plus the hits returned is below `total_hits`. Defaults to 0. **The ceiling applies to `offset + limit`**, not to either alone: the engine fetches the whole window from the front of every shard and takes the page after merging them, so a deep page costs what a large limit costs and is refused the same way. An offset at or past `total_hits` is answered with an empty page and a `_warning` saying so, rather than an error — see [Paging](#paging).
 - `fields` (array of strings, optional): Field names to include in results (field projection), which makes the answer a table — see **Returns**. Name `_score` to get the relevance score. `["*"]` asks for whole documents where the operator set fields for the index.
 - `array` (integer, optional): Most elements kept of each array in a hit — the first ones, in stored order, at any depth, unless `matches` leads a cut array with the elements the query matched. If omitted, the node's `[search] default_array_limit` applies (1000 by default); a value past `[security.limits] max_array_limit` (100000 by default, advertised as the schema's `maximum`) is refused, as this argument or as an inline `array` modifier. A hit that lost elements carries `_truncated_arrays`, naming each shortened array by its path with the length it had. `0` returns the lengths without the elements.
@@ -150,6 +149,9 @@ Execute full-text search on a single CameoDB index.
 - `sort` (object, optional): Sort results by a field — the same object `search_across_indexes` takes per index. Takes precedence over an inline `sort` clause in the query.
   - `field` (string, required): Field name to sort by (u64, i64, f64, date, or text/string for alphabetic sort)
   - `order` (string, optional): `asc` or `desc` (defaults to `asc`)
+
+- `metrics` (object, optional): figures over every match, not the page. `min` and `max` list numeric or date fields whose lowest and highest value to answer; `values` lists string, boolean, numeric or date fields whose most frequent values to answer, each with its count, `top` of them (1 to 1000, 10 by default)
+- `grep` (object, optional): keep only the matches whose stored text a regular expression finds, and answer the matching lines as `_grep`. The index needs a `trigram` column of the field to find candidates; without one the call is refused, saying what to declare. `field` and `pattern` are required; `case_sensitive` is off by default. A node verifies a bounded number of candidates per shard and says `partial` when it stopped there
 
 **Returns:** `total_hits`, the count of everything that matched, and the hits in rank order. With `fields` they come as a table — `columns` naming the fields in the order asked, then any metadata a hit carries (`_grep`, `_truncated_arrays`, `_truncated_strings`, `_matched_elements`), and `rows`, one array per hit in that order, `null` where a hit lacks a column:
 
@@ -162,7 +164,7 @@ Execute full-text search on a single CameoDB index.
 
 Without `fields`, `hits` holds the whole documents, which differ in the fields they hold. `limit` and `offset` are the window as it was honoured — an inline clause or the node's default where no argument was given. `defaults_applied` names the arguments the call left out and the operator set for this index — `["fields", "chars"]` — and yours replaces any of them; `note` is the operator's line on the index, said once in a call of several searches. See [Setting what an index answers](../../docs/MCP.md#setting-what-an-index-answers). `grep`, `metrics`, `errors` (shards that could not be read) and `_warning` appear when they apply. `_score` is returned only when named in `fields`, rounded to three significant digits: the order already ranks the hits. A grep's matching lines come as `_grep: [[line, text], …]`.
 
-This is the agent's shape of the HTTP answer, cut to what an agent acts on: the names of the fields once rather than on every hit, and none of the engine's own account — per-stage timings, the schema thumbprint, shard counts, `took_ms`, `hits_returned` — which `POST /api/{index}/_search` still returns in full. On code-search answers the table and the cut together are 57% of the size of the same answer with every key on every hit.
+This is the agent's shape of the HTTP answer, cut to what an agent acts on: the names of the fields once rather than on every hit, and none of the engine's own account — per-stage timings, the schema thumbprint, shard counts, `took_ms`, `hits_returned` — which `POST /api/{index}/search` still returns in full. On code-search answers the table and the cut together are 57% of the size of the same answer with every key on every hit.
 
 A hit can be large on its own: one field of a threat-intelligence record may hold hundreds of thousands of addresses. Each array is capped at `array` elements before the hit leaves the shard, so `_truncated_arrays` — `{"string_ipv4": 312455}` — is the signal that a field is longer than what came back. A cut array leads with the elements the query matched, and `_matched_elements` — `{"string_ipv4": [250000]}` — gives their stored positions, so the evidence for a hit is in the hit however long the field. Ask again with a larger `array` for more, or project the field away with `fields` if it is not needed.
 
@@ -207,17 +209,18 @@ Execute federated search across multiple CameoDB indexes with optional per-index
 
 **Error Handling:**
 - One query string is applied to every index, so a dropped clause affects the whole merge; the call fails rather than returning partial results
-- Errors naming a missing field are appended with that index's field list
+- An error naming a missing field names those of that index that resemble it
+- An index that fails for another reason is named in `errors` while the others answer; the call fails when none answered
 
 **Parameters:**
-- `indexes` (array, required): The indexes to search, at least one and at most 20. Naming the same index twice is refused rather than searched twice — each mention would be counted separately, reporting more documents than the index holds. An entry is **either a bare index name** (`"papers"`) or an object naming one, and the two mix freely; use the bare form unless the index needs a projection or a sort of its own. The object form takes:
+- `indexes` (array, required): The indexes to search, at least one and at most 20. Naming the same index twice is refused rather than searched twice — each mention would be counted separately, reporting more documents than the index holds. An entry is **either a bare index name** (`"papers"`) or an object naming one, and the two mix freely; use the bare form unless the index needs a projection of its own. The object form takes:
   - `index` (string, required): Name of the CameoDB index
   - `fields` (array of strings, optional): Fields to include from this index
-  - `sort` (object, optional): Sort results by a field within this index
+  - `sort` (object, optional): The order of the answer. The answer is one list, so every index must be given the same `sort`; different ones are refused. It is shorter written once in the query (`sort year:asc`). For an order of each index's own, call `search_index` with `queries`
     - `field` (string, required): Field name to sort by (u64, i64, f64, date, or text/string for alphabetic sort)
     - `order` (string, optional): `asc` or `desc` (defaults to `asc`)
 - `query` (string, required): Search query applied to all specified indexes
-- `limit` (integer, optional): Maximum total results across all indexes, up to the node's configured ceiling — see `search_index` above. Pass `0` for count-only mode (returns `total_hits` without document data). If omitted, defaults to 10.
+- `limit` (integer, optional): Maximum total results across all indexes, up to the node's configured ceiling — see `search_index` above. Pass `0` for count-only mode (returns `total_hits` without document data). If omitted, the node's default, 10 unless changed.
 - `offset` (integer, optional): How many hits to skip, applied **once, to the merged order** — so page N of a federated search is page N of the combined result, not page N of each index. Each index is asked for `offset + limit` hits from the front and the skip happens after the merge; the same ceiling bounds the sum. Defaults to 0.
 - `array` (integer, optional): Most elements kept of each array in a hit, the same for every index — see `search_index` above.
 - `chars` (integer, optional): Most characters kept of each string in a hit, the same for every index — see `search_index` above.
@@ -231,10 +234,10 @@ Execute federated search across multiple CameoDB indexes with optional per-index
   "name": "search_across_indexes",
   "arguments": {
     "indexes": [
-      {"index": "papers", "fields": ["title", "author"], "sort": {"field": "year", "order": "asc"}},
+      {"index": "papers", "fields": ["title", "author"]},
       "books"
     ],
-    "query": "rust programming",
+    "query": "rust programming sort year:asc",
     "limit": 20
   }
 }
@@ -354,7 +357,7 @@ On a cluster this, `describe_index` and `get_catalog_stats` describe what a sear
 
 **Parameters:** None
 
-**Returns:** One entry per index carrying `index`, its `description` where an operator wrote one, `document_count`, `field_count` and `field_names`. Enough to choose which index holds the answer; the field types, the `searchable`/`sortable`/`shadow` flags and the per-type `query_hints` come from `describe_index` on the one you pick. A listing that repeated `describe_index` for every index would spend most of an agent's context before it had chosen an index — on five indexes of fourteen fields it was 13.5 KB against 1.3 KB.
+**Returns:** `indexes`, `total_indexes`, and the node that answered. One entry per index carrying `index`, its `description` where an operator wrote one, `document_count`, `field_count` and `field_names`. Enough to choose which index holds the answer; the field types, the `searchable`/`sortable`/`shadow` flags and the per-type `query_hints` come from `describe_index` on the one you pick. A listing that repeated `describe_index` for every index would spend most of an agent's context before it had chosen an index — on five indexes of fourteen fields it was 13.5 KB against 1.3 KB.
 
 **Example:**
 ```json
@@ -399,7 +402,7 @@ is most of an agent's context.
 }
 ```
 
-**`query_analysis` fields** (present when both `index` and `query` are supplied):
+**`query_analysis` fields** (present when `query` is given; `parses`, `syntax_errors`, `normalized_query` and `discarded_clauses` need `index` too):
 
 | Field | Meaning |
 |---|---|
@@ -409,7 +412,7 @@ is most of an agent's context.
 | `discarded_clauses` | Clauses that parse but can never match — unknown fields, non-indexed fields, unsupported constructs. Exactly what a search would drop |
 | `warnings` | Structural findings, plus a line per syntax error. An unknown field with nothing similar gets one line pointing at `describe_index` and at the identifier lookup (`id`, or the shadow field) |
 | `suggestions` | Field corrections, up to ten per unknown field, each with its type: `Unknown field 'titel'. Did you mean: title (text)?` |
-| `field_hints` | `{field, type, hint}` per referenced field, where `hint` is a key into `hints` |
+| `field_hints` | `{field, type, hint}` per referenced field, where `hint` is a key into `hints`, and `matching`, how the field's tokenizer matches |
 | `hints` | Each hint's text once — the operators a type supports, or the shadow rule |
 
 Corrections are scored by the stronger of two similarities: word overlap (F1 over the
@@ -424,22 +427,19 @@ validating first is how to find out why.
 
 ### 6. `get_catalog_stats`
 
-Return statistics for a single CameoDB index or aggregated statistics across all indexes.
+Return totals over every index the key can see, and each of those indexes as `describe_index`
+describes it. For one index, call `describe_index`: it carries the same figures.
 
-**Parameters:**
-- `index` (string, optional): Index name. If omitted, returns aggregated statistics for all indexes.
+**Parameters:** None
 
-**Returns:**
-- Single index: document count, field count, field names, size, metadata
-- All indexes: total documents, total size, total fields, per-index breakdown
+**Returns:** `total_indexes`, `total_documents`, `total_size_bytes`, `total_fields`, and `indexes`.
+`_warning` says when a node of the cluster did not answer and its part is missing.
 
 **Example:**
 ```json
 {
   "name": "get_catalog_stats",
-  "arguments": {
-    "index": "papers"
-  }
+  "arguments": {}
 }
 ```
 
@@ -449,9 +449,9 @@ Return statistics for a single CameoDB index or aggregated statistics across all
 Both search tools take them, and both are also writable inline — `title:rust limit 10 offset 20` —
 which is how the bundled client and the REPL express them. An argument wins over the inline form.
 
-Every response says what it ran with. There are more results when
-`offset + hits_returned < total_hits`, which is the test to walk a result to its end; `total_hits`
-counts what matched and is unaffected by either number.
+Every response says what it ran with. There are more results while `offset` plus the number of
+`rows` (or `hits`) that came back is below `total_hits`, which is the test to walk a result to its
+end; `total_hits` counts what matched and is unaffected by either number.
 
 Three things worth knowing before paging through a large result:
 
@@ -473,7 +473,7 @@ top `2 × limit` scoring candidates rather than everything that matched, and eac
 Such a response says so: `_approximate_sort` names the field, and `_warning` explains it.
 `describe_index` reports `sortable: false` for the field beforehand.
 
-Paging past the end is not an error. It returns an empty `hits` with `total_hits` intact and a
+Paging past the end is not an error. It returns empty `rows` (or `hits`) with `total_hits` intact and a
 `_warning` naming the last offset that holds a document, so an empty page is never mistaken for a
 query that stopped matching.
 
@@ -486,10 +486,13 @@ CameoDB exposes the query syntax reference and its indexes as MCP resources, via
 
 - `cameodb://syntax` — The full query syntax reference, the home of what the tool descriptions
   abridge; any key may read it, since it names no index
-- `cameodb://indexes` — Index catalog (all indexes with schemas)
-- `cameodb://indexes/{index}` — Single index metadata
-- `cameodb://indexes/{index}/schema` — Index schema only
-- `cameodb://indexes/{index}/stats` — Index statistics only
+- `cameodb://indexes` — Every index: name, description, document count and field names, as
+  `list_indexes` answers
+- `cameodb://indexes/{index}` — One index, as `describe_index` answers
+- `cameodb://indexes/{index}/schema` — Its fields, what a query can do with each, and the query
+  hints; no counts and no tokenizer hints
+- `cameodb://indexes/{index}/stats` — Its document count, size and field names, with the whole
+  description under `stats`
 
 **Example:**
 ```json
@@ -568,7 +571,7 @@ schema, and the table below, which is generated and checked against the tables b
 **Rules**
 
 - A field name containing a dot is written as it is, unescaped: `k8s.node:worker-1`. Escaping the dot makes the lookup miss.
-- A field that is not `searchable` cannot be queried, unless it is marked `shadow`. Fields discovered from a document are added unindexed, and stay that way until a schema update promotes them, so check the `searchable` flag before naming a field. Whether a hit carries a field is a separate question: every field is `returned` but a ghost.
+- A field that is not `searchable` cannot be queried, unless it is marked `shadow`. Fields discovered from a document are added unindexed, and stay that way until the schema marks them indexed and the documents are loaded again, so check the `searchable` flag before naming a field. Whether a hit carries a field is a separate question: every field is `returned` but a ghost.
 - Values are read from the data, not guessed from the question. A `string` field matches only its whole value as written, so a value in another case, or a part of one, finds nothing — and an empty result there more often means the value is written differently than that the data is absent. To see how a field's values are written, search for rows that hold it with `limit 5` and the field in `fields`, then copy the value; a prefix in the right case (`field:Ab*`) finds values from their start. A field's `description`, where it has one, often lists its values, and the case its examples are written in is the case to try first (`ZAKON`, `Hrvatski sabor`). When a string value written from the question finds nothing, retry once with its spellings in one set — as given, lowercase, first letter capitalised, each word capitalised, uppercase: `label: IN ["austen, jane" "Austen, jane" "Austen, Jane" "AUSTEN, JANE"]` — one request rather than one per spelling. A description saying `list` means the field holds several values: a clause matches when any one of them does, and hits carry an array. `metrics` with `limit 0` gives a string field's values as written, most frequent first with counts (`values`), and a numeric or date field's lowest and highest value (`min`, `max`), over the matches.
 - A field marked `shadow` is the name the source data used for its identifier. The value lives only in `id`, the key in both the key-value store and the search index, and is never stored or indexed again under the descriptive name — the schema carries the name and nothing carries a second copy of the data, which is what makes the field a shadow. Querying it is therefore querying `id`: `shadowfield:VALUE` on its own is the fastest retrieval CameoDB has, answered from the key-value store without the search index, and named inside a larger query the reference is rewritten to `id` and runs against the search index like any other clause. A trailing `*` is a prefix over the identifiers, which a short one pays for in the term dictionary the way any prefix query does. Results come back the same way round: every hit carries the identifier under the shadow name and has no `id` field, so name the shadow field in `fields` or `return` — asking for `id` there is rewritten to the shadow name and returns the identifier all the same. `describe_index` says which name that is: on such an index the `id` field carries `returned_as`, naming the shadow field the hits use in its place, and it is the only thing relating the two. Sorting by a shadow field works and orders by the identifier, which is the one thing an unindexed field can be used for beyond the key lookup: the order is approximate, as it is for any text field with no fast column, and `_approximate_sort` names the field the hits carry that order under — the shadow name, whichever of the two names you sorted by.
 - A field with a `ghost` property is a search column filled from another field, its `source`, rather than from a value of its own: from every document, or from those whose `when.field` is (`in`) or is not (`not_in`) one of the listed values — one stemmed column per language beside a text stored once, for instance. Query it like any text field; it is analysed by its own tokenizer. It is never stored, so hits do not carry it: project, sort and pivot on the source, which holds the text. A query naming an unindexed source says which ghosts search its text instead.
@@ -657,28 +660,31 @@ merely constraining syntax:
   HTTP API attaches `_discarded_clauses` to the response — or refuses with 400 when no clause
   survived at all — and an MCP tool call fails naming the
   clause. Results are never returned as though the query had been understood.
-- **Only indexed fields are queryable.** A field discovered from a document is added unindexed and
-  stays that way until a schema update promotes it. `describe_index` reports the flag per field.
-- **Sorting a text or string field is approximate.** The top `2 × limit` matches by relevance are
-  collected and then ordered alphabetically, so the result is not the alphabetically first
-  documents in the index. Numeric and date sorts are exact but require the field's `fast` flag,
-  and set every `_score` to 1.0.
-
+- **Only indexed fields are queryable.** A field discovered from a document is added unindexed, and
+  stays so until the schema marks it indexed and the documents are loaded again
+  (`cameodb client data load … --recreate`). `describe_index` reports the flag per field.
+- **Sorting a text or string field is approximate unless it is `sortable`.** One declared `fast`
+  before its data was loaded sorts exactly. For any other, the top `2 × limit` matches by relevance
+  are collected and then ordered alphabetically, so the result is not the alphabetically first
+  documents in the index. Numeric and date sorts are exact but require the field's `fast` flag.
+  A sort sets every `_score` to 1.0.
 
 ## Client Configuration
 
-**Note**: CameoDB defaults to port `9480`. You can change this in the configuration file (`[network.http] port = 9480`) or via command line arguments.
+The address is `http://<node>:9480/mcp`, Streamable HTTP, which current clients use. The port is
+`[network.http] port`, or `--http-port` and `CAMEODB_HTTP_PORT`. A client that knows only the older
+SSE transport connects to `/mcp/sse` instead, unless `[mcp] legacy_sse_enabled` is off.
 
-### Claude Code (Recommended)
+On a node with keys, a client sends one as `Authorization: Bearer <key>`.
 
-Claude Code supports **native SSE transport** — no bridge or curl workaround needed.
+### Claude Code
 
 ```bash
-# Add via CLI (project-scoped)
-claude mcp add --transport sse cameodb http://localhost:9480/mcp/sse
-
-# Or add as Streamable HTTP
 claude mcp add --transport http cameodb http://localhost:9480/mcp
+
+# With a key
+claude mcp add --transport http cameodb http://localhost:9480/mcp \
+  --header "Authorization: Bearer $CAMEODB_API_KEY"
 
 # Verify connection
 claude mcp get cameodb
@@ -687,13 +693,13 @@ claude mcp list
 
 Inside Claude Code, type `/mcp` to check server status and available tools.
 
-**Project-level config** (`.mcp.json` in repo root, shareable with team):
+**Project-level config** (`.mcp.json` in repo root, shareable with team; put no key in it):
 ```json
 {
   "mcpServers": {
     "cameodb": {
-      "type": "sse",
-      "url": "http://localhost:9480/mcp/sse"
+      "type": "http",
+      "url": "http://localhost:9480/mcp"
     }
   }
 }
@@ -707,72 +713,32 @@ remote MCP server by URL needs nothing else: add a custom connector with the URL
 a browser, and the user pastes their `cameo_v1_…` key there once. The client then holds a token
 that reads what the key reads and ends when the key is revoked; it refreshes it on its own.
 
-### Claude Desktop
+### Other clients
 
-Add to `~/Library/Application Support/Claude/claude_desktop_config.json`:
-
-```json
-{
-  "mcpServers": {
-    "cameodb": {
-      "type": "sse",
-      "url": "http://localhost:9480/mcp/sse"
-    }
-  }
-}
-```
-
-For servers requiring authentication headers:
-```json
-{
-  "mcpServers": {
-    "cameodb": {
-      "type": "sse",
-      "url": "http://localhost:9480/mcp/sse",
-      "headers": {
-        "Authorization": "Bearer your-token"
-      }
-    }
-  }
-}
-```
-
-### Windsurf
-
-Add to Windsurf MCP settings (`.windsurf/mcp.json` or via Settings → MCP):
+Windsurf, Cursor and others take the same two facts, the URL and, on a node with keys, the header, in
+their own configuration file. The names of the fields differ and change; see the client's
+documentation. The usual form is:
 
 ```json
 {
   "mcpServers": {
     "cameodb": {
-      "url": "http://localhost:9480/mcp/sse",
-      "transport": "sse"
+      "url": "http://localhost:9480/mcp",
+      "headers": { "Authorization": "Bearer <key>" }
     }
   }
 }
 ```
 
-### Cursor
-
-Add to Cursor MCP configuration:
-
-```json
-{
-  "mcpServers": {
-    "cameodb": {
-      "url": "http://localhost:9480/mcp/sse",
-      "transport": "sse"
-    }
-  }
-}
-```
+A client that connects by URL and cannot set a header signs in with OAuth, as above.
 
 ### MCP Inspector (Testing)
 
-For testing and debugging, use the [MCP Inspector](https://github.com/modelcontextprotocol/inspector):
+For testing and debugging, use the [MCP Inspector](https://github.com/modelcontextprotocol/inspector), and give it the
+transport and the URL on its page:
 
 ```bash
-npx @modelcontextprotocol/inspector http://localhost:9480/mcp/sse
+npx @modelcontextprotocol/inspector
 ```
 
 ## Implementation Details
@@ -785,13 +751,12 @@ The MCP server supports multiple HTTP transport modes for maximum client compati
 - **SSE Endpoint** (legacy, 2024-11-05): `GET /mcp/sse` — Establishes SSE connection and emits `endpoint` event
 - **Message Endpoint** (legacy): `POST /mcp/messages?session_id={id}` — Receives JSON-RPC messages for SSE sessions (returns `202 Accepted`)
 - **Compatibility Endpoint**: `POST /mcp/sse` — Accepts direct JSON-RPC requests for clients that are hard-coded to post to the SSE path
-- **OpenAI ChatGPT Compatible**: The same POST protocol (`POST /mcp` or `POST /mcp/sse`) works for OpenAI ChatGPT-type requests, enabling support for a wider range of AI clients and different implementation approaches
 
 ### MCP Specification Compliance
 
 The implementation follows the official MCP Streamable HTTP transport specification (2025-03-26 onwards) and keeps the older HTTP+SSE transport (2024-11-05) for clients already configured against it.
 
-The protocol version is negotiated on `initialize`: the server echoes the client's requested version when it is one of `2025-06-18`, `2025-03-26` or `2024-11-05`, and otherwise answers with `2025-06-18`. On the Streamable HTTP endpoint, an `MCP-Protocol-Version` request header outside that set is rejected with `400 Bad Request`.
+The protocol version is negotiated on `initialize`: the server echoes the client's requested version when it is one of `2025-06-18`, `2025-03-26` or `2024-11-05`, and otherwise answers with `2025-06-18`. On the Streamable HTTP endpoint, a `POST` with an `MCP-Protocol-Version` header outside that set is rejected with `400 Bad Request`.
 
 #### SSE Handshake
 1. Client connects to `/mcp/sse`
@@ -811,7 +776,8 @@ The protocol version is negotiated on `initialize`: the server echoes the client
 4. Messages that produce no reply (notifications, responses) return `202 Accepted`
 5. `GET /mcp` opens the listening SSE stream; `DELETE /mcp` ends the session
 
-For compatibility with some MCP client integrations, `POST /mcp/sse` is also accepted and handled the same way as `POST /mcp`.
+`POST /mcp/sse` answers a JSON-RPC message too, for clients hard-coded to that path. It opens no
+session and checks no protocol version; use `POST /mcp`.
 
 ### Session Management
 
@@ -821,9 +787,10 @@ For compatibility with some MCP client integrations, `POST /mcp/sse` is also acc
 - The registry holds at most `max_sessions` sessions (default 1024); at the cap the longest-idle one is evicted rather than the new one refused
 - Server emits structured `Event` objects (not raw strings) for proper MCP compliance
 - A session is never idle while the server is holding a connection open for it — a legacy SSE stream whose push channel is live, or a Streamable HTTP `GET /mcp` listening stream. A connection the server is writing keep-alives to says more about whether the client is there than the time since its last POST does
-- Once no connection is open, a session is swept after `session_idle_timeout_secs` of inactivity (default 1800 — thirty minutes). Closing a listening stream returns the session to that ordinary timeout rather than ending it, so a client whose stream was cut can still resume on its next POST
+- Once no connection is open, a session is swept after `session_idle_timeout_secs` of inactivity (default 1800 — thirty minutes). Closing a listening stream returns the session to that ordinary timeout rather than ending it, so a client whose stream was cut can still resume on its next POST. A legacy SSE session ends with its stream
+- One session may have `max_in_flight_per_session` requests in progress on the legacy transport (default 32); one more is answered `429` with `Retry-After`
 - Keepalives are written every `sse_keepalive_secs` (default 15) on both transports
-- All four are set under `[mcp]` — see [docs/CONFIGURATION.md](../../docs/CONFIGURATION.md#the-mcp-endpoint-mcp). There is no sweep interval to configure: the sweep is due when the first idle session's timeout runs out, so a session is removed within a second of its own
+- All of these are set under `[mcp]` — see [docs/CONFIGURATION.md](../../docs/CONFIGURATION.md#the-mcp-endpoint-mcp). There is no sweep interval to configure: the sweep is due when the first idle session's timeout runs out, so a session is removed within a second of its own
 
 ### JSON-RPC Methods
 
@@ -845,34 +812,23 @@ The server implements these JSON-RPC methods:
 
 ### Error Handling
 
-All errors are mapped to JSON-RPC error codes:
+What a client sees depends on where a call fails:
 
-- `-32600`: Invalid JSON-RPC request — including a message whose `jsonrpc` field is missing or is
-  not exactly `"2.0"`. The field is required by JSON-RPC 2.0 and is now checked, so a hand-rolled
-  client that omitted it is refused rather than served; the request's `id` is echoed back when it
-  carried one, as the spec requires of an error response
-- `-32601`: Method not found
-- `-32602`: Invalid params
-- `-32603`: Internal error (backend failures)
+- **A tool that could not answer** — wrong arguments, an index the key may not read, a query with a
+  dropped clause, a rate limit, a fault in the node — is a normal result with `isError: true` and the
+  reason as text. A fault of the node's own says only `Internal server error`; the log has the rest.
+- **A message the protocol cannot place** is a JSON-RPC error: `-32600` for one that is not JSON-RPC
+  2.0 (its `id` is echoed when it had one), `-32601` for an unknown method, `-32602` for malformed
+  parameters or an unknown prompt, `-32603` for a resource that could not be read.
+- **A session or a transport refused** is a plain HTTP status: `400`, `403` for another key's session,
+  `404` for a session the node no longer holds, `429` for too many requests at once.
 
-### Backend Trait
+### The backend
 
-The `McpBackend` trait defines the interface between the MCP protocol layer and CameoDB's search engine:
-
-```rust
-pub trait McpBackend: Clone + Send + Sync + 'static {
-    fn search_index(...) -> BoxFuture<'_, Result<JsonValue, String>>;
-    fn search_across_indexes(...) -> BoxFuture<'_, Result<JsonValue, String>>;
-    fn describe_index(...) -> BoxFuture<'_, Result<JsonValue, String>>;
-    fn list_indexes(...) -> BoxFuture<'_, Result<JsonValue, String>>;
-    fn validate_query(...) -> BoxFuture<'_, Result<JsonValue, String>>;
-    fn get_catalog_stats(...) -> BoxFuture<'_, Result<JsonValue, String>>;
-    fn list_resources(...) -> BoxFuture<'_, Result<JsonValue, String>>;
-    fn read_resource(...) -> BoxFuture<'_, Result<JsonValue, String>>;
-}
-```
-
-The `AppState` from the server crate implements this trait, bridging MCP calls to the existing `RouterActor` and `ClientOp` message passing system.
+`McpBackend` (`src/backend.rs`) is what the protocol layer asks for data: one method per tool, two for
+resources, and others with defaults for limits, texts, rate checks and the audit. Its `ToolError` says
+whether the caller or the node is at fault. The server implements it on `AppState`, in
+`crates/server/src/mcp/`.
 
 ## Usage Example
 
@@ -944,13 +900,9 @@ cargo clippy -p cameodb_mcp -- -D warnings
 
 ### Integration with Main Server
 
-The MCP router is nested into the main HTTP server in `crates/server/src/http_server/routes.rs`:
-
-```rust
-Router::new()
-    .nest("/mcp", mcp_router::<AppState>())
-    // ... other routes
-```
+`mcp_router(config)` returns the routes and a handle that ends its sessions at shutdown. The server
+nests the routes under `/mcp` in `crates/server/src/http_server/routes.rs`, unless `[mcp] enabled` is
+off.
 
 ## License
 
