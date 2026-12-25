@@ -317,6 +317,42 @@ async fn validate_query_catches_a_query_that_balances_but_does_not_parse() {
     );
 }
 
+/// What the engine parsed is not doubted beside its verdict: a bracket inside a phrase or a regex
+/// opens nothing, and the word `limit` is a word unless a search would take it for the clause.
+/// With no index named there is no verdict, and the count of brackets is what is left.
+#[tokio::test]
+async fn validate_query_agrees_with_the_parser() {
+    let node = TestNode::start().await;
+    node.seed("docs").await;
+    let analyse = async |arguments: Value| {
+        let (is_error, text) = node.call_tool("validate_query", arguments).await;
+        assert!(!is_error, "{text}");
+        serde_json::from_str::<Value>(&text).expect("structured result")["query_analysis"].clone()
+    };
+
+    for query in [r#"title:"a (b""#, r#"title:"the limit of return""#] {
+        let analysis = analyse(json!({"index": "docs", "query": query})).await;
+        assert_eq!(analysis["parses"], json!(true), "{analysis}");
+        assert_eq!(analysis["warnings"], json!([]), "{analysis}");
+        assert_eq!(analysis["suggestions"], json!([]), "{analysis}");
+    }
+    let analysis = analyse(json!({"index": "docs", "query": "title:rust limit 5"})).await;
+    assert!(
+        analysis["suggestions"]
+            .to_string()
+            .contains("inline 'limit'"),
+        "{analysis}"
+    );
+
+    let unindexed = analyse(json!({"query": r#"(title:"a (b" OR go"#})).await;
+    assert!(
+        unindexed["warnings"]
+            .to_string()
+            .contains("1 opening vs 0 closing"),
+        "{unindexed}"
+    );
+}
+
 /// A well-formed query is reported as parsing, and carries the form the engine will run.
 #[tokio::test]
 async fn validate_query_reports_the_query_the_engine_will_run() {

@@ -747,48 +747,53 @@ pub(super) fn refuse_if_clauses_discarded(response: &JsonValue) -> Result<(), St
     ))
 }
 
-pub(super) fn analyze_query(query_text: &str, field_infos: &[FieldInfo]) -> JsonValue {
-    let mut warnings: Vec<String> = Vec::new();
-    let mut suggestions: Vec<String> = Vec::new();
-
-    // Structural checks
-    let quote_count = query_text.chars().filter(|ch| *ch == '"').count();
-    if quote_count % 2 != 0 {
+/// What a query leaves open, by its quotes and brackets alone: for one that no index parsed. The
+/// parser's verdict, where there is one, says it better, and says it of the query as it reads it.
+pub(super) fn left_open(query_text: &str) -> Vec<String> {
+    let mut quoted = false;
+    let mut brackets = (0usize, 0usize);
+    let query = parse_query_keywords(query_text).query;
+    let mut chars = query.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => _ = chars.next(),
+            '"' => quoted = !quoted,
+            '(' if !quoted => brackets.0 += 1,
+            ')' if !quoted => brackets.1 += 1,
+            _ => {}
+        }
+    }
+    let mut warnings = Vec::new();
+    if quoted {
         warnings.push(
             "Unbalanced quotes detected. Phrase queries require matching double quotes."
                 .to_string(),
         );
     }
-
-    let open_parens = query_text.chars().filter(|ch| *ch == '(').count();
-    let close_parens = query_text.chars().filter(|ch| *ch == ')').count();
-    if open_parens != close_parens {
+    if brackets.0 != brackets.1 {
         warnings.push(format!(
             "Unbalanced parentheses: {} opening vs {} closing.",
-            open_parens, close_parens
+            brackets.0, brackets.1
         ));
     }
+    warnings
+}
 
-    // Check for inline modifiers (return/limit)
-    let parts: Vec<&str> = query_text.split_whitespace().collect();
-    let has_return = parts
-        .iter()
-        .any(|token| token.eq_ignore_ascii_case("return"));
-    let has_limit = parts
-        .iter()
-        .any(|token| token.eq_ignore_ascii_case("limit"));
+pub(super) fn analyze_query(query_text: &str, field_infos: &[FieldInfo]) -> JsonValue {
+    let mut warnings: Vec<String> = Vec::new();
+    let mut suggestions: Vec<String> = Vec::new();
 
-    if has_return {
+    let modifiers = parse_query_keywords(query_text);
+    if modifiers.fields.is_some() {
         suggestions.push("Query uses inline 'return' for field projection. You can also pass fields via the tool's 'fields' parameter.".to_string());
     }
-    if has_limit {
+    if modifiers.limit.is_some() {
         suggestions.push(
             "Query uses inline 'limit'. You can also pass limit via the tool's 'limit' parameter."
                 .to_string(),
         );
     }
 
-    let modifiers = parse_query_keywords(query_text);
     let referenced_fields = fields_named_with_sort(query_text);
 
     // A sort on a json path holding values of several kinds orders them kind by kind.

@@ -362,6 +362,9 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
   nodes that failed them.
 - **MCP: a malformed JSON-RPC request is answered with its `id`.** The answer was an error that carried
   another error as its message, and no `id`.
+- **MCP: `validate_query` no longer warns of what the engine accepts.** `title:"a (b"` was called
+  unbalanced beside `parses: true`, and a query with the word `limit` or `return` in it was said to use
+  the clause.
 - **`GET /_indexes` is answered by the node asked.** On a cluster the request went to every node and
   all but one answer was thrown away, so a listing took as long as the slowest peer, and could be
   another node's when this one's failed. `GET /_cluster/_indexes` asks them all, as before.

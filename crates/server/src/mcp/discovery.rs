@@ -7,7 +7,7 @@ use cameodb_mcp::{McpAuthzRef, ToolError};
 
 use crate::answer_shapes::AnswerShape;
 use crate::authz::retain_visible_indexes;
-use crate::mcp::diagnostics::{analyze_query, cameodb_syntax_reference, tool_error};
+use crate::mcp::diagnostics::{analyze_query, cameodb_syntax_reference, left_open, tool_error};
 use crate::mcp::schema::{
     absent_index_reason, catalogue_entry, enrich_index_entry, enrich_index_entry_owned,
     extract_field_info, extract_field_names, index_schema, select_fields, without_hints,
@@ -231,6 +231,12 @@ pub(super) fn validate_query(
                 .map_err(tool_error)?;
 
             merge_parser_verdict(analysis, &parsed);
+        }
+        if let (Some(query_text), Some(analysis)) = (query.as_ref(), query_analysis.as_mut())
+            && analysis.get("parses").is_none_or(JsonValue::is_null)
+            && let Some(warnings) = analysis["warnings"].as_array_mut()
+        {
+            warnings.extend(left_open(query_text).into_iter().map(JsonValue::from));
         }
 
         let bare_call = index.is_none() && partial_field.is_none() && query.is_none();
