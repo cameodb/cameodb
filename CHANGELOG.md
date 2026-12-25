@@ -379,6 +379,11 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
 - **MCP: `search_across_indexes` refuses sorts that differ between its indexes.** The hits were merged
   under the first one named, so those of an index with another sort, or none, came last or fell off
   the page. The answer also carries `schema_divergence`, by index, which it lost.
+- **A node left alone finds its seeds at the addresses they come back at.** It kept what their names
+  resolved to for as long as the DNS records said, ten minutes in Docker, and redialed the old
+  addresses until then. Containers get other addresses when they are made again, so a node whose peers
+  had all been replaced stayed cut off; in a cluster of two, losing the one peer is enough. Names are
+  now looked up at every dial.
 - **The audit trail's write totals are written while the node is busy.** They were flushed only when the
   writer found its queue empty, so on a node whose audit queue stayed full they were not written until
   the load let up. `rollup_secs` now counts from the first write in a window, and the writer sleeps

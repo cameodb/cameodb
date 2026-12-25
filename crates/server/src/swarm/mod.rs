@@ -16,7 +16,7 @@ use libp2p::core::Transport;
 use libp2p::core::transport::upgrade::Version;
 use libp2p::swarm::dial_opts::{DialOpts, PeerCondition};
 use libp2p::{
-    Multiaddr, PeerId, SwarmBuilder, identify,
+    Multiaddr, PeerId, SwarmBuilder, dns, identify,
     identity::Keypair,
     kad, noise,
     pnet::{PnetConfig, PreSharedKey},
@@ -302,6 +302,19 @@ pub async fn init_distributed_swarm(
     Ok(startup)
 }
 
+/// How a peer's host name is looked up: as the system does, with nothing kept from one dial to
+/// the next.
+///
+/// Names are looked up when a peer is dialed, which is rare, and a peer that is gone from its
+/// address is what most of those dials are for. With answers kept for as long as their records
+/// say, ten minutes in Docker, a node left alone went on dialing where its seeds had been.
+fn name_lookup() -> Result<(dns::ResolverConfig, dns::ResolverOpts)> {
+    let (config, mut options) = hickory_resolver::system_conf::read_system_conf()?;
+    options.positive_max_ttl = Some(Duration::ZERO);
+    options.negative_max_ttl = Some(Duration::ZERO);
+    Ok((config, options))
+}
+
 /// Create a production-ready libp2p swarm with custom behaviour
 async fn create_production_swarm(
     config: &ClusterConfig,
@@ -337,6 +350,7 @@ async fn create_production_swarm(
     // When PSK is set, we wrap TCP with PnetConfig (XSalsa20) and skip QUIC
     // (pnet only supports TCP-based transports).
     let cluster_psk = config.load_psk()?;
+    let names = name_lookup()?;
 
     let mut swarm = if let Some(cluster_psk) = cluster_psk {
         let psk = PreSharedKey::new(cluster_psk.bytes());
@@ -363,7 +377,7 @@ async fn create_production_swarm(
                     .authenticate(noise::Config::new(kp)?)
                     .multiplex(yamux_config.clone()))
             })?
-            .with_dns()?
+            .with_dns_config(names.0, names.1)
             .with_behaviour(|_key| Ok(behaviour))?
             .with_swarm_config(|c| {
                 c.with_idle_connection_timeout(IDLE_CONNECTION_TIMEOUT)
@@ -383,7 +397,7 @@ async fn create_production_swarm(
                 },
             )?
             .with_quic()
-            .with_dns()?
+            .with_dns_config(names.0, names.1)
             .with_behaviour(|_key| Ok(behaviour))?
             .with_swarm_config(|c| {
                 c.with_idle_connection_timeout(IDLE_CONNECTION_TIMEOUT)

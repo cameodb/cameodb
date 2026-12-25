@@ -4297,6 +4297,7 @@ dependencies = [
  "futures",
  "getrandom 0.4.3",
  "hex",
+ "hickory-resolver",
  "hmac",
  "http-body-util",
  "kameo",

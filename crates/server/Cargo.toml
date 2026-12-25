@@ -55,6 +55,9 @@ serde-saphyr = { workspace = true }
 num_cpus = { workspace = true }
 rayon = { workspace = true }
 libp2p = { workspace = true, features = ["tokio", "tcp", "noise", "yamux", "quic", "macros", "identify", "dns", "ping"] }
+# The resolver libp2p dials with, for its settings (swarm/mod.rs): the version and features
+# libp2p-dns has, so nothing new is built.
+hickory-resolver = { version = "0.26", default-features = false, features = ["system-config"] }
 xxhash-rust = { workspace = true }
 tokio-util = { workspace = true }
 chrono = { version = "0.4.44", features = ["serde"] }
