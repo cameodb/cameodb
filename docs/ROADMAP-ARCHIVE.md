@@ -5531,6 +5531,16 @@ forward made from the actor carries `None`, as before.
 already abandoned — and the router's retry in `handle_remote` spends the peer's writer time
 again.
 
+### O6 — The architecture document says what the code does
+
+✅ **Done 2026-12-26**, with [AA11](#aa11--what-the-documents-and-comments-say). What ARCHITECTURE.md said of polling
+was wrong both ways, with "no background polling or timeouts" in one place and two timers in another; it was
+corrected 2026-12-25 with [AA18](#aa18--no-periodic-pull-and-no-periodic-sweep), which removed the timers, and names the
+clocks that are left. The rest closed with AA11: hits are hydrated from redb, not by `doc.to_json`; writes are
+serialised by the shard's writer thread, and the writer mutex is what a close waits on; ADR 002's sample showed a
+WAL carrying the document, where it carries only the id. `docs/README.md` now says, under *Keeping these documents
+true*, that the documents' claims are checked against the code at each release and each review.
+
 ## P. Post-0.3.7 features ✅ Done
 
 Features agreed after the 0.3.7 release, for the iterations that follow it. Each is scoped against
@@ -10739,6 +10749,41 @@ quotes, escapes, brackets and operators through every pass, and by named cases a
   damaged. Only the reads are inside. *Checked* with a directory that panics.
 - **A registry that cannot be read was "no such index".** It is the error it is.
 - **The warm-up order** read a directory for each comparison.
+
+### AA11 — What the documents and comments say
+
+✅ **Done 2026-12-26.** Every document and README was read against the code: routes, defaults, environment variables
+and links by script, the rest by reading. What was wrong fell into four kinds.
+
+- **It described a design that was not built, or no longer is.** ARCHITECTURE.md and ADR 003 had storage behind
+  `spawn_blocking` and shards as actors; the crate READMEs had a ring of nodes where the ring is of shards, writes
+  that are broadcast, a quorum, a comparison every 30 s, and code samples that call functions that do not exist.
+  The READMEs of `storage`, `server` and `cluster` are rewritten, 2,351 lines to 1,138. The sample in the storage README
+  was compiled and run.
+- **It would have led someone wrong.** `delete <index>` was said to ask first, which only the shell does; a TLS key
+  owned by root with mode 600, which the packaged service cannot read; a restart to renew a certificate, where a
+  reload does it; dates written alone as if they were periods, where each is one instant; disk and memory thresholds
+  with error messages the node has never had; a sort per index in one search of several, which is refused; a last
+  line of a stream that a client would take for a hit; schemas that differ for a moment, called a split that needs a
+  reindex; keys for a portal set up without an admin key, on which the node refuses every key it is asked for.
+- **Its remedy made things worse.** For a cluster member with a damaged `metadata.redb`, DEPLOYMENT.md and the node's own
+  message advised to start it on an empty directory. Tried on three nodes: the cluster refuses such a node, and the
+  documents in the directory set aside are nowhere else. Its own backup of the file works, and so does a copy from
+  another member stopped cleanly; both now say so.
+- **It was missing.** `metrics` and `grep` in the MCP reference, `--api-key-file` and nine environment variables,
+  what `mcp`, `studio`, `keys`, `tenants` and `groups` are on the command line, the errors an MCP client sees.
+
+Three texts an agent reads changed with it: a field learned from a document stays unsearchable until the schema marks
+it indexed **and the documents are loaded again**, where they said a schema change was enough; and a sort on text is
+approximate only when the field is not `sortable`.
+
+In the code, that message and one example of `cameodb --help` changed, and two scripts: `init-cluster.sh` started its
+node on the default port whatever port it was given, and `health-check.sh` expected an answer the search has not given
+for long. The rest are comments: those on the wrong item moved to theirs, those that said a release build aborts on
+a panic corrected, and those of removed parts removed. What the documents claimed and the code does not do is
+[AA19](../ROADMAP.md#aa19--settings-that-nothing-reads-and-three-commands-that-need-client); two faults of the code found
+by checking them are [AA20](../ROADMAP.md#aa20--a-member-without-its-metadata-serves-its-own-shards-as-if-they-were-all)
+and [AA21](../ROADMAP.md#aa21--a-delete-by-query-judges-its-limit-on-the-nodes-that-answered).
 
 ### AA12 — The checks before 0.4.0 is cut
 
