@@ -355,6 +355,11 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
   It has them either way now.
 - **`GET /_cluster/_indexes` lists an index as `GET /_indexes` does.** `tenant`, `default_fields` and
   `default_fields_truncated` were left out of the cluster's listing.
+- **A node does not count finished work as waiting.** A very short request could be done before it was
+  counted, and the count then stood one too high until the node restarted. New requests are refused
+  by that count, so a node that had run for long could answer `503` with nothing to do.
+  `/_admin/workers` also shows `broadcasts`, the searches and listings sent to every node and the
+  nodes that failed them.
 - **`GET /_indexes` is answered by the node asked.** On a cluster the request went to every node and
   all but one answer was thrown away, so a listing took as long as the slowest peer, and could be
   another node's when this one's failed. `GET /_cluster/_indexes` asks them all, as before.

@@ -1890,6 +1890,10 @@ curl -s http://localhost:9480/_admin/workers
     "abandoned": 0,
     "refused_at_admission": 0,
     "jobs_dropped": 0
+  },
+  "broadcasts": {
+    "sent": 0,
+    "nodes_failed": 0
   }
 }
 ```
@@ -1904,6 +1908,10 @@ refuses writes alone.
 problem from a lopsided one, and `in_flight` at `in_flight_capacity` means the worker is the
 bottleneck. `jobs_completed` over the run is also how to measure this node's real service rate,
 which is the number `check-config`'s `overload` rule asks you to compare against.
+
+`broadcasts` is what this node asked of the whole cluster: `sent` counts the searches and
+listings it sent to every node, `nodes_failed` the nodes that answered one with an error or not at
+all.
 
 `dispatch` says where work went, and where it was refused:
 

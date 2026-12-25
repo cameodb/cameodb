@@ -785,6 +785,15 @@ pub(crate) struct DispatchStats {
     pub(super) jobs_dropped: u64,
 }
 
+/// What this node asked of the whole cluster, for the `/_admin/workers` endpoint.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(crate) struct BroadcastCounts {
+    /// Operations sent to every node: searches, listings.
+    pub(super) sent: u64,
+    /// Nodes that gave one of them no answer, or an error.
+    pub(super) nodes_failed: u64,
+}
+
 /// Full worker pool report returned by `GET /_admin/workers`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct WorkerPoolReport {
@@ -802,4 +811,7 @@ pub(crate) struct WorkerPoolReport {
     /// Per-shard placement: ordinal, requested core, and the core actually taken.
     pub(super) shards: Vec<ShardPlacementStats>,
     pub(super) dispatch: DispatchStats,
+    /// Defaulted so an older peer's report still deserializes.
+    #[serde(default)]
+    pub(super) broadcasts: BroadcastCounts,
 }

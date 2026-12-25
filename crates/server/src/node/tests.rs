@@ -1749,6 +1749,66 @@ async fn a_full_write_queue_does_not_refuse_reads() {
         .expect("a read still has its queue");
 }
 
+/// What a node refuses requests by is what its workers hold, however fast they are. Counted after
+/// it was sent, a job done first was taken off a count that did not have it yet, and the count
+/// stood one too high for good.
+#[test]
+fn a_job_done_before_its_sender_looks_again_is_not_counted_for_good() {
+    let (lane, mut inbox) = worker_channel(16);
+    let dispatch = Arc::new(DispatchCounters::default());
+    let counters = Arc::new(WorkerCounters::default());
+    let pool = OrchestratorWorkerTx::new_with_stats(
+        vec![lane],
+        Arc::new(vec![Arc::clone(&counters)]),
+        Arc::clone(&dispatch),
+        16,
+        false,
+        false,
+        CoreLayout::detect(),
+        Arc::new(ArcSwap::from_pointee(ShardPlacement::default())),
+        None,
+    );
+    let job = || OrchestratorJob::Execute {
+        arrived_at: Instant::now(),
+        op: placeholder_op(),
+        affinity_shard: None,
+        reply: tokio::sync::oneshot::channel().0,
+    };
+    let held = || {
+        (
+            dispatch.outstanding.load(AtomicOrdering::Relaxed),
+            counters.queue_depth.load(AtomicOrdering::Relaxed),
+        )
+    };
+
+    // One nobody could take is not held.
+    for _ in 0..16 {
+        pool.try_send(job()).expect("room in the queue");
+    }
+    assert!(pool.try_send(job()).is_err(), "the queue is full");
+    assert_eq!(held(), (16, 16));
+
+    const JOBS: usize = 20_000;
+    std::thread::scope(|threads| {
+        let (dispatch, counters) = (&dispatch, &counters);
+        threads.spawn(move || {
+            for _ in 0..JOBS + 16 {
+                while inbox.reads.try_recv().is_err() {
+                    std::hint::spin_loop();
+                }
+                counters.queue_depth.fetch_sub(1, AtomicOrdering::Relaxed);
+                dispatch.job_left_pool();
+            }
+        });
+        for _ in 0..JOBS {
+            while pool.try_send(job()).is_err() {
+                std::hint::spin_loop();
+            }
+        }
+    });
+    assert_eq!(held(), (0, 0));
+}
+
 /// A job the worker took but never started is answered at shutdown, and the answer says it
 /// did not run. Dropped, it reached its caller as a closed channel, which reads as "may have
 /// run" — true of a job that started, not of these.

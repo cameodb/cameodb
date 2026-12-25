@@ -253,7 +253,7 @@ When there is **no routing_key**, or the coordinator chooses `Broadcast` because
      - Report number of nodes contacted, succeeded, and failed.
    - Other operations:
      - Return first successful result or an aggregated failure.
-5. Update `broadcasts_total` and `broadcast_failures` telemetry counters.
+5. Count the broadcast and the nodes that failed it (`broadcasts` on `/_admin/workers`).
 
 This implements a distributed search/read path suitable for fan-out queries across nodes while preserving timeouts, bounded concurrency, and bounded in-memory result merging.
 

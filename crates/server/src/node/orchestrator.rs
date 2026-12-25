@@ -1902,7 +1902,7 @@ pub(super) struct WorkerLane {
 
 /// The receiving half of one worker's queues; see [`WorkerLane`].
 pub(super) struct WorkerInbox {
-    reads: mpsc::Receiver<OrchestratorJob>,
+    pub(super) reads: mpsc::Receiver<OrchestratorJob>,
     writes: mpsc::Receiver<OrchestratorJob>,
 }
 
@@ -2714,50 +2714,12 @@ impl OrchestratorWorkerTx {
         Arc::clone(&self.queue_load)
     }
 
+    /// Hand the job to a worker that has room, starting at the next one in turn.
     pub(super) fn try_send(
         &self,
-        mut job: OrchestratorJob,
+        job: OrchestratorJob,
     ) -> Result<(), Box<mpsc::error::TrySendError<OrchestratorJob>>> {
-        if self.workers.is_empty() {
-            return Err(Box::new(mpsc::error::TrySendError::Closed(job)));
-        }
-
-        self.dispatch_stats
-            .round_robin_sends
-            .fetch_add(1, AtomicOrdering::Relaxed);
-        let start = self.next_worker.fetch_add(1, AtomicOrdering::Relaxed);
-        let mut saw_full = false;
-
-        for offset in 0..self.workers.len() {
-            let idx = (start + offset) % self.workers.len();
-            match self.workers[idx].try_send(job) {
-                Ok(()) => {
-                    self.worker_stats[idx]
-                        .queue_depth
-                        .fetch_add(1, AtomicOrdering::Relaxed);
-                    self.dispatch_stats
-                        .outstanding
-                        .fetch_add(1, AtomicOrdering::Relaxed);
-                    return Ok(());
-                }
-                Err(mpsc::error::TrySendError::Full(returned_job)) => {
-                    saw_full = true;
-                    job = returned_job;
-                }
-                Err(mpsc::error::TrySendError::Closed(returned_job)) => {
-                    job = returned_job;
-                }
-            }
-        }
-
-        if saw_full {
-            self.dispatch_stats
-                .actor_mailbox_fallbacks
-                .fetch_add(1, AtomicOrdering::Relaxed);
-            Err(Box::new(mpsc::error::TrySendError::Full(job)))
-        } else {
-            Err(Box::new(mpsc::error::TrySendError::Closed(job)))
-        }
+        self.try_send_affine(job, None)
     }
 
     /// Shard-affine dispatch: route the job to the worker that "owns" the given
@@ -2787,16 +2749,18 @@ impl OrchestratorWorkerTx {
         let mut saw_full = false;
         let mut fell_back = false;
 
+        // Counted before the send and taken back if no worker takes it. Counted after, a job done
+        // first was taken off a count that did not have it yet: that stops at zero, and the count
+        // stood one too high from then on, which is what requests are refused by.
+        self.dispatch_stats
+            .outstanding
+            .fetch_add(1, AtomicOrdering::Relaxed);
         for offset in 0..self.workers.len() {
             let idx = (start + offset) % self.workers.len();
+            let queue_depth = &self.worker_stats[idx].queue_depth;
+            queue_depth.fetch_add(1, AtomicOrdering::Relaxed);
             match self.workers[idx].try_send(job) {
                 Ok(()) => {
-                    self.worker_stats[idx]
-                        .queue_depth
-                        .fetch_add(1, AtomicOrdering::Relaxed);
-                    self.dispatch_stats
-                        .outstanding
-                        .fetch_add(1, AtomicOrdering::Relaxed);
                     if is_affine {
                         if offset == 0 {
                             self.dispatch_stats
@@ -2823,7 +2787,9 @@ impl OrchestratorWorkerTx {
                     job = returned_job;
                 }
             }
+            queue_depth.fetch_sub(1, AtomicOrdering::Relaxed);
         }
+        self.dispatch_stats.job_left_pool();
 
         if saw_full {
             if is_affine && fell_back {
@@ -2849,7 +2815,7 @@ impl OrchestratorWorkerTx {
     }
 
     /// Produce a snapshot of all worker and dispatch counters for `/_admin/workers`.
-    pub(super) fn snapshot(&self) -> WorkerPoolReport {
+    pub(super) fn snapshot(&self, broadcasts: BroadcastCounts) -> WorkerPoolReport {
         let workers: Vec<WorkerStats> = self
             .worker_stats
             .iter()
@@ -2919,6 +2885,7 @@ impl OrchestratorWorkerTx {
             workers,
             shards: self.placement.load().report(),
             dispatch,
+            broadcasts,
         }
     }
 }

@@ -697,7 +697,10 @@ impl RouterActor {
     /// Returns a snapshot of the worker pool stats for `/_admin/workers`.
     pub(crate) fn admin_worker_stats(&self) -> Result<WorkerPoolReport, OrchestratorError> {
         match &self.worker_tx {
-            Some(tx) => Ok(tx.snapshot()),
+            Some(tx) => Ok(tx.snapshot(BroadcastCounts {
+                sent: self.broadcasts_total.load(AtomicOrdering::Relaxed),
+                nodes_failed: self.broadcast_failures.load(AtomicOrdering::Relaxed),
+            })),
             None => Err(OrchestratorError::NotReady(
                 "Worker pool not initialized".to_string(),
             )),
@@ -1338,8 +1341,6 @@ impl RouterActor {
                 if let Some(first) = all_results.first() {
                     Ok(first.clone())
                 } else {
-                    self.broadcast_failures
-                        .fetch_add(1, AtomicOrdering::Relaxed);
                     Err(OrchestratorError::Io(std::io::Error::other(
                         "broadcast failed: no successful responses",
                     )))
