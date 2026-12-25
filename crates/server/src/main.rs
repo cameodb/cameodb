@@ -466,7 +466,7 @@ async fn run(args: Vec<String>) -> Result<()> {
              Client examples:\n  \
              cameodb client health\n  \
              cameodb client list indexes\n  \
-             cameodb client search myindex \"foo bar\" --limit 5 --url http://host:9480\n\n\
+             cameodb client --connect http://host:9480 search myindex \"foo bar\" --limit 5\n\n\
              Configuration sources, highest precedence first: command-line options, then the\n  \
              CAMEODB_* environment variables shown above, then the config file, then defaults.",
             env!("CARGO_PKG_VERSION"),

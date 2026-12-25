@@ -203,7 +203,8 @@ async fn a_damaged_metadata_redb_is_refused_in_a_cluster_and_rebuilt_on_a_single
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success(), "{stderr}");
     assert!(stderr.contains("metadata.redb is damaged"), "{stderr}");
-    assert!(stderr.contains("rebuild the node"), "{stderr}");
+    // Its own backup or another member's file: started empty, the cluster would refuse it.
+    assert!(stderr.contains("another member's"), "{stderr}");
     assert!(
         set_aside(&data).is_empty(),
         "a cluster member sets nothing aside"

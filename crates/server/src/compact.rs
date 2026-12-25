@@ -151,7 +151,8 @@ Usage:
 Run it with the node stopped: it claims the data directories as the node does, and refuses
 while a node, or another compaction, holds them. It works on every redb file under the
 configured data paths: each shard's _registry.redb and each index's store.redb, and
-metadata.redb. With --index, on that index's store.redb in each shard, and nothing else.
+the node's own metadata.redb and _system/store.redb. With --index, on that index's
+store.redb in each shard, and nothing else.
 
 Options:
   -c, --config <PATH>   The node's config file, for its data paths

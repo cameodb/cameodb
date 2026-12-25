@@ -187,10 +187,13 @@ impl ClusterStateStore {
                  The file holds this node's cluster bookkeeping — cluster configuration, shard \
                  assignments, the node registry and the ring snapshot — not documents; the \
                  shards' data is in their own store.redb files and is not affected by this.\n\
-                 A cluster member does not rebuild it on its own. To proceed, stop and either:\n  \
-                 - restore {} from a backup taken while the node was stopped, or\n  \
-                 - rebuild the node: move its data directory aside and start it empty, so the \
-                 cluster reassigns its shards.\n\
+                 A cluster member does not rebuild it on its own. To proceed, replace {} with\n  \
+                 - this node's own, from a backup taken while the node was stopped, or\n  \
+                 - another member's, copied while that member is stopped: which node holds which \
+                 shard is the same on every member.\n\
+                 Do not start the node without the file or on an empty directory: it would not \
+                 know its peers' shards, or be a new node the cluster refuses, and this node's \
+                 documents are on no other node.\n\
                  With clustering disabled, a single node sets the file aside and rebuilds it at \
                  start.",
                 db_path.display(),
@@ -781,8 +784,8 @@ mod tests {
         assert!(refusal.contains(&path.display().to_string()), "{refusal}");
         assert!(refusal.contains("damaged"), "{refusal}");
         assert!(refusal.contains("not documents"), "{refusal}");
-        assert!(refusal.contains("restore"), "{refusal}");
-        assert!(refusal.contains("rebuild the node"), "{refusal}");
+        assert!(refusal.contains("from a backup"), "{refusal}");
+        assert!(refusal.contains("another member's"), "{refusal}");
         assert!(path.is_file());
         assert!(set_aside(dir.path()).is_empty());
     }
