@@ -357,7 +357,7 @@ pub(super) fn is_answered_here(op: &ClientOp) -> bool {
             | ClientOp::FinishDrop { .. }
             | ClientOp::SchemaRecords
             | ClientOp::ApplyEdits { .. }
-            | ClientOp::EditsNewerThan { .. }
+            | ClientOp::CompareEdits { .. }
     )
 }
 

@@ -222,6 +222,11 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
   that the request was refused. The body of all three has `status`: `ok`, `partial`, or `failed`
   when nothing was applied. **Check before upgrading:** a client that takes only `200` as success
   now stops on a partial batch, and one that takes any `2xx` still has to read `status`.
+- **The nodes of a cluster no longer compare what they hold on a clock.** Each node asked every peer
+  for its shard map every 10 s, and for all its schema records and edits every 30 s, whether or not
+  anything had changed: 0.7–1.1 MB per node each minute with 1,000 indexes. Two nodes in sync now
+  exchange nothing but liveness pings, and what one of them misses is sent as soon as it can take
+  it, by another member too when the node it was made on cannot reach it.
 - **`cameodb client data load` exits with an error when documents were not written**, once it has
   loaded the rest and printed its totals. It exited `0`, with the count in `failed=`.
 - **The packaged configurations meter each caller** — the DEB and RPM's, the Windows
@@ -640,6 +645,12 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
   delete that keeps the schema was never finished, and its documents stayed on the other nodes. Such
   a change now runs to its end once it has started, and so do an index's new owner and the edits of MCP
   texts, answer shapes and Studio.
+
+- **Nodes stopped trying to agree on the fields that writes taught them.** When a new field reaches
+  two nodes with different values, the nodes agree on one schema in a round that takes every node.
+  With a node away or not answering it was given up after 30 tries, some 13 minutes, each with a
+  warning. It now waits for the missing node to connect, and otherwise goes on until the nodes
+  agree, with one warning after 5 s.
 
 ## [0.3.11] - 2026-11-30
 

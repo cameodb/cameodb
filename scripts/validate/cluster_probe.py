@@ -39,17 +39,28 @@ show the evidence. Nodes come from CLUSTER_NODES, a comma-separated list of base
   merges <index> <count>                   values counted, grep verified, a json path sorted and a
                                            term regex run over documents spread across the nodes,
                                            asked through every node: each merges every node's share
+  missed <index>                           <index> dropped, and an MCP text edited, through node1,
+                                           whatever the other nodes answer: what a node that is
+                                           away has to be told once it is back
+  hangups <count>                          clients that hang up in the middle of <count> schema
+                                           changes, edits and drops through every node
+  alike <seconds>                          every node holds the same within <seconds>: the ring, the
+                                           schema of every index, those named gone* on every node
+                                           or on none, the edited MCP texts and answer shapes
   owner <tenant> <index>                   an index written through one node, adopted by <tenant>
                                            through another and released through the third: every
                                            node reports each owner, at one schema version
 """
 import collections
+import concurrent.futures
 import json
 import os
+import socket
 import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 NODES = [n for n in os.environ.get("CLUSTER_NODES", "").split(",") if n]
@@ -917,6 +928,113 @@ def cmd_fault(seconds, fault_from, fault_to, index):
     return 0
 
 
+def edited_text(node):
+    """The name of an MCP text to edit: any one that every build has."""
+    _, _, body = call("GET", f"{node}/_mcp/texts")
+    return body["texts"][0]["name"]
+
+
+def cmd_missed(index):
+    """A drop and an edit made while a node may be away. How they are answered depends on whether
+    its loss was noticed yet; `alike`, once it is back, is the verdict on them."""
+    node = NODES[0]
+    text = f"{node}/_mcp/texts/{edited_text(node)}"
+    dropped, _, _ = call("DELETE", f"{node}/api/{index}?delete_schema=true", timeout=90)
+    edited, _, body = call("PUT", text, {"text": f"edited while a node was away {index}"}, timeout=90)
+    missed = len(body.get("missed", [])) if isinstance(body, dict) else None
+    ok = dropped in (200, 503) and edited == 200
+    print(f"drop of '{index}' answered {dropped}, edit {edited} with {missed} node(s) missed")
+    return 0 if ok else 1
+
+
+def hang_up(node, method, path, body, after):
+    """Send a request whole, and close the connection `after` seconds later without reading."""
+    at = urllib.parse.urlsplit(node)
+    raw = b"" if body is None else json.dumps(body).encode()
+    head = (f"{method} {path} HTTP/1.1\r\nhost: {at.netloc}\r\ncontent-type: application/json\r\n"
+            f"content-length: {len(raw)}\r\n\r\n")
+    with socket.create_connection((at.hostname, at.port), timeout=OP_TIMEOUT) as conn:
+        conn.sendall(head.encode() + raw)
+        time.sleep(after)
+
+
+def cmd_hangups(count):
+    """A change to every node whose client goes away while it runs, a little later each time. It
+    is made on every node or on none; `alike`, asked next, says whether that held."""
+    stamp = int(time.time() * 1000) % 10**9
+    text = edited_text(NODES[0])
+    jobs = []
+    for k in range(count):
+        node = NODES[k % len(NODES)]
+        for index in (f"hangup{k}x{stamp}", f"gone{k}x{stamp}"):
+            docs = [{"id": f"d{i}", "doc": {"title": "kept", "n": i}} for i in range(20)]
+            status, _, _ = call("POST", f"{node}/api/{index}/_bulk", docs)
+            if status != 200:
+                print(f"'{index}' was not written through {node}: {status}")
+                return 1
+        jobs.append((node, k))
+    for node, k in jobs:
+        after = k * 0.0005
+        _, _, config = call("GET", f"{node}/api/hangup{k}x{stamp}/_config")
+        change = {"description": "changed", "fields": config["fields"]}
+        hang_up(node, "PUT", f"/api/hangup{k}x{stamp}/_config", change, after)
+        hang_up(node, "PUT", f"/_mcp/texts/{text}", {"text": f"edit {k} of {stamp}"}, after / 4)
+        hang_up(node, "DELETE", f"/api/gone{k}x{stamp}?delete_schema=true", None, after)
+    print(f"{count} schema changes, {count} edits and {count} drops left by their clients")
+    return 0
+
+
+def held_by(node):
+    """What one node holds that every node has to hold alike, or None if it does not answer."""
+    with concurrent.futures.ThreadPoolExecutor(8) as pool:
+        texts, shapes, listing = pool.map(
+            lambda path: call("GET", node + path)[2], ("/_mcp/texts", "/_mcp/shapes", "/_indexes"))
+        if not all(isinstance(body, dict) for body in (texts, shapes, listing)):
+            return None
+        names = [entry["name"] for entry in listing["indexes"]]
+        configs = pool.map(lambda name: call("GET", f"{node}/api/{name}/_config")[2] or {}, names)
+        schemas = {name: (config.get("version"), config.get("thumbprint"))
+                   for name, config in zip(names, configs)}
+    return {"schemas": schemas, "texts": texts["texts"], "shapes": shapes.get("shapes")}
+
+
+def cmd_alike(seconds):
+    """Nothing in the product compares two nodes that are in sync, so what an event failed to
+    pass on stays different, and only a comparison from outside finds it.
+
+    An index some nodes do not hold is no difference: a node takes one with its first share of it,
+    or the first lookup. One named gone* every node held, and its drop is made on all or on none."""
+    started = time.time()
+    while True:
+        whole, ring = ring_view()
+        nodes = {node: held_by(node) for node in NODES}
+        unlike = [] if whole else ["the ring: " + "; ".join(ring)]
+        unlike += [f"{node} did not answer" for node, held in nodes.items() if held is None]
+        held = {node: view for node, view in nodes.items() if view is not None}
+        for what in ("texts", "shapes"):
+            if len({json.dumps(view[what], sort_keys=True) for view in held.values()}) > 1:
+                unlike.append(f"the edited {what}")
+        names = sorted({name for view in held.values() for name in view["schemas"]})
+        for name in names:
+            schemas = {view["schemas"][name] for view in held.values() if name in view["schemas"]}
+            holders = [node for node, view in held.items() if name in view["schemas"]]
+            if name.startswith("gone") and len(holders) < len(NODES):
+                unlike.append(f"'{name}' is dropped, and still held by {', '.join(holders)}")
+            elif len(schemas) > 1:
+                unlike.append(f"the schema of '{name}': {sorted(map(str, schemas))}")
+        took = time.time() - started
+        if not unlike:
+            print(f"the ring, {len(names)} schemas and the edits are the same on every node "
+                  f"({took:.1f}s)")
+            return 0
+        if took >= seconds:
+            for line in unlike[:10]:
+                print(f"  {line}")
+            print(f"{len(unlike)} differences after {took:.0f}s")
+            return 1
+        time.sleep(0.5)
+
+
 def cmd_owner(tenant, index):
     """An index's owner across the cluster (R7): set through one node, reported by every node at
     the one schema version the change was stored at."""
@@ -1003,6 +1121,12 @@ def main():
         return cmd_ghosts(args[0])
     if cmd == "merges":
         return cmd_merges(args[0], int(args[1]))
+    if cmd == "missed":
+        return cmd_missed(args[0])
+    if cmd == "hangups":
+        return cmd_hangups(int(args[0]))
+    if cmd == "alike":
+        return cmd_alike(int(args[0]))
     if cmd == "owner":
         return cmd_owner(args[0], args[1])
     sys.exit(f"unknown subcommand: {cmd}")

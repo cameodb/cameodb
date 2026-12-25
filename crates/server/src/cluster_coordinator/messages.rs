@@ -254,10 +254,15 @@ pub struct DeleteTargets {
     pub(crate) links: super::link::PeerLinks,
 }
 
-/// Start a clustered node's two timers as peer tasks, so shutdown ends them with the rest. Local
-/// only; sent once, after the swarm is up.
+/// This node has taken something from a peer that the others may not have: every peer is owed it.
+/// The node it comes from may not reach them all. Local only.
 #[derive(Debug, Clone)]
-pub struct StartPeriodicSync;
+pub(crate) struct NewsHere(pub(crate) super::link::Debt);
+
+/// The nodes the sender could not tell of an index's drop: the receiver, which has dropped it, is
+/// to compare its schema records with theirs if it is connected to them.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PeersMissed(pub Vec<Uuid>);
 
 /// Message to merge remote shard assignments into local coordinator.
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -1,6 +1,8 @@
 //! An edited MCP text or answer shape on every node (Z3, Z4): sent to the peers when it is made,
-//! and exchanged with a peer that connects or was not reached. What an edit is and which of two
-//! stands is [`crate::system_store`]'s; this reaches the nodes.
+//! and exchanged with a peer that connects or was not reached. A node to which an edit is news
+//! compares its own with every peer in turn, so it also reaches one that the node it was made on
+//! does not. What an edit is and which of two stands is [`crate::system_store`]'s; this reaches
+//! the nodes.
 
 use std::sync::Arc;
 
@@ -11,7 +13,7 @@ use super::DeleteTargets;
 use super::link::Debt;
 use super::schema_change::{Node, Reach, decode, unknown_there};
 use crate::node::{ClientOp, OrchestratorError};
-use crate::system_store::{Edit, Kind, SystemStore};
+use crate::system_store::{Compared, Edit, Kind, SystemStore};
 
 /// A peer an edit did not reach.
 #[derive(Debug, Clone, serde::Serialize)]
@@ -82,8 +84,8 @@ fn reason(err: &OrchestratorError) -> String {
     }
 }
 
-/// Take from `peer` the edits this node lacks, and give it this node's: it keeps those newer than
-/// its own, so both end with the same ones.
+/// Take from `peer` the edits this node lacks and give it those that it lacks, so that both end
+/// with the same ones.
 pub(super) async fn exchange_edits(
     coordinator: &kameo::actor::ActorRef<super::ClusterCoordinator>,
     peer: Uuid,
@@ -113,25 +115,28 @@ async fn exchange_kind(
     store: &Arc<SystemStore>,
     kind: Kind,
 ) -> Result<(), String> {
-    let pull = ClientOp::EditsNewerThan {
+    let compare = ClientOp::CompareEdits {
         kind,
         held: store.stamps(kind),
     };
-    let newer = match reach.ask(there, pull).await {
-        Ok(value) => decode::<Vec<Edit>>(there, value).map_err(|err| err.to_string())?,
+    let theirs = match reach.ask(there, compare).await {
+        Ok(value) => decode::<Compared>(there, value).map_err(|err| err.to_string())?,
         // On a build before these edits were.
         Err(err) if unknown_there(&err) => return Ok(()),
         Err(err) => return Err(err.to_string()),
     };
-    if !newer.is_empty() {
+    if !theirs.newer.is_empty() {
         let store = Arc::clone(store);
-        let taken = tokio::task::spawn_blocking(move || store.merge(kind, newer))
+        let taken = tokio::task::spawn_blocking(move || store.merge(kind, theirs.newer))
             .await
             .map_err(|err| err.to_string())?
             .map_err(|err| format!("a peer's edits could not be kept: {err:#}"))?;
         tracing::info!(node = %there.name(), taken, kind = kind.what(), "edits taken from a peer");
+        if taken > 0 {
+            reach.links.owe_everyone(Debt::Edits);
+        }
     }
-    let edits = store.newer_than(kind, &[]);
+    let edits = store.newer_than(kind, &theirs.stamps);
     if edits.is_empty() {
         return Ok(());
     }

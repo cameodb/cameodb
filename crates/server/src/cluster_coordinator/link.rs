@@ -8,9 +8,11 @@
 //! leaves both ends the same. An exchange that fails is run again, backing off, until the peer
 //! answers or is lost; a peer in sync costs nothing.
 //!
-//! Before, five separate exchanges each gave up on the first timeout, and only the next tick of
-//! a timer asked again: a node held up for a few seconds while the cluster formed kept a partial
-//! ring until then.
+//! Nothing compares two nodes in sync on a clock (AA18), so whatever can leave them different has
+//! to mark the debt. The events are: a peer met; this node's shards registered; a change that a
+//! peer did not confirm, noted here and, for a drop, on the peers that did
+//! ([`PeersMissed`](super::messages::PeersMissed)); an edit that was news to this node; and a
+//! peer lost, which may have told some of the others of a change and not the rest.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -168,9 +170,7 @@ impl PeerLink {
                 continue;
             };
             debug!(node = %self.peer, what = debt.what(), reason = %reason, "Not settled yet");
-            let failing = failing.get_or_insert_with(Failing::now);
-            if !failing.said && failing.since.elapsed() >= SAID_AFTER {
-                failing.said = true;
+            if failing.get_or_insert_with(Failing::now).is_to_be_said() {
                 warn!(
                     node = %self.peer,
                     what = debt.what(),
@@ -187,28 +187,40 @@ impl PeerLink {
     }
 }
 
-/// An exchange that has not succeeded since `since`, and whether the log says so.
-struct Failing {
+/// Something tried again and again that has not succeeded since `since`, and whether the log says
+/// so.
+pub(super) struct Failing {
     since: tokio::time::Instant,
     said: bool,
 }
 
 impl Failing {
-    fn now() -> Self {
+    pub(super) fn now() -> Self {
         Self {
             since: tokio::time::Instant::now(),
             said: false,
         }
     }
+
+    /// Whether the log is to warn of it now: once, after [`SAID_AFTER`].
+    pub(super) fn is_to_be_said(&mut self) -> bool {
+        let now = !self.said && self.since.elapsed() >= SAID_AFTER;
+        self.said |= now;
+        now
+    }
 }
 
 /// Every peer met since the node started. Cheap to clone; all clones are the same links.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct PeerLinks(Arc<Mutex<HashMap<Uuid, PeerLink>>>);
+pub(crate) struct PeerLinks {
+    links: Arc<Mutex<HashMap<Uuid, PeerLink>>>,
+    /// Counts the meetings, for work that waits for a peer to come back.
+    meetings: watch::Sender<u64>,
+}
 
 impl PeerLinks {
     fn with<T>(&self, work: impl FnOnce(&mut HashMap<Uuid, PeerLink>) -> T) -> T {
-        work(&mut self.0.lock().unwrap_or_else(PoisonError::into_inner))
+        work(&mut self.links.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
     /// The peer connected: everything is owed, whatever was settled before — either end may have
@@ -216,7 +228,7 @@ impl PeerLinks {
     /// started.
     #[must_use = "a new link does nothing until its tasks are started"]
     pub(super) fn met(&self, peer: Uuid) -> Option<PeerLink> {
-        self.with(|links| {
+        let link = self.with(|links| {
             let new = !links.contains_key(&peer);
             let link = links.entry(peer).or_insert_with(|| PeerLink::new(peer));
             link.state.send_modify(|state| {
@@ -226,14 +238,28 @@ impl PeerLinks {
                 state.asked.iter_mut().for_each(|asked| *asked += 1);
             });
             new.then(|| link.clone())
-        })
+        });
+        self.meetings.send_modify(|meetings| *meetings += 1);
+        link
     }
 
-    /// The peer's last connection closed.
+    /// Changes whenever a peer connects.
+    pub(super) fn meetings(&self) -> watch::Receiver<u64> {
+        self.meetings.subscribe()
+    }
+
+    /// The peer's last connection closed. It may have been telling the cluster of a change, and
+    /// have reached some nodes and not the rest, so those left compare what they hold. Of the
+    /// shard map each node has its own word already.
     pub(super) fn lost(&self, peer: Uuid) {
         self.with(|links| {
-            if let Some(link) = links.get(&peer) {
-                link.state.send_modify(|state| state.connected = false);
+            for link in links.values() {
+                if link.peer == peer {
+                    link.state.send_modify(|state| state.connected = false);
+                } else {
+                    link.owe(Debt::Schemas);
+                    link.owe(Debt::Edits);
+                }
             }
         });
     }
@@ -422,6 +448,23 @@ mod tests {
                 .iter()
                 .all(|debt| links.state(peer).borrow().owes(*debt))
         );
+    }
+
+    /// A peer that is lost while it tells the others of a change leaves them to compare what it
+    /// told each: the schema records and the edits, not the shard map.
+    #[tokio::test]
+    async fn those_left_by_a_lost_peer_compare_what_it_told_them() {
+        let links = PeerLinks::default();
+        let (lost, left) = (Uuid::new_v4(), Uuid::new_v4());
+        for peer in [lost, left] {
+            links.met(peer).unwrap().state.send_modify(|state| {
+                state.settled = state.asked;
+            });
+        }
+        links.lost(lost);
+        let owed = |peer| Debt::ALL.map(|debt| links.state(peer).borrow().owes(debt));
+        assert_eq!(owed(left), [false, true, true]);
+        assert_eq!(owed(lost), [false; 3], "met again, it is owed everything");
     }
 
     /// The other two wait for the shard map, which is what says whether the peer is a member; a

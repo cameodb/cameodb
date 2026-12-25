@@ -22,14 +22,19 @@
 //! Run from the HTTP task, not the coordinator's mailbox, for the reason given on
 //! [`super::delete_index_cluster`]: the coordinator hands over who to reach and this reaches them.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
+use std::sync::{Arc, PoisonError};
+use std::time::Duration;
 
+use kameo::actor::ActorRef;
 use serde_json::Value as JsonValue;
-use tracing::{info, warn};
+use tokio::sync::watch;
+use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use super::DeleteTargets;
-use super::link::Debt;
+use super::link::{Debt, Failing};
 use crate::distributed::ClusterStatus;
 use crate::node::{
     ClientOp, NodeOrchestrator, OrchestratorError, RemoteVerdict, SchemaApplied, SchemaReadiness,
@@ -795,6 +800,10 @@ async fn run_change(
                     );
                 }
             }
+        } else {
+            // New to the cluster, so there is nothing to put back: some nodes took it, and those
+            // the documents reached hold what those taught them.
+            reach.links.owe_everyone(Debt::Schemas);
         }
         return Ok(Step::Refused(refused(
             &index,
@@ -1216,13 +1225,12 @@ pub(crate) async fn change_owner_cluster(
     }
 }
 
-/// How long a reconcile waits before its first round, so a burst of writes teaching the same
-/// fields is agreed in one round rather than one per batch.
-const RECONCILE_SETTLE: std::time::Duration = std::time::Duration::from_millis(250);
-/// The longest wait between rounds that could not finish, and how many rounds are tried before
-/// the next learned field asks again.
-const RECONCILE_BACKOFF_MAX: std::time::Duration = std::time::Duration::from_secs(30);
-const RECONCILE_ATTEMPTS: u32 = 30;
+/// How long a reconcile waits before a round, so a burst of writes teaching the same fields is
+/// agreed in one round rather than one per batch.
+const RECONCILE_SETTLE: Duration = Duration::from_millis(250);
+/// The wait after a round that failed, doubled up to the longest for each that follows it.
+const RECONCILE_RETRY_FIRST: Duration = Duration::from_secs(1);
+const RECONCILE_RETRY_MAX: Duration = Duration::from_secs(30);
 
 /// Agreement on what writes taught the nodes, one index at a time.
 ///
@@ -1233,34 +1241,40 @@ const RECONCILE_ATTEMPTS: u32 = 30;
 /// already in a round mark it to run once more after, so a burst of writes costs one or two
 /// rounds, not one per batch. Run on a spawned task, never in an orchestrator's mailbox: a round
 /// asks every orchestrator, this node's included.
+///
+/// It ends when the nodes agree and not before: no later event would start it again (AA18).
 #[derive(Debug, Default)]
 pub(crate) struct SchemaReconciler {
-    /// Indexes with a round running, and whether another was asked for meanwhile.
-    pending: std::sync::Mutex<std::collections::HashMap<String, bool>>,
+    /// Indexes with a reconcile running, and whether another was asked for meanwhile.
+    pending: std::sync::Mutex<HashMap<String, bool>>,
 }
 
 impl SchemaReconciler {
-    /// Ask for a round for `index`; one is started unless one is running.
+    /// Ask for a round for `index`; a reconcile is started unless one is running.
     pub(crate) fn request(
-        self: &std::sync::Arc<Self>,
+        self: &Arc<Self>,
         index: &str,
-        coordinator: kameo::actor::ActorRef<super::ClusterCoordinator>,
+        coordinator: ActorRef<super::ClusterCoordinator>,
     ) {
         {
-            let mut pending = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+            let mut pending = self.pending();
             if let Some(again) = pending.get_mut(index) {
                 *again = true;
                 return;
             }
             pending.insert(index.to_string(), false);
         }
-        let reconciler = std::sync::Arc::clone(self);
+        let reconciler = Arc::clone(self);
         let index = index.to_string();
         tokio::spawn(async move {
             loop {
-                tokio::time::sleep(RECONCILE_SETTLE).await;
-                reconcile_until_agreed(&coordinator, &index).await;
-                let mut pending = reconciler.pending.lock().unwrap_or_else(|p| p.into_inner());
+                // No answer is a node that is stopping: started again, it compares its records
+                // with every peer it meets.
+                if let Ok(targets) = coordinator.ask(super::GetDeleteTargets).await {
+                    let round = || reconcile_once(&coordinator, &index);
+                    until_agreed(&index, targets.links.meetings(), round).await;
+                }
+                let mut pending = reconciler.pending();
                 if pending.get(&index) == Some(&true) {
                     pending.insert(index.clone(), false);
                     continue;
@@ -1270,52 +1284,83 @@ impl SchemaReconciler {
             }
         });
     }
+
+    fn pending(&self) -> std::sync::MutexGuard<'_, HashMap<String, bool>> {
+        self.pending.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
-/// Rounds until one finishes, waiting longer after each that could not.
-async fn reconcile_until_agreed(
-    coordinator: &kameo::actor::ActorRef<super::ClusterCoordinator>,
-    index: &str,
-) {
-    let mut wait = std::time::Duration::from_secs(1);
-    for attempt in 1..=RECONCILE_ATTEMPTS {
-        match reconcile_once(coordinator, index).await {
-            Ok(Some(version)) => {
+/// What a round of a reconcile that did not fail came to.
+#[derive(Debug, Clone, Copy)]
+enum Round {
+    /// The merged schema is stored on every node, at this version.
+    Agreed(u64),
+    /// There was nothing to do: no index, or every node holds the same already.
+    Alike,
+    /// A member is not connected, and it takes every one of them.
+    Apart,
+}
+
+/// Rounds until one finds the nodes agreed: waiting longer after each that failed, and for as long
+/// as it takes while a member is away. A peer that connects ends either wait. One more request does
+/// not: every search of an index whose schemas cannot be brought together makes one.
+async fn until_agreed<F, Fut>(index: &str, mut meetings: watch::Receiver<u64>, round: F)
+where
+    F: Fn() -> Fut,
+    Fut: Future<Output = Result<Round, String>>,
+{
+    let mut wait = RECONCILE_RETRY_FIRST;
+    let mut failing: Option<Failing> = None;
+    loop {
+        tokio::time::sleep(RECONCILE_SETTLE).await;
+        // Marked before the round: a peer that connects while it runs is a reason for another.
+        meetings.mark_unchanged();
+        let reason = match round().await {
+            Ok(Round::Agreed(version)) => {
                 info!(index = %index, version, "Learned fields agreed across the cluster");
                 return;
             }
-            Ok(None) => return,
-            Err(reason) => {
-                warn!(
-                    index = %index,
-                    attempt,
-                    reason = %reason,
-                    "Learned fields not agreed yet; trying again"
-                );
+            Ok(Round::Alike) => return,
+            Ok(Round::Apart) => {
+                debug!(index = %index, "Learned fields wait for a member that is not connected");
+                (wait, failing) = (RECONCILE_RETRY_FIRST, None);
+                if meetings.changed().await.is_err() {
+                    return;
+                }
+                continue;
             }
+            Err(reason) => reason,
+        };
+        debug!(index = %index, reason = %reason, "Learned fields not agreed yet");
+        if failing.get_or_insert_with(Failing::now).is_to_be_said() {
+            warn!(
+                index = %index,
+                reason = %reason,
+                "The nodes hold different schemas for an index; trying until they agree"
+            );
         }
-        tokio::time::sleep(wait).await;
-        wait = (wait * 2).min(RECONCILE_BACKOFF_MAX);
+        tokio::select! {
+            () = tokio::time::sleep(wait) => wait = (wait * 2).min(RECONCILE_RETRY_MAX),
+            Ok(()) = meetings.changed() => wait = RECONCILE_RETRY_FIRST,
+        }
     }
-    warn!(
-        index = %index,
-        "Learned fields still not agreed across the cluster; the next one learned asks again"
-    );
 }
 
-/// One round: `Some(version)` when it stored the merged schema on every node, `None` when there
-/// was nothing to do — no index, or every node already agreeing — and why it could not finish
-/// otherwise.
+/// One round, or why it could not finish.
 async fn reconcile_once(
-    coordinator: &kameo::actor::ActorRef<super::ClusterCoordinator>,
+    coordinator: &ActorRef<super::ClusterCoordinator>,
     index: &str,
-) -> Result<Option<u64>, String> {
+) -> Result<Round, String> {
     let targets = coordinator
         .ask(super::GetDeleteTargets)
         .await
         .map_err(|e| format!("the cluster coordinator did not answer: {e}"))?;
     let status = coordinator.ask(super::GetStatus).await.ok();
-    let reach = reach_to_change(&targets, status.as_ref(), index).map_err(|e| e.to_string())?;
+    let reach = match reach_to_change(&targets, status.as_ref(), index) {
+        Ok(reach) => reach,
+        Err(OrchestratorError::PeerUnreachable { .. }) => return Ok(Round::Apart),
+        Err(err) => return Err(err.to_string()),
+    };
     // Read every node's schema first, holding nothing. When they all agree — the round another
     // node started already ran, or nothing was missing — there is nothing to do. Otherwise the
     // edit starts from the schema they would merge to, so the first round normally finishes.
@@ -1346,7 +1391,7 @@ async fn reconcile_once(
         .map(|(_, schema)| schema)
         .collect();
     let Some(base) = merged_view(held.iter()) else {
-        return Ok(None);
+        return Ok(Round::Alike);
     };
     let fingerprint = base.calculate_fingerprint();
     let agreed = held.len() == reach.nodes.len()
@@ -1354,7 +1399,7 @@ async fn reconcile_once(
             schema.version == base.version && schema.calculate_fingerprint() == fingerprint
         });
     if agreed {
-        return Ok(None);
+        return Ok(Round::Alike);
     }
     let unchanged = FieldEdit {
         field_updates: BTreeMap::new(),
@@ -1364,7 +1409,7 @@ async fn reconcile_once(
         .await
         .map_err(|e| e.to_string())?
     {
-        EditOutcome::Done { version, .. } => Ok(Some(version)),
+        EditOutcome::Done { version, .. } => Ok(Round::Agreed(version)),
         EditOutcome::Refused(body) => Err(body["reason"].as_str().unwrap_or("refused").to_string()),
     }
 }
@@ -1450,9 +1495,17 @@ pub(super) async fn exchange_schemas(
             }
         }
     }
-    // One of the two is enough: a round of it covers every node.
+    // Asked for here, and by the peer's own exchange there: a round covers every node, and the
+    // reconcile ends only when they agree.
     for index in behind_here.reconcile {
-        let _ = reach.ask(&here, ClientOp::ReconcileSchema { index }).await;
+        let op = ClientOp::ReconcileSchema {
+            index: index.clone(),
+        };
+        if let Err(err) = reach.ask(&here, op).await {
+            unfinished.push(format!(
+                "the schemas of index '{index}' differ, and were not reconciled: {err}"
+            ));
+        }
     }
     if unfinished.is_empty() {
         Ok(())
@@ -1586,6 +1639,75 @@ mod tests {
         assert!(!refuses_the_change(&OrchestratorError::PeerUnreachable {
             message: "older build".to_string()
         }));
+    }
+
+    /// Rounds that come to `outcomes` in turn, and agree after them: how many were run, whether
+    /// the reconcile is over, and what tells it of a peer met.
+    struct Rounds {
+        run: Arc<std::sync::atomic::AtomicUsize>,
+        over: tokio::task::JoinHandle<()>,
+        meetings: watch::Sender<u64>,
+    }
+
+    impl Rounds {
+        fn of(outcomes: &'static [Result<Round, &'static str>]) -> Self {
+            let run = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let meetings = watch::Sender::new(0);
+            let over = tokio::spawn({
+                let (run, met) = (run.clone(), meetings.subscribe());
+                async move {
+                    let round = || {
+                        let turn = run.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let outcome = outcomes.get(turn).copied().unwrap_or(Ok(Round::Agreed(2)));
+                        async move { outcome.map_err(str::to_string) }
+                    };
+                    until_agreed("books", met, round).await;
+                }
+            });
+            Self {
+                run,
+                over,
+                meetings,
+            }
+        }
+
+        async fn run_within(&self, wait: Duration) -> usize {
+            tokio::time::sleep(wait).await;
+            self.run.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        async fn agreed(self) -> usize {
+            let over = tokio::time::timeout(Duration::from_secs(5), self.over);
+            over.await.expect("still not agreed").unwrap();
+            self.run.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    /// A round that fails is followed by another until the nodes agree.
+    #[tokio::test]
+    async fn a_reconcile_ends_when_the_nodes_agree() {
+        let rounds = Rounds::of(&[Err("no answer")]);
+        assert_eq!(rounds.agreed().await, 2);
+    }
+
+    /// With a member away there is no round to run, however long that lasts: the next one is run
+    /// when a peer connects.
+    #[tokio::test]
+    async fn a_reconcile_waits_for_a_member_that_is_away() {
+        let rounds = Rounds::of(&[Ok(Round::Apart)]);
+        assert_eq!(rounds.run_within(RECONCILE_RETRY_FIRST * 2).await, 1);
+        rounds.meetings.send_modify(|met| *met += 1);
+        assert_eq!(rounds.agreed().await, 2);
+    }
+
+    /// A peer that connects while a failure is waited out ends the wait: it may be the one that
+    /// the round failed on.
+    #[tokio::test]
+    async fn a_peer_met_ends_the_wait_after_a_failure() {
+        let rounds = Rounds::of(&[Err("no answer")]);
+        assert_eq!(rounds.run_within(RECONCILE_SETTLE * 2).await, 1);
+        rounds.meetings.send_modify(|met| *met += 1);
+        assert_eq!(rounds.run_within(RECONCILE_SETTLE * 2).await, 2);
     }
 
     /// Two nodes' records, compared from either side: a live schema at or below the other's drop

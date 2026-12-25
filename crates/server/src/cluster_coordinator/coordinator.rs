@@ -1422,14 +1422,22 @@ pub(crate) async fn delete_index_cluster(
         .collect();
 
     let mut remote_results = Vec::new();
+    let (mut told, mut missed) = (Vec::new(), Vec::new());
     for (peer, result) in futures::future::join_all(remote_delete_futures).await {
-        // The records of a dropped index are compared again, which finishes the drop there. A
-        // delete that keeps the schema leaves no record to compare: that one is the caller's
-        // to send again.
-        if result.is_err() && msg.delete_schema {
-            links.owe(peer.node_id, Debt::Schemas);
+        match &result {
+            Ok(_) => told.push(peer.node_id),
+            Err(_) => missed.push(peer.node_id),
         }
         remote_results.push(result);
+    }
+    // The records of a dropped index are compared again, which finishes the drop there: by this
+    // node, and by those it told, which may be connected to one that it is not. A delete that keeps
+    // the schema leaves no record to compare: that one is the caller's to send again.
+    if msg.delete_schema && !missed.is_empty() {
+        for peer in &missed {
+            links.owe(*peer, Debt::Schemas);
+        }
+        tell_of_missed(pool.as_ref(), told, PeersMissed(missed)).await;
     }
 
     // Combine local and remote results
@@ -1501,6 +1509,22 @@ pub(crate) async fn delete_index_cluster(
             all_errors.join("; ")
         ),
     })
+}
+
+/// Tell each of `told` which peers a drop did not reach. One that does not hear it is no worse off
+/// than before: the peers missed are owed the drop by this node as well.
+async fn tell_of_missed(pool: Option<&Arc<RemotePeerPool>>, told: Vec<Uuid>, missed: PeersMissed) {
+    futures::future::join_all(told.into_iter().map(async |peer| {
+        let missed = &missed;
+        let answer = converse_with_coordinator(pool, peer, |remote| async move {
+            remote.ask(missed).await.map_err(|err| err.to_string())
+        })
+        .await;
+        if let Err(reason) = answer {
+            debug!(node = %peer, reason = %reason, "Not told which peers a drop did not reach");
+        }
+    }))
+    .await;
 }
 
 impl Message<PeerLost> for ClusterCoordinator {
@@ -1835,8 +1859,6 @@ impl Message<RouteOperation> for ClusterCoordinator {
     }
 }
 
-/// How often every connected peer is owed the shard map, whether or not anything changed.
-const SHARD_MAP_SYNC_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
 /// Bound on one conversation with a peer's coordinator — the lookup and the ask together — so
 /// a dead peer costs a task a few seconds, not forever: kameo remote asks carry no reply
 /// timeout of their own.
@@ -1890,50 +1912,29 @@ where
     }
 }
 
-/// How often every connected peer is owed the schema records and the edits.
-const SCHEMA_SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
-
-impl Message<StartPeriodicSync> for ClusterCoordinator {
+impl Message<NewsHere> for ClusterCoordinator {
     type Reply = ();
 
-    /// Start a clustered node's two timers, which owe every connected peer an exchange nothing
-    /// asked for. Phase-shifted by the node's id, so nodes started together do not tick in the
-    /// same instant.
     async fn handle(
         &mut self,
-        _msg: StartPeriodicSync,
+        msg: NewsHere,
         _ctx: &mut Context<Self, Self::Reply>,
     ) -> Self::Reply {
-        let id = *self.cluster.local_node_id.as_bytes();
-        self.spawn_peer_task(owe_every(
-            SHARD_MAP_SYNC_INTERVAL,
-            std::time::Duration::from_millis(u64::from(id[0]) * 20),
-            self.links.clone(),
-            &[Debt::ShardMap],
-        ));
-        self.spawn_peer_task(owe_every(
-            SCHEMA_SWEEP_INTERVAL,
-            std::time::Duration::from_millis(u64::from(id[1]) * 40),
-            self.links.clone(),
-            &[Debt::Schemas, Debt::Edits],
-        ));
+        self.links.owe_everyone(msg.0);
     }
 }
 
-/// Owe every connected peer `debts`, every `interval`.
-async fn owe_every(
-    interval: std::time::Duration,
-    phase: std::time::Duration,
-    links: PeerLinks,
-    debts: &'static [Debt],
-) {
-    let start = tokio::time::Instant::now() + interval + phase;
-    let mut ticks = tokio::time::interval_at(start, interval);
-    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    loop {
-        ticks.tick().await;
-        for debt in debts {
-            links.owe_everyone(*debt);
+#[remote_message("cameo.coordinator.peers_missed")]
+impl Message<PeersMissed> for ClusterCoordinator {
+    type Reply = ();
+
+    async fn handle(
+        &mut self,
+        msg: PeersMissed,
+        _ctx: &mut Context<Self, Self::Reply>,
+    ) -> Self::Reply {
+        for peer in msg.0 {
+            self.links.owe(peer, Debt::Schemas);
         }
     }
 }

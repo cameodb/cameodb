@@ -656,6 +656,13 @@ Purely reactive coordination, with no background task to reason about. The cost 
 node learns about a peer only when an event says so — there is no sweep that would notice a
 silent failure the transport did not report.
 
+### Revised 2026-12-25
+From 0.3.5 to 0.3.11 this did not hold. An exchange between two nodes gave up on its first timeout,
+and a 10 s pull of every shard map and a 30 s sweep of the schema records were what tried again.
+0.4.0 goes back to the decision: an exchange is owed to the peer until the peer has confirmed it
+(ROADMAP AA17), and both timers are gone (AA18). The silent failure is noticed by the liveness pings
+added in between, the one clock that cluster state depends on.
+
 ---
 
 ## ADR 005: State Reconciliation - Remote Reports Are the Truth

@@ -6,8 +6,9 @@
 #   newcomer    node1 and node2 configured and holding documents, node3 started empty is
 #               refused: it stops with the reason, started again too, and the two keep their
 #               ring and every document (V1, AA17)
-#   formation   nodes started together find each other and agree on one ring; a node
-#               started before its seeds joins once they are up
+#   formation   nodes started together find each other and agree on one ring, one of them held
+#               up for seconds in the middle of it too (AA16, AA17); a node started before its
+#               seeds joins once they are up
 #   storm       new-index writes and index deletes on every node at once leave every node
 #               answering — the load that once deadlocked orchestrator and coordinator mailboxes
 #               across nodes (OB19)
@@ -18,15 +19,18 @@
 #               an index none holds is a 404 through every node, one just written is found;
 #               a hit's arrays are capped through every node, wherever the document lives
 #               an index's owner, adopted through one node and released through another, is
-#               reported by every node at one schema version (R7)
+#               reported by every node at one schema version (R7);
+#               a change whose client hangs up is made on every node all the same (AA18)
 #   restart     two of three nodes restarted together rejoin, converge and serve, and no
 #               committed document is lost; min and max over documents on every node are
 #               merged through every node (K2)
 #   frozen peer node3 paused: node1 keeps answering, and after it resumes the ring converges,
-#               every node serves and no document is lost
+#               every node serves, no document is lost, and node3 has what it was not told
 #   moved disks node3's data directory started under another hostname comes back as node3:
 #               its identity, shards and documents, three nodes counted, found again by a
 #               member restarted after the move (V13)
+#   alike       at the end, after all of it, every node holds the same ring, schemas and edits:
+#               nothing in the product compares nodes on a clock, so this does (AA18)
 #   logs        no panic; plus the connection and peer-loss counts the cluster work moves
 #
 # Checks are PASS/FAIL. Lines starting METRIC are measurements, not verdicts: latency and
@@ -49,6 +53,10 @@ FORM_SECS="${CLUSTER_FORM_SECS:-60}"
 FORM_ROUNDS="${CLUSTER_FORM_ROUNDS:-3}"
 LATE_SEED_SECS=10
 PEER_DOWN_SECS="${CLUSTER_PEER_DOWN_SECS:-8}"
+# Where in the start of three nodes node3 is held up, in seconds after they are started: around
+# the moment they meet and trade maps, some 0.15 s in.
+FORM_FREEZE_AT="${CLUSTER_FORM_FREEZE_AT:-0.12 0.15 0.18}"
+FORM_FREEZE_SECS=7
 STORM_SECS="${CLUSTER_STORM_SECS:-60}"
 STORM_WRITERS="${CLUSTER_STORM_WRITERS:-2}"
 STORM_DELETERS="${CLUSTER_STORM_DELETERS:-1}"
@@ -308,6 +316,26 @@ for r in $(seq 1 "$FORM_ROUNDS"); do
     fi
 done
 
+section "formation with node3 held up for ${FORM_FREEZE_SECS}s"
+# An exchange whose peer stalls in the middle of it used to be given up, and the ring stayed
+# partial until a timer asked again: every write to a new index then answered 503. The bound is
+# far under what any such timer had.
+for at in $FORM_FREEZE_AT; do
+    compose down -t 5 > /dev/null 2>&1
+    write_compose "$WORK/data-held-up-$at"
+    compose create > /dev/null 2>&1
+    run_bounded 60 docker start "$PROJECT-node1" "$PROJECT-node2" "$PROJECT-node3" > /dev/null &
+    starting=$!
+    sleep "$at"
+    run_bounded 60 docker pause "$PROJECT-node3" > /dev/null 2>&1 && held=1 || held=0
+    wait "$starting"
+    sleep "$FORM_FREEZE_SECS"
+    [ "$held" -eq 1 ] && run_bounded 60 docker unpause "$PROJECT-node3" > /dev/null 2>&1
+    wait_nodes "${PORTS[@]}" || fail "held up at ${at}s: all three nodes start" "a node never answered /_cluster/health"
+    check_cmd "held up at ${at}s (paused: $held): every node has the whole ring once it is back" \
+        probe converge 5 || collect_logs "held-up-$at"
+done
+
 section "late seeds (node3 started ${LATE_SEED_SECS}s before the seeds)"
 # Every dial node3 makes at startup is refused. Nothing dials a node that is not a seed, so it
 # joins only if it keeps redialing the seeds itself. Deterministic, unlike the rounds above.
@@ -399,6 +427,8 @@ check_cmd "values, grep, a json path sort and a term regex merged across the nod
     probe merges crossmerges 40
 check_cmd "an index's owner, adopted through one node and released through another, is reported by every node" \
     probe owner publisher owned-cross
+check_cmd "clients hang up in the middle of changes to every node" probe hangups 30
+check_cmd "each of those changes was made on every node or on none" probe alike 10
 check_cmd "every node writes and deletes right after the cross-node load" probe probe 30
 check_cmd "the ring is still converged after the cross-node load" probe converge 10
 
@@ -430,15 +460,23 @@ check_cmd "writes to a fresh index before the freeze" probe seed frozen 3
 # Settle first: a node back from the restart rounds canvasses its peers for this index's
 # schema on its first write, and a freeze landing inside that canvass measures the timing.
 check_cmd "the fresh index answers fast through every node before the freeze" probe warm frozen
+check_cmd "an index to be dropped during the freeze" probe seed gone-frozen 6
 fault_from=5
 fault_to=$((fault_from + FREEZE_SECS))
 probe fault $((fault_to + 20)) "$fault_from" "$fault_to" frozen > "$WORK/fault.txt" 2>&1 &
 fault_pid=$!
 sleep "$fault_from"
 run_bounded 60 docker pause "$PROJECT-node3" > /dev/null || fail "docker paused node3" "docker pause failed"
-sleep "$FREEZE_SECS"
+# Late enough for node3 to be known lost. A build that does not notice it answers after the thaw.
+before_miss=$((FREEZE_SECS * 4 / 5))
+sleep "$before_miss"
+probe missed gone-frozen > "$WORK/missed.txt" 2>&1 &
+missed_pid=$!
+sleep "$((FREEZE_SECS - before_miss))"
 run_bounded 60 docker unpause "$PROJECT-node3" > /dev/null || fail "docker resumed node3" "docker unpause failed"
 wait "$fault_pid"
+wait "$missed_pid" && pass "a drop and an edit made without node3: $(tail -1 "$WORK/missed.txt")" \
+    || fail "a drop and an edit made without node3" "$(tail -1 "$WORK/missed.txt")"
 grep '^METRIC' "$WORK/fault.txt"
 while IFS= read -r line; do
     case "$line" in
@@ -448,6 +486,7 @@ while IFS= read -r line; do
 done < <(grep '^RESULT' "$WORK/fault.txt")
 grep -q '^RESULT' "$WORK/fault.txt" || fail "the fault probe reported" "$(tail -3 "$WORK/fault.txt" | tr '\n' ' ')"
 check_cmd "node3 resumed: every node sees every node and the same ring" probe converge "$FORM_SECS"
+check_cmd "node3 resumed: it has the drop and the edit it was not told of" probe alike 10
 check_cmd "node3 resumed: every node writes and deletes" probe probe 30
 check_cmd "no committed document lost across the freeze" probe count survivor "$SURVIVORS"
 
@@ -513,6 +552,9 @@ compose restart -t 10 node1 > /dev/null 2>&1
 wait_nodes "${PORTS[0]}"
 check_cmd "moved, node1 restarted: it finds node3b at its new address" probe converge "$FORM_SECS"
 check_cmd "moved, node1 restarted: no committed document lost" probe count survivor "$SURVIVORS"
+
+section "alike"
+check_cmd "after all of it, every node holds the same" probe alike 10
 
 section "logs"
 collect_logs final

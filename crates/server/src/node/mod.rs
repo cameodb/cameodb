@@ -1304,8 +1304,9 @@ pub enum ClientOp {
         kind: crate::system_store::Kind,
         edits: Vec<crate::system_store::Edit>,
     },
-    /// The edits of one kind this node holds that the sender, holding `held`, does not.
-    EditsNewerThan {
+    /// The edits of one kind this node holds beside those the sender holds, `held`: see
+    /// [`crate::system_store::Compared`].
+    CompareEdits {
         kind: crate::system_store::Kind,
         held: Vec<crate::system_store::Stamp>,
     },

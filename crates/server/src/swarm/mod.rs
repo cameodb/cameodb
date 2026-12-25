@@ -366,7 +366,7 @@ async fn create_production_swarm(
             .with_dns()?
             .with_behaviour(|_key| Ok(behaviour))?
             .with_swarm_config(|c| {
-                c.with_idle_connection_timeout(Duration::from_secs(300))
+                c.with_idle_connection_timeout(IDLE_CONNECTION_TIMEOUT)
                     .with_max_negotiating_inbound_streams(2048)
             })
             .build()
@@ -386,7 +386,7 @@ async fn create_production_swarm(
             .with_dns()?
             .with_behaviour(|_key| Ok(behaviour))?
             .with_swarm_config(|c| {
-                c.with_idle_connection_timeout(Duration::from_secs(300))
+                c.with_idle_connection_timeout(IDLE_CONNECTION_TIMEOUT)
                     .with_max_negotiating_inbound_streams(2048)
             })
             .build()
@@ -703,6 +703,12 @@ pub enum SwarmCommand {
     RedialSeeds,
 }
 
+/// A connection to a member stays open however quiet it is: it ends when the member goes, or stops
+/// answering pings. Nodes in sync have nothing to say to each other, and pings do not count as
+/// activity. A limit of five minutes was met only because libp2p's identify exchange repeats as
+/// often; a member whose connection is closed is taken for lost, and its writes are refused, until
+/// it is dialed again.
+const IDLE_CONNECTION_TIMEOUT: Duration = Duration::MAX;
 /// How long a start waits for the cluster listener's address before it dials the seeds without it.
 const LISTEN_ADDRESS_WAIT: Duration = Duration::from_secs(5);
 /// First wait before redialing the seeds of a node with no peers, doubled per attempt.

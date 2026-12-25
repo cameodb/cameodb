@@ -32,7 +32,7 @@ use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
 use crate::cluster_coordinator::{
-    ClusterCoordinator, GetShardOwners, RegisterLocalShards, RingGap, ShardMetadata,
+    ClusterCoordinator, Debt, GetShardOwners, NewsHere, RegisterLocalShards, RingGap, ShardMetadata,
 };
 use crate::query::parse_query_keywords;
 use crate::remote_peer_pool::{ConnectionChannel, RemotePeerPool};
@@ -1536,6 +1536,15 @@ impl SchemaCanvass {
 fn drop_record_version(held: Option<&IndexSchema>) -> u64 {
     held.filter(|schema| schema.records_drop())
         .map_or(0, |schema| schema.version)
+}
+
+/// Owe every peer something this node has just taken from one: see [`NewsHere`].
+async fn pass_on(coordinator: Option<&ActorRef<ClusterCoordinator>>, debt: Debt) {
+    if let Some(coordinator) = coordinator
+        && let Err(err) = coordinator.tell(NewsHere(debt)).await
+    {
+        tracing::debug!(error = %err, "The coordinator is gone; nothing is passed on");
+    }
 }
 
 /// Ask `node` to finish a drop of `index` recorded at `dropped_at` that it missed; see
@@ -5608,20 +5617,24 @@ impl NodeOrchestrator {
             ClientOp::SchemaRecords => self.orch_schema_records().await,
             ClientOp::ApplyEdits { kind, edits } => {
                 let store = self.system_store.clone();
+                let coordinator = self.coordinator.clone();
                 // Off the mailbox: a new edit is a commit to disk.
                 return Answer::Later(Box::pin(async move {
                     let store = store.ok_or_else(system_store_not_ready)?;
-                    tokio::task::spawn_blocking(move || store.merge(kind, edits))
+                    let taken = tokio::task::spawn_blocking(move || store.merge(kind, edits))
                         .await
                         .map_err(|err| OrchestratorError::Io(std::io::Error::other(err)))?
-                        .map(JsonValue::from)
                         .map_err(|err| {
                             OrchestratorError::Io(std::io::Error::other(format!("{err:#}")))
-                        })
+                        })?;
+                    if taken > 0 {
+                        pass_on(coordinator.as_ref(), Debt::Edits).await;
+                    }
+                    Ok(JsonValue::from(taken))
                 }));
             }
-            ClientOp::EditsNewerThan { kind, held } => match &self.system_store {
-                Some(store) => serde_json::to_value(store.newer_than(kind, &held))
+            ClientOp::CompareEdits { kind, held } => match &self.system_store {
+                Some(store) => serde_json::to_value(store.compare(kind, &held))
                     .map_err(|err| OrchestratorError::Io(std::io::Error::other(err))),
                 None => Err(system_store_not_ready()),
             },
@@ -5690,6 +5703,7 @@ impl NodeOrchestrator {
                 "Finishing a drop this node missed: another node recorded it above the schema held here"
             );
             self.orch_delete_index(index, true).await?;
+            pass_on(self.coordinator.as_ref(), Debt::Schemas).await;
         }
         Ok(JsonValue::Bool(missed))
     }

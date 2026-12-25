@@ -10,7 +10,7 @@
 //! Not an index: an index is spread over shards, so a node that is down would take some of the
 //! edits with it, and every node needs all of them. Every node keeps every edit instead. One is
 //! applied where it is made and sent to every peer, as a schema is; a peer that was away takes
-//! what it missed when it connects ([`SystemStore::newer_than`], [`SystemStore::merge`]). Two
+//! what it missed when it connects ([`SystemStore::compare`], [`SystemStore::merge`]). Two
 //! edits of one name made on two nodes at once settle on the higher revision, then the higher
 //! node id, the same on every node.
 //!
@@ -156,6 +156,15 @@ impl Edit {
             node: self.node,
         }
     }
+}
+
+/// A node's answer to a peer that says which edits it holds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Compared {
+    /// The ones the peer lacks, or has an older one of.
+    pub newer: Vec<Edit>,
+    /// Which ones the answering node holds, for the peer to see what to send back.
+    pub stamps: Vec<Stamp>,
 }
 
 /// What to do with one of them.
@@ -565,6 +574,14 @@ impl SystemStore {
     /// Which edits this node holds, for a peer to answer with what it is missing.
     pub fn stamps(&self, kind: Kind) -> Vec<Stamp> {
         self.edits(kind).load().values().map(Edit::stamp).collect()
+    }
+
+    /// What a peer holding `held` is answered: see [`Compared`].
+    pub fn compare(&self, kind: Kind, held: &[Stamp]) -> Compared {
+        Compared {
+            newer: self.newer_than(kind, held),
+            stamps: self.stamps(kind),
+        }
     }
 
     /// The edits held here that `held`, another node's stamps, lacks or has an older one of.

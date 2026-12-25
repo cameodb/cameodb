@@ -136,7 +136,7 @@ a peer reaches a shard only through the orchestrator's `ClientOp`.
   - `MergeRemoteShards` - Reconcile remote node shard reports with local expectations.
 
 - **Event-Driven State Management**:
-  - No background polling or timeouts.
+  - Nothing is compared on a clock: an event marks what a peer is owed, and an exchange with it is tried until the peer has it (`cluster_coordinator/link.rs`).
   - State transitions occur only on membership events (`PeerDiscovered`, `PeerLost`).
   - Cluster metadata persisted inline with state changes to `metadata.redb`.
   - Pure Kameo actor message-driven lifecycle.
