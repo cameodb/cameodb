@@ -1057,7 +1057,7 @@ async fn run(args: Vec<String>) -> Result<()> {
             println!("  (MCP legacy SSE transport is not mounted)");
         }
         println!(
-            "  MCP protocol: 2025-06-18 (negotiated), capabilities: tools (6), resources (4), prompts (1)"
+            "  MCP protocol: 2025-06-18 (negotiated), capabilities: tools, resources, prompts"
         );
     } else {
         println!("  (MCP is disabled, /mcp is not mounted)");
