@@ -10812,3 +10812,40 @@ and every node's health said `green`.
 
 What was seen beside it, an identity sent in the wrong field and a health that does not see such a peer, is
 [AA15](../ROADMAP.md#aa15--what-a-node-says-of-itself-and-health-of-its-peers).
+
+### AA16 — An index created while a node's ring was partial
+
+✅ **Done 2026-12-25**, `ce68282`. Found by freezing one of three nodes for 7 s while a new cluster exchanged its
+shard maps, to see what the periodic pull still repairs.
+
+A node pushes its map to a peer when they connect, unconfirmed, and pulls the peer's with 5 s to answer. A
+peer that stalled for longer at that moment was connected and had given no map, and the node went on without
+its shards: 8 of 12, and `green`, since health counted connections. Seen on this cycle's code; V1, which the
+second half needs, is in 0.3.10 and 0.3.11 too, which were not run. In that state:
+
+- **It created an index and took writes by a ring its peers did not share.** An id the whole ring gives to
+  the missing peer was stored on a shard of its own; the ids it forwarded were refused by the node that got
+  them, which does check. 300 ids written through it and again through a whole node counted 342–363
+  documents, in every one of six clusters, and the copies stayed.
+- **Then the pull that should repair the ring ended the missing node.** Up to ten seconds later the periodic
+  pull brought the shards, but an index existed by then, and
+  [V1](#v1--a-node-that-brings-new-shards-cannot-join-a-cluster-that-holds-data) took a node whose shards it
+  never knew for a newcomer. It was refused, told to stop, and stopped, exit code 1: 12 of 12 clusters.
+
+Only a cluster being formed was exposed. A restarted node starts from the map it saved, and with an index in
+the cluster no shards are added.
+
+- **Change:** an index is created only when every node taking part has every member's map: it came from the
+  member itself, which may say it holds no shards (`num_shards_init = 0`), or its shards are on the ring. The
+  node creating the index, by a first write or by `PUT /_config`, checks itself, and each peer checks itself
+  when it is asked; one that lacks a map answers "not now", a `503`. What the ring lacks is sent to the
+  orchestrator with the ring. Health is `yellow` while a connected peer has given no map, and names it under
+  `nodes_not_ready`.
+- **Not a check on every write.** One was planned and left out: a write to an index that exists needs none,
+  since no index can exist beside a partial ring, and it would let any node that connects to a healthy
+  cluster stop its writes until it is refused.
+- **Checked:** the same freeze, 116 clusters, 10 of them with a partial ring: every first write and every
+  declaration was refused with `503` through the partial node and through a whole one, each ring was whole
+  within 9 s, all three nodes kept running, and 300 ids counted 300. The first write after a normal start
+  waits no longer (85 starts each way: a median of 6 ms against 7–9 ms before). An upgrade from 0.3.11 node by
+  node, with a new index created at each step, and the cluster suite, 59 of 59, pass.

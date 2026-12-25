@@ -92,7 +92,7 @@ on one.
 | V — Cluster HA | ◐ Partial | V1–V13, opened 2026-11-08; V1 (a node bringing new shards refused) and V13 (a node moved to another machine) done 2026-11-09, with OB26, O4 and N17's cluster items, in 0.3.10. A cluster is partitioned (`replication_factor = 1`, today's behaviour, for systems that are not critical or whose HA is in the hardware) or replicated; two nodes are partitioned or a mirror. Phase 1, HA: the mirror — document versions, the change stream, the copy operation (V2–V5), with the schema round working with a peer down (OB26's bootstrap is done); no shard placement needed. Phase 2, a robust partitioned cluster: N11, then cluster metadata on a quorum of voters with a single-key compare-and-set, no Raft log, and shards owned by the cluster (V6–V8). Phase 3: move, drain, rebalance (V10) and replication with fewer copies than nodes (V9). Phase 4: online reindex and splitting (V11, V12) |
 | U — Post-0.3.9 features | ✅ Done, released in 0.3.10 on 2026-11-15 | U3, `raw_fold` — a whole value matched in any case, diacritics folded — done 2026-11-09, in 0.3.10. U1, CJK analyzers — `cjk` (characters and character pairs, so Chinese, Japanese and Korean are searchable by word) and `cjk_fold` (traditional Chinese folded to simplified first, so a query in either script finds both) — done 2026-11-06. U2, Japanese and Korean folds — `cjk_ja_fold` (old-style kanji to new) and `cjk_ko_fold` (Hanja to Hangul, with the initial-sound rule) — done 2026-11-06 |
 | Z — The system store, and what it serves | ◐ Partial | Z1–Z7, opened 2026-12-23. Done the same day: Z1 (a web page kept off a node without keys), Z2 (the system indexes and the node's own settings store), Z3 (MCP texts edited with `cameodb mcp`) and Z4 (answer shapes set for all indexes, and per index where one differs, with `cameodb mcp shape`). Z5 (Studio served by the node, with pages for the MCP texts and answer shapes, its files changed with `cameodb studio`) done 2026-12-24. Z6 (saved queries as MCP tools) is later; Z7 (a notebook) is an experiment in its own repository first |
-| AA — Pre-0.4.0 whole-code review | ◐ Partial | AA1–AA18, opened 2026-12-24. Done 2026-12-25: AA1, nine defects in what 0.4.0 carries — a short query that stopped a node, a cluster's search that lost its marks, a switch set to `on` read as off, and six more — and AA2–AA8, everything else the review found that answered wrongly: queries read by one lexer, lost answers of a peer, MCP describing one node of a cluster, key files checked before they are written, refusals in one form, damage and sizes said wrongly — AA12, the suites, the upgrade and the benchmark run again on that code, and AA14, a node that introduced itself without an address and was not found for five minutes. After 0.4.0: AA10, the large files split in commits that only move code; the shell (AA9), the documents (AA11) and the copies that are left (AA13). Added for 0.4.0 on 2026-12-25: an index created while a node's ring was partial (AA16), one link per peer that owes an exchange until it is answered (AA17), the periodic pull and sweep removed (AA18), and health of a peer that is not found (AA15) |
+| AA — Pre-0.4.0 whole-code review | ◐ Partial | AA1–AA18, opened 2026-12-24. Done 2026-12-25: AA1, nine defects in what 0.4.0 carries — a short query that stopped a node, a cluster's search that lost its marks, a switch set to `on` read as off, and six more — and AA2–AA8, everything else the review found that answered wrongly: queries read by one lexer, lost answers of a peer, MCP describing one node of a cluster, key files checked before they are written, refusals in one form, damage and sizes said wrongly — AA12, the suites, the upgrade and the benchmark run again on that code, and AA14, a node that introduced itself without an address and was not found for five minutes. After 0.4.0: AA10, the large files split in commits that only move code; the shell (AA9), the documents (AA11) and the copies that are left (AA13). Added for 0.4.0 on 2026-12-25: an index created while a node's ring was partial (AA16, done the same day), one link per peer that owes an exchange until it is answered (AA17), the periodic pull and sweep removed (AA18), and health of a peer that is not found (AA15) |
 | X — Stored documents, compressed | ✅ Done, released in 0.3.10 on 2026-11-15 | X1 done 2026-11-13: a document row in a shard's `store.redb` is LZ4-compressed against a 64 KB dictionary of the index's first documents, append-only so every row stays readable as it fills. Text rows take 29–61% of their bytes, bulk ingest +20%, search and single writes unchanged; `cameodb compact --rewrite` compresses what a node wrote before. 0.3.9 cannot read what 0.3.10 then writes. X2 done 2026-11-14: `[storage] document_compression = "lz4"` (default) or `"zstd"` (level 1), per node, for writes only — rows of both kinds are always read; prose rows 45% of their bytes against LZ4's 61%; dictionary size, level, frame and trained dictionaries measured |
 | Y — Indexing posture: code, substrings, regex and JSON | ✅ Done, released in 0.3.11 on 2026-11-30 | Y1, the `code`, `code_ident` and `code_stem` analyzers, done 2026-11-28. Y2, the `trigram` and `default_fold` analyzers, done 2026-11-28. Y3, ghost functions — `reverse`, `basename`, `dirname`, `extension`, `host` — done 2026-11-28. Y4, leading wildcards answered from ghosts, done 2026-11-28. Y5, term regex, and Y6, grep over stored text, done 2026-11-29. Y8, a wide json field listed a part at a time, done 2026-11-28. Y7, the code index loader with C and C++, done 2026-11-29. Y9, MCP search answers shaped for the agent, and Y10, several searches per call and `chars`, done 2026-11-29; the group archived 2026-11-30. |
 | W — Mixed-workload review | ✅ Done, released in 0.3.10 on 2026-11-15 | W1–W7 done 2026-11-13: a review of one node taking searches, bulk and single writes and deletes by query together. One bug (an index lost its idle commit when its shard's writer thread was replaced), one cadence regression (the operation backstop committed ahead of the interval under bulk), a delete by query that paid a store lookup per match on any index under ingestion, unserialized reader reloads, admission at the door that let one kind of request take every permit, and a worker that stopped serving reads behind its limit of set-aside writes |
@@ -665,7 +665,7 @@ first written down here, so the chronology stays visible under the cost ordering
 | [AA13](#aa13--the-copies-aa4-to-aa8-left) | The copies AA4 to AA8 left — after the release | — | 2026-12-25 | 📋 |
 | [AA14](docs/ROADMAP-ARCHIVE.md#aa14--a-node-its-peers-could-not-find) | A node its peers could not find — for five minutes after a start; done 2026-12-25 | — | 2026-12-25 | ✅ |
 | [AA15](#aa15--what-a-node-says-of-itself-and-health-of-its-peers) | What a node says of itself, and health of its peers; the first half done 2026-12-25 | AA17 | 2026-12-25 | ◐ |
-| [AA16](#aa16--an-index-created-while-a-nodes-ring-was-partial) | An index created while a node's ring was partial — documents stored twice, a healthy node shut down | — | 2026-12-25 | 📋 |
+| [AA16](docs/ROADMAP-ARCHIVE.md#aa16--an-index-created-while-a-nodes-ring-was-partial) | An index created while a node's ring was partial — documents stored twice, a healthy node shut down; done 2026-12-25 | — | 2026-12-25 | ✅ |
 | [AA17](#aa17--one-link-per-peer-which-owes-an-exchange-until-it-is-answered) | One link per peer, which owes an exchange until it is answered | — | 2026-12-25 | 📋 |
 | [AA18](#aa18--no-periodic-pull-and-no-periodic-sweep) | No periodic pull and no periodic sweep | AA16, AA17 | 2026-12-25 | 📋 |
 
@@ -3463,8 +3463,8 @@ owners* have since drifted: with two or more nodes missing, one of the three hea
 
 **The order.** What answered wrongly in AA2 to AA8 is fixed, one commit each, and archived; what those
 items listed as copies and structure is [AA13](#aa13--the-copies-aa4-to-aa8-left). AA12, the checks
-on the code with those fixes, is done too. What is left before 0.4.0 is AA16, AA17, AA18 and the rest of AA15, in that order,
-filed 2026-12-25; the cluster suite and the upgrade are run again after them. AA10's moves come right after the release, while nothing else is open on those files.
+on the code with those fixes, is done too. AA16, found after it, is done as well. What is left before 0.4.0 is AA17, AA18 and the rest of AA15,
+in that order, filed 2026-12-25; the cluster suite and the upgrade are run again after them. AA10's moves come right after the release, while nothing else is open on those files.
 AA9 and AA13 follow on the smaller files, and what touches a write path (N11, N15's bulk half) before the
 mirror (V2–V5), which would otherwise be written into both copies. N15's engine as the single owner of
 the node's state is the one step with real risk: it gets the full cluster suite and a write
@@ -3480,6 +3480,7 @@ benchmark of its own.
 - ✅ [**AA8 — Storage: sizes, recovery and reading rows**](docs/ROADMAP-ARCHIVE.md#aa8--storage-sizes-recovery-and-reading-rows)
 - ✅ [**AA12 — The checks before 0.4.0 is cut**](docs/ROADMAP-ARCHIVE.md#aa12--the-checks-before-040-is-cut)
 - ✅ [**AA14 — A node its peers could not find**](docs/ROADMAP-ARCHIVE.md#aa14--a-node-its-peers-could-not-find)
+- ✅ [**AA16 — An index created while a node's ring was partial**](docs/ROADMAP-ARCHIVE.md#aa16--an-index-created-while-a-nodes-ring-was-partial)
 
 ### AA9 — The shell reads the command line's grammar
 
@@ -3592,38 +3593,6 @@ and is written twice or does more than it has to. (reported) but where marked.
   MCP session sweep by the earliest expiry. None of them costs anything worth measuring; they are
   here because a clock that runs with nothing due hides the event it stands for.
 
-### AA16 — An index created while a node's ring was partial
-
-📋 **Planned**, for 0.4.0. Found 2026-12-25 by freezing one of three nodes for 7 s while a new cluster
-exchanged its shard maps.
-
-A node pushes its map to a peer when they connect, unconfirmed, and pulls the peer's with 5 s to
-answer. A peer that stalls for longer at that moment is connected and has given no map, and the node
-goes on without its shards: 8 of 12, and `green`, since health counts connections. Seen on this
-cycle's code; V1, which the second half needs, is in 0.3.10 and 0.3.11 too, which were not run. In
-that state:
-
-- **It creates an index and takes writes, by a ring its peers do not share.** An id the whole ring
-  gives to the missing peer is stored on a shard of its own; the ids it forwards are refused by the
-  node that gets them, which does check. 300 ids written through it and again through a whole node
-  counted 342–363 documents, in every one of six clusters, and the copies stay.
-- **Then the pull that should repair the ring ends the missing node.** Ten seconds later the periodic
-  pull brings the shards, but an index exists now, and [V1](docs/ROADMAP-ARCHIVE.md#v1--a-node-that-brings-new-shards-cannot-join-a-cluster-that-holds-data)
-  takes a node whose shards it never knew for a newcomer. It is refused and told to stop, and it does,
-  exit code 1: 12 of 12 clusters.
-
-Only a cluster being formed is exposed. A restarted node starts from the map it saved, and with an
-index in the cluster no shards are added.
-
-**Change:** an index is created only when every node taking part has every member's map. A member's
-map has arrived when it said itself which shards it has, none included (`num_shards_init = 0`), or
-when the saved map holds its shards. The node creating the index, by a first write or by
-`PUT /_config`, checks itself, and each peer checks itself when it is asked; one that is missing a map
-answers "not now", a `503`. No index then exists beside a partial ring, so V1 sees only real newcomers.
-Health is `yellow` while a map is missing and names the node. **Not** a check on every write: a write
-to an index that exists needs none, and one there would let any node that connects to a healthy
-cluster stop its writes until it is refused.
-
 ### AA17 — One link per peer, which owes an exchange until it is answered
 
 📋 **Planned**, for 0.4.0. What [N15](#n15--per-index-state-and-node-state-each-with-one-owner) asked of the
@@ -3643,9 +3612,14 @@ known of, so a stale map cannot win over a fresher one before
 **Tried 2026-12-25** as a change of twenty lines, with both timers off and the freeze of AA16: 0 of 60
 rings stayed partial, against 11 of 85 without it, and each was whole 0.1 s after the node was back.
 
+**To look at with it:** in about one start in ten a node that has met both peers loses one again and
+meets it 0.5 s later (18 of 170 starts of three nodes at once, with AA16's change and without it). Two
+nodes dialing each other at the same moment is the likely reason and is not checked. An index creation
+in that half second answers `503`.
+
 ### AA18 — No periodic pull and no periodic sweep
 
-📋 **Planned**, for 0.4.0. Needs AA16 and AA17.
+📋 **Planned**, for 0.4.0. Needs [AA16](docs/ROADMAP-ARCHIVE.md#aa16--an-index-created-while-a-nodes-ring-was-partial), done, and AA17.
 
 The 10 s pull of every peer's shard map came with [OB20](docs/ROADMAP-ARCHIVE.md#ob20--a-fresh-cluster-can-keep-a-partial-ring-and-nothing-repairs-it)
 in 0.3.5, when 4 of 5 clusters started at once kept a partial ring; the 30 s schema sweep followed.
