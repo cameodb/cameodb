@@ -10811,7 +10811,48 @@ and every node's health said `green`.
   suite passes, 59 of 59.
 
 What was seen beside it, an identity sent in the wrong field and a health that does not see such a peer, is
-[AA15](../ROADMAP.md#aa15--what-a-node-says-of-itself-and-health-of-its-peers).
+[AA15](#aa15--what-a-node-says-of-itself-and-health-of-its-peers).
+
+### AA15 — What a node says of itself, and health of its peers
+
+✅ **Done 2026-12-25**, `0d2403c`, `4eabc05`, `a0e5dfe`, `55682a1`, and `3aa0dc5` for the first half. Found with
+[AA14](#aa14--a-node-its-peers-could-not-find).
+
+- **The node's name and UUID went out in the wrong field.** `identify::Config::new` takes the protocol version
+  first and was given the agent string, so the code that takes a peer's UUID from it never ran and each UUID was
+  looked up in the DHT. The UUID is now derived from the peer id of the connection itself, and the agent is
+  `cameodb/<version>`.
+- **Health said `green` when a connected peer could not be found.** It counted connections. What
+  [AA17](#aa17--one-link-per-peer-which-owes-an-exchange-until-it-is-answered)'s link knows is what health says
+  now: a connected peer whose last exchange failed, or has had no answer for 5 s, is under `nodes_not_ready`
+  with the reason, and the status is `yellow` until one succeeds. A request that does not find a peer's
+  orchestrator owes the peer an exchange, so it is looked for, and named, until it is found.
+- **Three local ticks are deadlines set by an event.** The seed check is set by the start and by the loss of the
+  last peer, not every 5 s; the audit totals by the first record after a flush; the MCP session sweep by the
+  first idle timeout to run out, where a session could outlive its own by up to a minute.
+
+Two faults came out of it, both in 0.3.11 too:
+
+- **The audit's write totals waited for a quiet moment.** The writer looked at its clock only when it found the
+  queue empty, so with the queue kept full the totals were not written.
+- **A node left alone did not find seeds that came back at other addresses.** The resolver kept what a name led to
+  for as long as its DNS record said, ten minutes in Docker, so the redials went to where the seeds had been:
+  not found in 60–90 s, now in 0.6 s and 6 s. In a cluster of two, losing the one peer is enough. Names are
+  looked up at every dial.
+
+**Two and four nodes.** The cluster suite takes `CLUSTER_SIZE`: two is where the mirror
+([V](../ROADMAP.md#v-cluster-ha--replication-the-two-node-mirror-and-elasticity--partial)) will start, and four a common small cluster. It has a phase in which every
+node but the last comes back at another address. One of its checks was wrong after this change and is corrected: it
+took the first change in health for the loss of a frozen peer, and health now names the peer 9 s before the
+connection is given up, 25 s after the freeze.
+
+- **Checked:** the suite with two nodes (70 checks), three (71) and four (71). With the registration of one node's
+  orchestrator delayed by 15 s, the other two name it until it is found; the code before said `green` on all
+  three while every first write got `503`. An upgrade from 0.3.11 node by node passes its 64 checks, and one
+  new node beside two of 0.3.11 is in sync.
+
+**Not covered:** a request already waiting on a peer when it freezes waits up to 20 s for its `503`, two tries of 10 s.
+Those that start once the peer is counted lost are answered at once.
 
 ### AA16 — An index created while a node's ring was partial
 
