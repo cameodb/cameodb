@@ -1316,6 +1316,10 @@ impl CameoDbConfig {
         // usable, and this decides whether the combination is allowed where this node sits.
         self.check_posture()?;
 
+        for scope in self.security.scopes_matching_nothing() {
+            warn!("{scope}");
+        }
+
         Ok(())
     }
 

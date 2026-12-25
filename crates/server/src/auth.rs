@@ -566,6 +566,16 @@ impl IndexPattern {
         }
     }
 
+    /// Why no index can have a name this matches, if none can.
+    fn matches_nothing(&self) -> Option<&'static str> {
+        match self {
+            // `_*`, every system index, is a prefix no name could be.
+            Self::Prefix(prefix) if prefix == "_" => None,
+            Self::Exact(text) | Self::Prefix(text) => storage::index_name_problem(text),
+            Self::Every => None,
+        }
+    }
+
     /// Whether this names system indexes, and so no other kind: no pattern reaches both.
     fn is_system(&self) -> bool {
         match self {
@@ -894,14 +904,7 @@ fn member_pattern(entry: &str) -> Result<IndexPattern, String> {
         );
     }
     let pattern = IndexPattern::parse(entry, "indexes")?;
-    let text = match &pattern {
-        IndexPattern::Exact(name) => name,
-        // `_*`, every system index, is a prefix no name could be.
-        IndexPattern::Prefix(prefix) if prefix == "_" => return Ok(pattern),
-        IndexPattern::Prefix(prefix) => prefix,
-        IndexPattern::Every => return Ok(pattern),
-    };
-    if let Some(problem) = storage::index_name_problem(text) {
+    if let Some(problem) = pattern.matches_nothing() {
         return Err(format!("'{entry}' can match no index ({problem})"));
     }
     Ok(pattern)
@@ -1248,6 +1251,45 @@ impl SecurityConfig {
     /// entry; this is where they meet.
     pub fn override_key_mut(&mut self) -> &mut ApiKeyConfig {
         self.override_key.get_or_insert_with(ApiKeyConfig::default)
+    }
+
+    /// What in the scopes written here can match no index: each a sentence for the log.
+    ///
+    /// A group's or an override's is refused, and these are only said: configurations that hold
+    /// one start today, with a key that reaches nothing and nobody told.
+    pub fn scopes_matching_nothing(&self) -> Vec<String> {
+        let keys = self.api_keys.iter().chain(&self.override_key).map(|key| {
+            let who = match key.label.as_deref().map(str::trim) {
+                Some(label) if !label.is_empty() => format!("key '{label}'"),
+                _ => "a key with no label".to_string(),
+            };
+            (who, "allowed_indexes", &key.allowed_indexes)
+        });
+        let tenants = self.tenants.iter().flat_map(|(tenant, quota)| {
+            let who = format!("tenant '{tenant}'");
+            [
+                (who.clone(), "allowed_indexes", &quota.allowed_indexes),
+                (who, "read_shares", &quota.read_shares),
+            ]
+        });
+        let mut said = Vec::new();
+        for (who, field, list) in keys.chain(tenants) {
+            for entry in list.iter().flatten().map(|entry| entry.trim()) {
+                if entry.is_empty() || entry.starts_with('@') {
+                    continue;
+                }
+                // One that is no pattern at all is refused, with its own reason.
+                if let Ok(pattern) = IndexPattern::parse(entry, field)
+                    && let Some(problem) = pattern.matches_nothing()
+                {
+                    said.push(format!(
+                        "{who}: {field} '{entry}' can match no index ({problem}), so it reaches \
+                         nothing"
+                    ));
+                }
+            }
+        }
+        said
     }
 
     /// Resolve and validate every entry into a usable key ring.
@@ -3326,6 +3368,33 @@ mod tests {
         let mut args = vec!["--config".to_string(), path.to_string_lossy().to_string()];
         args.extend(extra.iter().map(|arg| arg.to_string()));
         crate::config::CliOverrides::parse(args).unwrap()
+    }
+
+    /// A scope entry no index can match loads, and is said: the key reads as reaching an index
+    /// and reaches nothing.
+    #[test]
+    fn a_scope_entry_no_index_can_match_is_said() {
+        let list = |entries: &[&str]| Some(entries.iter().map(ToString::to_string).collect());
+        let config = SecurityConfig {
+            api_keys: vec![ApiKeyConfig {
+                label: Some("jane".to_string()),
+                allowed_indexes: list(&["docs", "acme docs", "logs-*", "_*", "@laws", "*"]),
+                ..Default::default()
+            }],
+            tenants: [(
+                "acme".to_string(),
+                TenantQuota {
+                    read_shares: list(&["-laws*", "laws"]),
+                    ..Default::default()
+                },
+            )]
+            .into(),
+            ..Default::default()
+        };
+        let said = config.scopes_matching_nothing();
+        assert_eq!(said.len(), 2, "{said:?}");
+        assert!(said[0].starts_with("key 'jane': allowed_indexes 'acme docs' can match no index"));
+        assert!(said[1].starts_with("tenant 'acme': read_shares '-laws*' can match no index"));
     }
 
     /// Build the reloader the way `main` does: load through the overrides, then hand the
