@@ -84,6 +84,21 @@ fn poison(store: &HybridStore, index: &str) {
         .expect("queued: the failure is the indexing thread's");
 }
 
+/// Wait until the indexing thread has met the poisoned document and exited, so the next write meets
+/// a dead writer rather than queueing behind a dying one. What is added here dies with the writer.
+fn await_death(store: &HybridStore, index: &str) {
+    let (writer_arc, _) = store.get_or_create_index(index).expect("open");
+    let writer = writer_arc.lock().expect("writer");
+    let started = std::time::Instant::now();
+    while writer
+        .add_document(tantivy::TantivyDocument::default())
+        .is_ok()
+    {
+        assert!(started.elapsed().as_secs() < 60, "the writer never died");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 /// A stored schema that retypes a built column cannot kill the writer: the value goes in by the
 /// column. Before, the value was added under the declaration — an integer on a date column —
 /// the indexing thread died, and the commit failed with `Expected a Date for field "when"`.
@@ -166,9 +181,7 @@ fn a_write_that_meets_a_dead_writer_is_replayed_by_the_reopened_index() {
         .expect("a write the dead writer will hold uncommitted");
 
     poison(&store, "books");
-    // Give the indexing thread time to reach the poisoned document and exit, so the next add
-    // meets a dead writer rather than queueing behind a dying one.
-    std::thread::sleep(std::time::Duration::from_millis(500));
+    await_death(&store, "books");
 
     store
         .apply_batch(
