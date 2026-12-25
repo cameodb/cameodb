@@ -10854,7 +10854,7 @@ the cluster no shards are added.
 
 ✅ **Done 2026-12-25**, `a38c933`. What [N15](../ROADMAP.md#n15--per-index-state-and-node-state-each-with-one-owner)
 asked of the shard-map sync, and what makes
-[AA18](../ROADMAP.md#aa18--no-periodic-pull-and-no-periodic-sweep) possible.
+[AA18](#aa18--no-periodic-pull-and-no-periodic-sweep) possible.
 
 A peer connecting, or this node's shards registered, started one of five exchanges: a push and a pull with
 five tries, a query with a push and a fallback push, a schema sweep of every peer after 2 s. Each gave up on
@@ -10897,3 +10897,45 @@ once (50 of 101, with this change and without it); a third node that has met bot
 index creation in that time answers `503`, as [AA16](#aa16--an-index-created-while-a-nodes-ring-was-partial)
 made it, and nothing has to be repaired. Once the last two meet, the ring is whole on every node within 6 ms, as
 before.
+
+### AA18 — No periodic pull and no periodic sweep
+
+✅ **Done 2026-12-25**, `57f703c`; the hang-up it uncovered, `74b673a`. Every node pulled every peer's shard
+map each 10 s, since [OB20](#ob20--a-fresh-cluster-can-keep-a-partial-ring-and-nothing-repairs-it) in 0.3.5,
+and compared all its schema records and edits with them each 30 s. After
+[AA16](#aa16--an-index-created-while-a-nodes-ring-was-partial) and
+[AA17](#aa17--one-link-per-peer-which-owes-an-exchange-until-it-is-answered) all the two timers did was to mark
+every peer as owed. Both are gone. What still runs on a clock is a deadline set by an event, libp2p's own
+upkeep and the 10 s liveness ping, since nothing but a clock notices silence; ARCHITECTURE.md lists them.
+
+Setting the timers to a day and looking for differences that then stay showed what only they repaired:
+
+- **What a node cannot tell a peer itself.** With node1 and node3 cut off from each other and node2 reaching
+  both, a drop and an edit made through node1 never reached node3. A node that takes in news now owes it to
+  its other peers, and a node that drops an index tells those it reached which it missed. The same split: on
+  node3 at once. A lost peer may have been in the middle of telling the others, so losing one makes those
+  that are left compare.
+- **A change whose client hung up.** It ran as part of its request and stopped between two nodes. This is a
+  fault of 0.3.11 too, and there the timers did not cover it: 7 of 60 schema changes were left on some nodes
+  only, for the 60 s that the change keeps its reservation, and 2 of 60 deletes that keep the schema for good.
+  A change to several nodes now runs on a task of its own: 0 of 60 and 0 of 60.
+- **The reconcile of learned fields gave up** after 30 tries, some 13 minutes. It now ends when the nodes agree;
+  with a member away it waits for a peer to connect. It says so once, after 5 s, where it warned at each try.
+- **Edits are compared both ways in one exchange**, and only what the other end lacks is sent.
+
+Quiet connections stay open without a limit. The limit was 300 s, and libp2p's identify exchange repeats
+every five minutes, so it was met by a narrow margin only; no connection was seen to close, with the limit or
+without it, in 660 s.
+
+- **The safety net is in the cluster suite**, 69 checks: a cluster formed with one node held up for 7 s, a drop and
+  an edit made while a node is frozen, changes whose clients hang up, and at three points a comparison of every
+  node's shard map, schemas and edits. The code before this, with its timers at a day, fails it at the changes whose
+  clients hung up.
+- **Checked:** the suite, 69 of 69. A node killed in the middle of 60 schema changes left one half-made; the
+  nodes agreed 72 s after the kill, against 77 s on 0.3.11: the reservation runs out after 60 s, and the next
+  try finds it gone. In 660 quiet seconds no connection closed, no peer was lost and every write was taken. An
+  upgrade from 0.3.11 node by node passes its 64 checks, and one new node beside two of 0.3.11 is in sync at the
+  first try. Idle with 1,000 indexes, a node sends 6 KB a minute, against 0.7–1.1 MB.
+
+**Not covered:** a node that dies in the middle of a delete that keeps the schema. No record says that the documents
+were to go, so nothing can finish it; its client got no answer, and has to send the delete again.
