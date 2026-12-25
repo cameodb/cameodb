@@ -25,7 +25,7 @@ the meter: its `429`s are the limit, not the node. Set `tool_calls_per_minute` a
 
 ## Why it exists
 
-The ROADMAP's performance targets are written in percentiles — "write p99 reduced by 20-40%"
+The performance targets were written in percentiles — "write p99 reduced by 20-40%"
 — and nothing in the repo could measure one. The previous `scripts/testing/load-test.sh`
 forks `curl` per request and times it in bash, so at any real concurrency it measures process
 spawn and connection setup rather than CameoDB.

@@ -99,12 +99,13 @@ Other `CAMEODB_*` variables in your shell are dropped when a suite starts, and n
 |----------|--------|
 | `CAMEODB_CA_CERT` | CA certificate the cluster suite gives the image build (kept) |
 | `CAMEODB_BIN` | Binary under test (default: `target/release/cameodb`, then `target/debug/cameodb`) |
-| `POSTURE_PORT` / `TLS_PORT` / `AUTH_PORT` | Ports for the probe servers (default 19490 / 19491 / 19492) |
+| `POSTURE_PORT` / `TLS_PORT` / `AUTH_PORT` / `PROVISIONING_PORT` / `AUTH_SOURCE_PORT` | Ports for the probe servers (default 19490 / 19491 / 19492 / 19493 / 19494) |
 | `CLUSTER_IMAGE` | Image for the cluster suite (default: build `cameodb:validate` from the repo) |
 | `CLUSTER_SIZE` | Nodes in the cluster, 2 to 9 (default 3). The last one is the node that is refused, frozen and moved |
 | `CLUSTER_PORT_BASE` | First of the HTTP ports the cluster publishes on 127.0.0.1, one per node (default 19481) |
 | `CLUSTER_STORM_SECS`, `CLUSTER_STORM_WRITERS`, `CLUSTER_STORM_DELETERS` | Storm length and load per node (default 60 s, 2, 1) |
 | `CLUSTER_FORM_ROUNDS`, `CLUSTER_FORM_SECS` | Fresh-start formation rounds, and how long each may take to converge (default 3, 60) |
+| `CLUSTER_FORM_FREEZE_AT` | When the last node is paused while the cluster forms, in seconds after the start; one round for each (default `0.12 0.15 0.18`) |
 | `CLUSTER_PEER_DOWN_SECS` | How long the nodes may take to hold each other's shards with the last one down (default 8, under the 10 s pull there was until 0.3.10) |
 | `CLUSTER_IDLE_SECS`, `CLUSTER_RESTART_ROUNDS`, `CLUSTER_FREEZE_SECS` | Idle wait before the second probe, restart rounds, how long the last node stays frozen (default 60, 3, 60) |
 | `CLUSTER_CROSS_SECS`, `CLUSTER_CROSS_WRITERS` | Length of each cross-node load and writers per node (default 20 s, 2) |

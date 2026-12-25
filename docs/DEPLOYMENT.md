@@ -25,10 +25,10 @@ Build multi-platform images (amd64 + arm64) and push to DockerHub:
 ./scripts/build/docker-push.sh
 
 # Build + push with version tag
-./scripts/build/docker-push.sh 0.3.0
+./scripts/build/docker-push.sh 0.3.11
 
 # Build only (no push) for testing
-./scripts/build/docker-push.sh 0.3.0 --no-push
+./scripts/build/docker-push.sh 0.3.11 --no-push
 ```
 
 **Prerequisites:**
@@ -40,6 +40,9 @@ Build multi-platform images (amd64 + arm64) and push to DockerHub:
 Build optimized binaries and packages using Docker:
 
 ```bash
+# Once per machine: the builder the script uses (docker-push.sh creates it too)
+docker buildx create --name cameo-builder --driver docker-container
+
 # Build for amd64 (default)
 ./scripts/build/build-packages.sh
 
@@ -71,7 +74,7 @@ brew install syft  # macOS
 ```bash
 # From Docker image (default)
 ./scripts/security/generate-sbom.sh                    # latest tag
-./scripts/security/generate-sbom.sh 0.3.0               # specific version
+./scripts/security/generate-sbom.sh 0.3.11              # specific version
 
 # From native binary (M1 Mac, Linux)
 cargo build --release
@@ -83,7 +86,7 @@ cargo build --release
 
 **Outputs:**
 - `cameodb.spdx.json` - SPDX 2.3 format (written to `scripts/security/`)
-- `cameodb.cyclonedx.json` - CycloneDX 1.5 format (written to `scripts/security/`)
+- `cameodb.cyclonedx.json` - CycloneDX format (written to `scripts/security/`)
 
 **Verify and Inspect SBOMs:**
 
@@ -110,12 +113,13 @@ syft goranc/cameodb:latest -o spdx-json --file cameodb.spdx.json
 # CycloneDX only
 syft goranc/cameodb:latest -o cyclonedx-json --file cameodb.cyclonedx.json
 
-# From binary
-syft target/aarch64-apple-darwin/release/cameodb \
+# From a binary built on this machine
+syft target/release/cameodb \
   -o spdx-json --file cameodb.spdx.json
 ```
 
-**Publish SBOMs:**
+**Publish SBOMs:** a release makes and publishes its own with `scripts/release/sbom.sh`. To publish one
+made by hand:
 
 ```bash
 # Upload both formats from scripts/security/
@@ -129,31 +133,41 @@ scp scripts/security/cameodb.spdx.json scripts/security/cameodb.cyclonedx.json \
 
 ### 1. Single-Node Deployment
 
-Ideal for local development and testing. This uses the `docker/docker-compose.yml` file with the default `cameodb-docker.toml` configuration (with Kademlia discovery).
+Ideal for local development and testing. This uses the `docker/docker-compose.yml` file with the default `cameodb-docker.toml` configuration. Clustering is off in it.
 
 **Setup & Run:**
 ```bash
-# 1. Ensure the data directory exists
+# 1. Ensure the data directory exists, and that the container's user can write to it.
+#    On Linux the container runs as uid 65532; Docker Desktop maps the owner itself.
 mkdir -p data/cameodb
+sudo chown -R 65532:65532 data/cameodb
 
 # 2. From the project root, start the container
-docker-compose -f docker/docker-compose.yml up -d
+docker compose -f docker/docker-compose.yml up -d --build
 ```
+
+`--build` builds `cameodb:latest` from the source tree again. Without it, the image of the last build
+runs, whatever changed since.
 
 - **Access Point**: `http://localhost:9480`
 - **Data Persistence**: Data is stored in the project's `data/cameodb` directory.
 
 ### 2. Multi-Node Cluster Deployment
 
-Runs a 3-node cluster with a load balancer. This uses the `docker/docker-compose-cluster.yml` file. The cluster relies on static bootstrap peers and the new swarm runtime (Kademlia discovery).
+Runs a 3-node cluster with a load balancer. This uses the `docker/docker-compose-cluster.yml` file. The nodes find each other through their seed nodes (`CAMEODB_SEED_NODES`).
 
 **Setup & Run:**
 ```bash
 # 1. Create data directories for each node
 mkdir -p data/cameodb/node{1,2,3}
+sudo chown -R 65532:65532 data/cameodb          # Linux, as above
 
-# 2. From the project root, start the cluster
-docker-compose -f docker/docker-compose-cluster.yml up -d
+# 2. The secret every node of the cluster shares. Without it the compose file uses a public
+#    throwaway key: fine for a trial on one machine, for nothing else.
+export CAMEODB_CLUSTER_PSK=$(openssl rand -hex 32)
+
+# 3. From the project root, start the cluster
+docker compose -f docker/docker-compose-cluster.yml up -d --build
 ```
 
 - **Access Points**:
@@ -162,9 +176,9 @@ docker-compose -f docker/docker-compose-cluster.yml up -d
   - **Node 2 (Direct)**: `http://localhost:9482`
   - **Node 3 (Direct)**: `http://localhost:9483`
 - **Data Persistence**: Each node's data is stored in a separate subdirectory within `data/cameodb/`.
-- **Swarm Configuration**: `CAMEODB_CLUSTER_NAME`, `CAMEODB_CLUSTER_PORT`, `CAMEODB_SEED_NODES`, and `CAMEODB_CLUSTER_ENABLED` environment variables drive the Kademlia swarm. Update them per deployment needs.
+- **Swarm Configuration**: `CAMEODB_CLUSTER_ENABLED`, `CAMEODB_CLUSTER_NAME`, `CAMEODB_CLUSTER_PORT`, `CAMEODB_SEED_NODES` (whom to dial), `CAMEODB_CLUSTER_NODES` (every member, so the node knows whom to wait for) and `CAMEODB_CLUSTER_PSK`. Name, nodes and PSK are the same on every node; keep the PSK, since a node restarted with another cannot join. A clustered node outside profile `local` does not start without one.
 - **A node's data directory is its identity.** `node_identity.json` lives in it, beside the shards. A node restarted with its directory rejoins as itself; one started with an empty directory is a new node — refused while the cluster holds an index (below) — and its old identity stays on every node's ring. Until there is an operation to remove it, the old identity's key ranges cannot be written: single writes to them answer `503` naming it. Data on a lost node is not on any other: there is no replication yet. Keep each node's data directory, and restore it whole rather than starting a node empty.
-- **An index is created once every node knows every other's shards.** Nodes tell each other which shards they hold when they connect. Until each has heard from every node in `cluster_nodes`, a first write to a new index and `PUT /api/{index}/_config` answer `503`, whichever node is asked, and a node still waiting for a peer it is connected to reports `yellow` with the peer under `nodes_not_ready`. It takes a fraction of a second after the last node starts; a script that creates indexes right after a start should retry a `503`.
+- **An index is created once every node knows every other's shards.** Nodes tell each other which shards they hold when they connect. Until each has heard from every node in `cluster_nodes`, a first write to a new index and `PUT /api/{index}/_config` answer `503`, whichever node is asked, and a node still waiting for a peer it is connected to, or not in sync with one, reports `yellow` with the peer and the reason under `nodes_not_ready`. It takes a fraction of a second after the last node starts; a script that creates indexes right after a start should retry a `503`.
 - **A cluster that holds an index takes in no new node.** A node the members have never known brings shards of its own, and taking them in would hand it key ranges whose documents stay where they are: a later write of an existing id would land on the new node and leave the old copy behind. So while any index exists, the members leave such a node's shards out of their ring and tell it why; the node, holding no documents, stops with that reason and a failing exit status (a node that does hold documents keeps running and refuses theirs in turn). Grow a cluster before it holds data, or start a new one; a node restarted on its own data directory is never refused.
 
 ### Moving a node to another machine
@@ -180,23 +194,28 @@ one is refused while the cluster holds an index; see above).
    Take the old disks out, or keep the old machine off the network until it is wiped.
 2. **Bring every directory in `storage.data_paths` over whole**, at the paths the new machine's
    configuration names: the shard directories, `_system`, `metadata.redb` and `node_identity.json`
-   together.
-   A partial copy is not this node.
+   together. A partial copy is not this node. Give them to the user the node runs as:
+   `sudo chown -R cameodb:cameodb <path>` for the packages.
 3. **Configure the new machine as the old one was**, except for its own addresses: `bind_address`
    under `[network.http]` and `[network.cluster]`, and the same `cluster_name` and PSK. `seed_nodes`
    lists the other members, which is how it finds them — nothing needs to know its new address in
    advance.
-4. **Start it.** It dials its seeds; the members learn its new address from that connection, and
+4. **Release the old machine's claim**, if the node there did not stop cleanly: its `cameodb.owner` is in
+   the directory, names the old host, and the start is refused until it is removed. With step 1 certain,
+   run `sudo -u cameodb cameodb unlock <path>` for each data path; see
+   [One process per data directory](#one-process-per-data-directory).
+5. **Start it.** It dials its seeds; the members learn its new address from that connection, and
    their node registry, and the snapshot they keep of it, takes the new address. Check
    `/_cluster/health` on every node: `connected_nodes` and `total_nodes` as before the failure
    (the node is counted once, under its new address), and `cluster_total_shards` unchanged.
-5. **Tidy the other nodes' configuration** at their next restart: replace the old address in their
-   `seed_nodes` and `cluster_nodes`. Neither is read while they run, and a stale entry only costs a
-   failed dial at their start.
+6. **Correct the other nodes' configuration**: replace the old address in their `seed_nodes` and
+   `cluster_nodes`, and restart them one at a time when it suits. Until then they run on, but one that
+   loses every peer redials its `seed_nodes`, and a stale address there can keep it cut off. Seeds given
+   as DNS names need only the DNS changed: the name is looked up at each dial.
 
 `scripts/validate/cluster.sh` rehearses this: its *moved disks* phase starts node3's data
 directory under another hostname and checks the identity, the documents, the node count, and a
-member restarted afterwards.
+member restarted afterwards. It stops the node cleanly first, so it does not meet step 4.
 
 ### One process per data directory
 
@@ -232,43 +251,46 @@ backup: restore without them, or remove a restored `cameodb.owner` with `unlock`
 
 ### Custom Data Directory Setup
 
-For production deployments, you may want to store CameoDB data on a separate disk or partition. Create a custom data directory with proper permissions:
+To keep the data on a disk of its own, move it there with the node stopped. A node pointed at an **empty**
+directory is a new, empty node, whatever the old directory holds.
+
+**Installed from a package**, with `/data01/cameodb` as the example:
 
 ```bash
-# Create custom data directory (example: /data01/cameodb)
-sudo mkdir -p /data01/cameodb
-
-# Set ownership to cameodb user and group
-sudo chown cameodb:cameodb /data01/cameodb
-
-# Set secure permissions (read/write only for cameodb user)
-sudo chmod 700 /data01/cameodb
+sudo systemctl stop cameodb
+sudo mkdir -p /data01
+sudo cp -a /var/lib/cameodb /data01/cameodb      # -a keeps owner and modes
+sudo editor /etc/cameodb/cameodb.toml            # [storage] data_paths = ["/data01/cameodb"]
+sudo -u cameodb cameodb check-config -c /etc/cameodb/cameodb.toml
+sudo systemctl start cameodb
 ```
 
-After creating the custom directory, update the `data_paths` in your `cameodb-docker.toml` configuration file:
+Remove `/var/lib/cameodb`'s contents once the node serves from the new place.
 
-```toml
-[storage]
-data_paths = ["/data01/cameodb"]
-```
-
-Then restart the CameoDB service to apply the new configuration:
+**In Docker**, the container sees `/data/cameodb` whatever the host calls it, so `data_paths` stays as it is
+and the volume changes:
 
 ```bash
-docker-compose -f docker/docker-compose.yml restart
+docker compose -f docker/docker-compose.yml down
+sudo mkdir -p /data01 && sudo cp -a data/cameodb /data01/cameodb
+sudo chown -R 65532:65532 /data01/cameodb
+# in docker/docker-compose.yml:  - /data01/cameodb:/data/cameodb
+docker compose -f docker/docker-compose.yml up -d
 ```
 
 ### Common Docker Commands
 
 ```bash
-# Check status (use -f for the cluster file)
-docker-compose ps
+# From the project root; docker/docker-compose-cluster.yml for the cluster
+
+# Check status
+docker compose -f docker/docker-compose.yml ps
 
 # View logs
-docker-compose logs -f
+docker compose -f docker/docker-compose.yml logs -f
 
-# Stop and remove containers
-docker-compose down -v
+# Stop and remove containers; the data stays in its directory
+docker compose -f docker/docker-compose.yml down
 ```
 
 ## 🔐 Securing a Deployment
@@ -308,6 +330,10 @@ sudo cameodb keygen --role writer --label ingest --allowed-indexes logs \
   --hash-out /etc/cameodb/keys/ingest \
   --key-out /root/ingest.key
 
+# And an admin key of your own: without one in force, the node refuses every reload of its keys.
+sudo cameodb keygen --role admin --label ops \
+  --hash-out /etc/cameodb/keys/ops --key-out /root/ops.key
+
 # Hand /root/ingest.key to its owner over a channel you trust, then remove it.
 ```
 
@@ -320,6 +346,11 @@ key_hash_file = "/etc/cameodb/keys/ingest"
 role = "writer"
 label = "ingest"
 allowed_indexes = ["logs"]
+
+[[security.api_keys]]
+key_hash_file = "/etc/cameodb/keys/ops"
+role = "admin"
+label = "ops"
 ```
 
 | File | Mode | Owner | Why |
@@ -343,6 +374,10 @@ which the packages create writable by the service, and reloads them at once.
 # Once, as the operator: the provisioner key, kept with the operator's own keys.
 sudo cameodb keygen --role provisioner --label portal \
   --hash-out /etc/cameodb/keys/portal --key-out /root/portal.key
+
+# And an admin key, if the node has none yet.
+sudo cameodb keygen --role admin --label ops \
+  --hash-out /etc/cameodb/keys/ops --key-out /root/ops.key
 ```
 
 ```toml
@@ -354,14 +389,23 @@ enabled = true
 [security.managed_files]
 dir = "keys.d"
 keys = "keys.toml"               # users and agents, each scoped by its own allowed_indexes
-# tenant = "{tenant}.toml"       # companies as tenants, when they are needed
-# groups = "groups.toml"         # groups of indexes that scopes name as @group
+tenant = "{tenant}.toml"         # companies as tenants; leave it out where there are none
+groups = "groups.toml"           # groups of indexes that scopes name as @group; likewise
 
 [[security.api_keys]]
 key_hash_file = "/etc/cameodb/keys/portal"
 role = "provisioner"
 label = "portal"
+
+[[security.api_keys]]
+key_hash_file = "/etc/cameodb/keys/ops"
+role = "admin"
+label = "ops"
 ```
+
+**The admin key is not optional.** A change made through the API is read back with the rest of the
+configuration before it is written, and a configuration in which no key holds `node-admin` is refused: with
+the portal's key alone, the node starts and then refuses every key the portal asks for.
 
 ```bash
 # What the portal does, here through the client; it can call the HTTP API directly.
@@ -395,7 +439,7 @@ cameodb client --api-key-file portal.key tenants put publisher --resume
 | File | Mode | Owner | Why |
 |------|------|-------|-----|
 | `/etc/cameodb/keys.d/` | `750` | cameodb:cameodb | Created by the packages; the node writes managed key files here |
-| `/etc/cameodb/keys.d/*` | `640` | cameodb | Written by the node, a temp file renamed into place; a hand edit lasts until the next change through the API |
+| `/etc/cameodb/keys.d/*` | `600` | cameodb | Written by the node, a temp file renamed into place; a hand edit lasts until the next change through the API |
 
 The portal's key is the operator's: it lives in `keys/` or `cameodb.toml`, which the node
 cannot write, and the API mints only `maintainer`, `writer` and `reader` keys — a maintainer
@@ -441,7 +485,9 @@ signing_key_file = "/etc/cameodb/keys/oauth-signing"
 - **On a cluster**, copy the same secret file to every node and give them the same `issuer`: the
   node holds no OAuth state, so any node redeems a code another issued. Revoking a key reaches
   tokens on the nodes its revocation reaches.
-- **Rotating the secret** signs every client out; users sign in again with their key.
+- **Rotating the secret** signs every client out; users sign in again with their key. Write a new secret
+  file, point `signing_key_file` at it on every node, and restart each: a reload does not read
+  `[security.oauth]` again.
 - Users add the connector with the URL `https://db.example.com/mcp` and no header. Clients that
   take a header — Claude Code, scripts — keep using the key directly.
 
@@ -490,6 +536,12 @@ Rolling this across a cluster is a rolling reload, one node at a time; a node wi
 key configured still accepts the old one until step 4. A reload that would leave no key
 holding `node-admin` is refused, as is any configuration the node could not boot with —
 the ring already in effect keeps deciding requests in both cases.
+
+A file in an `include` folder, such as `keys.d`, needs no reload: the node watches those folders and reads a
+change within a second. It does not watch the digests in `keys/`. And a reload covers keys, tenants, groups and,
+by SIGHUP, the certificate. A change to `[security.limits]`, `[security.audit]`, `[security.oauth]` or
+`implicit_index_creation` is reported as not applied and waits for a restart, as does everything outside
+`[security]`.
 
 ### The audit trail
 
@@ -543,15 +595,22 @@ Worth stating plainly before you rely on it:
   and is itself a denial-of-service lever. Refusals are counted and logged instead.
 - **The audit trail is not tamper-evident.** It is a file the node writes; nothing signs or
   chains the records. Ship it off the node if you need it to survive the node.
-- **An MCP client authenticates with an HTTP header or not at all.** No OAuth flow, no
-  per-client credential issuance.
-- **Keys minted through the node live on that node.** In a cluster, `/_keys` and `/_tenants`
-  change the node that received the call; broadcasting them is planned, not built. Provision
+- **An OAuth token cannot be revoked on its own.** It ends when it expires, or with the key it came from.
+- **Keys minted through the node live on that node.** In a cluster, `/_keys`, `/_tenants` and
+  `/_groups` change the node that received the call; broadcasting them is planned, not built. Provision
   a single node, or call every node.
 
 ## 🐧 Production Deployment with systemd
 
 CameoDB ships with a systemd service file (`crates/server/cameodb.service`) configured for production workloads with jemalloc memory tuning.
+
+**Installing.** The DEB enables the service and starts it. The RPM leaves both to you:
+`sudo systemctl enable --now cameodb`. Both restart a node that was running when they upgrade it. Coming from
+0.3, read [Upgrading data from 0.3](#upgrading-data-from-03-one-file-per-index) **before** installing: the
+first start of 0.4 converts the data.
+
+**Removing.** `apt remove` and `dnf remove` leave the data and a config you edited. `apt purge cameodb` **deletes the
+data**: `/var/lib/cameodb`, `/etc/cameodb`, `/var/log/cameodb` and the `cameodb` user.
 
 ### Jemalloc Memory Tuning
 
@@ -615,12 +674,13 @@ is back at once. Return what deleted documents left with the node stopped:
 
 ```bash
 systemctl stop cameodb
-cameodb compact -c /etc/cameodb/cameodb.toml --dry-run   # what each file would give back
-cameodb compact -c /etc/cameodb/cameodb.toml
+sudo -u cameodb cameodb compact -c /etc/cameodb/cameodb.toml --dry-run   # what each file would give back
+sudo -u cameodb cameodb compact -c /etc/cameodb/cameodb.toml
 systemctl start cameodb
 ```
 
-Run it as the user that owns the data directory (`sudo -u cameodb …`). It refuses to start
+Run it as the user that owns the data directory, as here: files that `--rewrite` makes belong to whoever ran
+it, and the service cannot open one of root's. It refuses to start
 while a node holds its data directories — a node in a container included, see "One process per
 data directory" — rewrites each file in place so it needs no free disk of its
 own, and took about 1.5 s per GB in testing (1,028 MB → 310 MB per shard after deleting 75%).
@@ -633,8 +693,8 @@ longer.
 shard; give it again for more indexes. It works with `--dry-run` and `--rewrite` too:
 
 ```bash
-cameodb compact -c /etc/cameodb/cameodb.toml --index logs --dry-run
-cameodb compact -c /etc/cameodb/cameodb.toml --index logs
+sudo -u cameodb cameodb compact -c /etc/cameodb/cameodb.toml --index logs --dry-run
+sudo -u cameodb cameodb compact -c /etc/cameodb/cameodb.toml --index logs
 ```
 
 Data a 0.3 node left keeps every index of a shard in one file, so `--index` refuses until
@@ -660,9 +720,9 @@ neither form will make it smaller.
 
 ```bash
 systemctl stop cameodb
-cameodb compact -c /etc/cameodb/cameodb.toml --rewrite --dry-run   # sizes, and which files have room
-cameodb compact -c /etc/cameodb/cameodb.toml --rewrite             # original deleted once the copy is in place
-cameodb compact -c /etc/cameodb/cameodb.toml --rewrite --keep      # original kept as store.redb.old
+sudo -u cameodb cameodb compact -c /etc/cameodb/cameodb.toml --rewrite --dry-run   # sizes, and which files have room
+sudo -u cameodb cameodb compact -c /etc/cameodb/cameodb.toml --rewrite             # original deleted once the copy is in place
+sudo -u cameodb cameodb compact -c /etc/cameodb/cameodb.toml --rewrite --keep      # original kept as store.redb.old
 systemctl start cameodb
 ```
 
@@ -689,7 +749,8 @@ data as it lies now.
   the file. That is checked before each file starts, and a file without room is left alone
   and named in the summary. Rewrites run one at a time unless `--jobs N` says otherwise;
   several at once on one filesystem share its free space rather than each counting all of it.
-- **`--keep`.** The original stays as `store.redb.old` (a hard link, taking no extra space
+- **`--keep`.** The original stays beside each file it rewrites, as `store.redb.old`, and
+  `metadata.redb.old` and `_system/store.redb.old` for the node's own (a hard link, taking no extra space
   until the rename), and goes on taking its full size until deleted: start the node, check
   it, then `rm` the `.old` files. With `--keep` the disk fills as the run goes on, so a run over
   many large files can stop for lack of room partway; delete the `.old` files kept so far, or
@@ -724,16 +785,22 @@ shard-<uuid>/
 
 The node upgrades each shard itself on its first start, one shard at a time and before the shard
 opens, and prints `Upgrading <shard> …` and `Upgraded <shard> in …` on the console and in the
-log. To have it done and seen before the node is back, run it with the node stopped:
+log. **Stop the node and take a backup of the data directory before installing the package**: installing it over
+a running node restarts that node, which upgrades the data at once, and there is no way back but a backup. To
+have the upgrade done and seen before the node is back, run it with the node stopped:
 
 ```bash
 systemctl stop cameodb
-# install the new package
+cp -a /var/lib/cameodb /backup/cameodb-0.3     # or a snapshot of the disk
+# install the new package; a stopped node stays stopped
 sudo -u cameodb cameodb migrate -c /etc/cameodb/cameodb.toml
 systemctl start cameodb
 ```
 
 `migrate` claims the data directories as the node does, so it refuses while a node holds them.
+
+**A cluster** is upgraded one node at a time: nodes of 0.3.11 and 0.4 work together meanwhile. Wait until
+`/_cluster/health` of every node is `green` before the next one.
 
 - **What it costs.** The index directories move up by renames, and each shard's file becomes the
   file of the index with the most rows in it, by a rename: no copy, whatever its size. Every
@@ -746,11 +813,15 @@ systemctl start cameodb
   for stops the upgrade with an error and is deleted; the original is as it was. Free space and
   run it again.
 - **A node does not start on a shard it could not upgrade.** It exits with the error, which names
-  the shard and what is in the way: no room for a copy, or a file in `indices/` that is no index
-  (a `.DS_Store`, say). Its data is as it was; clear the cause and start it again.
+  the shard and what is in the way: no room for a copy, or a file that is no index
+  (a `.DS_Store`, say) among the index directories, which the upgrade has by then moved from `indices/` to
+  `_migrating/`. No document is lost; clear the cause and start it again. Do not go back to 0.3 on such a
+  shard: restore the backup first.
 - **Two indexes whose names differ only in case** (`Logs` and `logs`) stop the upgrade on a disk
   that ignores case, as macOS and Windows disks do by default: they shared one directory there.
-  Drop one with the release the data came from, then upgrade.
+  Look for such names, and drop one, **before** installing 0.4. If the upgrade has already stopped on them,
+  restore the backup, drop one with the 0.3 release, and upgrade again: 0.3 does not find the indexes of a
+  shard whose upgrade has begun.
 - **Interrupting it is safe.** Stopped at any point, by Ctrl+C, a kill or a crash, the next
   `migrate` or node start carries on where it was.
 - **No way back.** A 0.3 node does not read the new layout. Take a backup of the data directory
@@ -772,10 +843,16 @@ integrity check every time it starts, before reading it.
   `metadata.redb.damaged-<UTC timestamp>`, an error — shown at the default log level — names both
   files, and the node rebuilds the file from its shards and starts. Every document is served as before. The `.damaged-*` file is
   kept only for whoever wants to look at it; remove it once the node is serving.
-- **Cluster member**: the node refuses to start, names the file and leaves it in place. Its
-  assignments and ring are what its peers agree on, so it does not rebuild them alone. Restore
-  the file from a backup taken while the node was stopped, or rebuild the node: move its data
-  directory aside and start it empty.
+- **Cluster member**: the node refuses to start, names the file and leaves it in place. The shards beside it
+  are not affected. Put a good file in its place, either
+  - the node's own, from a backup taken while it was stopped, or
+  - another member's: stop that member, copy its `metadata.redb`, start it again. The file says which node
+    holds which shard, which is the same on every member; who this node is, is in `node_identity.json`.
+
+  Do **not** start the node without the file, nor on an empty directory. Without it the node knows none of the
+  others, takes their shards for a stranger's and serves its own alone, while reporting `green`: its searches miss
+  the rest, and writes sent to it are stored a second time. On an empty directory it is a new node, which the
+  cluster refuses, and the documents in the directory set aside are on no other node.
 
 `_system/store.redb`, beside it, holds the node's edited MCP texts, answer shapes and Studio files,
 and no documents.
@@ -877,7 +954,8 @@ Get-Service CameoDB
 Stop-Service CameoDB       # the same graceful shutdown as Ctrl+C; up to two minutes on a large node
 Start-Service CameoDB      # returns once the node is listening
 Restart-Service CameoDB
-Get-Content C:\ProgramData\CameoDB\logs\cameodb.$(Get-Date -Format yyyy-MM-dd).log -Wait
+$day = (Get-Date).ToUniversalTime().ToString('yyyy-MM-dd')      # the log's day is UTC
+Get-Content C:\ProgramData\CameoDB\logs\cameodb.$day.log -Wait
 ```
 
 A node that fails to start says why in that log, including a config it refuses. A config that
@@ -913,7 +991,9 @@ Start-Service CameoDB
 ```
 
 **Upgrading.** Run the newer `.msi`. It stops the service, replaces the program, and starts it
-again; the config, data and logs are left as they are. An edited config is never overwritten, so
+again; the config, data and logs are left as they are, but for one release: coming from 0.3, stop the service
+and back up `C:\ProgramData\CameoDB\data` first, since the first start of 0.4 converts the data and there is no
+way back (see [Upgrading data from 0.3](#upgrading-data-from-03-one-file-per-index)). An edited config is never overwritten, so
 a setting new in a release keeps its default until you add it.
 
 **Uninstalling.** From *Settings → Apps*, or `msiexec /x cameodb-<version>-x64.msi`. The program,
@@ -958,9 +1038,12 @@ each time: from another, it finds no config and starts an empty node beside the 
 settings of your own, write a config there and check it:
 
 ```powershell
-.\cameodb.exe generate-config > cameodb.toml
-.\cameodb.exe check-config
+cmd /c ".\cameodb.exe generate-config > cameodb.toml"
+.\cameodb.exe check-config -c cameodb.toml
 ```
+
+`cmd /c`, because `>` in Windows PowerShell 5.1 writes UTF-16, which the node does not read: it would start on
+its defaults as if there were no file.
 
 Write `.\cameodb.exe`, not `cameodb`: with the MSI also installed, `cameodb` on `PATH` is the
 installed program. The two cannot both listen on `9480` — stop the service first

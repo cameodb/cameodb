@@ -582,14 +582,7 @@ impl ClusterCoordinator {
             self.expected_nodes.len()
         );
 
-        // Special handling for index deletion - always route locally
-        // The local handler will coordinate with remote nodes
         if let Some(key) = routing_key {
-            // Check if this looks like an index deletion (heuristic based on operation context)
-            // In a proper implementation, we should pass the operation type or context
-            // For now, we'll rely on the fact that delete operations come with routing keys
-            // and the local orchestrator will handle the coordination
-
             if let Some(shard_id) = self.route_for_key(&key) {
                 if let Some(owner_node) = self.shard_owner(&shard_id) {
                     if owner_node == self.cluster.local_node_id {

@@ -79,7 +79,8 @@ supervisor_timeout_secs = 2
         CameoClient::new(&self.url).expect("client")
     }
 
-    /// Is the process still alive? A panic under `panic = "abort"` shows up here.
+    /// Is the process still alive? A panic is caught where it happens and does not show here; a
+    /// stack overflow or a kill does.
     fn still_running(&mut self) -> bool {
         matches!(self.child.try_wait(), Ok(None))
     }

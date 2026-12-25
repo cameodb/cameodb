@@ -1,6 +1,6 @@
 # CameoDB Client CLI
 
-An interactive command-line client for CameoDB with rich ergonomics, persistent history, and index-aware completions. Built with Rustyline on top of the CameoDB HTTP SDK, it is designed for day-to-day cluster administration and exploratory search.
+The command-line client of CameoDB: one-shot commands for scripts and administration, and an interactive shell with history and index-aware completion. Both are built on the HTTP SDK in the same crate.
 
 ## ✨ Capabilities
 
@@ -16,8 +16,7 @@ An interactive command-line client for CameoDB with rich ergonomics, persistent 
 - **Field-aware caching** that fetches schema metadata and surfaces field types
 - **Smart index cache refresh** after `connect`, `list index`, and `list indexes`
 - **Robust Rustyline navigation** (arrow keys, Home/End, Ctrl-R reverse search)
-- **Inline modifiers** (`return`, `limit`, `sort`) passed straight through to the server, which owns where a modifier run may appear
-- **Safe async/blocking isolation** via Tokio + `spawn_blocking`
+- **Inline modifiers** (`return`, `limit`, `sort` and [the rest](#inline-query-modifiers)) passed straight through to the server, which owns where a modifier run may appear
 - **Colorized JSON output** for all responses (similar to `jq`), with plain fallback
 
 ## 🚀 Getting Started
@@ -31,12 +30,15 @@ cargo run --bin cameodb -- client -i
 ```
 
 Flags:
-- `--connect http://host:port` – default `http://localhost:9480`
+- `--connect http://host:port` / `-c` – default `http://localhost:9480`
 - `--interactive` / `-i` – launch the REPL
 - `--insecure` – accept an unverified TLS certificate on the **server connection** (for a self-signed cert you issued yourself, on a node you control)
 - `--insecure-source` – skip certificate validation for **remote schema/data sources** only
+- `--api-key-file <PATH>` or `CAMEODB_API_KEY_FILE` – a file holding the API key to send
+- `--api-key <KEY>` or `CAMEODB_API_KEY` – the key itself. A key on the command line shows in `ps`; the file wins when both are given
+- `--allow-plaintext-key` – send the key over plain HTTP to a host that is not this machine
 
-The two flags are deliberately separate and neither implies the other: accepting an
+The two certificate flags are deliberately separate and neither implies the other: accepting an
 untrusted data source must not also stop verifying the connection carrying your writes.
 
 ### TLS/HTTPS Support
@@ -62,25 +64,44 @@ cameodb client data load myindex https://external.com/data.csv --insecure-source
 
 ## 🧭 Available Commands
 
+`cameodb client <command> --help` has every option of a command. Most commands also run without the
+word `client` (`cameodb search books rust`); `keys`, `tenants` and `groups` need it.
+
+### One-shot commands
+
 | Command | Description |
 | --- | --- |
 | `health` | Fetch `_cluster/health` and pretty-print response |
-| `list indexes` | List all indexes with stats + cached field names |
-| `list index <name>` | Show detailed stats and schema for one index |
-| `search <index> <query>` | Run hybrid search. The query may end in a run of `return`/`limit`/`sort` clauses plus `min(field)`/`max(field)` for the lowest and highest value of a numeric or date field over every match; the subcommand also takes `--limit N`, and `--min FIELD` / `--max FIELD` (repeatable) for the same |
+| `list indexes [--extended] [--data-size]` | List all indexes with stats and field names; `--extended` adds each index's schema, `--data-size` the space it takes |
+| `list index <name> [--extended]` | Show detailed stats and schema for one index |
+| `search <index> <query> [--limit N] [--offset N] [--min F] [--max F] [--values F [--top N]]` | Run a search. `--min` and `--max` add the lowest and highest value of a numeric or date field over every match, `--values` the most frequent values of a field; each can be repeated. The query may say the same [inline](#inline-query-modifiers) |
 | `schema detect <file> [--delimiter ...] [--id COL[,COL...]] [--report]` | Detect schema from CSV/TSV/JSON/JSONL/NDJSON (auto or forced delimiter, supports compression & HTTP(S)); `--report` explains each column and the keys found |
 | `schema load <index> <file> [--delimiter ...] [--id COL[,COL...]]` | Detect schema from CSV/TSV/JSON/JSONL/NDJSON, or read a schema file, and apply it to an index (supports compression & HTTP(S)) |
 | `data load <index> <file> [--delimiter ...] [--batch-size N] [--parallel N] [--id COL[,COL...]] [--recreate]` | Ingest CSV/TSV/JSON/JSONL/NDJSON data in batches, up to N at once (supports compression & HTTP(S)) |
 | `delete <index> --id <ID[,ID…]> [--routing-key K]` | Delete documents by id (comma-separated, or `--ids-file <PATH>` for one id per line) |
 | `delete <index> --query '<query>' [--dry-run] [--confirm] [--max-docs N] [--refresh]` | Delete the documents a query matches: exact clauses only (`status:expired`, `port:[1 TO 1024]`, `company:"Acme Corp"`). Past the limit it prints the count, deletes nothing and exits non-zero; `--confirm` deletes them |
-| `delete <index> [--delete-schema]` | Delete an index; prompts `Delete index "<name>"? [yes/NO]:` and only proceeds on `yes` |
+| `delete <index> [--delete-schema]` | Delete an index with its documents, **at once and without asking**. Its schema is kept unless `--delete-schema` is given |
 | `admin memory stats` / `admin memory purge [--force]` | Read memory statistics / trigger a jemalloc purge |
-| `admin index <name> commit` / `evict-writer` | Force a commit across the index's shards / evict its writers from cache |
+| `admin index <name> commit` / `merge` / `evict-writer` | Commit the index's writes on every shard / merge its segments, giving back the space of deleted documents / close its writers |
 | `admin workers` | Worker pool: jobs per worker, core placement, dispatch counters |
+| `mcp list` / `show` / `set` / `restore` / `reset` / `shape …` | The texts an agent reads from the node, and what an index answers a call that does not say. Needs an admin key; see [docs/MCP.md](../../docs/MCP.md#editing-what-an-agent-is-told) |
+| `studio status` / `pull` / `push` / `accept` / `restore` / `reset` | The files of Studio, changed in a folder and served by every node. Needs an admin key; see [Studio](../../docs/CONFIGURATION.md#studio-studio) |
+| `keys …`, `tenants …`, `groups …` | Keys, tenants and groups of indexes, managed through the node. Need a key that may manage keys; see [docs/DEPLOYMENT.md](../../docs/DEPLOYMENT.md) |
+
+### In the interactive shell
+
+The shell has `health`, `list`, `search`, `schema`, `data`, `delete` and `admin`, and these of its own:
+
+| Command | Description |
+| --- | --- |
 | `key file <path>` / `key show` / `key clear` | Change, inspect, or drop the API key mid-session (bound to the origin it was given for) |
 | `connect <host[:port]>` | Switch target server and refresh cache |
 | `help` | Display built-in command reference |
-| `exit` / `quit` / `\q` | Leave the REPL |
+| `exit` / `quit` / `\q` | Leave the shell |
+
+Two commands differ from the one-shot form. `delete <index>` asks `Delete index "<name>"? [yes/NO]:`
+and goes on only with `yes`. `search` takes no flags: everything after the index is the query, so a
+limit is written `limit 15`, not `--limit 15`.
 
 ### Data & Schema helpers
 
@@ -97,8 +118,9 @@ cameodb client data load myindex https://external.com/data.csv --insecure-source
 ### How a source is scanned
 
 Before anything is sent, the loader scans the source to type its columns. A local file up to 1 GB
-is read whole; a larger one from the head, until the column types stop changing, then in blocks
-spread over the rest — within a 10-second budget. A compressed or remote source is read from the
+is read whole; a larger one from the head, until the column types stop changing. The scan of the head
+stops after 10 seconds whatever the size. For a large CSV or TSV file, blocks spread over the rest
+follow, up to 20 seconds in all; JSON, and a compressed or remote source, is read from the
 head only. Every value is classified strictly, so a column holding one non-number among its
 numbers is text, a code with leading zeros stays text, a list written into a cell (`['a', 'b']`)
 becomes several values of one field, and a column with few distinct values repeated often becomes
@@ -160,15 +182,15 @@ quoted fields spanning lines, and blank lines — and counted in the closing `lo
 The CLI client features robust support for compressed data and remote HTTP(S) sources:
 
 - **Compression Formats:** Automatically detects and decompresses `Gzip (.gz/.gzip)` and `Zip` archives on the fly.
-- **HTTP(S) Streaming:** Load data directly from public URLs (e.g., Hugging Face datasets, S3 presigned URLs) without downloading locally first.
-- **Zero-Copy Processing:** Decompression happens in-memory for optimal performance.
+- **HTTP(S) sources:** Load data directly from public URLs (e.g., Hugging Face datasets, S3 presigned URLs); nothing is written to the local disk.
+- **Memory:** Uncompressed JSON from a URL is streamed. A CSV/TSV from a URL, and anything compressed, is held in memory decompressed, so download and unpack a very large one first.
 
 **Examples:**
 ```bash
 # Load from a compressed remote JSONL dataset
 cameodb client data load hugdata https://huggingface.co/datasets/.../data.jsonl.gz
 
-# Load from a local Zip archive
+# Detect the schema of a file in a local Zip archive
 cameodb client schema detect ./data/archive.zip
 ```
 
@@ -188,9 +210,10 @@ The session maintains an `Arc<RwLock<HashMap<String, IndexMetadata>>>` that stor
 
 Cache refresh occurs:
 1. On REPL startup
-2. After `connect` / `conn`
+2. After `connect` / `conn`, and after a change of key
 3. After successful `list indexes`
 4. After `list index <name>`
+5. After `schema load`, and after deleting an index
 
 This enables:
 - Tab completion of index names/fields
@@ -198,29 +221,29 @@ This enables:
 
 ## 🔍 Search UX Enhancements
 
-- Commands accept optional numeric limit either as a flag (`--limit 10` or `-l 10`) or inline at the end of the query (`search books author:doe 15`).
+- The limit is written at the end of the query: `search books author:doe limit 15`. The one-shot command also takes it as `--limit 15` or `-l 15`.
 - Field completions insert `field_name:` so you can immediately type values.
 - Boolean fields display `[true/false]` hints to avoid mis-typed literals.
-- Field hints surface human-friendly labels (`[numeric]`, `[decimal]`, `[text]`, `[exact]`, `[true/false]`).
-- Leading modifiers (`+required`, `-excluded`, `!prohibited`) are preserved when completing field names.
+- Field hints surface human-friendly labels (`[numeric]`, `[decimal]`, `[text]`, `[true/false]`; `text` and `string` fields both show `[text]`).
+- Leading modifiers (`+required`, `-excluded`) are preserved when completing field names.
 
 ### Query syntax shortcuts
 
-The CLI mirrors Tantivy's query parser (see [docs](https://docs.rs/tantivy/latest/tantivy/query/struct.QueryParser.html)) and the REPL helps with these patterns:
+The query goes to the node as written. These are the common forms; the full reference, with `IN` sets,
+slop, regular expressions and the rules per field type, is in
+[crates/mcp/README.md](../mcp/README.md#cameodb-query-syntax-reference).
 
 | Syntax | Example | Notes |
 | --- | --- | --- |
-| Field scoping | `title:rust` | A dotted field name is written unescaped (`k8s.node:worker-1`); a path into a json field is not queryable. |
+| Field scoping | `title:rust` | A dotted field name is written unescaped (`k8s.node:worker-1`); a path inside a json field is written the same way (`cells.unit:kn`), unless the field was declared with `paths` off. |
 | Phrase | `"hybrid search"` | Requires fields indexed with positions. |
 | Boolean | `foo AND bar`, `foo OR -bar` | Unary `+`/`-` preserved via completion. |
 | Range / comparisons | `price:[10 TO 20]`, `rating:>=4` | Hinter ignores `> < = !` so hints still show. |
-| Prefix | `tag:rust*` | Type `*` manually after completion. Rewritten to a lexicographic range; one term, and the field is required. |
+| Prefix | `tag:rust*` | Type `*` manually after completion. Rewritten to a lexicographic range of one term. Without a field it searches the default fields. |
 | Boost | `title:rust^2` | Manual entry; CLI does not alter caret syntax. |
-| Sort | `sort field:desc` | Numeric and date fields need the `fast` flag; text and string sort approximately. Order optional (defaults to `asc`). |
+| Sort | `sort field:desc` | Numeric and date fields need the `fast` flag; a text or string field without it sorts approximately. Order optional (defaults to `asc`). |
 
 **Keyword case:** `AND`, `OR`, `NOT`, `TO` and `IN` are keywords in uppercase only. Lowercase is query text — `to` and `in` break the clause around them and are reported in `_discarded_clauses`, but `and`, `or` and `not` are searched for as words and silently change what the query means (`a not b` matches everything).
-
-If Tantivy adds more operators, update this table and (optionally) extend the completer to understand them.
 
 ### Inline query modifiers
 
@@ -230,7 +253,12 @@ CameoDB supports inline modifiers in the query string for convenience:
 | --- | --- | --- | --- |
 | Return fields | `return field1,field2` | `title:rust return title,author` | Project only specific fields |
 | Limit results | `limit N` | `title:rust limit 10` | Limit number of results. Use `limit 0` for count-only queries (returns total_hits without documents) |
-| Sort results | `sort field:order` | `title:rust sort year:desc` | Sort by FAST field |
+| Sort results | `sort field:order` | `title:rust sort year:desc` | Sort by a field |
+| Skip results | `offset N` | `title:rust limit 10 offset 20` | The page, where `limit` is the page size |
+| Shorten values | `array N`, `chars N` | `title:rust chars 200` | Most elements kept of each array, most characters of each string |
+| Matching elements first | `matches on` / `matches off` | `ip:10.0.0.1 array 5 matches on` | Whether a shortened array leads with the elements the query matched |
+| Metrics | `min(f)`, `max(f)`, `values(f) top N` | `* values(status) top 5 limit 0` | Lowest and highest value of a field, or its most frequent values, over every match |
+| Lines | `grep field:/regex/` | `lang:rust grep text:/unsafe \{/` | Only the documents whose stored text matches, with the matching lines. The index needs a `trigram` column of the field: a ghost of it with that tokenizer |
 
 **Modifier rules:**
 - The clauses form one run at the end of the query, with query text in front of them. Elsewhere the keyword is searched for as a word, so `find tax return forms` is four terms and `* limit 10` is how to ask for a bare limit.
@@ -239,7 +267,7 @@ CameoDB supports inline modifiers in the query string for convenience:
 
 **Sorting details:**
 - Numeric and date fields (`u64`, `i64`, `f64`, `date`) need the `fast` flag, which `list index` reports
-- Text and string fields sort approximately: the top `2 × limit` matches by relevance are collected and then ordered alphabetically
+- Text and string fields sort exactly when they were declared `fast` before the data was loaded. Without it the sort is approximate: the top `2 × limit` matches by relevance are collected and then ordered alphabetically, and the answer says so
 - Order is `asc` unless `desc` is given
 - The completer offers sortable fields with their `:asc`/`:desc` suffixes, and `return` fields with their commas
 - Example: `search books title:rust sort publication_year:asc limit 20`
@@ -253,74 +281,42 @@ search books +title:rust +publication_date:[2020 TO *] return title,author,year 
 
 CameoDB automatically normalizes date literals in search queries to match the indexed format. You can use **naive date formats** directly without manual RFC3339 conversion:
 
-**Supported Date Query Formats:**
+**A date alone is one instant, not a period.** `publication_date:2024` means midnight on 1 January 2024
+and matches only documents that sit on that second. A day, a month or a year is a range:
 
-| Input Format | Example Query | Normalized To | Use Case |
-| --- | --- | --- | --- |
-| Year-month | `publication_date:2024-06` | `publication_date:2024-06-01T00:00:00Z` | Match documents from a specific month |
-| Year-only | `publication_date:2024` | `publication_date:2024-01-01T00:00:00Z` | Match documents from a specific year |
-| Date-only | `publication_date:2024-01-05` | `publication_date:2024-01-05T00:00:00Z` | Match documents from a specific day |
-| Naive datetime | `publication_date:2024-01-05 12:00:00` | `publication_date:2024-01-05T12:00:00Z` | Match documents at a specific time |
-| RFC3339 | `publication_date:2024-01-05T12:00:00Z` | No change | Already normalized |
-
-**Range Queries:**
+| Written | Read as |
+| --- | --- |
+| `publication_date:2024` | `2024-01-01T00:00:00Z` |
+| `publication_date:2024-06` | `2024-06-01T00:00:00Z` |
+| `publication_date:2024-01-05` | `2024-01-05T00:00:00Z` |
+| `publication_date:2024-01-05T12:00:00` | `2024-01-05T12:00:00Z` |
+| `publication_date:"2024-01-05 12:00:00"` | The same; a value with a space needs the quotes |
 
 ```bash
-# All documents from 2001 onwards
+# All of 2024: from its first instant up to, not including, 2025's
+search books publication_date:[2024 TO 2025}
+
+# June 2024
+search books publication_date:[2024-06 TO 2024-07}
+
+# One day
+search books publication_date:[2024-01-05 TO 2024-01-06}
+
+# From 2001 on
 search books publication_date:[2001 TO *]
 
-# Documents between 2001 and 2014 (inclusive start of each year)
-search books publication_date:[2001 TO 2014]
+# After 2011: from the start of 2012
+search books publication_date:>=2012
 
-# Documents from a specific date range
-search books publication_date:[2020-01-01 TO 2020-12-31]
-
-# Documents from a specific month range
-search books publication_date:[2020-06 TO 2020-12]
-
-# Documents from a specific month to present
-search books publication_date:[2024-06 TO *]
-```
-
-**Comparison Queries:**
-
-```bash
-# Documents published after 2011
-search books publication_date:>2011
-
-# Documents published before 2009-01-01
-search books publication_date:<2009-01-01
-
-# Documents published on or after a specific date
-search books publication_date:>=2020-06-15
-
-# Documents published after a specific month
-search books publication_date:>2024-06
-
-# Documents published before a specific month
+# Before December 2020
 search books publication_date:<2020-12
-```
 
-**Combined Queries:**
-
-```bash
-# Recent Rust books
+# With other clauses
 search books +title:rust +publication_date:[2020 TO *]
-
-# Classic database books
-search books +title:database +publication_date:<2000
-
-# Books from a specific year
-search books +title:programming +publication_date:2024
-
-# Books from a specific month
-search books +title:machine +publication_date:2024-06
 ```
 
 **Important Notes:**
-- All naive dates are interpreted as **UTC midnight** for date-only, year-month, and year-only inputs
-- Naive datetime inputs (without timezone) are assumed to be **UTC**
-- The server automatically normalizes your input before querying Tantivy
+- A date without a time is **UTC midnight**; a time without a zone is **UTC**
 - Original document JSON is preserved exactly as written (normalization only affects indexing and search)
 
 ## 🛡️ Async + Blocking Safety
@@ -345,6 +341,3 @@ cargo test -p client
 - `crates/client/src/sdk.rs` – HTTP client wrapper for CameoDB API
 - `crates/client/Cargo.toml` – dependencies (`rustyline`, `dirs`, `reqwest`, `flate2`, `zip`, ...)
 - `examples/` – the book summaries and TED talks datasets, loaded with `data load` or with the Python scripts there, which reshape values by hand (see `examples/README.md`)
-
----
-The client is ready for cluster operators and developers to explore indexes, run searches, and inspect schemas with ergonomic completions and safe async runtime integration.

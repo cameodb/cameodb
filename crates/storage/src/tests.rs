@@ -214,13 +214,11 @@ mod tests {
     /// A value that is not a facet path is refused, not handed to a constructor that panics.
     ///
     /// `Facet: From<&str>` unwraps `from_text`, so `add_facet(field, "electronics/phones")` panics
-    /// — on a shard's writer thread, from a document body, and with `panic = "abort"` in the
-    /// release profile that ends the process rather than the request. Nothing reaches it today
-    /// because the orchestrator refuses every value against a declared facet field, which makes
-    /// that refusal load-bearing by accident; this is the guard that means it does not have to be.
+    /// — on a shard's writer thread, from a document body, where it fails the whole batch and
+    /// rebuilds the index's writer. The orchestrator accepts a facet path for a declared facet
+    /// field, so a caller's value does reach the write.
     ///
-    /// Driven straight at the write paths, since the orchestrator is what currently stops a facet
-    /// value getting this far and the point is what happens when it does.
+    /// Driven straight at the write paths, where the value is judged as it enters the index.
     #[test]
     fn a_value_that_is_not_a_facet_path_is_refused_rather_than_fatal() {
         let temp_dir = TempDir::new().unwrap();
@@ -2143,8 +2141,6 @@ mod tests {
         println!("✅ Schema enrichment correctly preserves explicit values and fills defaults!");
     }
 
-    /// A description is the one part of a schema nothing can infer, so it has to survive
-    /// everything the schema does on its own.
     /// The thumbprint has to see every disagreement a cluster would have to reconcile.
     ///
     /// The names-only form could not. These two schemas are the divergence reproduced on a live
@@ -2478,6 +2474,8 @@ mod tests {
         assert_eq!(settled, schema.version, "a no-op advanced the version");
     }
 
+    /// A description is the one part of a schema nothing can infer, so it has to survive
+    /// everything the schema does on its own.
     #[test]
     fn descriptions_round_trip_and_survive_field_evolution() {
         let mut schema: IndexSchema = serde_json::from_value(serde_json::json!({

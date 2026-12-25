@@ -967,11 +967,6 @@ pub(super) fn analyze_query(query_text: &str, field_infos: &[FieldInfo]) -> Json
     })
 }
 
-/// The distinct field names a query references, in the order they first appear.
-///
-/// Ordering and dedup over [`storage::field_references`], deliberately the same scanner the
-/// engine reads a query with: this tool is where an agent is sent when it doubts a query, so a
-/// verdict it reaches by its own reading could tell the agent a working query is wrong.
 /// The fields a query names, its sort field included.
 ///
 /// Read from the query with its modifiers off, then the sort field added: left on, `sort
@@ -987,6 +982,11 @@ pub(super) fn fields_named_with_sort(query: &str) -> Vec<String> {
     names
 }
 
+/// The distinct field names a query references, in the order they first appear.
+///
+/// Ordering and dedup over [`storage::field_references`], deliberately the same scanner the
+/// engine reads a query with: this tool is where an agent is sent when it doubts a query, so a
+/// verdict it reaches by its own reading could tell the agent a working query is wrong.
 fn referenced_field_names(query: &str) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
     for reference in storage::field_references(query) {
@@ -1005,13 +1005,6 @@ pub(super) fn cameodb_syntax_reference() -> JsonValue {
     cameodb_mcp::syntax::reference_json()
 }
 
-/// What the search error path is allowed to say about an engine error.
-///
-/// The interceptor exists so an agent that named a field wrongly gets the list of real ones.
-/// Both ways it can go wrong are silent: reading an unrelated error as a missing field sends
-/// the agent to fix a name that was never the problem, and replacing the engine's message with
-/// a guess discards the only account of what actually happened. Neither shows up as a failure
-/// anywhere else, so they are pinned here.
 #[cfg(test)]
 mod zero_results_advice_tests {
     use super::{short_page_note, zero_results_advice};
@@ -1142,6 +1135,13 @@ mod zero_results_advice_tests {
     }
 }
 
+/// What the search error path is allowed to say about an engine error.
+///
+/// The interceptor exists so an agent that named a field wrongly gets the list of real ones.
+/// Both ways it can go wrong are silent: reading an unrelated error as a missing field sends
+/// the agent to fix a name that was never the problem, and replacing the engine's message with
+/// a guess discards the only account of what actually happened. Neither shows up as a failure
+/// anywhere else, so they are pinned here.
 #[cfg(test)]
 mod search_error_interception_tests {
     use super::{names_a_missing_field, with_field_suggestions};

@@ -11,15 +11,15 @@ doubles as a worked SDK example; not shipped)
 
 This project is a high-performance, distributed, shared-nothing database and search engine. It utilizes a **Hybrid Storage Architecture** combining a Key-Value store (`redb`) for durability and raw data retrieval, with an Inverted Index engine (`tantivy`) for full-text search capabilities.
 
-The system is designed without a central master ("Leaderless" / "Decentralized"), relying on **Consistent Hashing** and **Distributed Hash Tables (DHT)** for topology management.
+The system is designed without a central master ("Leaderless" / "Decentralized"), relying on **Consistent Hashing** to place documents and on a **Distributed Hash Table (DHT)** for nodes to find each other.
 
 ### Key Architectural Principles
 1.  **State is Emergent:** The cluster state is the aggregate of local states announced by nodes.
 2.  **Hybrid Storage:** Every shard is an atomic unit containing both KV storage and Search Indices.
-3.  **Smart Routing:** Clients participate in topology awareness; Nodes act as mesh routers.
-4.  **Async/Sync Isolation:** Blocking storage operations are properly isolated from async actor runtime.
-5.  **Unified Replication:** Migration and Rebalancing are treated as standard replication events.
-6.  **Serializable Search:** Search results use JSON serialization for distributed actor communication.
+3.  **Any Node Answers:** A client needs the address of one node; that node sends each request to the shards it concerns.
+4.  **Async/Sync Isolation:** Storage calls block, so they run on threads of their own, never on the async runtime.
+5.  **One Source of Truth:** redb holds the documents. The search index is derived from them and can always be brought up to date from them.
+6.  **Events, Not Polling:** Nodes exchange what an event says is owed, and compare nothing on a clock.
 
 ---
 
@@ -88,27 +88,24 @@ graph TD
 ```
 
 ### 3.1. The Node Orchestrator
-* **Role:** Local Resource Manager and Parent.
-* **Startup:** Scans `./data/cameodb/`. Detects existing shard directories (e.g., `shard-<uuid>`). Spawns `MicroshardActors` for them.
-* **Lifecycle:** Handles `ProposeNewShard`, `GetStatus`, and `Shutdown` signals.
-* **Resource Guard:** Enforces `max_shards` and disk usage limits before accepting new work.
+* **Role:** Owns the node's shards and serves the operations on them.
+* **Startup:** Scans the data paths for shard directories (`shard-<uuid>`) and opens them, a few at a time; on empty data paths it creates `num_shards_init` of them. A shard in the 0.3 layout is upgraded first.
+* **Shard limit:** At most `max_shards_per_node` shards are opened. More on disk are named in a warning and not served.
+* **Two lanes:** Searches, writes, deletes and index listings run on a pool of workers (`orch-worker-N`), over a lock-free snapshot of the shards, the ring and the schemas (`OrchestratorEngine`). What has to change a schema or drop an index goes through the actor's mailbox, one at a time. A write that turns out to need a new field is handed from the first lane to the second.
 
 ### 3.2. The RouterActor
-* **Role:** Request distribution and result aggregation across the cluster via actor messaging (no shared locks).
+* **Role:** The front door of every client operation: decides where it runs, and merges what comes back.
 * **Routing Logic:**
-    - Delegates every client op to `ClusterCoordinator::RouteOperation` to decide between **Local**, **Remote**, or **Broadcast** execution. Write ops are never broadcast.
-    - **Remote fan-out:** Looks up remote `NodeOrchestrator` actors, retries with configurable backoff, and alerts the coordinator to redial seeds when routing fails.
-    - **Scatter-Gather:** When broadcasting reads/searches, caps fan-out, enforces per-request timeouts, and can stream shard responses incrementally with early termination once limits are satisfied.
-* **Async Patterns:** Integrates streaming NDJSON fan-in, remote retries, and topology updates without blocking, while keeping storage calls isolated inside shard actors.
+    - A key owned by a shard of this node is resolved from the published ring, without a message. Anything else is put to `ClusterCoordinator::RouteOperation`, which answers **Local**, **Remote**, **Broadcast**, or **Unavailable** when the owner is known and lost.
+    - **Remote:** the operation is sent to the owner's `NodeOrchestrator`. Only an attempt that did not reach the peer is tried again, and when none did the coordinator is asked to redial the seeds. A write whose answer was lost is reported as unconfirmed, not repeated.
+    - **Broadcast:** a search asks this node and every connected peer at once, waits for each up to the broadcast timeout, and merges what arrived. A peer that did not answer is named in the response. A write is never broadcast.
+* **Streaming:** `/search/stream` runs the search first and then sends the finished page as NDJSON, a line for each hit and a footer, so a refusal keeps its own HTTP status.
 
-### 3.3. The MicroshardActor
-* **Role:** The atomic unit of data processing with strict async/sync isolation (spawn-blocking for `HybridStore`).
-* **Threading Model:** All blocking storage operations use `tokio::task::spawn_blocking` to prevent async runtime blocking.
-* **State Machine:**
-    - **Hosting (current):** Active shard role handling reads/writes locally.
-
-    - **Follower (planned):** Passive replica that replays WAL streams (replication roadmap).
-    - **Forwarding (planned):** Soft-handoff role that forwards traffic during migration.
+### 3.3. The Microshard
+* **Role:** One shard: its `HybridStore` and the thread that writes to it. `MicroshardActor` is a plain value the orchestrator holds and calls, not a spawned actor, whatever the name says; a peer reaches a shard only through its node's orchestrator.
+* **Writes:** Every write and commit of a shard goes through its one writer thread (`writer-shard-<id>`), which takes all that is waiting and applies it as one batch per index. A panic in one index's write becomes that index's error; a thread that dies is replaced.
+* **Reads:** Searches and document reads run on a pool the node's shards share (`cameodb-read`), as wide as `search_threads`.
+* **Roles:** A shard serves the reads and writes of its keys on the node that holds it. There is no follower and no forwarding role yet: see [5](#5-replication--consistency).
 
 ---
 
@@ -157,65 +154,68 @@ whole at start and answered from memory.
 ### 4.1. The Atomic Write Transaction
 Writes are durable only if committed to Redb. Tantivy is treated as a "View."
 1.  **Begin Redb Write Transaction.**
-2.  **Insert Data:** Store generic JSON blob in `TABLE_DATA` (Key -> Blob).
-3.  **Append Log:** Store the document *id* in `TABLE_WAL` (SeqID -> id). The document itself is
-    already going to `TABLE_DATA` in this same transaction, so the log records which document
-    changed and leaves the content to the one authoritative copy.
-4.  **Commit Redb.** (Data is safe).
-5.  **Update Tantivy:** Parse JSON, extract indexed fields, add to Inverted Index. A ghost field
+2.  **Insert Data:** Store the document in `data_<index>` (id -> row). A row is the JSON body,
+    compressed with LZ4 or zstd against a dictionary of the index's own.
+3.  **Append Log:** Store the document *id* in `wal_<index>` (sequence -> id). The document itself
+    goes to `data_<index>` in this same transaction, so the log records which document changed
+    and leaves the content to the one authoritative copy. A field the schema has not seen is
+    added to it in this transaction too.
+4.  **Commit Redb.** The data is safe: on disk with `wal_sync = true`, the default. With it off, a
+    commit is on disk with the next Tantivy commit, which makes redb durable first.
+5.  **Update Tantivy:** The document built from the indexed fields is added to the index's writer.
+    It is built before the transaction opens, so a value its column cannot take refuses the
+    batch before anything is written. A ghost field
     is filled here from its source field's value, when the document matches its condition, and
-    never from a value of its own: the body in `TABLE_DATA` holds the text once, however many
+    never from a value of its own: the row holds the text once, however many
     columns analyse it. The one document builder serves the write and the WAL replay, so a
     replayed document indexes as it did when written.
 
-**Threading Isolation:** All redb and tantivy operations are executed via `tokio::task::spawn_blocking` when called from async actors to maintain runtime performance.
+A write is therefore durable when it is answered, and can be found by a search after the next
+Tantivy commit: `commit_interval_ms` after it, or once the shard has been idle, or when enough
+writes are waiting.
 
 ### 4.2. Schema Strategy
-* **Schemaless Storage:** Redb stores the full original JSON document for maximum flexibility.
-* **Dynamic Indexing:** The ingest pipeline automatically detects and processes field types:
-    * `id` -> Primary Key (Redb)
-    * `routing_key` -> Sharding Key for consistent hashing
-    * `text_fields` -> Tantivy Text fields, tokenized by the analyzer the field names (`default`, a Snowball stemmer such as `it_stem` or `it_stem_fold`, or the Croatian `hr_stem` / `hr_stem_fold`, which map Serbian Cyrillic to Latin before folding and stemming); see the Tokenizers table in the API reference
-    * `numeric_fields` -> Tantivy FastField for range queries and aggregations
-    * `ghost` fields -> Tantivy Text fields filled from another field of the stored body, for every document or under an `in` / `not_in` condition on a discriminator field; never stored, and taken out of every hit
+* **Whole documents are stored:** redb keeps the document as it was sent, whatever its fields.
+* **Fields are learned, columns are declared:** a write that brings a new field adds it to the schema with the type its value shows. Which fields are indexed is in the schema: a new index's from its first documents or from a declaration, and any later change from the schema API.
+* **What a field becomes in Tantivy:**
+    * `id` is the primary key in redb and an exact term in Tantivy.
+    * The routing field, `id` unless the schema names another, decides the shard by consistent hashing.
+    * Text is tokenized by the analyzer the field names (`default`, a stemmer such as `it_stem` or `it_stem_fold`, or the Croatian `hr_stem` / `hr_stem_fold`, which map Serbian Cyrillic to Latin before folding and stemming); see the Tokenizers table in the API reference.
+    * Numbers and dates get fast fields, for ranges, sorting and metrics.
+    * A ghost field is a text column filled from another field of the stored body, for every document or under an `in` / `not_in` condition on a discriminator field. It is never stored, and taken out of every hit.
 
-### 4.3. Search Result Serialization
-**Design Challenge:** Tantivy documents must be serializable for distributed actor communication.
+### 4.3. From a Match to a Hit
+Tantivy answers which documents match; redb answers what is in them. A shard search therefore has two
+phases, and only the second reads documents:
 
-**Solution:** JSON-based serialization pipeline using tantivy's native conversion:
-```rust
-// Convert tantivy documents to JSON for network transmission
-let doc: TantivyDocument = searcher.doc(doc_address)?;
-let json_string = doc.to_json(&schema);  // Native tantivy serialization
-let json_doc: JsonValue = serde_json::from_str(&json_string)?;
-// Returns Vec<(f32, JsonValue)> - fully serializable for actor messages
-```
+1.  **`search_keys`** parses the query, walks the index, and returns the document id, the score and
+    the sort key of each match in the window.
+2.  **`fetch_documents`** reads those ids' rows from redb, decompresses them, fills in shadow
+    fields, and keeps the fields that were asked for.
 
-**Architecture Benefits:**
-- **Network Compatibility:** JSON format enables cross-language client support
-- **Type Safety:** Maintains Rust's type system throughout the conversion pipeline
-- **Performance:** Uses Tantivy's native JSON conversion to avoid redundant marshaling, keeping high-QPS search fan-out responsive
-- **Durability:** Documents are serialized only after redb commits (WAL-backed), ensuring every hit represents fully durable state even during replication recovery.
-- **Actor Integration:** `Vec<(f32, JsonValue)>` seamlessly integrates with Kameo message passing
+The node orders the keys of all its shards between the two phases, so it reads the documents of one
+page and not of one page per shard. A hit is the document as redb holds it now: one deleted since the
+last Tantivy commit is left out, not answered from the index. Hits are JSON values from here on,
+between nodes as well as to the client.
 
 ---
 
 ## 5. Replication & Consistency
 
-> **Planned — not yet implemented.** Cluster nodes today each own their shards outright; there
-> is no follower replication, `Promote`, or `Forwarding` role in the code. This section is the
-> intended design, kept here because surrounding routing and WAL choices were made with it in
-> mind.
+> **Planned — not yet implemented.** A cluster is partitioned: each document is on one node, and the
+> documents of a node that is down are not served until it is back. Nothing below exists in the code.
 
-The design is a **Unified Replication Model**. There is no distinct "Migration" code; migration is simply replication followed by a role switch.
+The design is in [ROADMAP V](../ROADMAP.md#v-cluster-ha--replication-the-two-node-mirror-and-elasticity--partial).
+In short:
 
-### 5.1. The Protocol
-1.  **Handshake:** Follower sends `CurrentSeqID`.
-2.  **Snapshot (Cold):** If `CurrentSeqID == 0`, Leader streams:
-    * Tantivy Segment Files (Immutable).
-    * Redb Key/Value pairs (Iterated).
-3.  **Catchup (Warm):** Leader streams live events from `TABLE_WAL`.
-4.  **Synced:** Follower is within $N$ milliseconds of Leader.
+* **`replication_factor`** says on how many nodes each document is kept: `1`, as today, or more. A
+  **mirror** is a cluster whose factor is its node count, and two nodes in a mirror come first.
+* **Replication is logical.** A replica reads documents and writes them through its own write path,
+  building its own index. No redb or Tantivy file is copied between nodes.
+* **Documents carry a version**, and where two copies meet the newer one stands. Writes do not wait
+  on an agreement between nodes.
+* **One copy operation**, with catch-up from the source's WAL, fills a replica, moves a shard,
+  reindexes under a new schema, and splits a shard.
 
 ---
 
@@ -235,7 +235,7 @@ The system exposes a RESTful API built on **Axum**. It rejects the complexity of
   ```
 * **Routing Architecture:**
   - **Unicast Mode:** With `routing_key`, routes to specific shard via consistent hashing
-  - **Scatter-Gather Mode:** Without `routing_key`, broadcasts across all shards and aggregates results. If `limit` is omitted, the configured `default_search_limit` is used.
+  - **Scatter-Gather Mode:** Without `routing_key`, asks every shard of every node and merges the results. If `limit` is omitted, the configured `default_search_limit` is used.
 * **Response Format:**
   ```json
   {
@@ -259,40 +259,37 @@ The system exposes a RESTful API built on **Axum**. It rejects the complexity of
     "doc": { "name": "Alice", "role": "admin", "meta": { "login_count": 5 } }
   }
   ```
-* **Logic:** The `id` is hashed to determine the target Shard (Unicast). The `doc` is stored raw in Redb and indexed dynamically in Tantivy.
+* **Logic:** The routing key (`id`, unless the schema names another field) is hashed to find the one shard that takes the document. The `doc` is stored whole in redb, and its indexed fields go to Tantivy.
 
 ---
 
-## 7. Async/Sync Integration Architecture
+## 7. Threads and Locks
 
-### 7.1. Threading Model: Async/Sync Isolation
-**Architectural Constraint:** `redb` and `tantivy` are blocking/synchronous libraries, while Kameo actors and Axum operate in async context.
+### 7.1. Where the Work Runs
+redb and Tantivy block; Kameo actors, Axum and libp2p are async. The two meet in few places:
 
-**Design Solution:** Strict isolation boundary using `tokio::task::spawn_blocking`:
+| Threads | What runs there |
+|---|---|
+| main runtime | HTTP, the coordinator, the orchestrator's mailbox, the libp2p swarm |
+| `orch-worker-N` | Searches, writes, deletes and listings: routing, validation, merging. Each worker carries several operations at a time |
+| `writer-shard-<id>` | One per shard: every redb write transaction and Tantivy commit of the shard |
+| `cameodb-read` | Searches and document reads, `search_threads` at a time |
+| `warmup-shard-<id>` | One per shard: opens readers after a start and after each commit. Never on a request's path |
+| Tantivy's own | `indexer_num_threads` and `merge_num_threads` for each index with an open writer |
 
-```rust
-// ✅ CORRECT: Actor method properly isolates blocking calls
-async fn handle_search(&self, request: SearchRequest) -> Result<Vec<(f32, JsonValue)>, Error> {
-    let store = Arc::clone(&self.store);
-    
-    // Offload blocking tantivy operations to thread pool
-    let results = tokio::task::spawn_blocking(move || {
-        store.search_documents(&request.query, request.limit)
-    }).await??;
-    
-    Ok(results) // Can be serialized and sent to other actors
-}
-
-// ❌ WRONG: This would block the entire async runtime
-async fn bad_example(&self, request: SearchRequest) -> Result<Vec<(f32, JsonValue)>, Error> {
-    self.store.search_documents(&request.query, request.limit) // BLOCKS ASYNC RUNTIME!
-}
-```
+An async caller reaches the writer thread through a channel and the read pool through
+`spawn_blocking`, and waits for the answer. A read that waited longer than its request has left is
+refused instead of run. Other blocking calls — reading a schema, routing a large batch — use the
+runtime's own blocking pool. The module comment of `crates/server/src/node/mod.rs` has the details.
 
 ### 7.2. HybridStore Thread Safety
-* **Design:** `HybridStore` implements `Arc<T> + Send + Sync` for safe sharing
-* **IndexWriter:** Protected by `Arc<Mutex<IndexWriter>>` for concurrent access
-* **Sequence Counter:** Lock-free `AtomicU64` for WAL sequence generation
+* **Sharing:** One `Arc<HybridStore>` per shard, used by its writer thread and the read pool at once.
+* **What puts writes in order:** the shard's writer thread. It is the only caller that writes
+  documents, so two writes to one shard never run at the same time.
+* **The writer's mutex:** each index's `IndexWriter` is behind a `Mutex`, held from before a write
+  reserves its sequence until its document is in Tantivy. A commit takes the same lock, so the
+  sequence it records covers every document it holds. It guards against an index being closed or
+  dropped mid-write, not against a second writer.
 * **Per-index state:** One `DashMap` entry per index name holds everything the shard keeps in
   memory for it (its redb file, writer, reader, counters, caches) and its four locks (open,
   schema, reader reload, file). An eviction takes the contents out whole; the entry goes once no lock is held or
@@ -303,38 +300,13 @@ async fn bad_example(&self, request: SearchRequest) -> Result<Vec<(f32, JsonValu
   opens, so a file that has come to deserve twice its share is closed and reopened, under its
   file lock and only while nobody is using it: after a commit, or at a fetch once another file
   has given its share back
-* **Pattern:** Clone `Arc<HybridStore>` into blocking tasks
 
-### 7.3. Actor Communication Patterns
-```rust
-// Scatter-gather search across multiple shards
-let mut search_tasks = Vec::new();
-for shard_id in &shard_ids {
-    let task = tokio::spawn(async move {
-        let results = shard.handle_search(search_request).await;
-        (shard_id, results)
-    });
-    search_tasks.push(task);
-}
-
-// Aggregate results from all shards
-let mut all_results = Vec::new();
-for task in search_tasks {
-    match task.await {
-        Ok((shard_id, Ok(shard_results))) => {
-            for (score, doc) in shard_results {
-                all_results.push((score, doc, shard_id));
-            }
-        }
-        Ok((shard_id, Err(e))) => warn!("Shard {} failed: {}", shard_id, e),
-        Err(e) => warn!("Task failed: {}", e),
-    }
-}
-
-// Sort by relevance score and return top results
-all_results.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(Ordering::Equal));
-all_results.truncate(limit);
-```
+### 7.3. Merging Pages
+`ScatterCtx::gather` asks every shard of the node for the whole window (`offset + limit`) from the
+front, since any of them may hold all of it, a bounded number at a time, and orders what they return.
+The receiving node does the same with its peers' pages. Hits are ordered by score or by the requested
+sort; equal ones by the source they came from and their place in it, never by who answered first, so
+one query has one answer. The offset is applied once, after the last merge.
 
 ## 8. Modular Crate Architecture
 
@@ -345,7 +317,7 @@ flowchart TB
     subgraph Application["Application Layer"]
         Server["CameoDB Node<br/>Actor System<br/>HTTP API<br/>Request Routing<br/>Orchestration"]
         Client["client crate<br/>SDK / Client Libraries"]
-        Mcp["mcp crate<br/>MCP Server<br/>AI Agent Tools<br/>Streamable HTTP + SSE Transport"]
+        Mcp["mcp crate<br/>MCP protocol, tools and transports"]
     end
 
     subgraph Core["Core Infrastructure"]
@@ -356,16 +328,15 @@ flowchart TB
     Server -->|uses| Storage
     Server -->|routing decisions| Cluster
     Server -->|nests MCP router| Mcp
-    Client -->|optional topology| Cluster
-    Storage -->|shard metadata| Cluster
+    Server -->|bundled CLI| Client
 ```
 
 ### 8.2. Crate Responsibilities
 - **`server`:** Actor system (Kameo + Libp2p), HTTP API (Axum), request routing, orchestration, admin endpoints, thread-per-core worker pool
 - **`storage`:** Hybrid storage engine (redb + tantivy), WAL, search functionality, schema evolution
 - **`cluster`:** Consistent hashing (XXH3), node identity, topology management
-- **`client`:** SDK for application integration (HTTP client, CLI REPL)
-- **`mcp`:** Model Context Protocol server for AI agents (Streamable HTTP plus the legacy SSE transport, JSON-RPC, tool definitions)
+- **`client`:** SDK for applications, and the commands and shell of the `cameodb` binary
+- **`mcp`:** Model Context Protocol server for AI agents (Streamable HTTP plus the legacy SSE transport, JSON-RPC, tool definitions). It asks the server for data through a trait, and knows no other crate
 
 ## 9. Resilience & Recovery
 
@@ -415,31 +386,20 @@ data the node stores.
 Around that, at the cluster level:
 
 1.  **Orchestrator** starts; shards recover as above and become routable.
-2.  **Network Join:** Connects to DHT.
+2.  **Network Join:** dials the seeds and finds the other members through the DHT.
 3.  **Reconciliation:** the node loads its persisted topology snapshot as *expectations* and
     converges on what peers actually report (matched / changed / added / missing are logged;
-    the remote report wins). What it does **not** do yet is re-own shards: the
-    ownership-check-and-`Forwarding` step listed in earlier drafts is part of the planned
-    follower design in §5, and no shard migration happens today.
+    the remote report wins). No shard changes its node: moving, draining and rebalancing are
+    part of the design in [5](#5-replication--consistency).
 
-### 9.2. Zero-Downtime Migration (Soft Handoff)
-
-> **Planned — not yet implemented**, like the follower protocol in §5 it depends on.
-
-1.  **Candidate** joins as Follower.
-2.  **Sync** completes.
-3.  **Orchestrator** issues `Promote`.
-4.  **Old Leader** switches to `Forwarding` state (updates internal pointer).
-5.  **New Leader** takes over.
-6.  **DHT** is updated.
 ## 🧠 Distributed Architecture Overview
 
 CameoDB is designed as a **distributed, shared-nothing cluster**:
 
-- **Per-node storage** is handled by the `server` crate with actors (`NodeOrchestrator`, `MicroshardActor`) on top of redb + Tantivy.
+- **Per-node storage** is the `storage` crate, redb + Tantivy, one `HybridStore` per shard; the `server` crate's `NodeOrchestrator` owns the shards.
 - **Routing & clustering** use a `ClusterCoordinator` actor with a consistent hash ring and libp2p Kademlia DHT.
 - **Remote execution** is powered by Kameo remote actors over a custom libp2p swarm (TCP/QUIC/Noise/Yamux, no mDNS).
-- **Scatter–gather** search and multi-node writes are implemented via a `RouterActor` that fans out to peers and aggregates results.
+- **Scatter–gather** search is the `RouterActor`'s: it asks every node and merges. A bulk write is split by document on the node that received it, which forwards each share to its owner.
 - **Event-driven metadata** - Cluster state changes, and is persisted, only when a message says so (`PeerDiscovered`, `PeerLost`, `MergeRemoteShards`). Nodes do not compare what they hold on a clock; what is left of clocks is in [2.3](#23-cluster-discovery).
 - **State reconciliation** - On boot, nodes compare expected cluster topology from snapshots vs actual peer reports, logging discrepancies and converging to distributed reality.
 
@@ -449,212 +409,120 @@ For a detailed walkthrough of the node-side actors, routing decisions, remote fl
 
 ## 🔀 Operation Routing Workflows
 
-Every client request follows the same top-level path: **HTTP handler → RouterActor → ClusterCoordinator routing decision → execute**. The routing decision determines whether the operation runs locally, is forwarded to a single remote node (unicast), or is fanned out to all nodes (broadcast).
+How a write to another node and a search cross a cluster, step by step and with each refusal, is in
+[docs/README.md](README.md#how-a-request-crosses-the-cluster). This is the same seen from the code:
+which function decides, and which thread the work runs on.
 
 ### Routing Decision Logic
 
-```
-                         ┌──────────────────────┐
-                         │  ClusterCoordinator  │
-                         │  RouteOperation msg  │
-                         └─────────┬────────────┘
-                                    │
-                         routing_key present?
-                           ┌────────┴────────┐
-                          YES                NO
-                           │                 │
-                    Hash ring lookup    RoutingDecision::
-                           │              Broadcast
-                    owner == local?
-                     ┌─────┴─────┐
-                    YES          NO
-                     │           │
-              RoutingDecision  RoutingDecision::Remote
-                ::Local        { node_id, peer_addr }
-```
+`RouterActor::route_and_handle` takes the first line that applies:
 
-- **Local**: The owning shard lives on this node. Execute directly.
-- **Remote**: The owning shard lives on another node. Forward via cached `RemoteActorRef`.
-- **Broadcast**: No routing key (e.g. search). Fan out to local + all known peers, merge results.
+| The operation | Where it runs |
+|---|---|
+| A schema or catalogue question about this node, or a message of a schema change | Here (`is_answered_here`) |
+| A bulk write or bulk delete | Here: it is split by document further on, so no route for the whole batch saves a hop |
+| A node with clustering off | Here |
+| A key whose shard is on this node | Here (`resolve_local`, from the published ring) |
+| Anything else | As the coordinator's `decide_route` says |
 
-### Read (Search) Workflow
+`decide_route` answers with one of four:
 
-Searches have no routing key, so they always broadcast to gather results from all nodes.
+- **`Local`**: this node owns the key.
+- **`Remote { node_id, peer_addr }`**: a connected peer owns it.
+- **`Unavailable { node_id }`**: the owner is known and is lost, or was never reached. A `503` at once.
+- **`Broadcast`**: no key, so a search; every node is asked. A write that gets this answer finds no
+  shard for its key yet, and is refused with a `503`.
+
+### Search
 
 ```
 HTTP POST /api/{index}/search
   │
   ▼
-RouterActor::route_and_handle(routing_key=None)
+RouterActor::route_and_handle ──→ RoutingDecision::Broadcast ──→ broadcast_search()
+  │     every source is asked for offset + limit hits from the front
   │
-  ▼ RoutingDecision::Broadcast
+  ├── LOCAL ──→ worker pool ──→ OrchestratorEngine::engine_search()
+  │               └── ScatterCtx::gather()
+  │                     ├── search_keys on every shard        (read pool)
+  │                     ├── order the keys, keep the window
+  │                     └── fetch_documents for those ids     (read pool)
   │
-  ├── LOCAL ──→ Worker Pool (or actor mailbox fallback)
-  │               └── OrchestratorEngine::orch_search()
-  │                     └── Fan out to all local MicroshardActors
-  │                           └── spawn_blocking { store.search() }
+  └── REMOTE, each connected peer ──→ try_remote()
+        └── remote_ref.ask(&ClientOp::Search) ──→ the same gather on the peer
   │
-  └── REMOTE (per peer, up to fanout_limit) ──→ try_remote()
-        │
-        ▼
-      RemotePeerPool::get_orchestrator(node_id)    ◄── cache hit: O(1)
-        ├── RwLock read → HashMap lookup           ◄── cache miss: swarm lookup, then cached
-        │
-        ▼
-      remote_ref.ask(&ClientOp::Search)
-        │
-        ▼
-      Remote node executes same local search path
-        │
-        ▼
-  ┌────────────────────────────────────────────┐
-  │  Merge: bounded score-aware top-K merge,   │
-  │  then truncate to the requested limit      │
-  └────────────────────────────────────────────┘
+  ▼
+order_hit_blocks(): merge the pages, apply the offset once, answer
 ```
 
-**Key characteristics:**
-- Concurrent local + remote execution via `tokio::join!`
-- Bounded shard and remote fan-out using configured concurrency limits
-- Score-aware top-K merge keeps the strongest hits even when better remote results arrive later
-- Configurable `broadcast_timeout` and `broadcast_fanout_limit`
-- Streaming search variant available (`/search/stream`) returning NDJSON
+- This node and its peers work at the same time, bounded by `max_concurrent_shard_searches` and
+  `max_concurrent_remote_searches`.
+- Each peer is waited for up to `broadcast_timeout_secs`, and told so, so that it stops there too.
+- At most `broadcast_fanout_limit` peers are asked. A peer that was not asked, is lost, or did not
+  answer is named in the response, and its shards count as failed.
 
-### Write (Single Document) Workflow
-
-Single writes always have a routing key (defaults to `doc.id`), so they are unicast to the owning node.
+### Write (Single Document)
 
 ```
 HTTP PUT /api/{index}/document
   │
   ▼
-RouterActor::route_and_handle(routing_key=Some(doc.id))
+RouterActor::route_and_handle(routing_key = the document's routing field)
   │
-  ▼ Hash ring lookup → shard owner
+  ├── Local ──→ worker pool ──→ OrchestratorEngine::engine_write()
+  │     │         └── the shard's writer thread: redb (row + WAL), then Tantivy
+  │     └── a new index or a new field: NodeOrchestrator::orch_write(), in the mailbox,
+  │         which settles the schema first
   │
-  ├── RoutingDecision::Local
-  │     │
-  │     ▼
-  │   Worker Pool (Write is hot-path eligible)
-  │     └── OrchestratorEngine::orch_write()
-  │           └── Route to specific MicroshardActor via hash ring
-  │                 └── writer_thread → redb WAL + Tantivy index
-  │
-  └── RoutingDecision::Remote { node_id, peer_addr }
-        │
-        ▼
-      RouterActor::handle_remote() ──→ retry loop (configurable attempts)
-        │
-        ▼
-      RouterActor::try_remote()
-        │
-        ▼
-      RemotePeerPool::get_orchestrator(node_id)    ◄── cached lookup
-        │
-        ▼
-      remote_ref.ask(&ClientOp::Write)
-        │
-        ▼
-      Remote node executes same local write path
+  └── Remote ──→ handle_remote() ──→ try_remote() ──→ remote_ref.ask(&ClientOp::Write)
+                    └── the owner runs the same local path
 ```
 
-**Key characteristics:**
-- Writes are **never broadcast** — the router rejects broadcast routing for writes
-- Retry with configurable `remote_retry_attempts` and `remote_timeout`
-- On repeated failure, triggers `RequestBootstrapRedial` to recover connectivity
-- Each shard has a dedicated writer thread (no lock contention)
+- A write is never broadcast.
+- Only an attempt that did not reach the owner is tried again, up to `remote_retry_attempts`. One that
+  may have reached it, but whose answer was lost or late, is answered as not confirmed.
+- When every attempt fails to reach the owner, the caller gets a `503` and the coordinator is asked
+  to redial (`RequestBootstrapRedial`).
 
-### Bulk Write Workflow
-
-Bulk writes are the most complex path: documents are routed individually, then grouped by owning node for batched forwarding.
+### Bulk Write
 
 ```
 HTTP POST /api/{index}/_bulk
   │
   ▼
-RouterActor::route_and_handle(no routing key)
+worker pool: OrchestratorEngine::engine_bulk_write()
+  │   validates the documents against the schema, in parallel
   │
-  ▼ Always runs on the node that received it: the fan-out below splits the batch by
-  │ document, so no route for the whole batch saves a hop (OB22)
-  │
+  ├── the index is new, or a document brings a new field:
+  │     NodeOrchestrator::orch_bulk_write() settles the schema in the mailbox,
+  │     then runs the rest in a task, off the mailbox
   ▼
-worker pool (engine_bulk_write) — or, when the batch must mint or grow the schema,
-NodeOrchestrator::orch_bulk_write(index, docs[]), which settles the schema in the
-mailbox and runs steps 3–6 in a task, off the mailbox
-  │
-  ├── 1. Schema Resolution
-  │     └── Fingerprint cache → shard fallback
-  │
-  ├── 2. Staged Schema Validation
-  │     └── Parallel Rayon validation + sequential evolution
-  │
-  ├── 3. Per-Document Routing (spawn_blocking + Rayon par_iter)
-  │     └── For each doc: hash(routing_key) → ConsistentRing → target shard
-  │
-  ├── 4. Separate Local vs Remote
-  │     ├── shard in self.shards → local_docs
-  │     └── shard owned by other node → remote_docs (grouped by node_id)
-  │
-  ├── 5. Phase 3.1: Parallel Local Shard Processing
-  │     └── Per-shard MicroshardActor::write_batch()
-  │           └── writer_thread → redb WAL + Tantivy index
-  │
-  └── 6. Phase 3.2: Parallel Remote Forwarding (futures::join_all)
-        │
-        for each (node_id, docs_for_remote):
-          │
-          ▼
-        NodeOrchestrator::forward_bulk_to_remote()
-          │
-          ▼
-        RemotePeerPool::get_orchestrator(node_id)    ◄── cached lookup
-          │
-          ▼
-        remote_ref.ask(&ClientOp::BulkWrite)
-          │
-          ▼
-        Remote node runs orch_bulk_write() (recursive, same path)
+BulkCtx::apply_bulk_write()
+  ├── 1. hash each document's routing key to its shard           (in parallel)
+  ├── 2. local_shard_writes(): a batch per local shard           (its writer thread)
+  └── 3. forward_write(): a batch per other node, all at once
+            └── remote_ref.ask(&ClientOp::BulkWrite { forwarded: true })
 ```
 
-**Key characteristics:**
-- Documents are individually routed then batched by destination node
-- Local and remote processing run in parallel
-- Schema validation happens once on the entry node before routing
-- Remote forwarding uses the same `RemotePeerPool` cache as other operations
+- The two halves account for every document: each is counted as written, or named in `errors` with
+  its reason.
+- A forwarded batch goes one hop and no further. A document in it that is not the receiver's either is
+  refused, since the two nodes disagree about who owns it.
+- The forwarding node sends no schema. An owner that holds none says so and is sent the batch again
+  with it.
 
-### Connection Pool & Cache Invalidation
+### Cached Peer References
 
-The `RemotePeerPool` eliminates repeated swarm registry/DHT lookups on every remote operation:
+Asking the swarm for a peer's actor takes a lookup, so `RemotePeerPool` keeps the reference to each
+peer's orchestrator and coordinator. A peer's references are dropped when its connection is lost and
+when an ask fails in a way that an old reference explains, and the next call looks it up afresh. The
+pool also knows which peers are lost, so a conversation with one is refused at once instead of waited
+on, and a lookup that finds no orchestrator marks a debt on the peer's link
+([2.3](#23-cluster-discovery)), which goes on looking.
 
-```
-                    ┌───────────────────────────────────┐
-                    │         RemotePeerPool            │
-                    │  RwLock<HashMap<(Uuid, Channel),  │
-                    │         RemoteActorRef>>          │
-                    ├───────────────────────────────────┤
-                    │  get_orchestrator(node, channel)  │──→ cache hit: clone ref
-                    │  get_coordinator(node)            │──→ cache miss: lookup + cache
-                    │  invalidate_peer(node)            │──→ evict all refs for node
-                    │  invalidate_all()                 │──→ full cache clear
-                    └───────────────────────────────────┘
-                                    ▲
-                                    │ invalidate_peer()
-                    ┌───────────────┴───────────────┐
-                    │  ClusterCoordinator           │
-                    │  handle(PeerLost { node_id }) │
-                    └───────────────────────────────┘
-                                    ▲
-                                    │ swarm event
-                              Peer disconnected
-```
-
-**Integration points:**
-
-| Call Site | Lookup Type | Purpose |
+| Call Site | Reference | Purpose |
 |---|---|---|
-| `RouterActor::try_remote` | Orchestrator | Routed single operations (search, write) |
-| `NodeOrchestrator::forward_bulk_to_remote` | Orchestrator | Bulk write forwarding |
-| `ClusterCoordinator::exchange_shards_with_peer` | Coordinator | Shard metadata exchange |
-| `ClusterCoordinator` peer discovery | Coordinator | Push this node's shard map to a new peer and pull the peer's |
-| `ClusterCoordinator` delete forwarding | Orchestrator | Cross-cluster index deletion |
-
+| `RouterActor::try_remote` | Orchestrator | One operation routed to a peer, or a peer's share of a search |
+| `BulkCtx::forward_write` and its delete counterpart | Orchestrator | A bulk write's or delete's share for another node |
+| `schema_change.rs`, `edits.rs` | Orchestrator | Schema changes, drops, and the edits of the system store |
+| `link.rs` | Coordinator | The exchange of shard maps |

@@ -3927,8 +3927,6 @@ mod tests {
         assert!(ring.entries()[1].allows_tenant("beta"));
     }
 
-    /// On a key that cannot manage tenants the field would read as a restriction and be none;
-    /// empty, it would read as none and mean everything refused.
     /// A provisioner carrying `tenant` administers that tenant alone; `allowed_tenants` on it
     /// is refused, and an admin carrying a tenant is no administrator (R9).
     #[test]
@@ -3962,6 +3960,8 @@ mod tests {
         assert!(err.contains("administers that tenant alone"), "{err}");
     }
 
+    /// On a key that cannot manage tenants the field would read as a restriction and be none;
+    /// empty, it would read as none and mean everything refused.
     #[test]
     fn allowed_tenants_is_refused_empty_or_on_a_key_that_manages_none() {
         let mut writer = tenant_key(Role::Writer, None, None);

@@ -689,12 +689,12 @@ impl ColumnProfile {
             && self.count(Shape::Ip) == 0
     }
 
-    /// The kinds of value seen, most common first, for the report.
     /// The first value of `shape` the scan met, and where.
     fn first_of(&self, shape: Shape) -> Option<&(Location, String)> {
         self.first[shape.index()].as_ref()
     }
 
+    /// The kinds of value seen, most common first, for the report.
     fn shape_summary(&self) -> String {
         let mut kinds: Vec<Shape> = SHAPES
             .iter()

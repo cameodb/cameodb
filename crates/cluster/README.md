@@ -1,27 +1,26 @@
-# Cluster - Distributed Topology for CameoDB
+# Cluster
 
-The `cluster` crate provides the foundational topology logic for CameoDB's distributed architecture, implementing consistent hashing for data distribution and node identity management.
+The `cluster` crate holds two things: who a node is (`NodeIdentity`), and which member of a ring a key
+belongs to (`ConsistentRing`). It has no network, no storage and no state of its own; only the
+[`server`](../server/README.md) crate uses it.
 
-## Self-Sovereign Identity
+**In the server the members of the ring are shards, not nodes.** Each shard is put on the ring as a
+`NodeIdentity` with 256 tokens, and `get_owner(key)` answers a shard's id. Which node holds that shard is
+said by the coordinator's shard map. So a key belongs to a shard for good, wherever the shard is.
 
-Each CameoDB node maintains a **self-sovereign identity** consisting of:
+## Node identity
 
 ### UUID (Universally Unique Identifier)
-- Generated using UUID v4 (random)
-- Provides global uniqueness across all nodes
-- Used as the canonical node identifier
+- A node's is derived from its libp2p peer id (UUID v5), so it follows from the node's key, and a
+  connection proves it
+- The key is saved in `node_identity.json`, readable by its owner only. A node that cannot read that file
+  refuses to start, since a new key would make it another node
+- A shard's is random (UUID v4, `NodeIdentity::new()`)
 - Example: `550e8400-e29b-41d4-a716-446655440000`
 
-### Friendly Name (Base36)
-- 3-character identifier derived from the first 2 bytes of the UUID
-- Uses Base36 encoding (0-9, A-Z) for compactness
-- Zero-padded to ensure exactly 3 characters
-- Examples: `A1B`, `X9Z`, `007`
-
-### Node Name (Human-Readable)
-- 3-character Base36 name derived from the UUID (e.g., `A1B`, `X9Z`, `007`)
-- Used as the canonical short identifier for the node
-- Serves as the human-readable name for logging and operational visibility
+### Name
+- 3 characters, Base36 (0-9, A-Z), from the first 2 bytes of the UUID, padded with zeros: `A1B`, `X9Z`, `007`
+- For logs and listings. Two nodes may have the same one; the UUID is what identifies a node
 
 **Note:** The server configuration also supports an optional `node.label` parameter for more descriptive node naming (e.g., `cameodb-node-1`), which is separate from the cluster crate's `NodeIdentity.name` field.
 
@@ -36,24 +35,11 @@ fn humanize_uuid(uuid: &Uuid) -> String {
 }
 ```
 
-This provides operators with memorable node names while maintaining global uniqueness through the underlying UUID.
-
 ## Virtual Node (VNode) Strategy
 
-CameoDB uses **256 virtual nodes per physical node** to ensure even data distribution across the cluster.
-
-### Why 256 VNodes?
-
-| VNode Count | Pros | Cons |
-|-------------|------|------|
-| 64 | Low memory overhead | Uneven distribution with small clusters |
-| **256** | **Good balance** | **Moderate memory usage** |
-| 1024 | Excellent distribution | High memory overhead |
-
-**256 VNodes** provides the optimal balance between:
-- **Distribution Quality**: Sufficient virtual nodes for even load distribution
-- **Memory Overhead**: Reasonable memory usage (256 × 8 bytes = 2KB per node)
-- **Rebalancing Efficiency**: Only ~1/N keys move when adding/removing nodes
+Each member of the ring holds **256 tokens**, points on a circle of 64-bit numbers, and owns the keys that
+fall just before each of them. More tokens spread the keys more evenly and cost more memory: 256 are 2 KB
+as a list, and about 6 KB on the ring, for each member.
 
 ### Token Generation Algorithm
 
@@ -63,21 +49,18 @@ Each virtual node token is generated deterministically using XXH3:
 fn generate_tokens(uuid: Uuid) -> Vec<u64> {
     (0..256).map(|index| {
         let mut hasher = xxh3::Xxh3::new();
-        hasher.update(uuid.as_bytes());      // Node identity
-        hasher.update(&index.to_be_bytes()); // VNode index
+        hasher.update(uuid.as_bytes());      // The member
+        hasher.update(&index.to_be_bytes()); // Which of its tokens
         hasher.digest()
     }).collect()
 }
 ```
 
-**Properties:**
-- **Deterministic**: Same UUID always produces same tokens
-- **Well-Distributed**: XXH3 provides excellent hash distribution
-- **Fast**: Optimized for modern CPUs
+The same UUID always gives the same tokens, so every node builds the same ring from the same members.
 
 ## Consistent Hashing Flow
 
-The following diagram shows how keys are routed to nodes:
+How a key finds its member:
 
 ```mermaid
 flowchart TD
@@ -85,15 +68,15 @@ flowchart TD
     hash --> value["Hash value 0x1A2B3C4D"]
     value --> lookup["Ring lookup"]
     lookup --> decision{Token ≥ hash?}
-    decision -->|yes| owner["Return node UUID"]
+    decision -->|yes| owner["Return the member's UUID"]
     decision -->|no| wrap["Wrap around"]
     wrap --> owner
 
     subgraph Ring["Consistent hash ring"]
-        token1["Token 42 → node A1B"]
-        token2["Token 108 → node X9Z"]
-        token3["Token 200 → node A1B"]
-        token4["Token 255 → node X9Z"]
+        token1["Token 42 → member A1B"]
+        token2["Token 108 → member X9Z"]
+        token3["Token 200 → member A1B"]
+        token4["Token 255 → member X9Z"]
     end
 
     lookup --> token1
@@ -125,27 +108,8 @@ pub fn get_owner(&self, key: &str) -> Option<Uuid> {
 }
 ```
 
-## Key Features
-
-### Consistency
-- Same key always routes to same node (when topology is stable)
-- Deterministic token generation ensures reproducible behavior
-- No coordination required for routing decisions
-
-### Load Balancing
-- 256 virtual nodes per physical node ensure even distribution
-- Statistical distribution approaches perfect balance with more nodes
-- Handles heterogeneous key distributions well
-
-### Minimal Rebalancing
-- Only ~1/N keys move when adding/removing nodes
-- Virtual nodes minimize the impact of topology changes
-- No global rebalancing required
-
-### Fault Tolerance
-- No single point of failure
-- Nodes can join/leave independently
-- Ring state is eventually consistent across all nodes
+A lookup is a search in a `BTreeMap`, O(log n) in the number of tokens. When a member is added to n equal
+ones, about 1 key in n + 1 moves, all of them to it; when one is removed, only its own keys move.
 
 ## Usage Examples
 
@@ -164,19 +128,19 @@ println!("Node: {} ({})", identity.name, identity.uuid);
 let mut ring = ConsistentRing::new();
 ring.add_node(&identity);
 
-// Route keys to nodes
+// Which member a key belongs to
 let owner = ring.get_owner("user:123");
 println!("Key 'user:123' belongs to: {:?}", owner);
 ```
 
-### Multi-Node Cluster
+### Several members
 
 ```rust
 use cluster::{NodeIdentity, ConsistentRing};
 
 let mut ring = ConsistentRing::new();
 
-// Add multiple nodes (each gets unique UUID and 3-char name)
+// Each gets a random UUID, and a name from it
 let node_a = NodeIdentity::new(); // e.g., "A1B" (from UUID bytes)
 let node_b = NodeIdentity::new(); // e.g., "X9Z" (from UUID bytes)
 let node_c = NodeIdentity::new(); // e.g., "M7K" (from UUID bytes)
@@ -185,7 +149,7 @@ ring.add_node(&node_a);
 ring.add_node(&node_b);
 ring.add_node(&node_c);
 
-// Keys distribute across nodes
+// Keys spread over the members
 let keys = ["user:1", "user:2", "user:3", "order:100", "product:50"];
 for key in &keys {
     let owner = ring.get_owner(key).unwrap();
@@ -193,7 +157,7 @@ for key in &keys {
 }
 ```
 
-### Dynamic Membership
+### Adding and removing
 
 ```rust
 use cluster::{NodeIdentity, ConsistentRing};
@@ -202,236 +166,39 @@ let mut ring = ConsistentRing::new();
 let node_a = NodeIdentity::new();
 let node_b = NodeIdentity::new();
 
-// Initial cluster
 ring.add_node(&node_a);
 ring.add_node(&node_b);
 
 let key = "important:data";
 let initial_owner = ring.get_owner(key);
 
-// Add new node
+// A third member
 let node_c = NodeIdentity::new();
 ring.add_node(&node_c);
 
 let new_owner = ring.get_owner(key);
-// Only ~1/256 chance key moves to new node (minimal rebalancing)
+// The same as before, or node_c: about 1 key in 3 moves to it
 
-// Remove node
+// Remove a member
 ring.remove_node(&node_a.uuid);
 let final_owner = ring.get_owner(key);
-// Key automatically reassigned to next node in ring if it was on removed node
+// Never node_a: its keys went to the members whose tokens come next
 ```
 
-## Performance Characteristics
-
-- **Lookup Time**: O(log N) where N = number of virtual tokens (256 × nodes)
-- **Memory Usage**: O(N) for token storage (~2KB per node)
-- **Rebalancing**: Only ~1/N keys move when adding/removing nodes
-- **Hash Quality**: XXH3 provides excellent distribution properties
-
-## Shared-Nothing Architecture Integration
-
-The cluster crate enables CameoDB's **shared-nothing architecture** by providing topology-aware routing that integrates seamlessly with the storage engine and actor system:
-
-### Request Routing Pattern
-
-```rust
-use cluster::ConsistentRing;
-use storage::HybridStore;
-
-// Determine which shard should handle a key
-let ring = ConsistentRing::new();
-// ... populate ring with nodes ...
-
-let owner = ring.get_owner("user:123");
-if owner == Some(local_node.uuid) {
-    // Handle locally
-    local_store.apply_write(operation)?;
-} else {
-    // Forward to remote node via actor system
-    forward_to_node(owner, operation)?;
-}
-```
-
-### Unicast vs Scatter-Gather Routing
-
-#### Unicast (With routing_key)
-```rust
-// When routing_key is present, use consistent hashing for targeted delivery
-let target_node = ring.get_owner(&routing_key);
-send_to_single_node(target_node, request).await?;
-```
-
-#### Scatter-Gather (No routing_key)
-```rust
-// When no routing_key, broadcast to all shards and aggregate results
-// Note: The ConsistentRing doesn't track node identities directly.
-// Applications should maintain a separate registry of active nodes.
-let all_nodes = node_registry.get_all_nodes();
-let futures: Vec<_> = all_nodes.iter()
-    .map(|node| send_to_node(*node, request.clone()))
-    .collect();
-
-let results = futures::future::join_all(futures).await;
-let aggregated = aggregate_results(results)?;
-```
-
-### Actor System Integration
-
-The cluster topology works with CameoDB's actor-based architecture:
-
-```rust
-// RouterActor uses consistent hashing for request distribution
-impl RouterActor {
-    pub async fn handle_client_op(&self, op: ClientOp) -> Result<JsonValue, Error> {
-        match op {
-            ClientOp::Search { index, query, routing_key, .. } => {
-                if let Some(key) = routing_key {
-                    // Unicast: Route to specific shard
-                    let target = self.ring.get_owner(&key);
-                    self.send_to_shard(target, SearchRequest { query }).await
-                } else {
-                    // Scatter-Gather: Search across all shards
-                    let results = self.scatter_gather_search(query).await?;
-                    self.aggregate_search_results(results)
-                }
-            }
-        }
-    }
-}
-```
-
-## Distributed System Properties
-
-### Consistency Model
-- **Eventual Consistency**: Ring membership is eventually consistent across nodes
-- **Deterministic Routing**: Given the same ring state, routing is deterministic
-- **No Global State**: Each node maintains its own view of the cluster topology
-
-### Partition Tolerance
-- **Network Partitions**: Nodes can operate independently during network splits
-- **Split-Brain Handling**: Each partition continues serving requests for its keys
-- **Healing**: Partitions automatically heal when network connectivity is restored
-
-### Availability
-- **No SPOF**: No single point of failure in the routing layer
-- **Graceful Degradation**: System remains available even if some nodes are unreachable
-- **Fast Recovery**: A node restarted on its own data rejoins without global synchronization. A
-  node the cluster has never known is taken in only while the cluster holds no index: this crate
-  places keys on a ring, but moving the documents a new node's tokens take over is the server's,
-  and it does not do that yet
-
-## Advanced Features
-
-### Virtual Node Distribution Analysis
-
-The choice of 256 virtual nodes provides optimal distribution characteristics:
-
-```rust
-// Distribution quality metrics
-let distribution_variance = calculate_load_variance(&ring);
-let rebalance_efficiency = calculate_rebalance_ratio(&ring);
-
-// With 256 VNodes:
-// - Variance: < 5% for clusters with 10+ nodes
-// - Rebalance: Only ~0.39% of keys move per node addition
-```
-
-### Node Weight Support (Future)
-
-```rust
-// Planned: Support for heterogeneous node capacities
-let mut ring = ConsistentRing::new();
-ring.add_weighted_node(&small_node, 1.0);   // 1x capacity
-ring.add_weighted_node(&large_node, 4.0);   // 4x capacity
-// Large node gets ~4x more virtual tokens
-```
-
-### Rack-Aware Placement (Future)
-
-```rust
-// Planned: Ensure replicas are distributed across failure domains
-let placement = ring.get_replicas("user:123", replication_factor=3)
-    .with_rack_awareness()
-    .with_datacenter_awareness();
-```
-
-## Integration with Storage Engine
-
-```rust
-use cluster::ConsistentRing;
-use storage::HybridStore;
-
-// Determine which shard should handle a key
-// This routing logic is handled by the RouterActor in the server crate
-// See the "Shared-Nothing Architecture Integration" section above for details
-```
+The server does not remove a lost node's shards from the ring. They stay its own, since their documents are
+on it: a write to one is refused with `503` until the node is back, and a search says which node is
+missing. How the server routes, merges and recovers is in
+[crates/server/README.md](../server/README.md#4-routing-and-distribution), and a request's way through the
+cluster in [docs/README.md](../../docs/README.md#how-a-request-crosses-the-cluster). Replicas, moving a
+shard to another node and adding nodes to a cluster with data are planned in
+[ROADMAP.md](../../ROADMAP.md), group V.
 
 ## Testing
 
-The crate includes comprehensive tests covering:
-
-- **Basic Operations**: Node addition, key routing
-- **Wrap-Around Behavior**: Keys with high hash values
-- **Node Removal**: Key redistribution after node removal
-- **Distribution Quality**: Statistical distribution across multiple nodes
-- **Deterministic Behavior**: Same inputs produce same outputs
-
-Run tests with:
 ```bash
-# Run all cluster tests
 cargo test -p cluster
 ```
 
-### Test Coverage
-- **Identity Generation**: Node UUID and name generation
-- **Hash Distribution**: Statistical analysis of key distribution
-- **Ring Operations**: Add/remove nodes, key routing
-- **Edge Cases**: Empty rings, wrap-around behavior, collision handling
-- **Performance**: Benchmark routing latency and memory usage
-
-## Future Enhancements
-
-### Near-term
-- **Weighted Nodes**: Support for nodes with different capacities based on hardware specs
-- **Membership Events**: Callbacks for node join/leave events
-- **Health Integration**: Remove unhealthy nodes from routing decisions
-
-### Long-term
-- **Rack Awareness**: Ensure replicas are distributed across failure domains
-- **Dynamic Rebalancing**: Automatic rebalancing based on load metrics and hotspots
-- **Gossip Protocol**: Distributed membership management without coordination
-- **Topology Optimization**: Machine learning-based placement optimization
-- **Global Load Balancing**: Cross-datacenter request routing
-
-## Relationship to Other Crates
-
-```mermaid
-flowchart TD
-    subgraph Server["server crate"]
-        Entry[main.rs] -->|Spawns| A["RouterActor\nNodeOrchestrator\nClusterCoordinator"]
-    end
-
-    subgraph Storage["storage crate"]
-        B["HybridStore\nMicroshardActor"]
-    end
-
-    subgraph Client["client SDKs"]
-        C["Client routing\n(future)"]
-    end
-
-    subgraph Cluster["cluster crate"]
-        R["ConsistentRing\nNodeIdentity"]
-    end
-
-    A -->|routing decisions| R
-    B -->|shard metadata| R
-    C -->|optional topology info| R
-
-    R -->|ownership + vnode tokens| A
-    R -->|shard assignments| B
-```
-
-- **server**: Uses cluster for request routing in RouterActor
-- **storage**: Sharding decisions based on cluster topology
-- **client**: May use cluster knowledge for client-side routing optimization
+`tests/ring_tests.rs` covers the ring: owners, wrap-around, removal, how evenly keys spread, and the same
+members giving the same ring. `tests/identity_tests.rs` covers the identity: stable for a peer id, saved and
+read back with its key, and the file's mode.

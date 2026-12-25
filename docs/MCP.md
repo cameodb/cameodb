@@ -34,12 +34,12 @@ metered under [`[security.limits]`](CONFIGURATION.md#rate-limiting-tool-calls-se
 An MCP client authenticates with `Authorization: Bearer <key>`, the same header the REST
 API takes, and the key's capabilities and `allowed_indexes` apply unchanged — see
 [Authentication](CONFIGURATION.md#authentication-security). Every tool today is a read, so
-a key scoped to `read` covers the whole surface. Two details worth knowing:
+a key of role `reader` covers the whole surface. Two details worth knowing:
 
 - The tool *catalogue* is already filtered to what the key may call, so an agent is not
   offered a tool its key would be refused for.
 - A client that cannot set headers — ChatGPT, claude.ai, Claude Desktop connecting by
-  URL — signs in with OAuth instead, once [`[security.oauth]`](#oauth-for-mcp-clients) is
+  URL — signs in with OAuth instead, once [`[security.oauth]`](CONFIGURATION.md#oauth-for-mcp-clients-securityoauth) is
   on: the user pastes the key they hold on the node's approval page, and the token the
   client receives acts as that key with `read` alone, on `/mcp` alone.
 
@@ -158,8 +158,8 @@ most of that:
 - **Declare fields up front** with `PUT /api/{index}/_config`, or make sure the first
   write carries every field you intend to be searchable. A field that appears only in
   later writes stays unindexed: it cannot be queried, a search naming it is refused on
-  the MCP surface rather than answered silently, and the fix — reindexing — does not
-  exist yet. `default_fields` deserves the same attention: it is the list a bare,
+  the MCP surface rather than answered silently, and the fix is to mark the field indexed and
+  load the documents again (`cameodb client data load … --recreate`). `default_fields` deserves the same attention: it is the list a bare,
   unqualified term searches, which is exactly what a first-pass agent query is.
 - **Pick types for the operators you want used.** A numeric or date field sorts only with
   its `fast` column; a `text` field is matched by word under its tokenizer, where a `string`
@@ -168,8 +168,8 @@ most of that:
   and one a reader will search by a word of is better as `text` under a word tokenizer;
   `indexed: false` keeps a payload field returned in hits but out of queries.
   `describe_index` reports each field's `type`, `tokenizer`, whether it is `searchable`,
-  `sortable` and `returned`, a `query_hint` per type naming its operators and a
-  `tokenizer_hint` per tokenizer saying how it matches — an agent builds from that, so the
+  `sortable` and `returned` where they differ from `field_defaults`, with `query_hints` naming
+  the operators of each type and `tokenizer_hints` saying how each tokenizer matches — an agent builds from that, so the
   type chosen is the vocabulary offered.
 
 When in doubt, `validate_query` — also exposed as a tool — reports a query's normalized

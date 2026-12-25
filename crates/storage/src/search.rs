@@ -3,8 +3,7 @@
 //!
 //! There is no cache of document bodies here. There used to be — 1024 per index, mirroring rows
 //! of `data_<index>` — and it was removed on 2026-09-19 because it was a third caching layer
-//! over two that already work: redb's page cache (32 MB per shard at the floor, tiered by
-//! database size) and the operating system's. Measured, a point read costs 0.62 µs without it,
+//! over two that already work: redb's page cache (`cache_pool.rs`) and the operating system's. Measured, a point read costs 0.62 µs without it,
 //! and what it removed from that was one B-tree descent — the body is copied out either way.
 //! What it cost was a generation protocol whose only purpose was to stop it serving a body a
 //! write had superseded. `get_by_key` reads redb and is right by construction.

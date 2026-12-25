@@ -1190,12 +1190,6 @@ pub enum ClientOp {
         #[serde(default)]
         spent_ms: Option<u64>,
     },
-    /// Remove many documents by key, in one request.
-    ///
-    /// Routed and grouped exactly as [`ClientOp::BulkWrite`] is, so each shard takes one batch in
-    /// one redb transaction. A document that cannot be routed is reported as an error against
-    /// that id rather than failing the batch, since a batch may span tenants and one unroutable
-    /// id says nothing about the rest.
     /// One phase of a delete by query, run on this node's shards only — the node that received
     /// the request fans it out and sums the answers (`RouterActor::delete_by_query`). A peer on a
     /// build without it cannot decode it, and is reported as a node that did not answer.
@@ -1209,6 +1203,12 @@ pub enum ClientOp {
         #[serde(default)]
         spent_ms: Option<u64>,
     },
+    /// Remove many documents by key, in one request.
+    ///
+    /// Routed and grouped exactly as [`ClientOp::BulkWrite`] is, so each shard takes one batch in
+    /// one redb transaction. A document that cannot be routed is reported as an error against
+    /// that id rather than failing the batch, since a batch may span tenants and one unroutable
+    /// id says nothing about the rest.
     BulkDelete {
         index: String,
         docs: Vec<DeletePayload>,

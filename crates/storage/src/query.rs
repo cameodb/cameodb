@@ -377,7 +377,7 @@ pub(crate) fn prepare_query_parser(
     let mut wildcards_dropped = wildcards.dropped;
     wildcards_dropped.extend(paths.dropped);
 
-    // Only text and JSON fields are default search fields, so an unqualified term is never
+    // Only text, string and JSON fields are default search fields, so an unqualified term is never
     // attempted against a numeric or date field — which the parser reports as a type error
     // rather than as a non-match. Computed first, because an unqualified prefix is expanded
     // across exactly these fields and must not disagree with where an unqualified term goes.
@@ -777,11 +777,12 @@ fn restore_ranges(
 /// * `field:[* TO *]` — both bounds open. The parser discards the leaf as useless and reports
 ///   nothing, so in a conjunction the query silently widened, and alone it matched nothing with
 ///   nothing to say why. It reads as a presence test, and is noted as one.
-/// * A range or comparison on a json field. The parser accepts it and the shard refuses to build
-///   it — a json field has no fast column — so the whole search failed.
-/// * Any clause on a path inside a json field, `cells.unit:kn`. A json field is written as the
-///   text of its value (`add_text` on the field's root), so no path ever holds a term: the clause
-///   parsed, ran, and matched nothing, the zero reading as an answer.
+/// * A range or comparison on a json field that has no fast column to run it from: on the field
+///   itself always, and on a path inside it unless the field is `fast`. The parser accepts it and
+///   the shard refuses to build it, so the whole search failed.
+/// * Any clause on a path inside a json field written as text alone (`paths` off, or a schema from
+///   before paths were indexed): no path holds a term there, so the clause parsed, ran, and matched
+///   nothing, the zero reading as an answer. See [`JsonMode`].
 ///
 /// Either way the clause goes the way every dropped clause does: reported, and a query with
 /// nothing else left is refused as emptied rather than answered with a zero.
@@ -1275,12 +1276,6 @@ pub(crate) fn is_recovered_ambiguity(err: &tantivy::query::QueryParserError) -> 
         if detail.contains("parsed possible invalid field as term"))
 }
 
-/// Describe a dropped clause: what was lost from the query, and what to use instead where
-/// there is an alternative.
-///
-/// Replaces Tantivy's own wording, which names parser internals rather than the effect on the
-/// query — an exists leaf reports "Range query need to target a specific field", and a
-/// non-indexed field reports being "not declared as indexed".
 /// Note for a field the schema does not have.
 ///
 /// Shared with [`unresolvable_fields`] so that when both the parser and the schema check see the
@@ -1340,6 +1335,12 @@ pub(crate) fn match_all_substituted(errors: &[tantivy::query::QueryParserError])
             .any(|err| !matches!(err, E::AllButQueryForbidden) && !is_recovered_ambiguity(err))
 }
 
+/// Describe a dropped clause: what was lost from the query, and what to use instead where
+/// there is an alternative.
+///
+/// Replaces Tantivy's own wording, which names parser internals rather than the effect on the
+/// query — an exists leaf reports "Range query need to target a specific field", and a
+/// non-indexed field reports being "not declared as indexed".
 pub(crate) fn describe_discarded(err: &tantivy::query::QueryParserError) -> String {
     use tantivy::query::QueryParserError as E;
     match err {

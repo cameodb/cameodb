@@ -1858,9 +1858,12 @@ pub(super) fn search_window_for(op: &ClientOp, default_limit: usize) -> SearchWi
     }
 }
 
-/// Nothing about the checks needed to be split. The two hot paths differ in *where* the
-/// work runs — inline, or fanned out over rayon — which is `parallel_validate_schema`'s
-/// decision to make, and the per-document work is a handful of hash lookups either way.
+/// Whether one document can be written, and what the schema would have to learn first.
+///
+/// The one validator, for a single write and for a batch of any size. The two paths differ in
+/// *where* the work runs — inline, or fanned out over rayon — which is
+/// `parallel_validate_schema`'s decision to make, and the per-document work is a handful of hash
+/// lookups either way.
 ///
 /// `id` is the identifier the write arrived with, beside the body rather than in it — see
 /// `unusable_document_identity` for why that is the authoritative one.

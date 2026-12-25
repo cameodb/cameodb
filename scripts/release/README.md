@@ -4,11 +4,12 @@ Builds, describes, signs and publishes a CameoDB release. Four stages, driven by
 `release.sh`, each also runnable on its own.
 
 ```bash
-scripts/release/bump.sh 0.3.8                    # set the version everywhere, before any stage
+scripts/release/bump.sh <X.Y.Z>                  # set the version everywhere, before any stage
 scripts/release/release.sh --stage build         # mac + linux binaries, DEB, RPM
 scripts/release/release.sh --stage sbom          # SPDX + CycloneDX
 
-#   ... build cameodb.exe on the Windows machine and copy it into dist/<version>/windows/
+#   ... on the Windows machine: scripts\build\windows-release.ps1, then copy dist\<version>\ here
+scripts/release/release.sh --stage build         # again: this is the stage that checks the Windows files
 
 scripts/release/release.sh --stage sign           # see COSIGN_PASSWORD below
 scripts/release/publish.sh                       # dry run — shows what would change
@@ -47,7 +48,9 @@ dist/0.3.0/
   linux/cameodb_0.3.0_amd64.deb     + .bundle .sha256
   linux/cameodb-0.3.0-1.x86_64.rpm  + .bundle .sha256
   windows/cameodb.exe               + .bundle .sha256    built elsewhere, dropped in
-  windows/cameodb.exe.version                            optional, not published
+  windows/cameodb.exe.version                            not published
+  windows/cameodb-0.3.0-x64.msi     + .bundle .sha256    the installer, with a .version of its own
+  windows-verify/verify.json                             the record of the Windows run, not published
   cameodb.spdx.json                 + .bundle .sha256
   cameodb.cyclonedx.json            + .bundle .sha256
   SHA256SUMS                                             whole release in one `shasum -c`
@@ -79,7 +82,7 @@ Scope is `Cargo.lock` and nothing else:
 
 ```
 syft dir:. --override-default-catalogers rust-cargo-lock-cataloger \
-           --select-catalogers -file \
+           --select-catalogers -file --exclude './tools/**' \
            --source-name cameodb --source-version <version>
 ```
 
@@ -220,8 +223,9 @@ build it cannot tie to a passing run:
 | `dirty` | the Windows tree had uncommitted changes |
 | `stages` | preflight, build, validate or msi is not `PASS` (a test stage that is not `PASS` only warns) |
 | `exe_sha256`, `msi_sha256` | they differ from the staged `cameodb.exe` and `.msi`: the record is about other files |
-| `commit` | this repository does not have it, or the code (`crates/`, `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`) has changed since; later commits touching only docs or the release record are fine | Copy that folder to
-exactly this path here:
+| `commit` | this repository does not have it, or the code (`crates/`, `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`) has changed since; later commits touching only docs or the release record are fine |
+
+Copy that folder to exactly this path here, and run the build stage again:
 
 ```
 dist/<version>/windows/cameodb.exe                    # e.g. dist/0.3.7/windows/cameodb.exe
@@ -230,8 +234,8 @@ dist/<version>/windows/cameodb-<version>-x64.msi
 dist/<version>/windows/cameodb-<version>-x64.msi.version
 ```
 
-The installer is optional: without it Windows ships as the bare `.exe`, as before, and the build
-stage warns. With it, the build stage checks it is a Windows Installer package, that its sidecar
+The installer is part of the release: the build stage stops when `verify.json` records one and it is not
+staged. With it, the build stage checks it is a Windows Installer package, that its sidecar
 names this release, and that the `cameodb.exe` it packages has the SHA-256 of the one staged
 beside it. Both are then signed with cosign, checksummed and published like any other artifact.
 
@@ -243,7 +247,8 @@ dist/<version>/windows/cameodb.exe          # e.g. dist/0.3.0/windows/cameodb.ex
 
 Create the directory if the build stage has not run yet (`mkdir -p dist/0.3.0/windows`). From
 there it is handled like every other artifact: signed, verified, checksummed, and copied to
-`downloads/windows/`. Nothing else needs to be told about it.
+`downloads/windows/`. The build stage stops without `verify.json`, so say that you vouch for it:
+`release.sh --stage build --allow-unverified-windows`.
 
 Optionally, record the version on the machine that can actually run the binary:
 

@@ -8,7 +8,7 @@ This image runs a single CameoDB node. It is a minimal distroless image, runs as
 
 ```bash
 mkdir -p "$(pwd)/data/cameodb"
-chown -R 65532:65532 "$(pwd)/data/cameodb"
+sudo chown -R 65532:65532 "$(pwd)/data/cameodb"
 
 docker run -d \
   --name cameodb \

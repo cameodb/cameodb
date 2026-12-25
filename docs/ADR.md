@@ -169,79 +169,28 @@ We chose a **hybrid architecture** combining:
 
 ### Implementation Strategy
 
-#### Atomic Dual-Write Protocol
+#### The Write
 
-```rust
-pub fn apply_write(&self, index: &str, op: WalOp) -> Result<u64, StoreError> {
-    // 1. Ensure per-index assets exist and grab writer
-    let (writer_arc, fields) = self.get_or_create_index(index)?;
+A write takes these steps, in `HybridStore::apply_batch` (`crates/storage/src/store.rs`); a single
+write is a batch of one:
 
-    // 2. Allocate next WAL sequence for this index (independent counters)
-    let seq_id = {
-        let seq_map = self.current_seq.read().unwrap();
-        let counter = seq_map.get(index).ok_or_else(|| {
-            StoreError::IndexNotFound(format!(
-                "Sequence counter not found for index: {}",
-                index
-            ))
-        })?;
-        counter.fetch_add(1, Ordering::SeqCst) + 1
-    };
+1. Lock the index's Tantivy writer, and hold it to the end.
+2. Reserve a sequence number for each operation, from the index's own counter.
+3. Build the stored rows and the Tantivy documents. A value its column cannot take refuses the
+   batch here, before anything is written.
+4. In one redb transaction: the document's row in `data_<index>`, its id in `wal_<index>` under the
+   sequence, and any field the schema had not seen. **This commit makes the write durable.**
+5. Add the documents to the Tantivy writer, each replacing the one before it with that id.
 
-    // 3. Persist WAL + primary data inside a single redb write transaction
-    let wal_table = TableDefinition::<u64, &[u8]>::new(&format!("wal_{}", index));
-    let data_table = TableDefinition::<&str, &[u8]>::new(&format!("data_{}", index));
-    let wal_bytes = serde_json::to_vec(&op)
-        .map_err(|e| StoreError::Serialization(e.to_string()))?;
-
-    let write_txn = self.kv.begin_write()?;
-    {
-        let mut wal = write_txn.open_table(wal_table)?;
-        wal.insert(seq_id, wal_bytes.as_slice())?;
-
-        let mut data = write_txn.open_table(data_table)?;
-        match &op {
-            WalOp::Put { id, body, json_blob } => {
-                let doc_payload = serde_json::json!({
-                    "body": body,
-                    "json_blob": json_blob
-                });
-                let doc_bytes = serde_json::to_vec(&doc_payload)
-                    .map_err(|e| StoreError::Serialization(e.to_string()))?;
-                data.insert(id.as_str(), doc_bytes.as_slice())?;
-
-                let mut writer = writer_arc.lock().unwrap();
-                let mut tantivy_doc = doc!(fields.id => id.as_str(), fields.body => body.as_str());
-                if let Some(json_data) = json_blob {
-                    let json_str = serde_json::to_string(json_data)
-                        .map_err(|e| StoreError::Serialization(e.to_string()))?;
-                    tantivy_doc.add_text(fields.json_blob, &json_str);
-                }
-                writer.add_document(tantivy_doc)?;
-            }
-            WalOp::Delete { id } => {
-                data.remove(id.as_str())?;
-                let mut writer = writer_arc.lock().unwrap();
-                let term = tantivy::Term::from_field_text(fields.id, id);
-                writer.delete_term(term);
-            }
-        }
-    }
-    write_txn.commit()?; // ← Durability checkpoint (wal + data)
-
-    // 4. Adaptive commit heuristics per index (operations counter + memory budget)
-    self.increment_operations(index);
-    self.maybe_commit_writer(index)?;
-
-    Ok(seq_id)
-}
-```
+The Tantivy commit comes later and covers many writes. It carries the last sequence it includes, and
+the WAL entries up to that one are then removed.
 
 **Consistency Model:**
-- **redb is authoritative**: All data must exist in redb
-- **tantivy is derived**: Search index derived from redb data
-- **Per-index WAL**: Each index maintains an independent WAL table and sequence counter
-- **WAL for recovery**: Can rebuild tantivy from redb + per-index WAL snapshots
+- **redb is authoritative**: a document exists if its row does
+- **tantivy is derived**: the search index is built from what redb holds, and never runs ahead of it
+- **Per-index files**: each index has its own redb file, WAL table and sequence counter
+- **The WAL holds ids, not documents**: replay reads each id's row and indexes it as it stands, or
+  removes it from the index when there is no row
 
 ### Alternatives Considered
 
@@ -302,29 +251,25 @@ TiKV + separate search service
 
 ### Mitigation Strategies
 
-#### Consistency & Async Boundary Mitigation
-```rust
-// Storage calls always run inside spawn_blocking from async actors/services
-let store = self.store.clone();
-let index = request.index.clone();
-tokio::task::spawn_blocking(move || store.apply_write(&index, op)).await??;
-
-// WAL-first approach ensures recoverability if Tantivy fails
-if redb_commit_succeeds && tantivy_commit_fails {
-    tracing::warn!(index, seq_id, "tantivy update failed, scheduling repair");
-    schedule_index_repair(index, seq_id);
-}
-```
+#### Consistency Mitigation
+A crash, or a failed Tantivy commit, leaves writes in redb that the search index does not have. Their
+ids are still in the WAL, so the next open of the index replays them; nothing has to be scheduled or
+repaired by hand. Replay is idempotent: it deletes the id's document before adding it.
 
 #### Storage Overhead Mitigation
-- Store minimal data in tantivy (ID + searchable text only)
-- Use compression in both engines
-- Periodic index optimization to reduce size
+- Tantivy stores only the document id; the document itself is in redb once
+- Rows are compressed with LZ4 or zstd against a dictionary of the index's own
+- Space held by deleted documents is reclaimed by a merge: on request, or past `reclaim_deleted_ratio`
 
 #### Memory Usage Optimization
 - Configurable tantivy memory budget (`indexer_memory_min_mb`, `indexer_memory_max_mb`)
-- Lazy loading of index segments
-- Shared memory pools where possible
+- An index is opened when it is used, and closed again past `max_open_indexes`
+- One memory limit for the node, shared out among its shards' redb caches and writers
+
+### Revised 2026-12-26
+The decision stands. What described the first version of the code was brought up to date: the write
+as a code sample with the document in the WAL, one file for all indexes, and a repair that was never
+built.
 
 ---
 
@@ -383,222 +328,40 @@ async fn bad_example(store: &HybridStore) {
 | Network Operation | Why Async | Blocking Alternative |
 |-------------------|-----------|---------------------|
 | **HTTP requests** | Variable latency (1ms-1s+) | ❌ Wastes threads |
-| **gRPC calls** | Network I/O bound | ❌ Poor concurrency |
-| **Cluster gossip** | Many concurrent connections | ❌ Thread explosion |
+| **Messages between nodes** | Network I/O bound | ❌ Poor concurrency |
+| **Discovery and liveness pings** | Many concurrent connections | ❌ Thread explosion |
 | **Client connections** | Long-lived connections | ❌ Resource exhaustion |
 
 ### Implementation
 
-#### Correct Async/Blocking Boundary
+`HybridStore` has no `async` method, and no async code calls it directly. Work reaches it three ways:
+
+| Path | Used for |
+|---|---|
+| The shard's **writer thread**, over a channel | Every write, commit, merge and drop: one thread per shard, so a shard's writes are also in order |
+| The **read pool**, by `spawn_blocking` on a runtime of its own | Searches, document reads and statistics: at most `search_threads` at a time, so a burst of queries queues instead of filling the CPU |
+| The main runtime's **blocking pool**, by `spawn_blocking` | Short calls outside a search or a write, such as reading a schema |
 
 ```rust
-// ✅ CORRECT: Proper boundary management
-pub struct NodeService {
-    store: Arc<HybridStore>, // Shared, thread-safe storage
-}
-
-impl NodeService {
-    // Async network handler
-    async fn handle_request(&self, request: Request) -> Result<Response> {
-        let store = Arc::clone(&self.store);
-        
-        // Boundary: async → blocking
-        let result = tokio::task::spawn_blocking(move || {
-            // Now in blocking context - safe to call storage
-            match request.operation {
-                Operation::Get { key } => {
-                    store.get_by_key(&key) // ✅ Safe: blocking context
-                }
-                Operation::Put { key, value } => {
-                    let op = WalOp::Put { id: key, body: value, json_blob: None };
-                    store.apply_write(op) // ✅ Safe: blocking context
-                }
-            }
-        }).await.map_err(|_| "Task panicked")??;
-        
-        // Back in async context
-        Ok(Response::from(result))
-    }
-}
+// The shape of every such call (`blocking` in crates/server/src/node/orchestrator.rs)
+let schema = blocking(move || store.get_schema_cached(&index)).await?;
 ```
 
-#### Thread Pool Management
+A call that waits in a queue is not cancelled when its client gives up, so the read pool checks a
+request's age when it is taken from the queue, and refuses one whose time has run out.
 
-```rust
-// Configure separate thread pools
-let rt = tokio::runtime::Builder::new_multi_thread()
-    .worker_threads(num_cpus::get()) // Async workers
-    .max_blocking_threads(512)       // Blocking thread pool
-    .enable_all()
-    .build()?;
+### Enforcement
 
-// Async tasks use worker threads
-rt.spawn(async {
-    handle_network_request().await
-});
-
-// Blocking tasks use blocking thread pool
-rt.spawn_blocking(|| {
-    storage.apply_write(operation)
-});
-```
-
-### Enforcement Mechanisms
-
-#### 1. Type System Enforcement
-
-```rust
-// Storage types are NOT Send to async contexts
-impl HybridStore {
-    // Methods are NOT async - compiler prevents misuse
-    pub fn apply_write(&self, op: WalOp) -> Result<u64, StoreError> {
-        // Blocking implementation
-    }
-}
-
-// Network types ARE async
-impl NetworkService {
-    pub async fn send_request(&self, req: Request) -> Result<Response> {
-        // Async implementation
-    }
-}
-```
-
-#### 2. Documentation Enforcement
-
-```rust
-/// **CRITICAL**: This method is blocking and NOT async-safe.
-/// 
-/// Never call directly from async contexts. Always wrap in `spawn_blocking`:
-/// 
-/// ```rust
-/// let result = tokio::task::spawn_blocking(move || {
-///     store.apply_write(op) // ✅ Safe: wrapped in spawn_blocking
-/// }).await??;
-/// ```
-pub fn apply_write(&self, op: WalOp) -> Result<u64, StoreError> {
-    // Implementation
-}
-```
-
-#### 3. Runtime Enforcement (Future)
-
-```rust
-// Potential runtime check (debug builds only)
-pub fn apply_write(&self, op: WalOp) -> Result<u64, StoreError> {
-    #[cfg(debug_assertions)]
-    {
-        if tokio::runtime::Handle::try_current().is_ok() {
-            panic!("Storage method called from async context! Use spawn_blocking.");
-        }
-    }
-    
-    // Implementation
-}
-```
-
-### Patterns and Anti-Patterns
-
-#### ✅ Correct Patterns
-
-```rust
-// Pattern 1: Async wrapper for storage operations
-async fn async_get(store: Arc<HybridStore>, key: String) -> Result<Option<Vec<u8>>> {
-    tokio::task::spawn_blocking(move || {
-        store.get_by_key(&key)
-    }).await?
-}
-
-// Pattern 2: Batch operations with proper boundaries
-async fn batch_write(store: Arc<HybridStore>, ops: Vec<WalOp>) -> Result<Vec<u64>> {
-    let mut results = Vec::new();
-    
-    for op in ops {
-        let store = Arc::clone(&store);
-        let seq_id = tokio::task::spawn_blocking(move || {
-            store.apply_write(op)
-        }).await??;
-        results.push(seq_id);
-    }
-    
-    Ok(results)
-}
-
-// Pattern 3: Service layer with proper separation
-struct HybridService {
-    store: Arc<HybridStore>,    // Blocking storage
-    client: reqwest::Client,    // Async networking
-}
-
-impl HybridService {
-    async fn replicate_write(&self, op: WalOp) -> Result<u64> {
-        // 1. Apply locally (blocking)
-        let store = Arc::clone(&self.store);
-        let seq_id = tokio::task::spawn_blocking(move || {
-            store.apply_write(op.clone())
-        }).await??;
-        
-        // 2. Replicate to peers (async)
-        let futures = self.peers.iter().map(|peer| {
-            self.client.post(&peer.url)
-                .json(&op)
-                .send()
-        });
-        
-        try_join_all(futures).await?;
-        
-        Ok(seq_id)
-    }
-}
-```
-
-#### ❌ Anti-Patterns
-
-```rust
-// Anti-pattern 1: Blocking in async context
-async fn bad_async_storage(store: &HybridStore) {
-    let data = store.get_by_key("key")?; // ❌ Blocks async runtime
-}
-
-// Anti-pattern 2: Async in blocking context
-fn bad_blocking_network(client: &reqwest::Client) {
-    let response = client.get("http://api.example.com")
-        .send()
-        .await?; // ❌ Cannot await in blocking context
-}
-
-// Anti-pattern 3: Mixed boundaries in single function
-async fn bad_mixed_function(store: &HybridStore, url: &str) {
-    let data = store.get_by_key("key")?; // ❌ Blocking
-    let response = reqwest::get(url).await?; // ❌ Mixed with async
-}
-```
+- **By structure:** a shard's store is private to the node module, and the shard's methods that reach
+  it are the ones above.
+- **By review:** the compiler does not help. `HybridStore` is `Send + Sync`, so a blocking call in an
+  `async fn` compiles, and stalls whatever else that worker thread was running.
 
 ### Performance Impact
 
-#### Spawn Blocking Overhead
-
-```rust
-// Overhead analysis
-let start = Instant::now();
-
-// Direct call (blocking context)
-let result1 = store.get_by_key("key")?; // ~0.1ms
-let direct_time = start.elapsed();
-
-// Spawn blocking call (async context)  
-let result2 = tokio::task::spawn_blocking(move || {
-    store.get_by_key("key") // ~0.1ms + ~0.05ms spawn overhead
-}).await??;
-let spawn_time = start.elapsed();
-
-// Overhead: ~50μs per spawn_blocking call
-```
-
-**Mitigation Strategies:**
-- **Batch Operations**: Group multiple storage calls in single `spawn_blocking`
-- **Connection Pooling**: Reuse blocking threads where possible
-- **Caching**: Reduce storage calls with intelligent caching
+Every storage call changes threads, which costs little beside a disk flush or a search. Batching
+keeps it so: the writer thread applies everything that is waiting as one
+transaction per index, and a search reads all the documents a shard owes the page in one call.
 
 ### Consequences
 
@@ -610,15 +373,12 @@ let spawn_time = start.elapsed();
 
 #### Negative
 - **Complexity**: Developers must understand async/blocking boundary
-- **Overhead**: `spawn_blocking` adds ~50μs per call
+- **Overhead**: every storage call changes threads
 - **Memory Usage**: Larger thread pools consume more memory
-- **Learning Curve**: Requires understanding of async Rust patterns
 
-#### Mitigation
-- **Documentation**: Extensive docs and examples
-- **Type Safety**: Compiler prevents most mistakes
-- **Tooling**: Lints and runtime checks (future)
-- **Training**: Team education on async/blocking patterns
+### Revised 2026-12-26
+The decision stands. The section on how it is carried out described one `spawn_blocking` for every
+call and checks by the compiler that do not exist; it now says what the code does.
 
 ---
 

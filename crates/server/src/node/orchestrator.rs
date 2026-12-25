@@ -4142,44 +4142,6 @@ impl NodeOrchestrator {
         names
     }
 
-    /// Describe every field of an index, in the one shape every caller renders.
-    ///
-    /// This is the whole point of the consolidation: the client, the MCP tools and the HTTP
-    /// listing each used to compose their own answer to "what is in this index" out of a
-    /// statistics call and a schema call, and each composed it differently — `field` against
-    /// `name`, `type` against `field_type`, `shadow` against `is_shadow` — so the same index had
-    /// as many descriptions as it had readers.
-    ///
-    /// Identity is always `name`, here and for the index itself. Ordering puts `id` first and the
-    /// rest alphabetically, so a description read twice reads the same way.
-    ///
-    /// `searchable` is the field no caller could compute. `indexed` is a *declaration*, and the
-    /// Tantivy index is built from that declaration — so a field declared after the index was
-    /// built is `indexed` and yet matches nothing until the data is rebuilt. Only the engine can
-    /// see the difference, and an agent that cannot see it writes a query that silently returns
-    /// nothing. A shadow field is searchable regardless: it names the identifier, which is
-    /// answered from redb without the search index at all.
-    ///
-    /// `sortable` is the same distinction one property along, and it exists for the same reason.
-    /// `fast` is a *declaration*; the column a sort orders on is written at index time from that
-    /// declaration, so a field can be `fast: true` with no column behind it — after which a
-    /// numeric sort on it errors and a text sort on it silently returns the alphabetical order of
-    /// a sample. Only the engine can see which, so a caller choosing a field to sort on reads
-    /// `sortable`, not `fast`.
-    ///
-    /// `returned_as` appears on `id` alone, and only on an index with a shadow field, naming
-    /// what the hits carry in its place. The key is the only field whose two names can differ,
-    /// and on such an index they always do — so without it the description lists two searchable
-    /// text fields with nothing relating them, and an agent that picks `id` gets hits carrying
-    /// no `id` and no account of why.
-    ///
-    /// Omitting `id` there is the other way to remove the ambiguity and it is worse: `id:VALUE`
-    /// still answers on such an index, so a description without `id` would make `validate_query`
-    /// report the working form as an unknown field.
-    ///
-    /// `_seq` is omitted everywhere. It is WAL bookkeeping, and offering it as a queryable field
-    /// invites a query that cannot mean anything. Filtering it in one place also settles an
-    /// inconsistency where one response reported two different field counts.
     /// The fields an unqualified term searches on this index, and whether the cap cut them short.
     ///
     /// The same selection the query path makes ([`storage::select_default_fields`]), fed from the
@@ -4230,6 +4192,44 @@ impl NodeOrchestrator {
         }
     }
 
+    /// Describe every field of an index, in the one shape every caller renders.
+    ///
+    /// This is the whole point of the consolidation: the client, the MCP tools and the HTTP
+    /// listing each used to compose their own answer to "what is in this index" out of a
+    /// statistics call and a schema call, and each composed it differently — `field` against
+    /// `name`, `type` against `field_type`, `shadow` against `is_shadow` — so the same index had
+    /// as many descriptions as it had readers.
+    ///
+    /// Identity is always `name`, here and for the index itself. Ordering puts `id` first and the
+    /// rest alphabetically, so a description read twice reads the same way.
+    ///
+    /// `searchable` is the field no caller could compute. `indexed` is a *declaration*, and the
+    /// Tantivy index is built from that declaration — so a field declared after the index was
+    /// built is `indexed` and yet matches nothing until the data is rebuilt. Only the engine can
+    /// see the difference, and an agent that cannot see it writes a query that silently returns
+    /// nothing. A shadow field is searchable regardless: it names the identifier, which is
+    /// answered from redb without the search index at all.
+    ///
+    /// `sortable` is the same distinction one property along, and it exists for the same reason.
+    /// `fast` is a *declaration*; the column a sort orders on is written at index time from that
+    /// declaration, so a field can be `fast: true` with no column behind it — after which a
+    /// numeric sort on it errors and a text sort on it silently returns the alphabetical order of
+    /// a sample. Only the engine can see which, so a caller choosing a field to sort on reads
+    /// `sortable`, not `fast`.
+    ///
+    /// `returned_as` appears on `id` alone, and only on an index with a shadow field, naming
+    /// what the hits carry in its place. The key is the only field whose two names can differ,
+    /// and on such an index they always do — so without it the description lists two searchable
+    /// text fields with nothing relating them, and an agent that picks `id` gets hits carrying
+    /// no `id` and no account of why.
+    ///
+    /// Omitting `id` there is the other way to remove the ambiguity and it is worse: `id:VALUE`
+    /// still answers on such an index, so a description without `id` would make `validate_query`
+    /// report the working form as an unknown field.
+    ///
+    /// `_seq` is omitted everywhere. It is WAL bookkeeping, and offering it as a queryable field
+    /// invites a query that cannot mean anything. Filtering it in one place also settles an
+    /// inconsistency where one response reported two different field counts.
     pub(super) fn describe_fields(
         schema: &IndexSchema,
         searchable: &HashSet<String>,

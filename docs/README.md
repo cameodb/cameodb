@@ -47,7 +47,9 @@ sequenceDiagram
     A-->>Client: 200
 ```
 
-1. **The handler** resolves the routing key and builds a `ClientOp::Write`.
+1. **The handler** builds a `ClientOp::Write`, and takes the request's `routing_key`, or else the id, as
+   the key to begin with. The schema's own routing field is applied by the orchestrator that runs the
+   write, which passes it on if that names a shard of another node.
 2. **`route_and_handle`** asks `resolve_local` first: the ring and the shard placement are
    published lock-free, so a key this node owns is written without a message to anyone.
 3. **Otherwise `ClusterCoordinator::decide_route`** answers, from the shard map and what it knows
@@ -63,11 +65,12 @@ sequenceDiagram
 
    A write is never broadcast: it would land on every node or on none.
 4. **`handle_remote`** sends the op to the owner through the `RemotePeerPool`, under the
-   inter-node deadline (`network.cluster.messaging.request_timeout_secs`), retrying up to
-   `remote_retry_attempts` times from the same table — but only an attempt that failed
-   to *reach* the peer. A peer that answered with an error has answered: the error is returned
-   as it is, with the peer's own status. When every attempt fails, the caller gets `503` and the
-   coordinator is asked to redial.
+   inter-node deadline (`request_timeout_secs`), in up to `remote_retry_attempts` attempts, both
+   from `[network.cluster.messaging]`. Only an attempt that failed to *reach* the peer is
+   followed by another; when none reached it, the caller gets `503` and the coordinator is asked to
+   redial. A peer that answered with an error has answered: the error is returned as it is, with the
+   peer's own status. An attempt that times out is not repeated, because the peer may still be
+   writing: the caller gets `503`, saying the write is not confirmed.
 5. **On `B`**, the op arrives at `NodeOrchestrator` through the remote message
    `cameo.orchestrator.client_op` and is written by the owning shard: WAL and redb first, so it is
    durable when the answer leaves, then the search index, which makes it searchable at the next
@@ -80,7 +83,8 @@ is reported in the response's `errors` by its id.
 ### A search
 
 A search has no routing key — a query can match a document on any shard — so it is a
-scatter-gather. On a cluster the receiving node asks every node, itself included, and merges.
+scatter-gather. On a cluster the receiving node asks every node, itself included, and merges. At most
+`broadcast_fanout_limit` peers are asked, 16 unless changed; any beyond it count as failed.
 
 ```mermaid
 sequenceDiagram
@@ -123,4 +127,14 @@ sequenceDiagram
 A **single node** runs the same gather with no peers. The node-side search, the HTTP and MCP
 surfaces and their options are in [API_REFERENCE.md](API_REFERENCE.md#-search-operations) and
 [crates/mcp/README.md](../crates/mcp/README.md); the merge and paging rules are in
-[crates/server/README.md](../crates/server/README.md).
+[crates/server/README.md](../crates/server/README.md#42-asking-every-node).
+
+---
+
+## Keeping these documents true
+
+A document here says what the code does now, not what is planned; plans are in
+[ROADMAP.md](../ROADMAP.md). At each release, and at each review of the code, what the documents claim is
+checked against the code: names, defaults, limits, order of steps, and whether each setting is read by
+anything. Where a document would have to copy a list the code holds — every variant, every field — it
+points at the code instead, because a copy is what goes stale first.

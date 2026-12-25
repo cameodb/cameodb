@@ -11,9 +11,8 @@ use crate::state::AppState;
 
 /// An index's field definitions, or `Null` if they cannot be read.
 ///
-/// The catalogue listing reports field *names* and nothing else, so describing an index means
-/// composing it with this: types, the `searchable` and `sortable` flags and the hints all come
-/// from the schema. The bundled CLI composes the same two calls to render `list indexes`.
+/// For a caller that has only an index's name. The catalogue listing (`catalogue`) describes its
+/// indexes' fields itself, so an entry of it needs no call of this.
 ///
 /// `Null` rather than an error: a schema that cannot be read costs the caller its hints, not
 /// its answer, and the statistics the entry does carry are still worth returning.
@@ -317,6 +316,11 @@ pub(super) fn select_fields(mut entry: JsonValue, names: &[String]) -> Result<Js
     Ok(entry)
 }
 
+/// [`enrich_index_entry`] for an entry held by reference.
+pub(super) fn enrich_index_entry_owned(entry: &JsonValue) -> JsonValue {
+    enrich_index_entry(entry.clone())
+}
+
 /// Turn an index's schema block into the entry `describe_index` returns: the block as
 /// `GET /_config` reports it, each field described by what a query can do with it rather than
 /// by what its schema declares, with the query hints for the field types present and one
@@ -326,11 +330,6 @@ pub(super) fn select_fields(mut entry: JsonValue, names: &[String]) -> Result<Js
 /// carries it, false for a ghost alone — and the declaration keys removed
 /// ([`DECLARATION_KEYS`]). A flag is written only where it differs from [`FIELD_DEFAULTS`],
 /// which the entry carries as `field_defaults`.
-/// [`enrich_index_entry`] for an entry held by reference.
-pub(super) fn enrich_index_entry_owned(entry: &JsonValue) -> JsonValue {
-    enrich_index_entry(entry.clone())
-}
-
 pub(super) fn enrich_index_entry(mut entry: JsonValue) -> JsonValue {
     // Read before the declarations go: `tokenizer` stays, but the reading is done once.
     let field_infos = extract_field_info(&entry);

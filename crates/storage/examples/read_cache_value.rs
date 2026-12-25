@@ -1,17 +1,11 @@
-//! What the per-index read cache is worth, against the two caches underneath it.
+//! What a document read costs, and what a cache of document bodies would be worth above the two
+//! caches already there.
 //!
-//! `read_cache` holds up to 1024 document bodies per index, mirroring rows of `data_<index>`.
-//! Below it sit redb's own page cache — sized by `calculate_cache_size`, 32 MB per shard at the
-//! floor and tiered up by database size — and below that the operating system's page cache. A
-//! third layer earns its keep only if it removes work the other two still do, and what it
-//! removes here is one B-tree descent: the body is returned by `Vec::clone` either way, which is
-//! the same memcpy redb's `to_vec` performs from a page it already holds.
-//!
-//! It is not free. It costs 1024 bodies per index of resident memory, unbounded in index count;
-//! a generation protocol that exists purely to stop it serving a body a write has superseded;
-//! and an eviction policy. `get_batch_by_keys` — the path a search takes to fetch its hits —
-//! opens the redb read transaction and the table *before* consulting it, so even a total hit
-//! pays for the transaction it was meant to avoid.
+//! The store had such a cache, 1024 bodies per index, until 2026-09-19. This measured it, and it
+//! was removed: below it sit redb's own page cache (`cache_pool.rs`) and the operating system's,
+//! and all it saved was one B-tree descent, since the body is copied out either way. It cost the
+//! memory, and a generation protocol to stop it serving a body a write had superseded. The
+//! program stays to measure the reads as they are, or a cache someone wants to try again.
 //!
 //! ```text
 //! cargo run -p storage --release --example read_cache_value
@@ -19,15 +13,13 @@
 //!
 //! Three workloads, because a cache is only as good as the access pattern:
 //!
-//! - **hot** — 100 keys, re-read forever. Everything hits. This is the cache's best case.
-//! - **uniform** — every key in the corpus in turn, so a 1024-entry cache never holds what is
-//!   asked for next. This is the case where the cache is pure overhead: a miss, an insert and
-//!   an eviction on every read.
+//! - **hot** — 100 keys, re-read forever: a cache's best case.
+//! - **uniform** — every key in the corpus in turn, so a small cache never holds what is asked
+//!   for next: its worst case.
 //! - **search** — `search_documents` top 10, which fetches its bodies through
 //!   `get_batch_by_keys`.
 //!
-//! Run it against a build with the cache and one without to compare; the absolutes are the
-//! machine's.
+//! Compare two builds with it; the absolutes are the machine's.
 
 use serde_json::{Value, json};
 use std::time::Instant;
@@ -107,8 +99,7 @@ fn main() {
     let dir = TempDir::new().unwrap();
     let store = loaded_store(&dir);
 
-    // Warm every layer that is allowed to be warm: redb's page cache, the OS page cache, and
-    // whatever `read_cache` decides to keep.
+    // Warm every layer that is allowed to be warm: redb's page cache and the OS page cache.
     for i in 0..DOCS {
         let _ = store.get_by_key("docs", &format!("doc-{i}")).expect("warm");
     }

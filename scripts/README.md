@@ -1,14 +1,6 @@
 # CameoDB Scripts and Utilities
 
-This directory contains scripts and utilities for CameoDB development, testing, and operations. All scripts follow database industry best practices and provide comprehensive tooling for the entire development lifecycle.
-
-## Quick Start
-
-For a quick overview of all available scripts and project status:
-
-```bash
-./scripts/setup/dev-info.sh
-```
+Scripts for building, releasing, validating and operating CameoDB. Each folder is one of the sections below.
 
 ## Directory Structure & Scripts
 
@@ -20,7 +12,8 @@ The version is read from `crates/*/Cargo.toml` and never passed as an argument.
 
 ```bash
 scripts/release/release.sh --stage build,sbom    # binaries, DEB, RPM, SPDX, CycloneDX
-#   ... on the Windows machine: scripts\build\windows-release.ps1 → dist/<version>/windows/
+#   ... on the Windows machine: scripts\build\windows-release.ps1, then copy dist\<version>\ here
+scripts/release/release.sh --stage build,sbom    # again, once the Windows files are here: it checks them
 scripts/release/release.sh --stage sign
 scripts/release/publish.sh                       # dry run: add / same / replace report
 scripts/release/publish.sh --commit
@@ -40,10 +33,10 @@ debugging; use the pipeline for releases.
 #### `build-musl.sh`
 **Purpose**: Build a fully static Linux binary (musl) — no interpreter, no `NEEDED` entries, runs on `gcr.io/distroless/static`
 - **Features**:
-  - Builds in a Linux container matching the target architecture by default, which is the same toolchain the `Dockerfile` uses and therefore matches the published image. Falls back to `cargo-zigbuild` when Docker is unavailable, or with `BUILD_WITH=zig`
+  - Builds in a Linux container matching the target architecture by default, with the same compiler as the published image (the image has a build profile and flags of its own). Falls back to `cargo-zigbuild` when Docker is unavailable, or with `BUILD_WITH=zig`
   - **The two methods do not produce the same artifact.** Zig's linker does not advertise `-static-pie`, so rustc falls back to `-static` with only a warning: still fully static, but not position-independent. Prefer the container path for anything you ship
   - Checks the result with `validate/artifact.sh` rather than assuming the flags took
-  - TLS is rustls with the `ring` provider (no vendored OpenSSL, no C toolchain)
+  - TLS is rustls with the `ring` provider (no OpenSSL, `cmake` or NASM)
   - Under the zig path, exports `AR="zig ar"` / `RANLIB="zig ranlib"` so jemalloc's C build archives correctly — without this, macOS's native `ranlib` silently produces an empty `libjemalloc.a` (it can't parse the ELF objects Zig's cross-compiler emits), and the failure only surfaces later as `undefined symbol: mallocx`/`mallctl` at link time. See [docs/BUILDING.md](../docs/BUILDING.md) for the full explanation
 - **Usage**:
   ```bash
@@ -67,7 +60,7 @@ debugging; use the pipeline for releases.
 - **Usage**:
   ```bash
   ./scripts/build/docker-push.sh               # Build + push latest
-  ./scripts/build/docker-push.sh 0.3.0         # Build + push version tag
+  ./scripts/build/docker-push.sh 0.3.11        # Build + push version tag
   ./scripts/build/docker-push.sh --no-push     # Build both platforms, no push
   ```
 - **Audience**: DevOps, release engineers, CI/CD
@@ -86,15 +79,23 @@ debugging; use the pipeline for releases.
   ./scripts/build/build-packages.sh amd64 arm64  # Build both
   ```
 - **Outputs**: Binary, DEB package, RPM package
+- **Prerequisite**: the buildx builder it uses, once per machine:
+  `docker buildx create --name cameo-builder --driver docker-container`
 - **Audience**: DevOps, release engineers
+
+#### `windows-release.ps1`, `build-msi.ps1`
+**Purpose**: Build, test and package on the Windows machine: `cameodb.exe`, the installer and the record the
+release checks. See [Building the Windows installer](../docs/BUILDING.md#building-the-windows-installer-msi).
 
 ### 🔒 `security/` - Security and Compliance
 
 #### `generate-sbom.sh`
 **Purpose**: Generate Software Bill of Materials (SBOM) for supply chain security
 - **Features**:
-  - SPDX 2.3 and CycloneDX 1.5 formats
-  - Scan from Docker image, native binary, or source code
+  - SPDX and CycloneDX formats
+  - Scan from source code, a Docker image or a binary. Only the source lists the Rust packages: the binary
+    carries no list of what it was built from
+  - A release makes its own, with `release/sbom.sh`
   - Configurable output directory
 - **Usage**:
   ```bash
@@ -119,10 +120,10 @@ debugging; use the pipeline for releases.
 - **Audience**: New developers, CI/CD systems
 
 #### `init-cluster.sh [port]`
-**Purpose**: Initialize development cluster with sample data and shards
+**Purpose**: Start one node on this machine with sample data in it. For a cluster of several nodes, use
+`docker/docker-compose-cluster.yml`
 - **Features**:
-  - Creates sample shards with realistic data
-  - Validates CameoDB startup and data ingestion
+  - Builds and starts the node, and loads sample documents
   - Interactive mode - keeps CameoDB running until Ctrl+C
 - **Usage**: 
   ```bash
@@ -152,15 +153,10 @@ debugging; use the pipeline for releases.
 ### 🧪 `testing/` - Testing and Validation
 
 #### `test-api.sh`
-**Purpose**: Comprehensive API endpoint testing
-- **Features**:
-  - Tests all HTTP endpoints (health, search, write, stream)
-  - JSON response validation
-  - Automatic CameoDB startup and cleanup
-  - NDJSON streaming test with timeout
+**Purpose**: Show four requests and their answers: health, a write, a search and a stream
+- Starts a node of its own on port 9480, so no other may be running there, and stops it at the end
+- It checks nothing. The tests are `cargo test --workspace` and `validate/`
 - **Usage**: `./scripts/testing/test-api.sh`
-- **Requirements**: CameoDB must be running or script will start it
-- **Audience**: Developers, QA, CI/CD pipelines
 
 #### `load-test.sh [port] [users] [requests_per_user]` — ⚠️ smoke test only
 **Purpose**: Rough concurrent-load smoke test
@@ -188,7 +184,14 @@ debugging; use the pipeline for releases.
   of the client SDK
 - **Audience**: Performance engineers, DevOps
 
-### 📊 `data/` - Data Management
+### ✅ `validate/` - The gate
+
+**Purpose**: Drives a real node through what unit tests cannot show: posture, authentication, keys, TLS, the
+built binary, and a cluster of two to nine nodes in containers
+- **Usage**: `./scripts/validate/all.sh`, or a suite by name; `./scripts/validate/cluster.sh` on its own
+- **Details**: [validate/README.md](validate/README.md)
+
+### 📊 `examples/data/` - Sample data
 
 #### `sample-data.sh [port] [index] [count]`
 **Purpose**: Generate realistic sample data for development and testing
@@ -208,20 +211,16 @@ debugging; use the pipeline for releases.
 ### 🔧 `ops/` - Operations and Monitoring
 
 #### `health-check.sh [port] [timeout]`
-**Purpose**: Comprehensive health monitoring and diagnostics
-- **Features**:
-  - CameoDB connectivity and response time testing
-  - API endpoint validation (search, write, stream, health)
-  - Performance metrics and memory usage monitoring
-  - Colored output with clear status indicators
-  - Overall health assessment with exit codes
+**Purpose**: A quick look at a node on this machine: health, a write, a search and a stream, with their times
+- **It writes**: every run adds one document to the index `healthcheck`. For monitoring, poll
+  `GET /_cluster/health` instead, which writes nothing and needs no key
+- It sends no API key, so with authentication on only the health part works
 - **Usage**:
   ```bash
   ./scripts/ops/health-check.sh         # Default port 9480, 10s timeout
   ./scripts/ops/health-check.sh 8080 5  # Port 8080, 5s timeout
   ```
-- **Exit Codes**: 0 = healthy, 1 = degraded
-- **Audience**: DevOps, monitoring systems, production operations
+- **Exit Codes**: 0 = healthy, 1 = degraded or not reachable
 
 #### `key-digest.sh <key-file>`
 **Purpose**: Print the `sha256:<hex>` digest of an API key file, for `key_hash` or
@@ -240,12 +239,18 @@ body-only digest, once, on the node — matched by digest, not by file name
 - **Usage**: `sudo ./scripts/ops/key-rehash.sh --write /root/cameodb-keys && sudo systemctl reload cameodb`
 - **Audience**: operators upgrading a node whose keys are configured by `key_hash_file`
 
+#### `retention-prune.sh <command>`
+**Purpose**: Delete documents older than a date, in steps that can be checked: `count`, `select` to a file,
+`review` the file, `delete` (a dry run unless `--execute`)
+- Set `CAMEODB_URL`, `INDEX` and `FIELD`: the defaults belong to the deployment it was written for
+- **Usage**: `CAMEODB_URL=http://localhost:9480 INDEX=logs FIELD=created ./scripts/ops/retention-prune.sh count --months 6`
+
 ## Utility Scripts
 
 ### `setup/dev-info.sh`
 **Purpose**: Quick project overview and script documentation
 - **Features**:
-  - Lists all available scripts with descriptions
+  - Lists the scripts most used in development
   - Shows current project build status
   - Displays CameoDB running status  
   - Quick start guide and documentation links
@@ -256,49 +261,27 @@ body-only digest, once, on the node — matched by digest, not by file name
 
 ### Running Scripts
 
-**Scripts in `build/` and `security/`** can be run from any directory (auto-detect project root):
-
-```bash
-# ✅ Works from anywhere
-./scripts/build/docker-push.sh
-./scripts/security/generate-sbom.sh
-```
-
-**All other scripts** must be run from the **workspace root directory**:
-
-```bash
-# ✅ Correct - from workspace root
-./scripts/testing/test-api.sh
-./scripts/setup/install-deps.sh
-
-# ❌ Wrong - from scripts directory
-cd scripts && ./testing/test-api.sh
-```
+Run them from the **root of the repository**. Those in `build/`, `release/`, `security/` and `validate/`,
+`setup/install-deps.sh` and `setup/config-manager.sh` find it themselves and work from anywhere.
 
 ### Common Workflows
 
 #### New Developer Setup
 ```bash
-./scripts/setup/install-deps.sh     # Install dependencies
+./scripts/setup/install-deps.sh     # Check the machine, say what is missing
 cargo build --release               # Build project
-./scripts/setup/init-cluster.sh     # Start with sample data
-./scripts/testing/test-api.sh       # Validate installation
+./scripts/setup/init-cluster.sh     # Start a node with sample data; Ctrl+C stops it
 ```
 
 #### Development Testing
 ```bash
-./examples/data/sample-data.sh       # Load test data
-cargo run -p bench -- --duration 30  # Performance testing (percentiles)
-./scripts/ops/health-check.sh       # System health
+cargo test --workspace               # Unit and integration tests
+./scripts/validate/all.sh            # The gate, against the built binary
+./examples/data/sample-data.sh       # Load test data into a running node
+cargo run --release -p bench -- --duration 30  # Performance (percentiles)
 ```
 
-#### CI/CD Integration
-```bash
-./scripts/setup/install-deps.sh     # Environment setup
-cargo test --workspace              # Unit tests
-./scripts/testing/test-api.sh       # Integration tests
-./scripts/ops/health-check.sh       # Health validation
-```
+CI runs the `deps` and `unit` suites of `validate/`; the rest is run by hand before a release.
 
 ## Dependency and Toolchain Updates
 
@@ -443,12 +426,15 @@ is the documented zigbuild limitation, and it is why `release/build.sh` refuses
 - **Sample Data**: 100 documents
 
 ### Environment Variables
-Scripts respect these environment variables when available:
-- `CAMEODB_PORT`: Default CameoDB port
-- `CAMEODB_HOST`: Default CameoDB host (default: localhost)
+The scripts in `testing/` and `health-check.sh` reach a node on localhost, on port 9480 or the port given as
+their first argument. These variables are read by some of the others:
+- `CAMEODB_BIN`: the binary the validation suite tests (default: the release build)
+- `CAMEODB_CA_CERT`: a CA certificate the Docker builds trust, for a network that intercepts TLS
+- `CLUSTER_SIZE` and the other `CLUSTER_…` settings of the cluster suite, listed at the head of
+  [validate/cluster.sh](validate/cluster.sh)
 
 ### Data Directories
-- **Production Data**: `./data/cameodb/` (git-ignored, created at runtime)
+- **A node run from the checkout**: `./data/cameodb/` (git-ignored, created at runtime); the packages use `/var/lib/cameodb`
 - **Test Data**: `/tmp/cameodb_tests/` (temporary, auto-cleanup with UUID isolation)
 
 ## Contributing
@@ -485,13 +471,13 @@ Scripts respect these environment variables when available:
 ## Requirements
 
 ### System Dependencies
-- **Bash**: Version 4.0+ (most scripts)
+- **Bash**: 3.2 or later, so the one macOS ships is enough
 - **curl**: HTTP client for API interactions
 - **jq**: JSON processing and validation
 - **timeout**: Command execution limits (GNU coreutils)
 
 ### CameoDB Dependencies
-- **Rust Toolchain**: the release `rust-toolchain.toml` pins, which rustup installs on first use in the repo (1.85 is the Rust 2024 Edition floor `scripts/setup/install-deps.sh` enforces)
+- **Rust Toolchain**: the release `rust-toolchain.toml` pins, which rustup installs on first use in the repo
 - **CameoDB Project**: Must be built (`cargo build --release`)
 
 ### Development Tools (Optional)
@@ -539,43 +525,29 @@ which skips WAL drain and clean shutdown. The packaged unit
 (`/usr/lib/systemd/system/cameodb.service` on RPM distros, `/lib/systemd/system/` on DEB)
 ships without `MemoryHigh`/`MemoryMax` for that reason — add them per-host.
 
-**Production unit for a memory-boxed deployment** (edit the installed unit, or prefer a
-drop-in via `sudo systemctl edit cameodb.service` so package upgrades don't clobber it):
+**A drop-in for a memory-boxed deployment**, with `sudo systemctl edit cameodb.service`, so the packaged unit
+stays as it is and a package upgrade does not undo it. It holds only what it changes: a second `ExecStart`
+there would stop the unit from starting.
 
 ```ini
-[Unit]
-Description=CameoDB Database Server
-After=network.target
-
 [Service]
-Type=simple
 MemoryHigh=140G
 MemoryMax=160G
 Environment=MALLOC_CONF=background_thread:true,percpu_arena:percpu,oversize_threshold:0,dirty_decay_ms:1000,muzzy_decay_ms:0
-ExecStartPre=/usr/local/bin/cameodb check-config --config /etc/cameodb/cameodb.toml --allow-unauthenticated
-ExecStart=/usr/local/bin/cameodb --config /etc/cameodb/cameodb.toml
-Restart=on-failure
-User=cameodb
-Group=cameodb
-ProtectSystem=full
-PrivateTmp=true
-
-[Install]
-WantedBy=multi-user.target
 ```
 
 **What each line does:**
 - `MemoryHigh=140G` — cgroup throttle: the kernel reclaims pages rather than killing.
   First line of defense; set to the steady-state RSS you expect from the `[search]` budgets.
-- `MemoryMax=160G` — hard ceiling. systemd sends **SIGTERM** (graceful drain, WAL flush,
-  clean restart) instead of the kernel's SIGKILL. Set above `MemoryHigh` to leave a
-  throttle band before the kill.
+- `MemoryMax=160G` — hard ceiling. Above it the kernel kills the service at once, with no drain; what the
+  limit buys is that nothing else on the host is killed for it. Set it above `MemoryHigh`, which is the one
+  that keeps the node alive, to leave room for the throttle to work.
 - `dirty_decay_ms:1000` (down from the default 2000) — returns dirty jemalloc pages to the
   OS faster. Matters on hosts with many cores: `percpu_arena:percpu` creates one arena per
   CPU, and each retains dirty pages for `dirty_decay_ms`. On a 64-core box the default
   2000 ms can retain 10-20 GB across arenas during bulk indexing.
-- `ExecStartPre=... check-config` — refuses to start in a posture the config does not
-  satisfy, before the port opens. Do not drop this when editing the unit.
+- `ExecStartPre=... check-config`, in the packaged unit — refuses to start in a posture the config does not
+  satisfy, before the port opens. Keep it if you replace the unit.
 - `--allow-unauthenticated` on that line — the packaged config has `[security] enabled =
   false`, which `check-config` fails on purpose so a deploy step catches an open node; the
   node itself is meant to start in that state. Without the flag the `ExecStartPre` would
@@ -588,8 +560,8 @@ WantedBy=multi-user.target
 but below physical RAM minus OS/page-cache headroom. With 16 shards at
 `indexer_memory_max_mb = 2048` and `total_memory_limit_mb = 96000`, steady-state during
 bulk load is ~70-90 GB; `MemoryHigh=140G` / `MemoryMax=160G` on a 187 GB host leaves
-headroom for spikes, page cache, and the OS. With 0 swap, there is no cushion — the
-ceiling is the only thing between a spike and SIGKILL.
+headroom for spikes, page cache, and the OS. With 0 swap, there is no cushion: the band
+between the two is all a spike has.
 
 **Apply and verify:**
 ```bash

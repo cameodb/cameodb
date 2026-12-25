@@ -7,7 +7,8 @@ libgcc to match on the host. It runs on `gcr.io/distroless/static`, which contai
 but the binary.
 
 ```bash
-./scripts/build/build-musl.sh                  # release, x86_64
+./scripts/build/build-musl.sh                  # release, this machine's architecture
+./scripts/build/build-musl.sh release x86_64
 ./scripts/build/build-musl.sh release aarch64
 ./scripts/build/build-musl.sh release both
 ```
@@ -16,7 +17,7 @@ The script picks a build method, then checks the artifact it produced:
 
 | Method | When | Result |
 |---|---|---|
-| **container** | Docker available (the default) | static-pie on x86_64, RELRO, BIND_NOW. Same toolchain the `Dockerfile` uses, so it matches the published image |
+| **container** | Docker available (the default) | static-pie on x86_64, RELRO, BIND_NOW. Same compiler as the published image, which has a build profile and flags of its own |
 | **zigbuild** | no Docker, or `BUILD_WITH=zig` | fully static, but **not PIE on either architecture** |
 
 Prefer the container path for anything you ship. Zig's linker does not advertise
@@ -70,8 +71,8 @@ the finished binary is copied back out.
 
 Zig's C compiler provides a complete libc implementation compatible with musl, avoiding the
 glibc symbol issues of traditional cross-compilation, and it cross-compiles from macOS with
-no Linux toolchain installed. TLS is rustls with the `ring` provider, so no C toolchain or
-vendored OpenSSL is involved either way.
+no Linux toolchain installed. TLS is rustls with the `ring` provider: no OpenSSL, `cmake` or NASM
+either way, only the C compiler `ring` builds its assembly with.
 
 > **⚠️ If you run `cargo zigbuild` directly instead of the script**, you must export `AR="zig ar"` and `RANLIB="zig ranlib"` first. Any target using `target_env = "musl"` pulls in `tikv-jemallocator`/`tikv-jemalloc-sys`, which compile jemalloc's C sources via `configure`/`make`. That build step never sets `AR`/`RANLIB` itself, so without the exports it silently falls back to macOS's native `ar`/`ranlib`. Those tools don't understand the ELF `.o` files Zig's cross-compiler produces — `ranlib` prints `warning: archive member '...' not a mach-o file` and drops every unrecognized member while rebuilding the archive's symbol index, leaving a valid but **empty** `libjemalloc.a` (just a `__.SYMDEF` header, no object code). The failure only shows up later, at link time, as `undefined symbol: mallocx` / `rallocx` / `sdallocx` / `mallctl` — misleading because the actual defect is in an archiving step several layers upstream of the link error.
 >
@@ -97,7 +98,7 @@ there is no OpenSSL path to select and nothing to vendor.
 
 ## Building for native macOS/Linux (glibc)
 
-For local development on macOS/Linux (system TLS):
+For local development on macOS/Linux:
 
 ```bash
 cargo build --release
@@ -375,20 +376,9 @@ This indicates the C++ compiler isn't in PATH. Use Developer Command Prompt or e
 
 If you experience text appearing far to the right and then jumping to the correct position in the interactive client shell on Windows PowerShell:
 
-1. **Cause**: Windows PowerShell has issues with ANSI escape codes in colored prompts, causing cursor positioning problems
-2. **Solution**: The code automatically detects Windows and uses:
-   - Plain text prompts (no colors) on Windows to avoid ANSI escape code issues
-   - Simplified Rustyline configuration for better Windows compatibility
-3. **Result**: Windows users get a clean `cameodb@localhost ▶ ` prompt without cursor positioning issues
-4. **Alternative terminals**: For colored prompts, consider using:
-   - Windows Terminal (recommended for best experience)
-   - Git Bash
-   - WSL2 terminal
-5. **PowerShell-specific**: If you want colored prompts in PowerShell, try:
-   ```powershell
-   # Use Windows Terminal or update PowerShell to latest version
-   winget install Microsoft.WindowsTerminal
-   ```
+Windows PowerShell places the cursor wrongly after a colored prompt, so a Windows build always shows the plain
+prompt `cameodb@localhost ▶ `, in every terminal. If you still see it, the binary predates this. The colored
+prompt is there in the Linux binary, under WSL2.
 
 ### Cross-compilation to Windows from macOS/Linux
 
@@ -438,18 +428,17 @@ cargo build --release --target x86_64-pc-windows-msvc
 
 - TLS is rustls with the `ring` provider on every platform; there are no TLS feature flags to choose
 - Outbound HTTPS verifies against the Windows certificate store via `rustls-platform-verifier`
-- No C toolchain is involved, so a Windows cross-build needs nothing extra for TLS
+- A Windows cross-build needs nothing for TLS beyond the C compiler it has anyway
 
 ### Windows-specific Considerations
 
-- **Console Window**: Use `windows-subsystem = "windows"` in Cargo.toml for GUI applications
 - **Path Separators**: Rust handles path separators automatically
 - **Permissions**: Windows uses ACLs instead of Unix permissions
-- **Services**: For Windows service deployment, consider additional service-specific configuration
+- **Services**: The installer sets up a Windows service, which runs `cameodb service run`; see [Building the Windows installer](#building-the-windows-installer-msi)
 - **Signal Handling**: The application uses cross-platform signal handling:
   - Ctrl+C (SIGINT) works on all platforms
   - SIGTERM (systemctl stop) is only available on Unix systems
-  - On Windows, only Ctrl+C shutdown is supported
+  - On Windows, closing the console, a system shutdown and stopping the service shut the node down cleanly too
 - **Network Bindings**: Windows may require administrator privileges for ports below 1024
 
 ## Docker builds
@@ -479,35 +468,28 @@ The secret is mounted into the build stage only and never reaches the runtime im
 does this for you: `docker compose build` reads `CAMEODB_CA_CERT` and defaults it to
 `/dev/null`.
 
-### Native (glibc) image (Apple Silicon host)
+### glibc image
 
-Uses host glibc toolchain; no Zig/OpenSSL vendoring needed:
+Links the image's own glibc, for the platform of the host:
 
 ```bash
 docker build \
   --build-arg TARGET_ABI=gnu \
-  --build-arg USE_ZIG=false \
   -t cameodb:latest \
   --secret id=corporate-ca,src=$CAMEODB_CA_CERT \
   .
 ```
 
-### Musl (static) image with Zig
-
-Builds a static musl binary using Zig’s C toolchain; TLS is rustls, so nothing is vendored:
+### musl (static) image, the default
 
 ```bash
 docker build \
-  --build-arg TARGET_ABI=musl \
-  --build-arg USE_ZIG=true \
   -t cameodb:latest \
   --secret id=corporate-ca,src=$CAMEODB_CA_CERT \
   .
 ```
 
-**When to choose which:**
-- Use **native/glibc** for typical container runtimes where glibc is available.
-- Use **musl** when you need a fully static binary or strict MUSL environments.
+The published image is the musl one: a fully static binary on a base that holds nothing else.
 
 ### Local development build
 
@@ -535,14 +517,13 @@ The Dockerfile builds secure, non-root Docker images for both `amd64` and `arm64
 - **✅ Multi-architecture**: Supports `linux/amd64` and `linux/arm64`
 - **✅ Static musl builds**: Fully static binaries for portability
 - **✅ Distroless runtime**: Minimal attack surface, no shell
-- **✅ Pure-Rust TLS**: rustls with the `ring` provider; no OpenSSL to vendor or link
+- **✅ TLS without OpenSSL**: rustls with the `ring` provider
 
 #### Build Configuration:
 
 ```dockerfile
 # Default to musl for static linking
 ARG TARGET_ABI=musl
-ARG USE_ZIG=false
 
 # Use distroless nonroot base images
 FROM gcr.io/distroless/static:nonroot AS runtime-musl
@@ -559,6 +540,10 @@ COPY --from=builder --chown=nonroot:nonroot /src/cameodb /usr/local/bin/cameodb
 
 **Multi-arch build (recommended):**
 ```bash
+# Once per machine; docker-push.sh does this itself
+docker buildx inspect cameo-builder >/dev/null 2>&1 || \
+  docker buildx create --name cameo-builder --driver docker-container
+
 docker buildx build \
   --builder cameo-builder \
   --platform linux/amd64,linux/arm64 \
@@ -580,11 +565,10 @@ docker build \
 
 #### Build Options:
 
-| TARGET_ABI | USE_ZIG | Result |
-|------------|---------|--------|
-| `musl` | `false` (default) | Static musl with musl-gcc |
-| `musl` | `true` | Static musl with Zig toolchain |
-| `gnu` | `false` | Dynamic glibc build |
+| TARGET_ABI | Result |
+|------------|--------|
+| `musl` (default) | Static musl with musl-gcc |
+| `gnu` | Dynamic glibc build |
 
 #### Why This Configuration:
 
@@ -592,14 +576,14 @@ docker build \
 - **Distroless base**: Minimal runtime, no package manager or shell
 - **Static linking**: No runtime dependencies, works across Linux distributions
 - **Multi-arch**: Single image supports both Intel and ARM platforms
-- **Pure-Rust TLS**: rustls with the `ring` provider; no external TLS library dependencies
+- **TLS without OpenSSL**: rustls with the `ring` provider; no external TLS library
 
 #### Verification:
 
 ```bash
-# Verify non-root execution
-docker run --rm --entrypoint id goranc/cameodb:latest
-# Expected: uid=65532(nonroot) gid=65532(nonroot)
+# Verify non-root execution (the image has no shell and no `id` to run)
+docker image inspect --format '{{.Config.User}}' goranc/cameodb:latest
+# Expected: nonroot:nonroot
 
 # Test binary functionality
 docker run --rm goranc/cameodb:latest --version
@@ -608,45 +592,6 @@ docker run --rm goranc/cameodb:latest --version
 docker run --rm --platform linux/amd64 goranc/cameodb:latest --version
 docker run --rm --platform linux/arm64 goranc/cameodb:latest --version
 ```
-
-#### Recent Fixes (Non-Root Issue Resolution):
-
-**Problem**: Previously, `amd64` images were running as root while `arm64` correctly ran as non-root.
-
-**Root Causes Fixed**:
-1. **Ring crate Zig dependency**: Environment variables for Zig were being set unconditionally, forcing `ring` crate to use non-existent `zig` compiler
-2. **Missing USER instruction**: When using variable `FROM runtime-${TARGET_ABI}`, the USER from base distroless images wasn't being inherited
-3. **Cross-compilation linker**: `arm64` musl builds needed proper `musl-gcc` configuration
-
-**Solutions Applied**:
-```dockerfile
-# 1. Conditional Zig environment variables (only when USE_ZIG=true)
-if [ "${USE_ZIG}" = "true" ] && [ "${TARGETARCH}" = "amd64" ]; then
-    export CC_x86_64_unknown_linux_musl="zig cc -target x86_64-linux-musl"
-    export AR_x86_64_unknown_linux_musl="zig ar"
-    export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER="zig"
-fi
-
-# 2. Explicit USER instruction for non-root execution
-USER nonroot:nonroot
-
-# 3. Proper musl-gcc configuration for arm64
-[target.aarch64-unknown-linux-musl]
-linker = "musl-gcc"
-rustflags = [
-    "-C", "target-feature=+crt-static",
-    "-C", "relocation-model=pie",
-    "-C", "relro-level=full", 
-    "-C", "link-arg=-pie",
-    "-C", "link-arg=-static",
-    "-C", "link-arg=-Wl,-z,now",
-    "-C", "link-arg=-Wl,-z,relro",
-    "-C", "link-arg=-fstack-protector-strong",
-    "-C", "link-arg=-D_FORTIFY_SOURCE=2"
-]
-```
-
-**Result**: Both architectures now consistently run as non-root user with secure, static binaries.
 
 ## Troubleshooting
 
@@ -693,6 +638,10 @@ cargo install cargo-zigbuild
 
 # Install cargo-generate-rpm for RPM package generation
 cargo install cargo-generate-rpm
+
+# For a native build on Linux: the target and its C compiler
+rustup target add x86_64-unknown-linux-musl
+sudo apt-get install -y musl-tools
 ```
 
 ### Build RPM Package
@@ -708,8 +657,7 @@ cargo build --release --target x86_64-unknown-linux-musl
 
 # Generate RPM package (run from project root directory)
 cargo generate-rpm -p crates/server --target x86_64-unknown-linux-musl --auto-req disabled \
-  -o target/x86_64-unknown-linux-musl/release/cameodb-${VERSION}-1.x86_64.rpm \
-  --set-metadata 'package.name="cameodb"'
+  -o target/x86_64-unknown-linux-musl/release/cameodb-${VERSION}-1.x86_64.rpm
 ```
 
 **Option 2: Cross-compilation with cargo-zigbuild (supports hardening)**
@@ -728,8 +676,7 @@ cargo zigbuild --release --target x86_64-unknown-linux-musl --no-default-feature
 
 # Generate RPM package with standard naming (run from project root directory)
 cargo generate-rpm -p crates/server --target x86_64-unknown-linux-musl --auto-req disabled \
-  -o target/x86_64-unknown-linux-musl/release/cameodb-${VERSION}-1.x86_64.rpm \
-  --set-metadata 'package.name="cameodb"'
+  -o target/x86_64-unknown-linux-musl/release/cameodb-${VERSION}-1.x86_64.rpm
 
 # The RPM package will be available at:
 # target/x86_64-unknown-linux-musl/release/cameodb-${VERSION}-1.x86_64.rpm
@@ -744,7 +691,7 @@ cargo install cargo-deb
 # This avoids Zig cross-compilation issues with C dependencies
 # IMPORTANT: Use --platform linux/amd64 to get x86_64 container (not ARM64)
 # Use pre-built builder image (dependencies pre-installed)
-# Build the builder image once:
+# Build the builder image once (create the cameo-builder builder first, as under Docker builds above):
 docker buildx build --platform linux/amd64 \
   --builder cameo-builder \
   --load \
@@ -795,8 +742,9 @@ The `build-packages.sh` script provides:
 
 **Prerequisites for build-packages.sh:**
 ```bash
-# Ensure Docker buildx builder is running
-docker buildx ls
+# The builder the script uses; it does not create it
+docker buildx inspect cameo-builder >/dev/null 2>&1 || \
+  docker buildx create --name cameo-builder --driver docker-container
 ```
 
 ### Signing Release Artifacts
@@ -839,8 +787,6 @@ cosign verify-blob \
   cameodb
 ```
 
-If you need legacy `.sig`/`.cert` files instead, add `--legacy-signatures` (or set `COSIGN_EXPERIMENTAL=0`) and keep the previous `--output-signature` / `--output-certificate` flags.
-
 **Note**: Two approaches for hardening flags:
 1. **Pre-configured**: Hardening flags are set in `.cargo/config.toml` and applied automatically
 2. **Explicit override**: Use `RUSTFLAGS="..."` to override or customize flags as shown above
@@ -858,11 +804,11 @@ Hardening flags explained:
 - Both cargo build and cargo-zigbuild support these rustc-native flags
 
 **Windows Hardening** (when building for Windows targets):
-- `/SDL` enables Security Development Lifecycle checks (equivalent to VS /SDL)
+- `-C target-feature=+crt-static` links the C runtime in, so no redistributable is needed
 - `/DYNAMICBASE` enables ASLR (Address Space Layout Randomization)
 - `/HIGHENTROPYVA` enables 64-bit ASLR with high entropy
 - `/NXCOMPAT` enables DEP (Data Execution Prevention)
-- `/GUARD:CF` enables Control Flow Guard
+- `/GUARD:CF` and `-C control-flow-guard` enable Control Flow Guard
 
 **Verification**: 
 - For dynamic binaries (gnu): `file` shows "pie executable"
@@ -878,6 +824,7 @@ Hardening flags explained:
 - **User/Group**: `cameodb` (created automatically during install)
 - **Data Directory**: `/var/lib/cameodb` (created with proper permissions)
 - **Key digests**: `/etc/cameodb/keys` (`root:cameodb`, `0750`; for `key_hash_file`)
+- **Managed keys**: `/etc/cameodb/keys.d` (`cameodb:cameodb`, `0750`; for `[security.managed_files]`)
 - **Log directory**: `/var/log/cameodb` (`cameodb:cameodb`, `0750`; for `[logging]` and the audit file)
 
 ### DEB Package Contents
@@ -888,6 +835,7 @@ Hardening flags explained:
 - **User/Group**: `cameodb` (created automatically during install)
 - **Data Directory**: `/var/lib/cameodb` (created with proper permissions)
 - **Key digests**: `/etc/cameodb/keys` (`root:cameodb`, `0750`; for `key_hash_file`)
+- **Managed keys**: `/etc/cameodb/keys.d` (`cameodb:cameodb`, `0750`; for `[security.managed_files]`)
 - **Log directory**: `/var/log/cameodb` (`cameodb:cameodb`, `0750`; for `[logging]` and the audit file)
 
 ### Installation on Target System
@@ -920,13 +868,9 @@ dpkg -c cameodb_${VERSION}_amd64.deb
 # Install the DEB package
 sudo dpkg -i cameodb_${VERSION}_amd64.deb
 
-# Start and enable the service
-sudo systemctl daemon-reload
-sudo systemctl enable cameodb
-sudo systemctl start cameodb
-```
-# Check status
+# The package has enabled the service and started it; check it
 sudo systemctl status cameodb
+```
 
 ---
 

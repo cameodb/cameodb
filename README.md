@@ -3,7 +3,7 @@
   <p><strong>The Precision Layer between Data and AI</strong></p>
   <p>An MCP search database: full-text, key-value and documents in one Rust binary.</p>
 
-  [![Rust](https://img.shields.io/badge/rust-1.85%2B-blue.svg)](https://www.rust-lang.org)
+  [![Rust](https://img.shields.io/badge/rust-1.99.1_(pinned)-blue.svg)](https://www.rust-lang.org)
   [![License](https://img.shields.io/badge/license-Apache--2.0_%2F_MIT_%2F_FSL--1.1-green.svg)](LICENSE)
 </div>
 
@@ -25,7 +25,7 @@ Stop paying tokens for fields the model never needed. CameoDB projects inside th
 
 CameoDB writes a value once, not once per feature that reads it. A document's key is stored as the key and is not repeated in its body, and a [ghost field](docs/API_REFERENCE.md) searches one stored text through as many analyzers as it needs instead of keeping a copy per stemmed column. The document body and its search index are both kept; what the engine avoids is multiplying copies of the same text, which matters most for long, multilingual fields.
 
-Built on the **Kameo** actor framework and **Tokio**, CameoDB is also decentralized and leaderless: full-text search runs across distributed nodes without the overhead of a central master.
+Built on the **Kameo** actor framework and **Tokio**, CameoDB is also decentralized and leaderless: full-text search runs across distributed nodes without the overhead of a central master. Each document is held by one node; there is no replication yet. While a node is down, writes to its shards answer `503`, and searches answer from the other nodes and say which shards are missing.
 
 ## 🚀 Key Features
 
@@ -34,19 +34,19 @@ Built on the **Kameo** actor framework and **Tokio**, CameoDB is also decentrali
 * **Studio, in the Binary:** A browser workbench the node serves itself at `/studio/`: search and filter an index, read records, look through schemas, watch load, memory and storage, and edit what AI agents are told over MCP. It holds no data and asks for a key where the node does, and you can give it your own look, in Studio itself or with `cameodb studio`. See [Studio](docs/CONFIGURATION.md#studio-studio).
 * **Lean Context by Design:** Field projection on the shard that holds the document, and hits sized for their reader (below), so a response carries what the model asked for and nothing it has to pay tokens to skip.
 * **Each Value Stored Once:** A document's key is not repeated in its body, and ghost fields (below) search one stored text through as many analyzers as needed without storing it again, so a multilingual text is kept once rather than once per stemmed column.
-* **Decentralized Topology:** Zero master nodes. Utilizes Consistent Hashing and a custom Kademlia DHT behavior for seamless peer discovery and routing.
-* **Supervised Smart Commits:** Intelligently batches writes with micro-second precision to optimize throughput while maintaining strict crash durability.
-* **Tiered Cache Sizing:** Dynamically budgets memory across active shards based on system RAM to ensure steady-state operational safety.
+* **Decentralized Topology:** Zero master nodes. A consistent-hash ring decides which node holds a document, and every node routes by it; nodes find each other through Kademlia.
+* **Supervised Smart Commits:** Search commits are batched by time and by load, while each write is durable in the key-value store before it is answered.
+* **One Memory Limit:** `total_memory_limit_mb` (2 GB by default, or a share of system RAM when set to 0) covers the caches and writers of every open index, shared out by index size.
 * **Sophisticated Schema Detection:** Automatically infers and maps indices from raw data payloads via versatile columnar structural testing and verifiable format detections.
 * **Intelligent Data Loader:** Robust ingestion pipeline that transparently handles multiple formats (`CSV`, `TSV`, `JSON`, `JSONL`/`NDJSON`) and on-the-fly decompression (`Gzip`, `Zip`). It supports loading from local disk, mounted network paths, and directly streaming from HTTP(S) endpoints.
-* **Language-Aware Search:** Each text field names its analyzer, so a query for one form of a word finds the others: Snowball stemmers for English, Italian, German, French, Spanish and Portuguese (Italian and Portuguese with steps of our own that bring together the plurals and feminines Snowball leaves apart, `it_stem` and `pt_stem`; each but English also accent-insensitive, as `<lang>_stem_fold`, with `de_stem_fold` reading `ae`/`oe`/`ue` as umlauts), and a Croatian dictionary lemmatizer of our own (`hr_stem`, and `hr_stem_fold` for queries typed without diacritics), built from a CC0 corpus of 3 billion words, which reads Serbian Cyrillic as Latin. See [Tokenizers](docs/API_REFERENCE.md) and [tools/hr-lexicon](tools/hr-lexicon/README.md).
+* **Language-Aware Search:** Each text field names its analyzer, so a query for one form of a word finds the others: Snowball stemmers for English, Italian, German, French, Spanish and Portuguese (Italian and Portuguese with steps of our own that bring together the plurals and feminines Snowball leaves apart, `it_stem` and `pt_stem`; each but English also accent-insensitive, as `<lang>_stem_fold`, with `de_stem_fold` reading `ae`/`oe`/`ue` as umlauts), and a Croatian dictionary lemmatizer of our own (`hr_stem`, and `hr_stem_fold` for queries typed without diacritics), built from a CC0 corpus of 3 billion words, which reads Serbian Cyrillic as Latin. Chinese, Japanese and Korean are searched by character pairs (`cjk`, `cjk_fold` and the `_ja`/`_ko` variants), and source code by its identifiers and their parts (`code`, `code_ident`, `code_stem`). See [Tokenizers](docs/API_REFERENCE.md) and [tools/hr-lexicon](tools/hr-lexicon/README.md).
 * **Ghost Fields:** One stored text, searched through as many analyzers as it needs. A ghost field is a search column filled from another field — for every document, or for those whose language field says `en` — and never stored, so a multilingual text is kept once rather than once per stemmed column.
 * **Hits Sized for Their Reader:** One field of a threat-intelligence record can hold hundreds of thousands of addresses, so each array in a hit is capped (1000 elements by default) and the hit says what it lost in `_truncated_arrays`. A cut array leads with the elements the query matched, their stored positions in `_matched_elements`, so the evidence for a hit is in the hit however long the field.
 * **Consistent Crash Recovery:** Guarantees data consistency during startup by automatically recovering and syncing uncommitted records from the ACID datastore (KV) into the search index.
 * **Graceful Shutdowns:** Multi-phase process ensuring zero WAL replay on clean reboots.
 * **Contained Faults:** A panic fails one request rather than the process — caught at the read pool, the per-index write guard, the request handler and index warming. A writer thread that dies is respawned over the same store, and `/_cluster/health` turns red for a node whose data path has stopped serving (a dead or wedged writer, a wedged read pool) even while the cluster still calls itself green.
-* **Production Memory Management:** Jemalloc allocator with per-CPU arenas, background purge threads, and runtime admin endpoints for memory diagnostics and manual intervention.
-* **Writer Core Pinning:** Optional CPU core affinity for shard writer threads to improve cache locality and reduce scheduling jitter on the write hot path.
+* **Production Memory Management:** Jemalloc on Linux, with per-CPU arenas and background purging turned on by the packaged systemd unit, and admin endpoints for memory diagnostics and manual intervention.
+* **Writer Core Pinning:** CPU core affinity for shard writer threads (on by default where the system supports it, which macOS does not) to improve cache locality and reduce scheduling jitter on the write hot path.
 * **TLS/HTTPS Support:** Native HTTPS support via rustls for encrypted client connections and secure API access.
 
 ## 📦 Quick Start (Docker)
@@ -54,9 +54,9 @@ Built on the **Kameo** actor framework and **Tokio**, CameoDB is also decentrali
 Get a single-node CameoDB instance up and running instantly using Docker.
 
 ```bash
-# Pre-create data directory with user permissions
+# Create the data directory, and on Linux give it to the user the container runs as
 mkdir -p $(pwd)/data/cameodb
-chown -R 65532:65532 $(pwd)/data/cameodb
+sudo chown -R 65532:65532 $(pwd)/data/cameodb
 
 # 1. Run the CameoDB Server
 docker run -d \
@@ -86,7 +86,9 @@ CameoDB supports native HTTPS via rustls for encrypted client connections. This 
 ```bash
 # Create a self-signed certificate and private key
 openssl req -x509 -newkey rsa:4096 -keyout key.pem -out cert.pem -days 365 -nodes \
-  -subj "/C=US/ST=State/L=City/O=Organization/CN=localhost"
+  -subj "/CN=localhost" \
+  -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" \
+  -addext "basicConstraints=critical,CA:FALSE"
 ```
 
 2. **Configure TLS in cameodb.toml**:
@@ -102,8 +104,8 @@ key_file = "/path/to/key.pem"
 ```
 
 Loopback, so this infers `profile = "local"` and needs nothing further. Serving TLS to
-other hosts means a non-loopback `bind_address`, which requires a declared `profile` and
-the posture that goes with it — authentication included. See
+other hosts means a non-loopback `bind_address`, which requires a declared `profile`:
+`internal`, or `external`, which also requires authentication. See
 [Security profiles](#security-profiles) below, and check any config before starting the
 node with `cameodb check-config -c cameodb.toml`.
 
@@ -118,60 +120,17 @@ cameodb
 For production deployments, use certificates from a trusted Certificate Authority (CA):
 
 1. **Obtain certificates** from Let's Encrypt, DigiCert, or your organization's CA
-2. **Configure the paths** in your `cameodb.toml`:
-```toml
-[network.http.tls]
-enabled = true
-cert_file = "/etc/letsencrypt/live/yourdomain.com/fullchain.pem"
-key_file = "/etc/letsencrypt/live/yourdomain.com/privkey.pem"
-```
+2. **Put them where the service can read them.** The packaged service runs as the user `cameodb`, which can
+   read neither `/etc/letsencrypt/live` nor a key that only root can read:
 
-### Linux System Certificate Paths
-
-For production Linux deployments, follow standard filesystem hierarchy and security practices:
-
-**Recommended directory structure:**
-```
-/etc/cameodb/certs/          # CameoDB-specific certificate directory
-├── cert.pem                 # Certificate file (644 root:root)
-├── key.pem                  # Private key file (600 root:root)
-└── ca-cert.pem              # CA certificate for client validation (644 root:root)
-```
-
-**Standard Linux certificate locations:**
-- **System-wide certificates**: `/etc/ssl/certs/` (symlinks to actual certs)
-- **Private keys**: `/etc/ssl/private/` (restricted access, 700 root:root)
-- **Let's Encrypt**: `/etc/letsencrypt/live/<domain>/`
-- **Custom applications**: `/etc/<appname>/certs/` (CameoDB approach)
-
-**Security best practices for production:**
 ```bash
-# Create certificate directory
 sudo mkdir -p /etc/cameodb/certs
-sudo chmod 755 /etc/cameodb/certs
-
-# Copy certificates with proper permissions
-sudo cp cert.pem /etc/cameodb/certs/
-sudo cp key.pem /etc/cameodb/certs/
-
-# Set restrictive permissions
-sudo chmod 644 /etc/cameodb/certs/cert.pem    # Certificate can be world-readable
-sudo chmod 600 /etc/cameodb/certs/key.pem     # Private key must be restricted
-sudo chown root:root /etc/cameodb/certs/*.pem
+sudo install -o root -g cameodb -m 644 fullchain.pem /etc/cameodb/certs/cert.pem
+sudo install -o root -g cameodb -m 640 privkey.pem   /etc/cameodb/certs/key.pem
 ```
 
-**Systemd service integration:**
-When running CameoDB as a systemd service, ensure the service user can read the certificates:
-```ini
-[Service]
-User=cameodb
-Group=cameodb
-# Add read access to certificates
-ExecStartPre=/bin/chmod 644 /etc/cameodb/certs/cert.pem
-ExecStartPre=/bin/chmod 640 /etc/cameodb/certs/key.pem
-```
+3. **Configure the paths** in `/etc/cameodb/cameodb.toml`, and restart:
 
-**Configuration with standard paths:**
 ```toml
 [network.http.tls]
 enabled = true
@@ -179,7 +138,9 @@ cert_file = "/etc/cameodb/certs/cert.pem"
 key_file = "/etc/cameodb/certs/key.pem"
 ```
 
-This approach follows the **Filesystem Hierarchy Standard (FHS)** and ensures proper isolation and security for production deployments.
+When a certificate is renewed, install the new files the same way and run `systemctl reload cameodb`: the node
+reads them again without a restart. [TLS certificate renewal](docs/CONFIGURATION.md#tls-certificate-renewal)
+has the hook for certbot.
 
 ### Client Connection with TLS
 
@@ -224,8 +185,8 @@ your writes, which is what a single combined flag did.
 
 - **Certificate Validation**: Clients validate server certificates by default. `--insecure` accepts an unverified certificate, so use it only for a certificate you issued yourself on a node you control — never to work around a validation failure you did not expect.
 - **TLS Stack**: rustls with the `ring` provider on both sides. Outbound HTTPS from the client verifies against the OS trust store (`rustls-platform-verifier`), so a corporate CA installed system-wide is honoured. No OpenSSL, vendored or otherwise.
-- **Key Permissions**: Ensure private key files have restricted permissions (`chmod 600 key.pem`).
-- **Certificate Rotation**: Update certificates before expiration; CameoDB requires restart to load new certificates.
+- **Key Permissions**: Only root and the user the node runs as should be able to read the private key.
+- **Certificate Rotation**: SIGHUP, which is what `systemctl reload cameodb` sends, reads the certificate and key again. Windows has no such signal and needs a restart.
 - **Mutual TLS (mTLS)**: Not currently supported. All client connections are accepted if the TLS handshake succeeds.
 - **Verification**: `scripts/validate/tls.sh` starts a real HTTPS listener and checks that bad certificate material fails before startup completes.
 
@@ -335,9 +296,10 @@ overwritten: the key `0600`, and the digest `0640` in the group of its directory
 packages' `/etc/cameodb/keys` the service reads it with nothing more to do:
 
 ```bash
-cameodb keygen --role writer --label team-a \
-  --key-out ~/.cameodb/team-a.key \        # for the client's --api-key-file
-  --hash-out /etc/cameodb/keys/team-a       # for the config's key_hash_file
+# --key-out is for the client's --api-key-file, --hash-out for the config's key_hash_file
+sudo cameodb keygen --role writer --label team-a \
+  --key-out /root/team-a.key \
+  --hash-out /etc/cameodb/keys/team-a
 ```
 
 ```toml
@@ -413,8 +375,9 @@ restart or a reload. See [Keys managed through the node](docs/CONFIGURATION.md#k
 the [API reference](docs/API_REFERENCE.md) and [Deployment](docs/DEPLOYMENT.md#keys-provisioned-through-the-node).
 On a cluster a change applies on the node that received it.
 
-Not yet: an MCP client presents its key as an HTTP header, so a client that cannot set one
-cannot authenticate. Every MCP tool today is a read; the capability table denies by default, so
+An MCP client presents its key as an HTTP header. One that cannot set a header signs in through OAuth, once
+`[security.oauth]` is configured: the user enters the key on a page of the node, and the client gets a
+token that can only read. See [MCP](docs/MCP.md). Every MCP tool today is a read; the capability table denies by default, so
 a write tool added later fails closed until it is classified.
 
 ### Security profiles
@@ -454,7 +417,7 @@ Defaults are loopback-bound with no cross-origin browser access.
 
 ### Other controls
 
-- **TLS/HTTPS**: rustls with the `ring` provider (see [TLS Configuration](#tlshttps-configuration) above)
+- **TLS/HTTPS**: rustls with the `ring` provider (see [TLS/HTTPS Configuration](#-tlshttps-configuration) above)
 - **Cluster PSK**: membership gate for the libp2p swarm (XSalsa20 via `pnet`), configured with `[network.cluster] psk_file` or `psk`. It controls *who may join*; the transport is already encrypted by Noise regardless. Enabling it disables QUIC, since `pnet` wraps TCP only.
 - **Request limits**: wire-level body limit, per-record cap, request timeout, and an admission guard that sheds with `503` plus `Retry-After` — refusing at the door, before a body is read, any request whose predicted wait cannot fit the budget it has left — while leaving `/_cluster/health` and `/_admin/*` answerable so a shedding node stays diagnosable.
 - **Supply Chain**: `cargo audit` and `cargo deny` (config in `deny.toml`); advisory exceptions carry review dates that `scripts/validate/deps.sh` enforces.
@@ -485,4 +448,4 @@ Measured against hand-checked Croatian (hr500k, hrLex); method and data in [tool
 | Base form typed without diacritics, share of accented occurrences reached (`hr_stem_fold`) | 97.6% |
 | Analysis cost | about 40 ns per token on frequent words, about 200 ns on rare ones |
 | Embedded data (both analyzers) | 5.45 MB, mapped straight from the binary |
-| Dictionary | 1.7 million word forms, learned from a 3.46-billion-token corpus |
+| Dictionary | 1.7 million word forms, learned from a 579-million-token sample of a 3.46-billion-token corpus |

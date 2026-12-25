@@ -1721,7 +1721,8 @@ mod tests {
 
     /// A node managing keys, tenants (`{tenant}.toml`) and groups (`groups.toml`) in `keys.d`,
     /// with one admin key in the main file and `extra` appended to it.
-    /// A node whose config is reached through a symlinked folder, as `/var` is on macOS: the
+    ///
+    /// Its config is reached through a symlinked folder, as `/var` is on macOS: the
     /// managed `dir` resolves to the real folder, while an included file keeps the linked path.
     fn groups_node(extra: &str) -> Node {
         let dir = tempfile::tempdir().unwrap();

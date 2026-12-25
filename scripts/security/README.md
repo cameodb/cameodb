@@ -23,7 +23,7 @@ cargo audit --deny warnings
 ```
 
 **Notes:**
-- Vulnerabilities in transitive dependencies without upstream fixes are documented in `deny.toml` under `[advisories] ignore` with rationale.
+- Vulnerabilities in transitive dependencies without upstream fixes are excepted, with the reason, in `.cargo/audit.toml`, which `cargo audit` reads, and in `deny.toml` under `[advisories] ignore`, which `cargo deny` reads. Keep both the same.
 - Run before releasing or when updating `Cargo.lock`.
 
 ### cargo-deny
@@ -49,23 +49,23 @@ cargo deny check sources
 
 **What it checks:**
 - **Advisories**: Same database as cargo-audit, plus configurable ignore list for unfixed transitive vulnerabilities
-- **Bans**: Rejects wildcard dependencies and duplicate crate versions (with allow-listed exceptions)
+- **Bans**: Rejects wildcard dependencies; duplicate crate versions only warn
 - **Licenses**: Ensures all dependencies use approved licenses (configured in `deny.toml`)
-- **Sources**: Blocks dependencies from non-crates.io registries
+- **Sources**: Blocks dependencies from anywhere but crates.io, except the git repositories `deny.toml` names
 
 ## SBOM Generation
 
 ### `generate-sbom.sh`
 
-Generates Software Bill of Materials (SBOM) in both SPDX and CycloneDX formats using [syft](https://github.com/anchore/syft).
+Generates Software Bill of Materials (SBOM) in both SPDX and CycloneDX formats using [syft](https://github.com/anchore/syft). For a release, `scripts/release/sbom.sh` makes them.
 
 **Usage:**
 ```bash
 # From Docker image (default) - outputs to scripts/security/
 ./scripts/security/generate-sbom.sh
-./scripts/security/generate-sbom.sh 0.3.0
+./scripts/security/generate-sbom.sh 0.3.11
 
-# From native binary
+# From native binary (lists the file, not its Rust packages: the binary carries no list of them)
 ./scripts/security/generate-sbom.sh --native
 
 # From source code (most complete)

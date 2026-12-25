@@ -187,9 +187,9 @@ configured here can never be received. The node warns and honours the value — 
 node that accepts no large writes is entitled to a short timeout — but on a node that does take
 them, the two settings need to agree.
 
-The timeout is the one setting here with a command-line and environment override,
-`--request-timeout-secs` / `CAMEODB_REQUEST_TIMEOUT_SECS`, because it is usually changed while
-trying something rather than while writing a file.
+The timeout can be tried without editing the file: `--request-timeout-secs` /
+`CAMEODB_REQUEST_TIMEOUT_SECS`. So can the record size, the body limit, the memory budget and the open
+indexes; see [Environment Variables](#environment-variables).
 
 Inter-node forwarding has its own deadline, `network.cluster.messaging.request_timeout_secs`.
 Unset, it follows the HTTP timeout, so that a forwarded request is not abandoned while the
@@ -312,7 +312,8 @@ The old names are no longer read; move them and start again.
 # Human-readable label for this node (optional)
 label = "cameo-node-01"
 
-# Topology zone for rack/datacenter awareness (default: "default")
+# A note of where the node stands (default: "default"). Nothing reads it: placement does not
+# know zones.
 zone = "default"
 ```
 
@@ -360,8 +361,8 @@ indexer_memory_min_mb = 64
 # Maximum memory for each indexer thread in MB (default: 512)
 indexer_memory_max_mb = 512
 
-# Threshold for memory pressure (percent, default: 80). Measured against
-# limits.total_memory_limit_mb.
+# The share of limits.total_memory_limit_mb the document store's cache is sized from (percent,
+# default: 80): the cache gets a quarter of it. It is not an alarm; nothing is refused at it.
 memory_pressure_threshold_percent = 80
 
 # Maximum searches running concurrently on this node
@@ -405,6 +406,15 @@ supervisor_timeout_secs = 3
 # documents hold (default: 0, off). Between 0 and 1; 0.3 rewrites a segment once more than 30% of
 # its documents are deleted.
 reclaim_deleted_ratio = 0
+
+# Most candidates a `grep` verifies on one shard (default: 50000; 0: all). Past it the search
+# answers from those it verified and says `partial`.
+grep_max_candidates = 50000
+
+# Most local shards one search reads at a time, and most other nodes it asks at a time
+# (defaults: 32 and 8).
+max_concurrent_shard_searches = 32
+max_concurrent_remote_searches = 8
 ```
 
 **`reclaim_deleted_ratio` — deleted documents given back without asking.** A delete only marks
@@ -626,9 +636,6 @@ cameodb studio reset                  # the ones the node came with
 # Data directories for shard storage (default: ["./data/cameodb"])
 data_paths = ["./data/cameodb"]
 
-# Disk usage alert threshold in percent (default: 90)
-disk_usage_threshold_percent = 90
-
 # Enable fsync after WAL batches for durability (default: true).
 # Turning this off lets a crash lose the writes since the last index commit — see "What
 # `wal_sync = false` actually costs" below.
@@ -643,9 +650,6 @@ quick_repair = true
 # a config without the line gets) or "zstd", at level 1. Decides writes only; rows of either
 # kind are read whatever this is — see "What `document_compression` decides" below.
 document_compression = "lz4"
-
-# WAL segment size in MB (default: 64)
-wal_segment_size_mb = 64
 
 # Default batch size for bulk ingestion; also the base of the commit count (default: 1000).
 # With `[search] commit_interval_ms` set (the default), time triggers a commit and a hundred times
@@ -694,6 +698,9 @@ shard_affine_dispatch = false
 # Pin each orchestrator worker to its own core (default: false)
 worker_core_affinity = false
 ```
+
+**CameoDB does not watch the disk.** Free space is for the host's monitoring to follow: the node goes
+on taking writes until there is none.
 
 #### `data_paths` — one process per directory
 
@@ -853,6 +860,22 @@ psk_file = "/etc/cameodb/cluster.psk"     # or psk = "…" / CAMEODB_CLUSTER_PSK
 ping_interval_secs = 10
 ping_timeout_secs = 10
 ```
+
+Fewer needed:
+
+| Key | Default | What it does |
+|---|---|---|
+| `cluster_nodes` | none | The members the cluster is meant to have. Health and index creation wait for them all; members met on the network count as well |
+| `listen_addrs` | none | More addresses to listen on, as libp2p multiaddresses, besides `bind_address` and `cluster_port` |
+
+How long nodes wait for each other is under `[network.cluster.messaging]`:
+
+| Key | Default | What it does |
+|---|---|---|
+| `request_timeout_secs` | the HTTP request timeout | How long an operation sent to another node may take |
+| `remote_retry_attempts` | 2 | Attempts to reach the node that owns a key. Only an attempt that did not reach it is repeated |
+| `broadcast_timeout_secs` | 5 | How long a search waits for each other node, then answers without it and names it |
+| `broadcast_fanout_limit` | 16 | Most other nodes a search asks. In a larger cluster the answer names the rest as nodes that did not give their part |
 
 **Liveness pings.** A peer that hangs, is paused, or is cut off without its TCP connection
 closing still looks connected, and every request to it waits out its timeout. With pings, a
@@ -1961,8 +1984,9 @@ the signal when it is done:
 
 ```bash
 # certbot: /etc/letsencrypt/renewal-hooks/deploy/cameodb
-cp /etc/letsencrypt/live/data.example.org/fullchain.pem /etc/cameodb/certs/cert.pem
-cp /etc/letsencrypt/live/data.example.org/privkey.pem   /etc/cameodb/certs/key.pem
+cd /etc/letsencrypt/live/data.example.org
+install -o root -g cameodb -m 644 fullchain.pem /etc/cameodb/certs/cert.pem
+install -o root -g cameodb -m 640 privkey.pem   /etc/cameodb/certs/key.pem     # the service reads it by group
 systemctl reload cameodb
 ```
 
@@ -1975,7 +1999,8 @@ domain, and a key that does not match its certificate is refused.
 
 ## Environment Variables
 
-CameoDB supports environment variable overrides for all major settings. Prefix variable names with `CAMEODB_`.
+These settings can be given by an environment variable, over what the file says. Each has a
+command-line flag as well; `cameodb --help` lists them side by side.
 
 A switch, given by a variable or a flag, takes `true`, `1`, `yes` or `on`, and `false`, `0`, `no` or
 `off`. Any other value, an empty one included, stops the node at start.
@@ -1992,7 +2017,11 @@ A switch, given by a variable or a flag, takes `true`, `1`, `yes` or `on`, and `
 - `CAMEODB_CLUSTER_BIND_ADDRESS`: Cluster bind address
 - `CAMEODB_CLUSTER_NAME`: Cluster name
 - `CAMEODB_SEED_NODES`: Comma-separated list of seed nodes
+- `CAMEODB_CLUSTER_NODES`: Comma-separated list of the cluster's expected members
 - `CAMEODB_CLUSTER_PSK`, `CAMEODB_CLUSTER_PSK_FILE`: Cluster pre-shared key, or a file holding it
+- `CAMEODB_CLUSTER_PING_INTERVAL_SECS`, `CAMEODB_CLUSTER_PING_TIMEOUT_SECS`: Liveness pings between nodes
+- `CAMEODB_REQUEST_TIMEOUT_SECS`: HTTP request timeout
+- `CAMEODB_MAX_CONCURRENT_REQUESTS`: Most HTTP requests in progress at once
 
 ### Security Configuration
 - `CAMEODB_SECURITY_ENABLED`: Enforce authentication (`true`/`false`)
@@ -2005,6 +2034,10 @@ clear, only digests. That variable is read by the **client**.
 
 ### Storage Configuration
 - `CAMEODB_DATA_PATHS`: Data paths, separated as in `PATH`: `:`, or `;` on Windows
+- `CAMEODB_STORAGE_WAL_SYNC`: Flush every write to disk before it is answered (`true`/`false`)
+- `CAMEODB_STORAGE_QUICK_REPAIR`: Record what a fast restart after a crash needs (`true`/`false`)
+- `CAMEODB_STORAGE_DOCUMENT_COMPRESSION`: `lz4` or `zstd`, for documents written from now on
+- `CAMEODB_STORAGE_DEFAULT_BATCH_SIZE`: The base of the commit count
 
 ### Logging
 - `CAMEODB_LOG_DIR`: Directory for a daily log file
@@ -2014,6 +2047,7 @@ clear, only digests. That variable is read by the **client**.
 - `CAMEODB_MAX_RECORD_SIZE_MB`: Largest single record; the other message sizes derive from it
 - `CAMEODB_MAX_BODY_SIZE_MB`: HTTP body ceiling, overriding the derived one
 - `CAMEODB_TOTAL_MEMORY_LIMIT_MB`: The node's memory budget
+- `CAMEODB_MAX_OPEN_INDEXES`: Indexes held open at once
 
 ### MCP
 - `CAMEODB_MAX_INDEX_DESCRIPTION_CHARS`: Longest description an index may be given, in characters
@@ -2022,11 +2056,15 @@ clear, only digests. That variable is read by the **client**.
 ### Search Configuration
 - `CAMEODB_INDEXER_MEMORY_MIN_MB`: Minimum indexer memory
 - `CAMEODB_INDEXER_MEMORY_MAX_MB`: Maximum indexer memory
-- `CAMEODB_MEMORY_PRESSURE_THRESHOLD_PERCENT`: Memory pressure threshold
+- `CAMEODB_MEMORY_PRESSURE_THRESHOLD_PERCENT`: The share of the memory budget the document cache is sized from
 - `CAMEODB_DEFAULT_SEARCH_LIMIT`: Default search result limit
 - `CAMEODB_DEFAULT_ARRAY_LIMIT`: Elements kept of each array in a hit when a search names no `array`
 - `CAMEODB_MATCH_ELEMENTS_FIRST`: Whether a cut array leads with the elements the query matched (`false` keeps its head)
 - `CAMEODB_DELETE_MAX_DOCS`: Most documents a delete by query removes without `confirm`
+- `CAMEODB_COMMIT_INTERVAL_MS`: Longest a write waits to become searchable while writes keep arriving
+- `CAMEODB_SUPERVISOR_TIMEOUT_SECS`: Seconds after an index's last write before it is committed anyway
+- `CAMEODB_RECLAIM_DELETED_RATIO`: Deleted share past which a segment is rewritten on its own
+- `CAMEODB_GREP_MAX_CANDIDATES`: Most candidates a grep verifies on one shard
 
 ## Multi-Disk Setup
 
@@ -2059,8 +2097,6 @@ data_paths = [
   "/mnt/ssd1/cameodb",
   "/mnt/ssd2/cameodb"
 ]
-disk_usage_threshold_percent = 85
-wal_segment_size_mb = 128
 max_shards_per_node = 50
 
 [limits]
@@ -2076,7 +2112,7 @@ search_threads = 16
 ### Benefits
 
 - **Parallel I/O**: Distribute shards across multiple disks
-- **Fault Tolerance**: Continue operation if one disk fails
+- **A failed disk takes its own shards only**: the others go on serving, and answers say which shards are missing. There is no second copy: the failed disk's documents come back from a backup
 - **Performance**: Increased throughput and reduced latency
 
 ## Performance Tuning
@@ -2100,13 +2136,12 @@ total_memory_limit_mb = 8192
 indexer_memory_min_mb = 64
 indexer_memory_max_mb = 1024
 
-# Aggressive memory usage
+# A larger share of the budget for the document cache
 memory_pressure_threshold_percent = 90
 # Assumes >= 16 cores. This is a ceiling on concurrent searches, not a throughput dial:
 # past the core count it buys queueing in the kernel instead of queueing in the pool, and
 # the write path pays for it. See "Sizing the read pool".
 search_threads = 16
-default_batch_size = 2000
 ```
 
 #### Storage Optimization
@@ -2121,20 +2156,6 @@ default_batch_size = 2000
 # the durability is usually free. It earns its keep only under mixed read/write load, where
 # a durable commit competes with segment reads for IO.
 wal_sync = false
-
-# Large WAL segments reduce overhead
-wal_segment_size_mb = 256
-
-# Use more disk space
-disk_usage_threshold_percent = 95
-```
-
-#### Threading Configuration
-
-```toml
-[search]
-# Maximize CPU utilization
-search_threads = 32
 ```
 
 ### Write throughput: what actually moves it
@@ -2282,7 +2303,7 @@ says.
 
 That barrier is also what keeps the two engines agreeing. Before 0.3.7 the index commit had no
 durable redb commit ahead of it, so a kill could keep documents in the search index whose rows
-the store had lost — hits that `GET /api/{index}/{id}` reported as missing, which replay, only
+the store had lost — matches with no document behind them, which replay, only
 ever going forward, could not repair. It costs one flush per index commit instead of one per
 write, which is the whole of what `wal_sync = false` buys.
 
@@ -2401,9 +2422,7 @@ label = "ingest"
 
 [storage]
 data_paths = ["/data/cameodb"]  # Dedicated data volume
-disk_usage_threshold_percent = 85
 wal_sync = true  # Enable for durability
-wal_segment_size_mb = 128
 default_batch_size = 1000
 max_shards_per_node = 20
 writer_core_affinity = true
@@ -2451,39 +2470,28 @@ cameodb check-config -c /etc/cameodb/cameodb.toml
 
 Monitor these key metrics:
 
-- **Memory Usage**: Stay below `memory_pressure_threshold_percent`
-- **Disk Usage**: Watch `disk_usage_threshold_percent`
-- **Search Latency**: Monitor query response times
-- **Write Throughput**: Track documents/second ingestion
+- **Memory**: the process against `limits.total_memory_limit_mb`; `GET /_admin/memory` breaks it down
+- **Free disk space** on every data path, from the host: the node does not watch it
+- **Health**: `GET /_cluster/health` names peers that are away, damaged indexes and writers that stopped
+- **Load**: `GET /_admin/workers` has the queues, what was refused, and the time operations took
 
 ## Troubleshooting
 
 ### Common Issues
 
-#### 1. Memory Errors
+#### 1. The node uses too much memory
 
-**Error**: "Memory pressure threshold exceeded"
+The budget is `limits.total_memory_limit_mb`, and three things are paid from it: the document cache,
+the writers of the open indexes, and the bodies of requests in progress. Lower `max_open_indexes` or
+`[network.http] max_concurrent_requests`, or raise the budget; `cameodb check-config` warns when the
+request bodies alone can pass it. See [Size and memory limits](#size-and-memory-limits).
 
-**Solution**:
-```toml
-[limits]
-total_memory_limit_mb = 4096  # Increase limit
+#### 2. The disk is full
 
-[search]
-memory_pressure_threshold_percent = 90  # Allow higher usage
-```
-
-#### 2. Disk Space Issues
-
-**Error**: "Disk usage threshold exceeded"
-
-**Solution**:
-```toml
-[storage]
-disk_usage_threshold_percent = 95  # Allow more disk usage
-# Or add more data paths
-data_paths = ["/data1/cameodb", "/data2/cameodb"]
-```
+Writes fail until there is room. Deleted documents give their space back in two steps: a merge
+(`POST /_admin/index/{index}/merge`, or `reclaim_deleted_ratio`) for the search index, and
+`cameodb compact`, with the node stopped, for the stored documents. Another data path helps new nodes
+only: the shards a node has stay where they are.
 
 #### 3. Configuration Validation
 
@@ -2495,12 +2503,11 @@ cameodb check-config -c cameodb.toml
 #### 4. Performance Issues
 
 **Slow Writes**:
-- Increase `indexer_memory_max_mb`
-- Disable `wal_sync` (reduces durability)
-- Use faster storage (NVMe)
+- Send larger batches; see [Write throughput](#write-throughput-what-actually-moves-it)
+- Use storage that flushes faster: single durable writes wait for the disk
 
 **Slow Searches**:
-- Increase `search_threads` if queries are queueing (concurrency-bound)
+- Check that `search_threads` is not set below the core count
 - Add more RAM for caching
 - Check `warm_shards` vs `shard_count` in `/_indexes` — if it is short, first queries are
   still paying cold-start costs while background warmup catches up

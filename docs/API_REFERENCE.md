@@ -21,8 +21,11 @@ refused. Refusals are:
 | `401 Unauthorized` | No key, a key this node does not know, or a key past its `expires_at`. Carries `WWW-Authenticate: Bearer realm="cameodb"`, with `error="invalid_token"` when a key or token was presented and refused, and on the MCP routes of a node with [OAuth](#-oauth-for-mcp-clients) on, `resource_metadata="<issuer>/.well-known/oauth-protected-resource/mcp"` |
 | `403 Forbidden` | Authenticated, but the role, `allowed_indexes` or `index_overrides` do not cover this request — or the request would take the index owner's tenant past a quota ([Tenant quotas](CONFIGURATION.md#tenant-quotas-securitytenants)) — or the key, or its tenant, is suspended (`disabled`) |
 
-Both return `{"error": …, "message": …}`. Every other refusal is JSON as well, with the reason in
-`error`; a body that is not JSON, or not what the route takes, is a `400`. An unknown path answers `401` without a key and
+Every refusal is a JSON object, and `error` is the one key all of them have. Refused for the key itself, it is
+`{"error": "Unauthorized" | "Forbidden", "message": …}`, with the reason in `message`; any other `4xx` is
+`{"error": reason, "details": reason}`, with a `code` where a program has to tell cases apart, and a `5xx` has
+`error` alone. A body that is not JSON, or not what the route takes, is a `400`, one sent without
+`Content-Type: application/json` a `415`, and one over the size limit a `413`. An unknown path answers `401` without a key and
 `404` with one, so path probing tells an unauthenticated caller nothing.
 
 With authentication off, a node refuses what only a web page would send: `421 Misdirected Request`
@@ -85,7 +88,8 @@ schema — so `write` includes minting indexes unless the node sets
 [Configuration](CONFIGURATION.md#authentication-security)). With that off, such a write is
 refused `400` and the index has to be created explicitly with `PUT /api/{index}/_config`.
 
-An index name starts with a letter or a digit and holds letters, digits, `_`, `-` and `.`. One `_`
+An index name starts with an ASCII letter or a digit and holds ASCII letters, digits, `_`, `-` and `.`, up to
+255 characters and never `..`. One `_`
 before such a name makes it a **system index**, such as `_notes`: every route takes it as any
 index, but it is created only with `PUT /api/_notes/_config`, and a key reaches it and sees it
 listed only when `allowed_indexes` names it (`403` otherwise; see
@@ -94,7 +98,8 @@ node runs 0.4.
 
 **Health is the one public data-plane route, and its body depends on who is asking.** (Studio's
 files and the OAuth endpoints are public too, when they are on; they answer the same to everyone.) An anonymous
-caller gets liveness only; presenting any valid key returns the full body:
+caller gets liveness only; presenting any valid key returns the full body, and so does a node with
+authentication off, to everyone:
 
 ```bash
 # anonymous
@@ -152,12 +157,12 @@ queueing it. Every such refusal is a `503` carrying `Retry-After`, on any route:
 HTTP/1.1 503 Service Unavailable
 retry-after: 1
 
-overloaded: a 803ms backlog against a 1000ms request
+{"error": "overloaded: a 803ms backlog against a 1000ms request"}
 ```
 
 The refusal is made at the door, before the request is parsed or queued, from the node's own
 estimate of the backlog against the time left on `request_timeout_secs`. `Retry-After` is that
-predicted wait rounded up to whole seconds where the refusal knows it, and one second otherwise —
+predicted wait rounded up to whole seconds where the refusal knows it, and one second otherwise (60 for a damaged index, below) —
 retrying sooner puts the request back into the backlog it was shed from.
 
 The door also bounds how many requests are in flight at once
@@ -176,12 +181,13 @@ close`, and a client mid-upload may see the connection close instead.
 |--------|---------------|-------------------------|
 | `503` + `Retry-After` | The node refused the work up front; nothing was executed | Retry after the header says, ideally with jitter |
 | `503`, *the node that owns this key (…) is not reachable* | On a cluster, a single-document write or delete whose owning node is down, still joining, or was never reached since this node started; nothing was written | Retry. If it lasts, the owner is down — or was started again with an empty data directory, which leaves its old identity owning those keys; see [Deployment](DEPLOYMENT.md#2-multi-node-cluster-deployment) |
-| `503`, *no index is created on this node yet: still waiting for …* | On a cluster being formed, a node does not know yet which shards another holds. A first write to a new index and `PUT /api/{index}/_config` for one are refused by every node until each has every other's shard map; nothing was created. Indexes that exist are not affected | Retry in a moment. If it lasts, `GET /_cluster/health` on the node named says which peer it waits for, under `nodes_not_ready` |
-| `503`, *request abandoned: spent …ms of a …ms budget* | On a cluster, the node that owns a share of the request refused it because the request's time was already spent by the time it got there — the first node passes on how much it has used, and the owner judges the share against what is left. A bulk write or delete may have landed on the other owners; one write or delete forwarded and retried may have landed on the owner before the retry was refused | Retry the whole request: writes and deletes are keyed by id, so applying one twice leaves the same document |
+| `503`, *no index is created on this node yet: still waiting for …* | On a cluster being formed, a node does not know yet which shards another holds. A first write to a new index and `PUT /api/{index}/_config` for one are refused by every node until each has every other's shard map; nothing was created. Indexes that exist are not affected | Retry in a moment. If it lasts, `GET /_cluster/health` on the node named says which peer it waits for, under `nodes_not_ready`; a configured node it has never met has no name there, and shows as `connected_nodes` below `total_nodes` |
+| `503`, *request abandoned: spent …ms of a …ms budget* | The request waited in the node's queue until its time was spent, and nothing of it ran. On a cluster it can also be the node that owns a share: the node that owns a share of the request refused it because the request's time was already spent by the time it got there — the first node passes on how much it has used, and the owner judges the share against what is left. A bulk write or delete may have landed on the other owners; one write or delete forwarded and retried may have landed on the owner before the retry was refused | Retry the whole request: writes and deletes are keyed by id, so applying one twice leaves the same document |
 | `503`, *… did not answer within …; not confirmed, it may still have taken effect* | On a cluster, the node that owns a write or delete was sent it and did not answer in time. It may still be running it, so the write is neither confirmed nor refused, and it is not resent. In a bulk answer the same text marks each document of a forwarded share that got no answer: those are counted under `errors`, but *not confirmed* means they may be stored | Treat as unknown, like a `408`: read the documents back, or retry, since writes and deletes are keyed by id |
+| `503` + `Retry-After: 60`, *index '…' is damaged on one of this node's shards* | The index's file on that shard cannot be read: it takes no writes there, and a search only that shard could answer has no answer | Do not retry: an administrator has to restore the file or load the index again. See [Deployment](DEPLOYMENT.md#when-an-indexs-storeredb-is-damaged) |
 | `207` | A bulk write, a write stream or a bulk delete was run, and some or all of its documents were not applied. `status` is `partial` or `failed`, and `errors` has a reason for each | Read `errors`, and send again what it names: see [Bulk Write Documents](#bulk-write-documents) |
-| `408` | The request timeout fired on work already in progress | Treat as unknown: a write may or may not have landed |
-| `429` + `Retry-After` | A rate limit, not a capacity limit — the per-caller token buckets in [`[security.limits]`](CONFIGURATION.md#rate-limiting-tool-calls-search-and-writes-securitylimits), or a key's or its tenant's own `limits`. One meters MCP tool calls and both search routes; the other meters the five write routes, in documents. Both off by default | Wait what the header says; the node is not overloaded. The bundled client and SDK do |
+| `408` | The request timeout fired on work already in progress. A search that uses up its own share of it answers `408` too: *search exceeded its … ms budget* | A write: treat as unknown, it may or may not have landed. A search: send it again narrower, sorted on a fast field, or with `limit` 0 for the count |
+| `429` + `Retry-After` | A rate limit, not a capacity limit — the per-caller token buckets in [`[security.limits]`](CONFIGURATION.md#rate-limiting-tool-calls-search-and-writes-securitylimits), or a key's or its tenant's own `limits`. One meters MCP tool calls and both search routes, and the count of a delete by query; the other meters the write routes and what a delete by query deletes, in documents. Both off by default | Wait what the header says; the node is not overloaded. The bundled client and SDK do |
 
 A `429` on the write routes is refused **before** any of the request is applied, so nothing
 landed and it is safe to resend whole. The one exception is `POST /api/{index}/document/stream`,
@@ -234,9 +240,9 @@ curl -s -X POST http://localhost:9480/api/books/search \
 > 1. Supplying an explicit list in the payload: `"fields": ["title", "author", "year"]`
 > 2. Embedding a `return` clause at the end of the Tantivy query: `"query": "space opera return title,author"`
 >
-> The JSON payload always wins over inline `return` clauses. Metadata keys (those starting with `_`, e.g. `_score`, `_id`, `shard_id`) are preserved automatically.
+> The JSON payload always wins over inline `return` clauses. Keys starting with `_` (`_score`, `_grep`, `_truncated_arrays`, …) come with every hit. **`id` does not**: it is returned when the list names it.
 >
-> A field list needs a comma between names, and the clause must sit in one run of `return`/`limit`/`offset`/`sort`/`array`/`chars`/`matches`/`grep` at the end of the query with query text in front of it. Anywhere else the keyword is searched for as a word, so `find tax return forms` is four terms. A `return` naming a field the index does not have is reported in `_discarded_clauses`.
+> A field list needs a comma between names, and the clause must sit in one run of `return`/`limit`/`offset`/`sort`/`array`/`chars`/`matches`/`grep`/`top` and `min(…)`/`max(…)`/`values(…)` at the end of the query with query text in front of it. Anywhere else the keyword is searched for as a word, so `find tax return forms` is four terms. A `return` naming a field the index does not have is reported in `_discarded_clauses`.
 
 > **Array elements (`array`):** each array in a hit keeps at most `array` elements — the first
 > ones, in stored order, at any depth, including arrays inside objects and arrays of objects; a cut
@@ -291,7 +297,7 @@ curl -s -X POST http://localhost:9480/api/books/search \
 > first ones, at any depth, including strings inside arrays and objects. The top-level `id` and
 > the `_`-prefixed metadata stay whole. Off by default: a search that names none returns every
 > string whole. Supply it in the payload — `"chars": 2000` — or inline, as
-> `"query": "name:spawn return path,text chars 2000"`; the payload wins. With a projection naming a
+> `"query": "name:spawn return id,path,text chars 2000"`; the payload wins. With a projection naming a
 > long text field, it returns short values whole and the head of long ones, so a page of hits can
 > carry their text without one of them filling the answer.
 >
@@ -303,7 +309,7 @@ curl -s -X POST http://localhost:9480/api/books/search \
 > ```
 >
 > The cut is made by the node answering the request, on the page it returns, after a `grep` has
-> read the whole text — so `_grep` lines are found in, and quote, the uncut text. `_search/stream`
+> read the whole text — so `_grep` lines are found in, and quote, the uncut text. `POST /api/{index}/search/stream`
 > refuses `chars` with `400`, as it refuses `offset`.
 
 > **Paging (`offset`):** `limit` is the page size and `offset` is where the page starts, so page N
@@ -388,7 +394,9 @@ curl -s -X POST http://localhost:9480/api/books/search \
 >   "hits_returned": 0,
 >   "total_hits": 42,
 >   "limit": 0,
->   "took_ms": 3
+>   "offset": 0,
+>   "took_ms": 3,
+>   "stats": {"shards": {"total": 4, "responded": 4, "failed": 0}, "schema": {"version": 3, "thumbprint": "af00d0f44b0e2b7e"}}
 > }
 > ```
 
@@ -483,7 +491,6 @@ curl -s -X POST http://localhost:9480/api/books/search \
   "hits": [
     {
       "_score": 2.45,
-      "shard_id": "a1b2c3d4-...",
       "id": "2080",
       "title": "A Fire Upon the Deep",
       "author": "Vernor Vinge",
@@ -501,6 +508,9 @@ curl -s -X POST http://localhost:9480/api/books/search \
   }
 }
 ```
+
+> **`stats`.** A node that searched alone adds `timings_ms`, the milliseconds of each step, and
+> `fetched_docs`; an answer merged from several nodes has `nodes` instead.
 
 > **What the answer covers (`stats.shards`, `stats.nodes`, `errors`):** a search answers `200` with
 > what it could read. `stats.shards.failed` above `0` means documents may be missing, and `errors`
@@ -589,7 +599,7 @@ curl -s -X POST http://localhost:9480/api/books/search \
 > `validate_query` reports it as a syntax error naming the limit.
 
 #### Streaming Search
-Get search results as a real-time stream for large result sets.
+The same search, its hits written one per line, so a client reads them without holding the whole answer.
 
 ```bash
 POST /api/{index}/search/stream
@@ -603,21 +613,29 @@ curl -s -X POST http://localhost:9480/api/books/search/stream \
   --no-buffer
 ```
 
-**Response:** NDJSON stream (one hit per line). If no `hits` array is present, falls back to a single JSON body.
+**Response** (`application/x-ndjson`): one hit per line, then a last line with `"_footer": true` that holds
+everything `POST /api/{index}/search` puts beside `hits`:
+
+```
+{"id": "1", "title": "The Hobbit", "_score": 3.1}
+{"id": "7", "title": "The Dragonbone Chair", "_score": 2.8}
+{"_footer": true, "hits_returned": 2, "total_hits": 2, "limit": 10, "offset": 0, "took_ms": 4, "stats": {…}}
+```
+
+A client that takes every line for a hit gets one too many: look for `_footer`. A stream that ends without it
+was cut off.
 
 > **A refusal answers with its status.** The search runs before the response starts, so an index
 > that does not exist is a `404`, a sort the index cannot answer a `400`, a busy node a `503` —
-> the same statuses and bodies as `POST /api/{index}/search` — and a `200` always carries hits.
+> the same statuses and bodies as `POST /api/{index}/search`.
 
-> **No `offset` here.** A stream carries the whole result as it is produced, so there is no page to
-> skip to, and a non-zero `offset` on this route is refused with `400` rather than ignored — a
+> **No `offset` and no `chars` here.** A stream carries the first `limit` hits, the node's default when
+> none is given. `chars` is refused with `400`, and so is a non-zero `offset`, rather than ignored: a
 > silently dropped offset would return the first page for every page requested. Use
-> `POST /api/{index}/search` for a page, or read the stream and skip what you do not want.
+> `POST /api/{index}/search` for a page, or read the stream with a larger `limit` and skip what you do not want.
 > `"offset": 0` is accepted, so a client that always sends the field needs no special case.
-> `limit` applies as usual and is bounded by `max_search_limit`, and `array` caps each hit's arrays
+> `limit` is bounded by `max_search_limit`, and `array` caps each hit's arrays
 > exactly as it does on `POST /api/{index}/search`.
-
-> **Note:** Streaming search returns results as NDJSON for improved performance with large result sets.
 
 ### 📝 Document Operations
 
@@ -797,9 +815,10 @@ whole, so an unbounded list lets a small hostile upload amplify into a large res
 accounting still covers every line — `items_written + errors.length + suppressed_errors` equals
 `lines_received` — so a caller reconciling a load reads the totals, not the length of `errors`.
 
-The request fails outright with `400` in two cases only: a body holding no documents at all, and
-one where nothing parsed and nothing was written — the shape that means the upload was not NDJSON
-rather than that one row of it was bad.
+The request fails outright with `400` when the body holds no documents at all, when nothing parsed and
+nothing was written — the shape that means the upload was not NDJSON rather than that one row of it was
+bad — and when the body breaks off and cannot be read to its end. `lines_received` counts the lines that
+are not blank; the `line N` of an error counts every line, as an editor does.
 
 > **Note:** Streaming write accepts NDJSON (one JSON document per line) for memory-efficient processing of large datasets.
 
@@ -924,6 +943,9 @@ The same request with `"confirm": true` deletes them:
 }
 ```
 
+A `dry_run` and a refusal deleted nothing, so their `remaining` is what matched and `complete` is `false`.
+`errors` is there when a shard or a node failed, with the reason for each.
+
 **Exact clauses only.** A search answers a near miss with a lower score; a delete would remove it.
 So a delete matches values, not analyzed terms:
 
@@ -953,7 +975,9 @@ matches more. The error names the clause and why.
 - **What matched at each shard's last commit.** A document written since is not deleted; one
   updated since is deleted all the same. There is no version check.
 - **Two phases across the cluster.** Every node counts its matches; the limit is decided once, on
-  the sum; then every node deletes. Neither is atomic across nodes. `nodes.failed` names a node
+  the sum; then every node deletes. A node that does not answer the count is not in the sum, and the delete
+  still goes to it: `max_docs` then holds only for the nodes that answered. Where that matters, send a
+  `dry_run` first and look at its `nodes.failed`. Neither phase is atomic across nodes. `nodes.failed` names a node
   that did not answer in time, and its documents are *not confirmed* deleted: a node that was
   slow, not down, still deletes once the request reaches it. Send a `dry_run` of the same query
   to see what is left.
@@ -1378,7 +1402,7 @@ json field's postings, and with `fast` a column for each distinct path — cheap
 such as a table row, large for a wide or irregular one; `fast: false` keeps the paths and declines
 the columns. `cameodb client schema detect --report` lists the paths a source's objects hold, how
 often each is filled and what it holds, before anything is loaded; `GET /_config` lists the paths
-an index holds as `paths_seen`, at most 200 per field. A field with more — one whose keys are data,
+the answering node's documents hold as `paths_seen`, at most 200 per field. A field with more — one whose keys are data,
 such as dependency names or one key per host — is cut at 200 in path order with
 `paths_seen_truncated: true`, and its top-level keys listed as `paths_seen_top`, so none of it is
 out of sight; `GET /_config?paths_under=data.package` lists one part in full, that path and every
@@ -1391,8 +1415,8 @@ its shape: it is serialized and indexed as prose, keys alongside values, so `blo
 `{"color": "red"}`. Nothing in it is typed — `blob:42` is the word `42` — and it has no paths: a
 clause on `blob.color` names a field the index does not have and is reported.
 
-A value that starts with `/` is read as a regular expression by the query grammar on a `text` or
-`string` field, and a regular expression is dropped and reported: write a path stored as text
+On a `text` or `string` field, a value that opens and closes with `/` runs as a regular expression
+(`location:/electr.*/`), and one that only opens with it is dropped and reported: write a path stored as text
 quoted, `location:"/electronics/phones"`. A `facet` field takes the bare form.
 
 **Date values.** A `date` field takes a string in any of the shapes listed in the
@@ -1476,8 +1500,10 @@ configuration.
 [`GET /api/{index}/_config`](#get-index-schema) returns: `fields` as a list of named fields rather
 than a map, `type` for `field_type`, `shadow` for `is_shadow`. The keys only a read carries —
 `name`, `version`, `thumbprint`, `field_count`, `held_here`, `default_fields_truncated`, and per
-field `searchable`, `sortable`, `default_search`, `returned_as` — are ignored; the node decides the
-version. A list naming a field twice, or a field without its name, is refused with `400`.
+field `searchable`, `sortable`, `default_search`, `returned_as`, `paths_sortable` and the `paths_seen` keys —
+are ignored; the node decides the version. So is **any other key the node does not know**: a misspelt `tokeniser`
+is accepted and lost, so read the schema back after a change. A field declared without them is `indexed` and not
+`stored`. A list naming a field twice, or a field without its name, is refused with `400`.
 
 So a read saved to a file restores the schema it was read from:
 
@@ -1518,16 +1544,17 @@ paths in full in place of every json field's capped listing, and names it on the
   "default_fields": ["title", "author"],
   "field_count": 3,
   "fields": [
-    {"name": "id", "type": "text", "indexed": true, "stored": true, "fast": false, "shadow": false, "searchable": true, "sortable": false, "default_search": false},
-    {"name": "author", "type": "text", "indexed": true, "stored": false, "fast": false, "shadow": false, "searchable": true, "sortable": false, "default_search": true},
-    {"name": "title", "type": "text", "indexed": true, "stored": false, "fast": false, "shadow": false, "searchable": true, "sortable": false, "default_search": true,
+    {"name": "id", "type": "text", "indexed": true, "stored": true, "fast": true, "shadow": false, "searchable": true, "sortable": true, "default_search": false, "tokenizer": "raw", "index_record_option": "Basic"},
+    {"name": "author", "type": "text", "indexed": true, "stored": false, "fast": false, "shadow": false, "searchable": true, "sortable": false, "default_search": true, "tokenizer": "default", "index_record_option": "WithFreqsAndPositions"},
+    {"name": "title", "type": "text", "indexed": true, "stored": false, "fast": false, "shadow": false, "searchable": true, "sortable": false, "default_search": true, "tokenizer": "default", "index_record_option": "WithFreqsAndPositions",
      "description": "Title as printed on the edition."}
   ]
 }
 ```
 
 Every field carries the same keys, in the same spelling, here and in `GET /_indexes` — one index
-has one description. `fields` is ordered with `id` first, then alphabetically.
+has one description; only the `paths_seen` keys are here alone. On a cluster, `searchable`, `sortable` and
+`paths_seen` are read from the indexes of the node that answers. `fields` is ordered with `id` first, then alphabetically.
 
 The response is a complete definition: every property the thumbprint covers is in it, resolved
 the way the index is built — a tokenizer or record option a field never declared is reported as
@@ -1539,18 +1566,20 @@ same block less each field's `index_record_option`, which no query can act on.
 
 | Key | Meaning |
 |-----|---------|
-| `version` | Advances on every change to this schema the cluster agrees, starting at 1 — a `PUT /_config`, a `PATCH /_schema`, and the round that agrees on fields learned from writes. Once per change however many fields it touches; a node that has just learned a field holds it at the version it had until that round, so for a moment two nodes can report the same version with different thumbprints. Compare versions for order and never for how much happened. Adopting a schema that already exists elsewhere keeps the version it came with, and declaring or editing it to what it already is changes nothing — the answer carries `"unchanged": true` and the version stays. Two nodes reporting a different version or thumbprint for one index have not converged yet |
+| `version` | Advances on every change to this schema the cluster agrees, starting at 1 — a `PUT /_config`, a `PATCH /_schema`, and the round that agrees on fields learned from writes. Once per change however many fields it touches; a node that has just learned a field holds it at the version it had until that round, so for a moment two nodes can report the same version with different thumbprints. Compare versions for order and never for how much happened. Adopting a schema that already exists elsewhere keeps the version it came with, and declaring or editing it to what it already is changes nothing and the version stays: a `PUT` answers `"unchanged": true`, a `PATCH` lists the names under `unchanged_fields`. Two nodes reporting a different version or thumbprint for one index have not converged yet |
 | `default_fields` | Present only when declared, exactly as declared: the fields an unqualified term searches, in priority order. The one list of default fields a schema has, and part of the schema like its fields; under the name `PUT /_config` accepts. Absent when nothing is declared — nothing is generated in its place, since a list here would read as a declaration — and each field's `default_search` then says what a bare term searches |
 | `id_fields` | Present only when recorded: the fields whose values, joined in this order with a vertical bar, make each document's id |
 | `routing_field_name` | Present only when it is not `id`: the field a document is routed to its shard by |
 | `held_here` | Present, and `false`, when this node holds no copy of the schema and answered with the one its peers hold. A node takes an index's schema once one of its documents reaches it, so on a cluster a new index is held by some nodes before others. Its fields are then reported as declared: `searchable` when indexed, `sortable` when fast. Not found (`404`) only when every peer answered and none holds one; a peer that could not be asked is `503` |
 | `default_fields_truncated` | Present, and `true`, when the node's `[security.limits] max_default_fields` (default 64) cut what a bare term searches short. A bare term then misses the fields left out — their `default_search` is `false` — and a query naming a field reaches it at any width |
-| `thumbprint` | 16 hex digits over the **resolved** schema, so two nodes agree whenever they would build the same index. A declaration and the index built from it therefore match: it hashes what a field resolves to, not what was written, so an omitted tokenizer and the default it fills in are the same schema. Different thumbprints at the same `version` mean the two have genuinely diverged and no retry will settle it |
+| `thumbprint` | 16 hex digits over the **resolved** schema, so two nodes agree whenever they would build the same index. A declaration and the index built from it therefore match: it hashes what a field resolves to, not what was written, so an omitted tokenizer and the default it fills in are the same schema. Different thumbprints at the same `version` are usually a field one node has just learned, which the nodes settle among themselves |
 
 The pair is what makes divergence answerable from outside the process. Compare
 `GET /api/{index}/_config` on each node: same `version` and same `thumbprint` is agreement,
-different `version` is a change still in flight, and same `version` with different
-thumbprints is a split that needs a reindex.
+different `version` is a change still in flight, and same `version` with different thumbprints is
+usually a field one node has just learned. The nodes agree on both by themselves, within moments or once a
+missing node is back. One that lasts is in the log, with its reason, as `The nodes hold different schemas
+for an index; trying until they agree`.
 
 The per-field keys:
 
@@ -1620,7 +1649,7 @@ curl -s -X PATCH http://localhost:9480/api/books/_schema \
 ```
 
 `[]` removes the declaration, so every text field is searched again; leaving the key out leaves it
-as it is. It can be sent with `field_updates` or alone, and can also be written in the body of
+as it is. The answer then carries `default_fields`, the list as it is now, or `null` with none. It can be sent with `field_updates` or alone, and can also be written in the body of
 `PUT /api/{index}/_config`. Every name must be an indexed text, string or JSON field of the index,
 or the request is refused `400` and nothing changes — as is a `field_updates` turning off a field
 the list names. A list longer than the node's `max_default_fields` is accepted and searched up to
@@ -1651,7 +1680,9 @@ under `pending_reindex_fields`:
   "updated_fields": ["notes"],
   "unchanged_fields": [],
   "pending_reindex_fields": ["notes"],
-  "note": "Marked indexed and saved, but not searchable yet: notes. …"
+  "note": "Marked indexed and saved, but not searchable yet: notes. …",
+  "version": 4,
+  "nodes": 1
 }
 ```
 
@@ -1699,6 +1730,11 @@ curl -s -X DELETE http://localhost:9480/api/books
 }
 ```
 
+On a cluster, a node that is down or does not answer makes it a `503`: the index is deleted on the nodes that
+answered and not confirmed on the others, which the text names. With `?delete_schema=true` those finish the
+drop themselves when they are back. Without it nothing does it for them: send the delete again once the cluster
+is whole. A `404` then means nothing was left.
+
 A delete this node could not finish, a file it could not remove for instance, is a `500`; the
 node's log names each shard and its reason. Repeat it; with `?delete_schema=true` the index is
 gone all the same, and what is left on disk is removed by the next write to its name or the
@@ -1720,7 +1756,7 @@ schemas with its peers' records when it connects — and until it has, no node t
 schema back from it.
 
 #### List All Indexes
-Get comprehensive information about all available indexes.
+Every index this node holds, described in full. `GET /_cluster/_indexes` does the same for the whole cluster.
 
 ```bash
 GET /_indexes
@@ -1740,15 +1776,15 @@ curl -s http://localhost:9480/_indexes
       "description": "Library catalogue, one document per edition.",
       "document_count": 16559,
       "index_size_bytes": 45231680,
-      "memory_bytes": 47316480,
+      "memory_bytes": 45231680,
       "shard_count": 4,
       "warm_shards": 4,
       "tenant": "acme",
       "field_count": 3,
       "fields": [
-        {"name": "id", "type": "text", "indexed": true, "stored": true, "fast": false, "shadow": false, "searchable": true},
-        {"name": "publication_date", "type": "date", "indexed": true, "stored": false, "fast": true, "shadow": false, "searchable": true},
-        {"name": "title", "type": "text", "indexed": true, "stored": false, "fast": false, "shadow": false, "searchable": true}
+        {"name": "id", "type": "text", "indexed": true, "stored": true, "fast": true, "shadow": false, "searchable": true, "sortable": true, "default_search": false, "tokenizer": "raw", "index_record_option": "Basic"},
+        {"name": "publication_date", "type": "date", "indexed": true, "stored": false, "fast": true, "shadow": false, "searchable": true, "sortable": true, "default_search": false},
+        {"name": "title", "type": "text", "indexed": true, "stored": false, "fast": false, "shadow": false, "searchable": true, "sortable": false, "default_search": true, "tokenizer": "default", "index_record_option": "WithFreqsAndPositions"}
       ]
     }
   ],
@@ -1763,15 +1799,18 @@ curl -s http://localhost:9480/_indexes
 The listing describes each index in full, so learning a field's type costs no extra request.
 `tenant` names the owning tenant, stamped when the index was created; it is absent for an index
 nobody owns.
-Field entries are exactly those of `GET /api/{index}/_config`.
+Field entries are those of `GET /api/{index}/_config`, less its `paths_seen` keys.
 
 Sizes are **bytes**, not megabytes: `GET /_cluster/_indexes` sums them across nodes, and summing
 values already rounded to whole megabytes lost up to a megabyte per node. `data_size_bytes` and
 `total_size_bytes` appear only with `?data_size=true`, since measuring the document store is the
-expensive half of the call.
+expensive half of the call. `memory_bytes` is disk too, whatever its name says: the index files, and with
+`?data_size=true` the documents as well.
 
-`GET /_cluster/_indexes` returns the same per-index shape, plus `nodes_contacted`, `nodes_failed`
-and a `nodes[]` array carrying each node's own listing.
+`GET /_cluster/_indexes` returns `indexes`, summed over the nodes and of the same shape, `total_indexes`,
+`nodes_contacted` (the nodes that answered), `nodes_failed` (how many did not) and `nodes[]`, each node's own
+listing with its `node_id`, `node_name` and `total_shards`. A node that is down does not make it fail: check
+`nodes_failed` before trusting a count. With clustering off, the answer is that of `GET /_indexes`.
 
 ### 🏥 System Operations
 
@@ -1794,7 +1833,7 @@ round-trip, so a probe flood cannot become mailbox pressure.
 {"status": "green"}
 ```
 
-**Response (with any valid key):**
+**Response (with any valid key, or with authentication off):**
 ```json
 {
   "status": "green",
@@ -1815,19 +1854,30 @@ round-trip, so a probe flood cannot become mailbox pressure.
   "queue_depth": 0,
   "predicted_wait_ms": 0,
   "dial_failures": 0,
+  "ping_failures": 0,
   "bootstrap_successes": 0,
-  "routing_updates": 0
+  "routing_updates": 0,
+  "mailbox_depth": 0,
+  "mailbox_predicted_wait_ms": 0,
+  "mailbox_service_p90_ms": 0
 }
 ```
 
-`status` is `green`, `yellow` or `red`, and it is the real status in both bodies — a health
-check that cannot go yellow is not one.
+`status` is `green`, `yellow` or `red`. Without a key it is **this node's own**: its writers, its read
+pool and its damaged indexes. A load balancer needs no more, and does not see there that another member is lost.
+The full body adds the cluster:
+
+| `status` | When |
+|---|---|
+| `red` | A writer of this node ended or stalled, or its read pool is stuck. Or two or more members are not connected |
+| `yellow` | One member is not connected; a member is under `nodes_not_ready`; an index of this node is damaged; or part of the body could not be read in time (`degraded`) |
 
 `total_indexes` and `indexes_with_data` are counted in the background, at most every 30
 seconds and only while health is being asked, and `index_counts_age_secs` says how old the
 reading is. Counting walks every index on every shard, so a probe that did it itself cost more
 the more indexes the node held. The first probe after start waits for a count inside its usual
-budget; if the count is not done by then, both read `0` and `degraded` names `total_indexes`. `node_id`, `node_name` and
+budget; if the count is not done by then, both read `0` and `degraded` names `total_indexes`. It names `cluster_status` when the cluster's state could not be
+read in time; `cluster_name`, `cluster_enabled`, `total_nodes`, `connected_nodes` and `cluster_total_shards` are then `null`. `node_id`, `node_name` and
 `active_shards` are read without waiting on anything, so they are never degraded. A writer that exited abnormally or stalled mid-batch,
 or a read pool saturated with no progress, turns the node `red`.
 
@@ -1847,8 +1897,8 @@ when there are none. `reason` says which of two it is:
   answer, or could not take what it lacks. Requests that need it may answer `503`. It is tried again
   at least every 5 s, and the node is off the list as soon as one try succeeds.
 
-A member that is not connected is not listed; it is the difference between `connected_nodes` and
-`total_nodes`.
+A member that is not connected is listed only if it never said which shards it holds; otherwise it is the
+difference between `connected_nodes` and `total_nodes`.
 
 The load fields are what an operator reads when a node starts answering `503`:
 
@@ -1858,11 +1908,16 @@ The load fields are what an operator reads when a node starts answering `503`:
 | `read_pool_abandoned` | Reads refused at dequeue since start, because they had waited longer than the request that asked for them. Refused work runs nowhere, so it appears in no latency sample — a climbing count beside a comfortable in-flight number is a node shedding, not one at rest |
 | `queue_depth` | Jobs queued or running across the worker pool: everything a new arrival waits behind |
 | `predicted_wait_ms` | What the node predicts a request arriving now would wait before starting. Refusals are made on this number against the request's remaining budget |
+| `mailbox_depth` / `mailbox_predicted_wait_ms` / `mailbox_service_p90_ms` | The same for the queue in front of the node's own coordinator of requests: how many wait, for how long, and how long one takes at the 90th percentile |
 
-`queue_depth` and `predicted_wait_ms` are omitted on a node with no worker pool. Under load
+`queue_depth` and `predicted_wait_ms` are omitted on a node with no worker pool, the `mailbox` fields on one with
+no request timeout. Under load
 the same body reads, for example, `"read_pool_abandoned": 28, "queue_depth": 449,
 "predicted_wait_ms": 805` — which is the arithmetic behind a `503` saying `a 803ms backlog
 against a 1000ms request`.
+
+Every `/_admin/*` route below reads and changes **the node that receives it**, with its own shards, and no other.
+On a cluster, send the request to each node.
 
 #### Worker Pool
 Per-worker queue and dispatch state, and where refusals are being made.
@@ -2000,9 +2055,17 @@ curl -s http://localhost:9480/_admin/memory
     "resident": 47349760,
     "metadata": 1048576,
     "retained": 8388608
+  },
+  "indexes": {
+    "open": 4,
+    "cap": 32,
+    "per_shard": [{"shard_id": "5410dcfd-…", "open": 1, "cap": 8}]
   }
 }
 ```
+
+`indexes` says how many index files are open on this node, and how many may be: `limits.max_open_indexes`, `0` for
+no limit. The purge below reports it too.
 
 > **Note:** Fields vary by platform. macOS and Windows provide `vm_rss_kb`, `vm_size_kb`, and `threads`. Linux additionally provides `rss_anon_kb`, `rss_file_kb`, `rss_shmem_kb`, `vm_data_kb`, `vm_swap_kb`, and jemalloc-native stats (when jemalloc is enabled). Fields that cannot be determined on a platform are omitted.
 
@@ -2044,6 +2107,7 @@ curl -s -X POST 'http://localhost:9480/_admin/memory/purge?force=true'
     "active": 41943040,
     "resident": 32833536
   },
+  "indexes": {"open": 4, "cap": 32, "per_shard": […]},
   "purge_result": 0
 }
 ```
@@ -2051,8 +2115,8 @@ curl -s -X POST 'http://localhost:9480/_admin/memory/purge?force=true'
 > **Note:** `purge_result` is `0` on success, non-zero jemalloc `mallctl` error code on failure. `process_after_purge` shows memory state after the purge. On non-Linux platforms, jemalloc and `purge_result` are omitted.
 
 #### Index Commit
-Force an index writer commit across all of the node's shards for the given index. On a cluster, send
-it to each node.
+Force an index writer commit across all of the node's shards for the given index. `errors` names each shard
+that failed: `[{"shard_id": "…", "error": "…"}]`.
 
 ```bash
 POST /_admin/index/{index}/commit
@@ -2207,7 +2271,7 @@ curl -s -H "Authorization: Bearer $ADMIN_KEY" \
 ```
 
 `dropped` is the running count of records lost to a full writer queue since the node started;
-a non-zero value means the window shown is incomplete. Reads, MCP tool calls, admin actions
+a non-zero value means the window shown is incomplete, and a record with `"event": "gap"` marks the place. Reads, MCP tool calls, admin actions
 and refusals of a valid key are recorded individually; writes, health checks and
 unauthenticated refusals arrive as counted `*_stats` records. Reading this endpoint is itself
 recorded. Field-by-field detail is in [CONFIGURATION.md](CONFIGURATION.md).
@@ -2230,6 +2294,9 @@ with no tenant would manage every tenant (`403`).
 | `POST` | `/_keys` | Mint a key: `role` (`maintainer`, `writer` or `reader`), `label`, `allowed_indexes`, `index_overrides`, `expires_at`, `limits` |
 | `PATCH` | `/_keys/{key_id}` | Change a key in place — `allowed_indexes`, `disabled`, `expires_at`, `limits`; the holder keeps the key |
 | `DELETE` | `/_keys/{key_id}` | Revoke a key, from its next request on |
+
+**These keys are this node's.** On a cluster, send every change to every node, a revocation above all: a key
+revoked or suspended on one node still works on the others.
 
 **Example:**
 ```bash
@@ -2254,7 +2321,8 @@ take is `400`, and so is an `index_overrides` entry no index can match (an overr
 prefix or an `@group`). Both may name groups as `@group`. The `key_id` returned is held by no other
 key on the node. `PATCH` takes what the tenant route below takes — see "Suspending a key, and a
 key that expires". A missing key is `404` with `"code": "key_not_found"`, and without a `keys` file
-configured every change answers `409`.
+configured every request here answers `409`, `GET` included. A revocation answers `200` with the keys that remain.
+A key is listed with its scope in words, as `indexes`.
 
 #### 🏢 Tenants and Their Keys
 
@@ -2286,7 +2354,7 @@ curl -s -X POST http://localhost:9480/_tenants/acme/keys \
   -d '{"role": "provisioner", "label": "it@acme.com"}'
 ```
 
-**Until clustering of tenants is built, a change applies on the node that received it.** An
+**A change applies on the node that received it**: on a cluster, send it to every node. An
 adoption or a release is the exception: a schema change, stored on every node.
 
 | Method | Path | |
@@ -2294,7 +2362,7 @@ adoption or a release is the exception: a schema change, stored on every node.
 | `GET` | `/_tenants` | Every tenant the caller may manage |
 | `PUT` | `/_tenants/{tenant}` | Create, or change `max_indexes`, `max_bytes`, `max_keys`, `allowed_indexes`, `read_shares`, `disabled`, `limits` |
 | `GET` | `/_tenants/{tenant}` | Settings, keys, the indexes it owns, and its `usage` on this node |
-| `DELETE` | `/_tenants/{tenant}` | The tenant and its keys; `409` while it owns an index, or a key outside its file names it |
+| `DELETE` | `/_tenants/{tenant}` | The tenant and its keys, answered `204` with no body; `409` while it owns an index, or a key outside its file names it |
 | `POST` | `/_tenants/{tenant}/keys` | Mint a key: `role` (`provisioner`, `maintainer`, `writer` or `reader`), `label`, `allowed_indexes`, `index_overrides`, `expires_at`, `limits` |
 | `PATCH` | `/_tenants/{tenant}/keys/{key_id}` | Change a key in place — `allowed_indexes`, `disabled`, `expires_at`, `limits`; the holder keeps the key |
 | `DELETE` | `/_tenants/{tenant}/keys/{key_id}` | Revoke a key, from its next request on |
@@ -2341,7 +2409,7 @@ as `If-Match` to have a change refused with `412` if someone changed the tenant 
   holder keeps the key, and the new list holds from its next request. It must lie within the
   tenant's scope (`400`) and the caller's own (`403`).
 - **Suspending a key, and a key that expires.** The same `PATCH` takes `disabled` and
-  `expires_at` too — any of the three, at least one (`400` with none); one left out keeps its
+  `expires_at` too, and `limits` — any of the four, at least one (`400` with none); one left out keeps its
   value. `{"disabled": true}` suspends the key: it is refused `403`, saying so, until
   `{"disabled": false}` resumes it, the same key. `expires_at` is an RFC 3339 instant
   (`2027-03-31T23:59:59Z`, any offset; a malformed one is `400`), from which the key is refused
@@ -2375,7 +2443,7 @@ as `If-Match` to have a change refused with `412` if someone changed the tenant 
   `allowed_indexes` (`403`), and a key bounded by `allowed_tenants` sets them only with
   `allowed_indexes` of its own. A tenant's administrator sets none. `[]` removes them; a share
   naming an unknown group is `400`. Two tenants may share one index.
-- **Usage.** `GET /_tenants/{tenant}` adds `usage`: `indexes`, how many it owns, and `bytes`,
+- **Usage.** `GET /_tenants/{tenant}` adds `usage`: `indexes`, how many of those it owns this node holds, and `bytes`,
   what they occupy on the node that answered — Tantivy and redb, measured as the response is
   made, what `max_bytes` is checked against there.
 - **Not configured.** Without `[security.managed_files] tenant` every change answers `409`
@@ -2430,6 +2498,8 @@ inside them, before and after the change.
 | `PUT` | `/_groups/{group}` | Create the group, or replace its list: `{"indexes": [...]}` |
 | `DELETE` | `/_groups/{group}` | Remove it; `409` while a key, a tenant or another group names it |
 
+The file is this node's: on a cluster, send every change to every node.
+
 **Example:**
 ```bash
 curl -s -X PUT http://localhost:9480/_groups/bulletin \
@@ -2455,7 +2525,8 @@ reload it makes. The file's `revision` starts at `0`; send it as `If-Match` to h
 refused with `412` if the file changed in between. A name outside the tenant-name rule, an
 empty list, an entry no index can match, an undefined `@group` and a group naming itself are
 `400`; a missing group answers `404` with `"code": "group_not_found"`. Without
-`[security.managed_files] groups` every change answers `409`.
+`[security.managed_files] groups` every change answers `409`. A removal answers `200` with the groups that
+remain.
 
 A group is a name in a scope only: a search, a write or an admin route takes an index's own name,
 never `@group`.
@@ -2649,8 +2720,8 @@ curl -s -X POST -H "Authorization: Bearer $ADMIN_KEY" \
 ```
 
 `not_applied` names `[security]` fields the file changed that a running node cannot adopt —
-`limits`, `audit` and `implicit_index_creation` are bound at startup and take effect on
-restart. `enabled`, the key list and the tenant quotas are the ones that move — a changed
+`security.limits`, `security.audit`, `security.oauth` and `security.implicit_index_creation` are bound at
+startup and take effect on restart. `enabled`, the key list and the tenant quotas are the ones that move — a changed
 ceiling is checked against the usage already measured; an
 `--api-key-hash`/`CAMEODB_API_KEY_HASH` override survives the reload, since it never came
 from the file.

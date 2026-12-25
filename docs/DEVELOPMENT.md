@@ -16,15 +16,15 @@ Getting a clean macOS or Linux machine ready to build, test and validate CameoDB
 | `curl` | Same. Preinstalled on macOS and most Linux | **Yes** |
 | `cargo-audit`, `cargo-deny` | The supply-chain half of `scripts/validate/deps.sh`. **Without them that suite SKIPs both and still reports success** — the gate passes without ever having run | Strongly recommended |
 | `openssl` | `scripts/validate/tls.sh` generates a throwaway certificate; the suite skips without it | For TLS validation |
-| **Docker** | musl release builds (the container path is the one that matches the published image), and the multi-node compose files | For releases and cluster work |
+| **Docker** | musl release builds (the container path, which a release requires), and the multi-node compose files | For releases and cluster work |
 | `zig`, `cargo-zigbuild` | The no-Docker fallback for musl cross-compilation | Optional |
 | `cargo-deb`, `cargo-generate-rpm` | DEB and RPM packages (`scripts/build/build-packages.sh`, `scripts/release/build.sh`) | For releases |
 | `syft` | The release SBOM (`scripts/release/sbom.sh`) | For releases |
 | **Corporate CA file** | Behind a TLS-inspecting proxy, every Docker build fetching crates or toolchains fails without it. See [Behind a TLS-inspecting proxy](#behind-a-tls-inspecting-proxy) | Behind such a proxy |
-| **Python 3.9+** | `examples/ingest_*.py` and the sample-data scripts | For the examples |
+| **Python 3.9+** | The `provisioning` and `cluster` suites, one check of `auth`, and `examples/ingest_*.py` | For validation and the examples |
 
 Nothing in the build needs OpenSSL as a *library*: TLS is rustls with the `ring` provider,
-so there is no C crypto dependency and nothing to vendor.
+so there is nothing to vendor; `ring` compiles its assembly with the C compiler above.
 
 ## macOS, from a clean machine
 
@@ -104,7 +104,7 @@ Then check the machine before trusting it:
 ```
 
 It verifies each prerequisite, reports what is missing with the command that installs it, and
-builds the workspace. Anything it calls *optional* is genuinely optional — you can develop,
+runs `cargo check` on the workspace. Anything it calls *optional* is genuinely optional — you can develop,
 test and run a node without Docker.
 
 ### Behind a TLS-inspecting proxy
@@ -161,8 +161,10 @@ export CAMEODB_CA_CERT=/usr/local/share/ca-certificates/corporate-ca.crt
 ```
 
 `scripts/validate/*` ignores the other `CAMEODB_*` variables set in your shell, but keeps this one.
-When the proxy's CA is renewed, export and install the file again. The build passes the
-CA path as a build argument, so pointing `CAMEODB_CA_CERT` at a new path rebuilds the CA layer.
+When the proxy's CA is renewed, export it to a **new file name** and point `CAMEODB_CA_CERT` there:
+`build-musl.sh`, the cluster suite and the compose files pass the path as a build argument, so a new one
+rebuilds the layer that installs the CA, and the old name would not. `docker-push.sh` and
+`build-packages.sh` do not pass it: clear their cache with `docker buildx prune --builder cameo-builder`.
 
 ## Linux, from a clean machine
 
@@ -182,7 +184,7 @@ Substitute `dnf`/`yum`/`pacman` as appropriate; `install-deps.sh` recognises all
 ```bash
 cargo build --release            # target/release/cameodb, plus the bundled client
 cargo test --workspace           # unit tests and the integration suites
-./scripts/validate/all.sh        # the gate: deps, unit, posture, auth, tls, remote-sources, artifact
+./scripts/validate/all.sh        # the gate: deps, unit, posture, auth, provisioning, tls, remote-sources, artifact
 ```
 
 `validate/all.sh` builds a release binary and drives a real node — expect a few minutes on a
@@ -218,8 +220,7 @@ variables, the config file, then defaults. The file itself is found via `-c`, th
 Then, in another shell:
 
 ```bash
-./scripts/testing/test-api.sh        # exercises the HTTP surface
-./scripts/ops/health-check.sh        # health, memory, worker pool
+./scripts/ops/health-check.sh        # health and a search; writes one document to index `healthcheck`
 ./examples/data/sample-data.sh       # 100 sample documents
 cargo run --release --bin cameodb -- client health
 ```
@@ -265,7 +266,8 @@ saves a day of chasing a difference that is not a bug:
 ## Cross-compiling Linux binaries
 
 ```bash
-./scripts/build/build-musl.sh                  # release, x86_64
+./scripts/build/build-musl.sh                  # release, this machine's architecture
+./scripts/build/build-musl.sh release x86_64
 ./scripts/build/build-musl.sh release aarch64
 ./scripts/build/build-musl.sh release both
 ./scripts/validate/artifact.sh target/aarch64-unknown-linux-musl/release/cameodb
@@ -306,16 +308,16 @@ in [BUILDING.md](BUILDING.md).
 | Benchmark, closed loop | `cargo run --release -p bench -- --mode write --concurrency 64` |
 | Benchmark, open loop | `cargo run --release -p bench -- --mode search --rate 5000` |
 | Find the capacity knee | `cargo run --release -p bench -- --mode search --rate-steps 2000,4000,8000,16000` |
-| What scripts exist | `./scripts/setup/dev-info.sh` |
+| What scripts exist | [scripts/README.md](../scripts/README.md) |
 
 ## Benchmarking
 
 Two load models, and they answer different questions.
 
 `--concurrency N` is **closed-loop**: N workers each hold one request open and issue the next
-only when the last is answered. It measures service time at a fixed concurrency. Every
-performance figure in `ROADMAP.md` was taken this way, so runs are comparable to those only at
-equal concurrency. A saturated node shows up as rising latency, never as a queue, because the
+only when the last is answered. It measures service time at a fixed concurrency. The
+performance figures in `ROADMAP.md` were taken this way unless they say open-loop, so runs are
+comparable to those only at equal concurrency. A saturated node shows up as rising latency, never as a queue, because the
 harness stops offering load exactly when the node stops keeping up.
 
 `--rate N` is **open-loop**: requests are offered on a schedule that does not wait for answers,
@@ -336,8 +338,9 @@ is queueing — including any the harness itself introduced, which is what `harn
 
 **`feature edition2024 is required` / errors parsing `Cargo.toml`** — `cargo` is not
 rustup's. Usually it is Homebrew's `rust` formula, or a system Rust earlier on `PATH`, and it
-ignores `rust-toolchain.toml`. `which cargo` should print `~/.cargo/bin/cargo`. If it doesn't,
-`brew uninstall rust` and check that `~/.cargo/bin` comes first on your `PATH`.
+ignores `rust-toolchain.toml`. `which cargo` should print `$(brew --prefix rustup)/bin/cargo` with
+Homebrew's rustup, or `~/.cargo/bin/cargo` with rustup's own installer. If it doesn't,
+`brew uninstall rust` and check that this folder comes first on your `PATH`.
 
 **`toolchain '1.x.y-…' is not installed`** — the pin moved since you last built. Run
 `rustup toolchain install "$(bash -c '. scripts/toolchain.sh && rust_version')"`, then

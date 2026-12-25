@@ -1352,10 +1352,6 @@ pub(crate) fn index_record_option(declared: Option<&str>) -> IndexRecordOption {
     }
 }
 
-/// How a text-like field's column analyses its values: the tokenizer and the postings it keeps.
-/// A `string` field builds Tantivy's `STRING` — the raw tokenizer with `Basic` postings — whatever
-/// it declares, so a `text` field declaring those two builds the same column. `None` for a field
-/// that builds no text column.
 /// The tokenizers a `reverse` ghost may use: ones whose terms read the same whichever way the
 /// text runs — a whole value, or words split at spaces and punctuation — so a reversed value's
 /// terms are its terms reversed.
@@ -1379,6 +1375,10 @@ impl FunctionNames for [GhostFn] {
     }
 }
 
+/// How a text-like field's column analyses its values: the tokenizer and the postings it keeps.
+/// A `string` field builds Tantivy's `STRING` — the raw tokenizer with `Basic` postings — whatever
+/// it declares, so a `text` field declaring those two builds the same column. `None` for a field
+/// that builds no text column.
 fn text_analysis(field: &FieldDef) -> Option<(&str, IndexRecordOption)> {
     match field.field_type {
         TantivyFieldType::String => Some(("raw", IndexRecordOption::Basic)),
@@ -2605,8 +2605,8 @@ impl IndexSchema {
 /// **The panic this exists to prevent is not hypothetical machinery.** `Facet: From<&str>` is
 /// `Facet::from_text(path).unwrap()`, and `from_text` refuses a value that is empty or does not
 /// begin with `/`. So `add_facet(field, "electronics/phones")` panics — on the shard's writer
-/// thread, from a document body, with `panic = "abort"` in the release profile, which takes the
-/// process down rather than the request.
+/// thread, from a document body, where a panic fails the whole batch and rebuilds the index's
+/// writer instead of refusing one value.
 ///
 /// The validator now accepts a facet path for a declared `Facet` field (ROADMAP OB2 / J1), so the
 /// write path can reach this with a caller-supplied value. That is exactly why the check lives
@@ -2660,8 +2660,7 @@ pub(crate) fn bad_facet_path(value: &str) -> String {
     )
 }
 
-/// Write-Ahead Log operations for atomic dual-write.
-/// Write-Ahead Log operations for atomic dual-write.
+/// One operation of a write: a document put or a document deleted, by its id.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum WalOp {
     Put {

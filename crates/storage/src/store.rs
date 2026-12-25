@@ -3590,15 +3590,15 @@ impl HybridStore {
         self.indexes.warmup_state(index) == Some(IndexWarmupState::Warm)
     }
 
-    /// Apply multiple write operations atomically to a specific index
+    /// Write a batch of puts and deletes to one index, all of them or none.
     ///
-    /// This function provides guaranteed batch write with supervised smart commits:
-    /// 1. Single atomic redb transaction for all data operations
-    /// 2. Single atomic tantivy writer commit for all index operations  
-    /// 3. Predictable smart commit logic based on operation thresholds
-    /// 4. Guaranteed document searchability after successful commit
+    /// The documents, their WAL entries and any field learned from them go in one redb
+    /// transaction; when it commits the batch is stored. The operations are then handed to the
+    /// index's Tantivy writer and counted, and **are not searchable yet**: that takes a commit,
+    /// which the caller decides on ([`commit_due`](Self::commit_due),
+    /// [`commit_index`](Self::commit_index)).
     ///
-    /// Returns (sequence_ids, new_documents_count)
+    /// Returns the sequence of each operation, and how many ids the index did not hold before.
     pub fn apply_batch(
         &self,
         index: &str,
