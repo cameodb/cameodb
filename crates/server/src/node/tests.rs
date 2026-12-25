@@ -5942,8 +5942,10 @@ fn searchable(shard: &MicroshardActor, index: &str) -> usize {
         .total_hits
 }
 
+/// Waits long enough for a disk that other tests keep busy. Where a test means to rule out the idle
+/// commit, it has set that ten minutes away.
 async fn wait_searchable(shard: &MicroshardActor, index: &str, expected: usize) {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(60), async {
         while searchable(shard, index) != expected {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
