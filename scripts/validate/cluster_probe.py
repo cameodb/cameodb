@@ -409,14 +409,23 @@ def cmd_seed(index, count):
 
 
 def cmd_count(index, count):
-    ok = True
-    for node in NODES:
+    """Every document `seed` wrote is found through every node. A write is searchable at the index's
+    next commit, a few seconds away, so wait for it; one that is lost is still missing after that."""
+    def found(node):
         status, _, body = call("POST", f"{node}/api/{index}/search",
                                {"query": "title:survivor", "limit": 1})
-        hits = body.get("total_hits") if isinstance(body, dict) else None
-        good = status == 200 and hits == count
-        ok &= good
-        print(f"  {node}: {status}, {hits} of {count} found" + ("" if good else "   <-- lost"))
+        return status, body.get("total_hits") if isinstance(body, dict) else None
+
+    deadline = time.time() + 15
+    while True:
+        views = {node: found(node) for node in NODES}
+        ok = all(view == (200, count) for view in views.values())
+        if ok or time.time() >= deadline:
+            break
+        time.sleep(0.5)
+    for node, (status, hits) in views.items():
+        lost = "" if (status, hits) == (200, count) else "   <-- lost"
+        print(f"  {node}: {status}, {hits} of {count} found{lost}")
     print(f"every node finds all {count}" if ok else "a node is missing documents")
     return 0 if ok else 1
 

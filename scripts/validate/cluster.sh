@@ -79,7 +79,9 @@ run_bounded() {
     local secs="$1"; shift
     "$@" &
     local pid=$!
-    ( sleep "$secs"; kill "$pid" 2> /dev/null ) &
+    # Its output goes nowhere: a watchdog holding this function's stdout open would keep every
+    # `$(...)` capture and pipe of it waiting for the full timeout.
+    ( sleep "$secs"; kill "$pid" 2> /dev/null ) > /dev/null 2>&1 &
     local watchdog=$!
     wait "$pid"
     local rc=$?
