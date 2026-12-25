@@ -632,6 +632,15 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
   connected, also when it arrived after the connection had closed. The node that holds a shard now
   decides where it is, and only a connection says that a peer is connected.
 
+- **A client that hung up could leave a schema change or a delete made on some nodes only.** `PUT
+  /api/{index}/_config`, `PATCH /api/{index}/_schema` and `DELETE /api/{index}` ran as part of their
+  request, so a client that closed the connection, or a request that ran out of time, stopped them
+  between two nodes. On 0.3.11, of 60 schema changes and 60 deletes whose clients hung up right after
+  sending them, 7 and 2 were made on some nodes only. The schemas agreed again after about a minute; a
+  delete that keeps the schema was never finished, and its documents stayed on the other nodes. Such
+  a change now runs to its end once it has started, and so do an index's new owner and the edits of MCP
+  texts, answer shapes and Studio.
+
 ## [0.3.11] - 2026-11-30
 
 **Windows: the first release with the C runtime linked in (files rebuilt 2026-12-03).**

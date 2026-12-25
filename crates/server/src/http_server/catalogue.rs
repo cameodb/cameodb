@@ -12,7 +12,7 @@ use tracing::info;
 use crate::authz::Authz;
 use crate::cluster_coordinator::OperationType;
 use crate::http_server::body::ApiJson;
-use crate::http_server::cluster::{cluster_targets, cluster_targets_and_status};
+use crate::http_server::cluster::{cluster_targets, cluster_targets_and_status, to_the_end};
 use crate::http_server::error::AppError;
 use crate::node::{ClientOp, is_damaged_index};
 use crate::state::AppState;
@@ -126,9 +126,8 @@ pub(super) async fn create_config_handler(
     // `change_schema_cluster`. The coordinator says who to reach and this task reaches them,
     // as a cluster-wide delete does.
     let (targets, status) = cluster_targets_and_status(&state).await?;
-    let result = crate::cluster_coordinator::change_schema_cluster(targets, status, index, schema)
-        .await
-        .map_err(AppError::from_route)?;
+    let change = crate::cluster_coordinator::change_schema_cluster(targets, status, index, schema);
+    let result = to_the_end(change).await?.map_err(AppError::from_route)?;
     // A change the built index cannot take while it holds documents: refused, nothing written.
     if result.get("acknowledged").and_then(|v| v.as_bool()) == Some(false) {
         let reason = result
@@ -246,15 +245,14 @@ pub(super) async fn update_schema_handler(
         field_updates: payload.field_updates.into_iter().collect(),
         default_fields: payload.default_fields,
     };
-    let result = crate::cluster_coordinator::patch_schema_cluster(
+    let change = crate::cluster_coordinator::patch_schema_cluster(
         targets,
         status,
         index.clone(),
         base,
         edit,
-    )
-    .await
-    .map_err(AppError::from_route)?;
+    );
+    let result = to_the_end(change).await?.map_err(AppError::from_route)?;
 
     // A refusal is reported rather than raised, because which HTTP status it deserves is this
     // layer's question. Nothing was written in that case: an unknown field, or another change
@@ -364,9 +362,8 @@ pub(super) async fn delete_index_handler(
     // Its own error when it produced one, classified by its verdict — so a delete that could
     // not reach every node answers `503` and invites the retry that will finish it, rather
     // than the `500` that says the request was hopeless.
-    let result = crate::cluster_coordinator::delete_index_cluster(targets, delete_msg)
-        .await
-        .map_err(AppError::from_route)?;
+    let delete = crate::cluster_coordinator::delete_index_cluster(targets, delete_msg);
+    let result = to_the_end(delete).await?.map_err(AppError::from_route)?;
 
     Ok(Json(result))
 }

@@ -22,7 +22,7 @@ use crate::auth::IndexGroups;
 use crate::authz::{AuditedQuery, Authz};
 use crate::cluster_coordinator::{OperationType, OwnerChange};
 use crate::http_server::body::ApiJson;
-use crate::http_server::cluster::cluster_targets_and_status;
+use crate::http_server::cluster::{cluster_targets_and_status, to_the_end};
 use crate::http_server::error::AppError;
 use crate::node::ClientOp;
 use crate::ratelimit::Rate;
@@ -222,10 +222,9 @@ async fn set_owner(
         .map_err(|e| AppError::from(anyhow::anyhow!("Failed to read the schema found: {e}")))?;
     let (targets, status) = cluster_targets_and_status(state).await?;
     let owner = change.owner_after().unwrap_or("").to_string();
-    let result =
-        crate::cluster_coordinator::change_owner_cluster(targets, status, index, base, change)
-            .await
-            .map_err(AppError::from_route)?;
+    let change =
+        crate::cluster_coordinator::change_owner_cluster(targets, status, index, base, change);
+    let result = to_the_end(change).await?.map_err(AppError::from_route)?;
     if result["acknowledged"].as_bool() == Some(false) {
         let reason = result["reason"].as_str().unwrap_or("refused");
         return Err(AppError::with_status(StatusCode::CONFLICT, reason));

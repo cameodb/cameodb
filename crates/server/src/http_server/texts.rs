@@ -19,6 +19,7 @@ use serde_json::{Value as JsonValue, json};
 use crate::authz::Authz;
 use crate::cluster_coordinator::MissedNode;
 use crate::http_server::body::ApiJson;
+use crate::http_server::cluster::to_the_end;
 use crate::http_server::error::AppError;
 use crate::http_server::tenants::{audited_json, if_match};
 use crate::state::AppState;
@@ -127,8 +128,21 @@ pub(super) async fn change_everywhere(
     authz: Option<Extension<Authz>>,
 ) -> Result<Changed, AppError> {
     let by = authz.and_then(|Extension(authz)| authz.key_id());
+    let (state, name) = (state.clone(), name.to_string());
+    to_the_end(async move { change_and_send(&state, kind, name, change, if_match, by).await })
+        .await?
+}
+
+async fn change_and_send(
+    state: &AppState,
+    kind: Kind,
+    name: String,
+    change: Change,
+    if_match: Option<u64>,
+    by: Option<String>,
+) -> Result<Changed, AppError> {
     let store = Arc::clone(&state.system_store);
-    let changed = name.to_string();
+    let changed = name.clone();
     let (edit, warnings) =
         tokio::task::spawn_blocking(move || store.change(kind, &changed, change, if_match, by))
             .await
