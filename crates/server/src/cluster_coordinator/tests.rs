@@ -717,7 +717,7 @@ mod tests {
         assert_eq!(cc.ring_gap(), None, "known from the saved map");
 
         let newcomer = Uuid::new_v4();
-        cc.cluster.peer_discovered(newcomer, String::new());
+        cc.cluster.peer_discovered(newcomer, String::new(), None);
         cc.evaluate_and_transition_state();
         assert!(cc.ring_gap().is_some());
         cc.refused_nodes.insert(newcomer);
@@ -772,6 +772,120 @@ mod tests {
         );
     }
 
+    /// A refused node that is started again brings the same shards, and is refused again: told
+    /// once, it joined on its second start. Told the moment its map is taken, on every
+    /// connection; and with the index gone it is a member like any other.
+    #[tokio::test]
+    async fn a_refused_node_is_told_every_time_its_map_is_taken() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut cc = ClusterCoordinator::new(make_cluster());
+        let store = store_with_index(dir.path(), 1);
+        cc.local_stores = vec![std::sync::Arc::downgrade(&store)];
+        let newcomer = Uuid::new_v4();
+        let shards = HashMap::from([shard_of(newcomer, 20)]);
+        let coordinator = <ClusterCoordinator as kameo::actor::Spawn>::spawn(cc);
+        let take = |shards| PeerShardMap {
+            peer: newcomer,
+            shards,
+        };
+        for start in 1..=3 {
+            meet(&coordinator, newcomer).await;
+            match coordinator.ask(take(shards.clone())).await {
+                Err(kameo::error::SendError::HandlerError(refusal)) => {
+                    assert!(refusal.reason.contains("'docs'"), "{refusal}");
+                }
+                other => panic!("start {start}: the newcomer was taken in: {other:?}"),
+            }
+            coordinator
+                .ask(PeerLost { node_id: newcomer })
+                .await
+                .unwrap();
+        }
+
+        store.delete_index_data("docs", true).unwrap();
+        meet(&coordinator, newcomer).await;
+        let ours = coordinator.ask(take(shards.clone())).await.unwrap();
+        assert!(shards.keys().all(|shard| ours.shards.contains_key(shard)));
+        let status = coordinator.ask(GetStatus).await.unwrap();
+        assert_eq!(status.connected_nodes, 2);
+    }
+
+    /// Whether a peer is connected is its connection's to say. A map still on its way when the
+    /// connection closed marked the peer connected again, and nothing was there to end it.
+    #[tokio::test]
+    async fn a_map_that_arrives_late_does_not_bring_a_lost_peer_back() {
+        let coordinator = <ClusterCoordinator as kameo::actor::Spawn>::spawn(coordinator_of(2));
+        let peer = Uuid::new_v4();
+        let shards = HashMap::from([shard_of(peer, 10)]);
+        let connected = async || coordinator.ask(GetStatus).await.unwrap().connected_nodes;
+
+        coordinator
+            .ask(merge_from(peer, shards.clone()))
+            .await
+            .unwrap();
+        assert_eq!(connected().await, 1, "its map came before its connection");
+        meet(&coordinator, peer).await;
+        assert_eq!(connected().await, 2);
+        let peers = coordinator.ask(GetKnownPeers).await.unwrap();
+        assert_eq!(peers[0].node_name.as_deref(), Some("peer"), "named by it");
+
+        coordinator.ask(PeerLost { node_id: peer }).await.unwrap();
+        let mut newer = shards;
+        newer.extend([shard_of(peer, 30)]);
+        coordinator.ask(merge_from(peer, newer)).await.unwrap();
+        assert_eq!(connected().await, 1);
+        let peers = coordinator.ask(GetKnownPeers).await.unwrap();
+        assert_eq!((peers[0].connected, peers[0].shards), (false, 2));
+    }
+
+    /// A node's own word on its shards stands against what another says of them, whichever
+    /// arrives last; and what a third node says is taken for an owner nothing is known of.
+    #[tokio::test]
+    async fn the_owner_of_a_shard_decides_where_it_is() {
+        let mut cc = coordinator_of(3);
+        let local = cc.cluster.local_node_id;
+        let own: Vec<Uuid> = cc.shard_assignments.keys().copied().collect();
+        let (owner, third) = (Uuid::new_v4(), Uuid::new_v4());
+        let (old_shard, old_meta) = shard_of(owner, 10);
+        let (new_shard, new_meta) = shard_of(owner, 11);
+        let held = |cc: &ClusterCoordinator, node: Uuid| {
+            let mut held: Vec<Uuid> = cc
+                .shard_assignments
+                .values()
+                .filter(|meta| meta.node_id == node)
+                .map(|meta| meta.shard_id)
+                .collect();
+            held.sort();
+            held
+        };
+
+        // The third node has met the owner; this one has not.
+        let stale = HashMap::from([shard_of(third, 20), (old_shard, old_meta.clone())]);
+        cc.merge_remote_shards(merge_from(third, stale.clone()));
+        assert_eq!(held(&cc, owner), [old_shard]);
+
+        // The owner says it holds another shard now, and the third node's map is not up to date.
+        let word = HashMap::from([(new_shard, new_meta)]);
+        cc.merge_remote_shards(merge_from(owner, word));
+        assert_eq!(held(&cc, owner), [new_shard]);
+        let mut wrong = stale;
+        wrong.extend([shard_of(local, 99)]);
+        cc.merge_remote_shards(merge_from(third, wrong));
+        assert_eq!(held(&cc, owner), [new_shard], "a stale map won");
+        assert_eq!(held(&cc, local), own, "this node knows its own shards");
+
+        // An owner that says it holds nothing any more is not given shards by another.
+        cc.merge_remote_shards(merge_from(owner, HashMap::new()));
+        cc.merge_remote_shards(merge_from(third, HashMap::from([(old_shard, old_meta)])));
+        assert!(held(&cc, owner).is_empty());
+
+        // And a shard this node holds is not another's because that node says so.
+        let mut claimed = cc.shard_assignments[&own[0]].clone();
+        claimed.node_id = owner;
+        cc.merge_remote_shards(merge_from(owner, HashMap::from([(own[0], claimed)])));
+        assert_eq!(held(&cc, local), own);
+    }
+
     /// With no index there is nothing to take ranges from: a fresh cluster forms as before.
     #[tokio::test]
     async fn a_node_that_brings_new_shards_joins_while_no_index_exists() {
@@ -779,7 +893,7 @@ mod tests {
         let newcomer = Uuid::new_v4();
         let (new_shard, new_meta) = shard_of(newcomer, 20);
         let mut shards = HashMap::from([(new_shard, new_meta)]);
-        assert!(!cc.refuse_unknown_owners(newcomer, &mut shards));
+        assert!(cc.refuse_unknown_owners(newcomer, &mut shards).is_none());
         assert_eq!(shards.len(), 1);
         assert!(cc.refused_nodes.is_empty());
     }
@@ -795,7 +909,7 @@ mod tests {
         let (shard, meta) = shard_of(member, 10);
         cc.shard_assignments.insert(shard, meta.clone());
         let mut shards = HashMap::from([(shard, meta)]);
-        assert!(!cc.refuse_unknown_owners(member, &mut shards));
+        assert!(cc.refuse_unknown_owners(member, &mut shards).is_none());
         assert_eq!(shards.len(), 1);
     }
 

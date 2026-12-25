@@ -177,18 +177,8 @@ impl DistributedCluster {
         self.routing_updates = self.routing_updates.saturating_add(1);
     }
 
-    /// Record a peer discovery/update event.
-    pub fn peer_discovered(&mut self, node_id: Uuid, address: String) {
-        self.peer_discovered_with_name(node_id, address, None);
-    }
-
-    /// Record a peer discovery/update event with optional node name.
-    pub fn peer_discovered_with_name(
-        &mut self,
-        node_id: Uuid,
-        address: String,
-        node_name: Option<String>,
-    ) {
+    /// Record a peer that connected, with its name when it is known already.
+    pub fn peer_discovered(&mut self, node_id: Uuid, address: String, node_name: Option<String>) {
         let entry = self.peer_nodes.entry(node_id).or_insert(NodeInfo {
             node_id,
             node_name: node_name.clone(),

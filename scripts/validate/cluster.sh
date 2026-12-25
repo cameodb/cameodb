@@ -4,8 +4,8 @@
 #   peer down   two of three nodes, the third never started, hold each other's shards within
 #               seconds: a node that is down does not hold the exchange up (OB26)
 #   newcomer    node1 and node2 configured and holding documents, node3 started empty is
-#               refused: it stops with the reason, and the two keep their ring and every
-#               document (V1)
+#               refused: it stops with the reason, started again too, and the two keep their
+#               ring and every document (V1, AA17)
 #   formation   nodes started together find each other and agree on one ring; a node
 #               started before its seeds joins once they are up
 #   storm       new-index writes and index deletes on every node at once leave every node
@@ -263,19 +263,24 @@ CLUSTER_NODES="$TWO" check_cmd "the two configured members form" probe converge 
 CLUSTER_NODES="$TWO" check_cmd "documents written to the two-node cluster" \
     probe seed newcomer "$SURVIVORS"
 compose up -d node3 > /dev/null 2>&1
-stopped=""
-for _ in $(seq 1 30); do
-    state="$(run_bounded 10 docker inspect -f '{{.State.Running}} {{.State.ExitCode}}' "$PROJECT-node3" 2>/dev/null)"
-    if [ "${state%% *}" = "false" ]; then stopped="$state"; break; fi
-    sleep 1
+# Started again on the directory it now has, as a service that restarts a failed node does, it is
+# refused again: told once per member, it used to join on its second start.
+for start in 1 2; do
+    [ "$start" -eq 1 ] || run_bounded 30 docker start "$PROJECT-node3" > /dev/null 2>&1
+    stopped=""
+    for _ in $(seq 1 30); do
+        state="$(run_bounded 10 docker inspect -f '{{.State.Running}} {{.State.ExitCode}}' "$PROJECT-node3" 2>/dev/null)"
+        if [ "${state%% *}" = "false" ]; then stopped="$state"; break; fi
+        sleep 1
+    done
+    refusals="$(run_bounded 10 docker logs "$PROJECT-node3" 2>&1 | grep -c "refused by the cluster")"
+    if [ -n "$stopped" ] && [ "${stopped##* }" != "0" ] && [ "$refusals" -ge "$start" ]; then
+        pass "node3 stopped with the refusal, start $start (exit ${stopped##* })"
+    else
+        fail "node3 stopped with the refusal, start $start" "state '${stopped:-running}' after 30s"
+        collect_logs newcomer
+    fi
 done
-if [ -n "$stopped" ] && [ "${stopped##* }" != "0" ] \
-    && run_bounded 10 docker logs "$PROJECT-node3" 2>&1 | grep -q "refused by the cluster"; then
-    pass "node3 stopped with the refusal (exit ${stopped##* })"
-else
-    fail "node3 stopped with the refusal" "state '${stopped:-running}' after 30s"
-    collect_logs newcomer
-fi
 CLUSTER_NODES="$TWO" check_cmd "the members' ring is their own shards alone" probe converge 10
 CLUSTER_NODES="$TWO" check_cmd "every document still found through both members" \
     probe count newcomer "$SURVIVORS"

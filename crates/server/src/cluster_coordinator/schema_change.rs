@@ -29,6 +29,7 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use super::DeleteTargets;
+use super::link::Debt;
 use crate::distributed::ClusterStatus;
 use crate::node::{
     ClientOp, NodeOrchestrator, OrchestratorError, RemoteVerdict, SchemaApplied, SchemaReadiness,
@@ -64,12 +65,18 @@ impl Node {
 pub(super) struct Reach {
     pub(super) nodes: Vec<Node>,
     pub(super) pool: Option<std::sync::Arc<crate::remote_peer_pool::RemotePeerPool>>,
+    /// Where a peer that was not reached is noted.
+    pub(super) links: super::link::PeerLinks,
 }
 
 impl Reach {
     /// Ask one node, bounded by the peer timeout. A peer's own refusal keeps its verdict; a peer
     /// that could not be asked is `PeerUnreachable`.
-    async fn ask(&self, node: &Node, op: ClientOp) -> Result<JsonValue, OrchestratorError> {
+    pub(super) async fn ask(
+        &self,
+        node: &Node,
+        op: ClientOp,
+    ) -> Result<JsonValue, OrchestratorError> {
         match node {
             Node::Local(orchestrator) => orchestrator.ask(op).await.map_err(|e| match e {
                 kameo::error::SendError::HandlerError(err) => err,
@@ -90,6 +97,14 @@ impl Reach {
                 })
                 .await
             }
+        }
+    }
+
+    /// `node` may not have taken a schema the others hold: its records are compared with this
+    /// node's again as soon as it answers.
+    fn owe_schemas(&self, node: &Node) {
+        if let Node::Peer(id) = node {
+            self.links.owe(*id, Debt::Schemas);
         }
     }
 
@@ -335,6 +350,7 @@ fn reach_whole_cluster(
             .chain(targets.peers.iter().map(|peer| Node::Peer(peer.node_id)))
             .collect(),
         pool: targets.pool.clone(),
+        links: targets.links.clone(),
     })
 }
 
@@ -712,6 +728,7 @@ async fn run_change(
     let peers = Reach {
         nodes: reach.nodes[1..].to_vec(),
         pool: reach.pool.clone(),
+        links: reach.links.clone(),
     };
     let mut outcomes: Vec<(Node, Result<SchemaApplied, OrchestratorError>)> =
         vec![(local_node, Ok(local_answer))];
@@ -745,7 +762,10 @@ async fn run_change(
                 arrived += outcome.arrived;
                 late_conflicts.extend(outcome.conflicts);
             }
-            Err(err) => unconfirmed.push(format!("{}: {err}", node.name())),
+            Err(err) => {
+                reach.owe_schemas(&node);
+                unconfirmed.push(format!("{}: {err}", node.name()));
+            }
         }
     }
 
@@ -766,6 +786,7 @@ async fn run_change(
             };
             for (node, answer) in reach.ask_all(&restore).await {
                 if let Err(err) = answer {
+                    reach.owe_schemas(&node);
                     warn!(
                         index = %index,
                         node = %node.name(),
@@ -1348,21 +1369,20 @@ async fn reconcile_once(
     }
 }
 
-/// What a sweep found this node should set right: drops it missed, as `(index, dropped_at)`,
-/// and indexes whose live schema differs from a peer's.
+/// Where a node's schema records are behind another's: drops it missed, as `(index, dropped_at)`,
+/// and indexes whose live schemas differ.
 #[derive(Debug, Default, PartialEq, Eq)]
-struct SweepVerdict {
+struct Behind {
     finish: Vec<(String, u64)>,
     reconcile: Vec<String>,
 }
 
-/// Compare this node's schema records with its peers'. Only this node's own records are judged:
-/// each peer runs the same comparison and sets right its own.
-fn sweep_verdict(local: &[SchemaRecord], peers: &[SchemaRecord]) -> SweepVerdict {
-    let mut verdict = SweepVerdict::default();
-    for mine in local.iter().filter(|record| !record.records_drop()) {
+/// What one node's schema records need, compared with another's.
+fn compare_records(held: &[SchemaRecord], other: &[SchemaRecord]) -> Behind {
+    let mut verdict = Behind::default();
+    for mine in held.iter().filter(|record| !record.records_drop()) {
         let theirs = count_drops(
-            peers
+            other
                 .iter()
                 .filter(|record| record.index == mine.index)
                 .map(|record| ((), record)),
@@ -1380,59 +1400,71 @@ fn sweep_verdict(local: &[SchemaRecord], peers: &[SchemaRecord]) -> SweepVerdict
     verdict
 }
 
-/// Compare this node's schema records with every connected peer's, and set right this node's:
-/// a drop it was down for is finished here, and an index whose live schema differs from a
-/// peer's is handed to the reconcile. Run when a peer connects — a node back from being down,
-/// or a split healing — and on a timer, for a connection whose sweep found the peer not ready.
-pub(crate) async fn sweep_schemas(coordinator: &kameo::actor::ActorRef<super::ClusterCoordinator>) {
-    let Ok(targets) = coordinator.ask(super::GetDeleteTargets).await else {
-        return;
-    };
-    let Some(local) = targets.local_orchestrator.clone() else {
-        return;
-    };
+/// Compare this node's schema records with `peer`'s and set both right: a drop one of them missed
+/// is finished on it, and an index whose live schemas differ is handed to this node's reconcile.
+/// An index only one of them holds is left to the next lookup of it.
+pub(super) async fn exchange_schemas(
+    coordinator: &kameo::actor::ActorRef<super::ClusterCoordinator>,
+    peer: Uuid,
+) -> Result<(), String> {
+    let targets = coordinator
+        .ask(super::GetDeleteTargets)
+        .await
+        .map_err(|err| err.to_string())?;
+    let here = Node::Local(
+        targets
+            .local_orchestrator
+            .ok_or("this node's orchestrator is not up yet")?,
+    );
+    let there = Node::Peer(peer);
     let reach = Reach {
-        nodes: targets
-            .peers
-            .iter()
-            .filter(|peer| peer.connected)
-            .map(|peer| Node::Peer(peer.node_id))
-            .collect(),
-        pool: targets.pool.clone(),
+        nodes: Vec::new(),
+        pool: targets.pool,
+        links: targets.links,
     };
-    if reach.nodes.is_empty() {
-        return;
-    }
-    let local_node = Node::Local(local);
-    let mine = match reach.ask(&local_node, ClientOp::SchemaRecords).await {
-        Ok(value) => decode::<Vec<SchemaRecord>>(&local_node, value),
-        Err(err) => Err(err),
+    let records = async |node: &Node| {
+        let value = reach.ask(node, ClientOp::SchemaRecords).await?;
+        decode::<Vec<SchemaRecord>>(node, value)
     };
-    let Ok(mine) = mine else {
-        return;
+    let theirs = match records(&there).await {
+        Ok(records) => records,
+        Err(err) if unknown_there(&err) => return Ok(()),
+        Err(err) => return Err(err.to_string()),
     };
-    let mut theirs = Vec::new();
-    for (node, answer) in reach.ask_all(&ClientOp::SchemaRecords).await {
-        // A peer not ready yet is left to the next sweep.
-        if let Ok(records) = answer.and_then(|value| decode::<Vec<SchemaRecord>>(&node, value)) {
-            theirs.extend(records);
+    let mine = records(&here).await.map_err(|err| err.to_string())?;
+
+    let behind_here = compare_records(&mine, &theirs);
+    let behind_there = compare_records(&theirs, &mine);
+    let mut unfinished = Vec::new();
+    for (node, missed) in [(&here, behind_here.finish), (&there, behind_there.finish)] {
+        for (index, dropped_at) in missed {
+            let op = ClientOp::FinishDrop {
+                index: index.clone(),
+                dropped_at,
+            };
+            if let Err(err) = reach.ask(node, op).await {
+                unfinished.push(format!(
+                    "the drop of index '{index}' is not finished on {}: {err}",
+                    node.name()
+                ));
+            }
         }
     }
-    let verdict = sweep_verdict(&mine, &theirs);
-    for (index, dropped_at) in verdict.finish {
-        let op = ClientOp::FinishDrop {
-            index: index.clone(),
-            dropped_at,
-        };
-        if let Err(err) = reach.ask(&local_node, op).await {
-            warn!(index = %index, error = %err, "Could not finish a drop this node missed");
-        }
+    // One of the two is enough: a round of it covers every node.
+    for index in behind_here.reconcile {
+        let _ = reach.ask(&here, ClientOp::ReconcileSchema { index }).await;
     }
-    for index in verdict.reconcile {
-        let _ = reach
-            .ask(&local_node, ClientOp::ReconcileSchema { index })
-            .await;
+    if unfinished.is_empty() {
+        Ok(())
+    } else {
+        Err(unfinished.join("; "))
     }
+}
+
+/// Whether a peer answered that it knows no such operation: it runs a build from before it, and
+/// has nothing to exchange until it is upgraded and connects again.
+pub(super) fn unknown_there(err: &OrchestratorError) -> bool {
+    err.to_string().contains("unknown variant")
 }
 
 #[cfg(test)]
@@ -1556,11 +1588,11 @@ mod tests {
         }));
     }
 
-    /// A sweep judges this node's own records: a live schema at or below a peer's drop is a
-    /// drop it missed, a live schema differing from a peer's is reconciled, and a drop here or
-    /// an index only a peer holds is left to that peer's own sweep and to the next lookup.
+    /// Two nodes' records, compared from either side: a live schema at or below the other's drop
+    /// is a drop that node missed, live schemas that differ are reconciled, and an index only
+    /// one of them holds is left to the next lookup.
     #[test]
-    fn a_sweep_finishes_missed_drops_and_reconciles_differences() {
+    fn an_exchange_finishes_missed_drops_on_both_ends_and_reconciles_differences() {
         let record = |index: &str, version, dropped, thumbprint| SchemaRecord {
             index: index.to_string(),
             version,
@@ -1574,8 +1606,7 @@ mod tests {
             record("minted_above", 6, false, 9),
             record("dropped_here", 4, true, 0),
         ];
-        let peers = vec![
-            record("dropped_meanwhile", 3, true, 0),
+        let peer = vec![
             record("dropped_meanwhile", 3, true, 0),
             record("agreed", 5, false, 1),
             record("differs", 5, false, 2),
@@ -1584,9 +1615,16 @@ mod tests {
             record("only_there", 1, false, 1),
         ];
         assert_eq!(
-            sweep_verdict(&local, &peers),
-            SweepVerdict {
+            compare_records(&local, &peer),
+            Behind {
                 finish: vec![("dropped_meanwhile".to_string(), 3)],
+                reconcile: vec!["differs".to_string()],
+            }
+        );
+        assert_eq!(
+            compare_records(&peer, &local),
+            Behind {
+                finish: vec![("dropped_here".to_string(), 4)],
                 reconcile: vec!["differs".to_string()],
             }
         );

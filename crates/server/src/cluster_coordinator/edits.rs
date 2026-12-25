@@ -1,14 +1,16 @@
 //! An edited MCP text or answer shape on every node (Z3, Z4): sent to the peers when it is made,
-//! and taken from them by a node that was away. What an edit is and which of two stands is
-//! [`crate::system_store`]'s; this reaches the nodes.
+//! and exchanged with a peer that connects or was not reached. What an edit is and which of two
+//! stands is [`crate::system_store`]'s; this reaches the nodes.
 
 use std::sync::Arc;
 
-use tracing::{debug, warn};
+use tracing::warn;
+use uuid::Uuid;
 
 use super::DeleteTargets;
-use super::schema_change::{Node, Reach, decode};
-use crate::node::ClientOp;
+use super::link::Debt;
+use super::schema_change::{Node, Reach, decode, unknown_there};
+use crate::node::{ClientOp, OrchestratorError};
 use crate::system_store::{Edit, Kind, SystemStore};
 
 /// A peer an edit did not reach.
@@ -19,8 +21,9 @@ pub(crate) struct MissedNode {
 }
 
 /// Send `edit`, already applied here, to every peer at once. Answers how many nodes hold it,
-/// this one included, and which do not: those take it when they next connect. `peers` is what
-/// [`super::GetBroadcastPeers`] answers, which counts a node expected and not met yet.
+/// this one included, and which do not: one that is connected is sent it again until it takes it,
+/// one that is not takes it when it connects. `peers` is what [`super::GetBroadcastPeers`]
+/// answers, which counts a node expected and not met yet.
 pub(crate) async fn send_edit(
     targets: DeleteTargets,
     peers: Vec<super::KnownPeer>,
@@ -45,6 +48,7 @@ pub(crate) async fn send_edit(
             .map(|peer| Node::Peer(peer.node_id))
             .collect(),
         pool: targets.pool.clone(),
+        links: targets.links.clone(),
     };
     let op = ClientOp::ApplyEdits {
         kind,
@@ -57,9 +61,10 @@ pub(crate) async fn send_edit(
             Ok(_) => applied += 1,
             Err(err) => {
                 warn!(node = %peer.node_id, error = %err, kind = kind.what(), "an edit did not reach a node");
+                targets.links.owe(peer.node_id, Debt::Edits);
                 missed.push(MissedNode {
                     node: named(peer),
-                    reason: reason(&err.to_string()),
+                    reason: reason(&err),
                 });
             }
         }
@@ -69,71 +74,68 @@ pub(crate) async fn send_edit(
 
 /// `err` as the caller reads it. A build from before these edits answers that it knows no such
 /// operation, listing the ones it does; what that means is that it has to be upgraded.
-fn reason(err: &str) -> String {
-    if err.contains("unknown variant") {
+fn reason(err: &OrchestratorError) -> String {
+    if unknown_there(err) {
         "it runs a version that takes no such edit; it has it once it is upgraded".to_string()
     } else {
         err.to_string()
     }
 }
 
-/// Take from every connected peer the edits this node lacks. Each node pulls for itself, so both
-/// ends of a connection end with the same ones. Run where the schema records are compared: when
-/// a peer connects, and on that sweep's timer for a peer that was not ready then.
-pub(crate) async fn sweep_edits(coordinator: &kameo::actor::ActorRef<super::ClusterCoordinator>) {
-    let Ok(targets) = coordinator.ask(super::GetDeleteTargets).await else {
-        return;
+/// Take from `peer` the edits this node lacks, and give it this node's: it keeps those newer than
+/// its own, so both end with the same ones.
+pub(super) async fn exchange_edits(
+    coordinator: &kameo::actor::ActorRef<super::ClusterCoordinator>,
+    peer: Uuid,
+) -> Result<(), String> {
+    let targets = coordinator
+        .ask(super::GetDeleteTargets)
+        .await
+        .map_err(|err| err.to_string())?;
+    let Some(store) = targets.system_store else {
+        return Ok(());
     };
-    let Some(store) = targets.system_store.clone() else {
-        return;
-    };
+    let there = Node::Peer(peer);
     let reach = Reach {
-        nodes: targets
-            .peers
-            .iter()
-            .filter(|peer| peer.connected)
-            .map(|peer| Node::Peer(peer.node_id))
-            .collect(),
-        pool: targets.pool.clone(),
+        nodes: Vec::new(),
+        pool: targets.pool,
+        links: targets.links,
     };
     for kind in Kind::ALL {
-        sweep_kind(&reach, &store, kind).await;
+        exchange_kind(&reach, &there, &store, kind).await?;
     }
+    Ok(())
 }
 
-async fn sweep_kind(reach: &Reach, store: &Arc<SystemStore>, kind: Kind) {
-    let op = ClientOp::EditsNewerThan {
+async fn exchange_kind(
+    reach: &Reach,
+    there: &Node,
+    store: &Arc<SystemStore>,
+    kind: Kind,
+) -> Result<(), String> {
+    let pull = ClientOp::EditsNewerThan {
         kind,
         held: store.stamps(kind),
     };
-    let mut newer = Vec::new();
-    for (node, answer) in reach.ask_all(&op).await {
-        match answer.and_then(|value| decode::<Vec<Edit>>(&node, value)) {
-            Ok(edits) => newer.extend(edits),
-            // Not ready yet, or on a build before these edits were: left to the next sweep.
-            Err(err) => {
-                debug!(node = %node.name(), error = %err, kind = kind.what(), "no edits from a peer")
-            }
-        }
+    let newer = match reach.ask(there, pull).await {
+        Ok(value) => decode::<Vec<Edit>>(there, value).map_err(|err| err.to_string())?,
+        // On a build before these edits were.
+        Err(err) if unknown_there(&err) => return Ok(()),
+        Err(err) => return Err(err.to_string()),
+    };
+    if !newer.is_empty() {
+        let store = Arc::clone(store);
+        let taken = tokio::task::spawn_blocking(move || store.merge(kind, newer))
+            .await
+            .map_err(|err| err.to_string())?
+            .map_err(|err| format!("a peer's edits could not be kept: {err:#}"))?;
+        tracing::info!(node = %there.name(), taken, kind = kind.what(), "edits taken from a peer");
     }
-    if newer.is_empty() {
-        return;
+    let edits = store.newer_than(kind, &[]);
+    if edits.is_empty() {
+        return Ok(());
     }
-    // The same one from two peers settles in the merge only one at a time.
-    newer.sort_by_key(|edit| (edit.revision, edit.node));
-    let store = Arc::clone(store);
-    let merged = tokio::task::spawn_blocking(move || {
-        newer
-            .into_iter()
-            .map(|edit| store.merge(kind, vec![edit]))
-            .sum::<anyhow::Result<usize>>()
-    })
-    .await;
-    match merged {
-        Ok(Ok(taken)) => tracing::info!(taken, kind = kind.what(), "edits taken from the peers"),
-        Ok(Err(err)) => {
-            warn!(error = %format!("{err:#}"), kind = kind.what(), "could not keep the peers' edits")
-        }
-        Err(err) => warn!(error = %err, kind = kind.what(), "could not keep the peers' edits"),
-    }
+    let push = ClientOp::ApplyEdits { kind, edits };
+    let sent = reach.ask(there, push).await;
+    sent.map(|_| ()).map_err(|err| err.to_string())
 }

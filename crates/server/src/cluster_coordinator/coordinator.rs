@@ -4,7 +4,7 @@
 use super::*;
 
 use anyhow::Result;
-use kameo::actor::{RemoteActorRef, WeakActorRef};
+use kameo::actor::RemoteActorRef;
 use kameo::message::{Context, Message};
 use kameo::{Actor, RemoteActor, remote_message};
 use serde_json::Value as JsonValue;
@@ -14,6 +14,7 @@ use tokio::task;
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
+use super::link::{Debt, PeerLinks};
 use crate::remote_peer_pool::RemotePeerPool;
 
 use crate::cluster_state::{
@@ -48,6 +49,8 @@ pub struct ClusterCoordinator {
     pub(crate) topology_subscribers: Vec<tokio::sync::watch::Sender<Topology>>,
     /// What the subscribers were last told the ring lacks.
     told_gap: Option<RingGap>,
+    /// What this node owes each peer, and the tasks that settle it.
+    pub(crate) links: PeerLinks,
     /// Peers that said themselves, since this node started, which shards they hold.
     pub(crate) mapped_nodes: std::collections::HashSet<Uuid>,
     /// Cancels every task this coordinator spawned to talk to a peer. Fired before the swarm
@@ -65,10 +68,10 @@ pub struct ClusterCoordinator {
     /// because shutdown releases a store's files only when the orchestrator's handle is the
     /// last; a strong one here kept every store open past the shutdown that reported it closed.
     pub(crate) local_stores: Vec<std::sync::Weak<storage::HybridStore>>,
-    /// What this node holds of the edited texts and answer shapes — see [`super::sweep_edits`].
+    /// What this node holds of the edited texts and answer shapes.
     pub(crate) system_store: Option<Arc<crate::system_store::SystemStore>>,
     /// Nodes whose shards this node refused to take into its ring (V1). Kept out of the node
-    /// registry, and told once.
+    /// registry, and told on every connection — see [`PeerShardMap`].
     pub(crate) refused_nodes: std::collections::HashSet<Uuid>,
 
     /// Shared pool of cached RemoteActorRef handles for avoiding repeated lookups
@@ -126,6 +129,7 @@ impl ClusterCoordinator {
             expected_shards: HashMap::new(),
             topology_subscribers: Vec::new(),
             told_gap: None,
+            links: PeerLinks::default(),
             mapped_nodes: std::collections::HashSet::new(),
             peer_tasks: tokio_util::sync::CancellationToken::new(),
             last_queued_generation: 0,
@@ -265,6 +269,7 @@ impl ClusterCoordinator {
             expected_shards,
             topology_subscribers: Vec::new(),
             told_gap: None,
+            links: PeerLinks::default(),
             mapped_nodes: std::collections::HashSet::new(),
             peer_tasks: tokio_util::sync::CancellationToken::new(),
             last_queued_generation: generation,
@@ -347,60 +352,6 @@ impl ClusterCoordinator {
     /// Get current cluster state info for comparison
     fn get_cluster_state_info(&self) -> (u64, u64) {
         (self.generation, self.calculate_shard_checksum())
-    }
-
-    /// Intelligently exchange shard metadata with remote node using deduplication
-    ///
-    /// Takes what it reads of the coordinator as `local` rather than `&self`, because it must
-    /// not run inside the coordinator's handler: it waits on the peer's coordinator, and the
-    /// peer runs the same exchange on the same timer. Two coordinators each waiting on the
-    /// other's mailbox from inside their own is a deadlock with no timeout to end it.
-    async fn exchange_shards_with_peer(
-        local: &LocalShardExchange,
-        peer_id: Uuid,
-        local_generation: u64,
-        local_checksum: u64,
-        all_shards: HashMap<Uuid, ShardMetadata>,
-    ) -> Result<(), String> {
-        let query_msg = QueryClusterState {
-            node_id: local.node_id,
-            generation: local_generation,
-            shard_checksum: local_checksum,
-        };
-        let push_msg = MergeRemoteShards {
-            node_id: local.node_id,
-            node_name: local.node_name.clone(),
-            shards: all_shards,
-            generation: local_generation,
-            shard_checksum: local_checksum,
-        };
-
-        let exchanged = converse_with_coordinator(local.pool.as_ref(), peer_id, |remote| async move {
-            let response = remote.ask(&query_msg).await.map_err(|e| e.to_string())?;
-            // Only push if remote node needs our data
-            if response.needs_full_sync {
-                debug!(
-                    remote_peer = %peer_id,
-                    remote_generation = response.generation,
-                    remote_checksum = response.shard_checksum,
-                    "Remote node needs shard update, pushing full state"
-                );
-                let shard_count = push_msg.shards.len();
-                remote.tell(&push_msg).send().map_err(|e| e.to_string())?;
-                info!(remote_peer = %peer_id, shard_count = shard_count, "Successfully pushed shard updates");
-            } else {
-                debug!(
-                    remote_peer = %peer_id,
-                    remote_generation = response.generation,
-                    remote_checksum = response.shard_checksum,
-                    "Remote node already has current shard state, skipping push"
-                );
-            }
-            Ok(())
-        })
-        .await?;
-
-        exchanged.ok_or_else(|| "Remote coordinator not found".to_string())
     }
 
     /// Hand the current cluster state to the snapshot writer, when its generation changed.
@@ -707,7 +658,7 @@ impl Message<RegisterLocalShards> for ClusterCoordinator {
     async fn handle(
         &mut self,
         msg: RegisterLocalShards,
-        ctx: &mut Context<Self, Self::Reply>,
+        _ctx: &mut Context<Self, Self::Reply>,
     ) -> Self::Reply {
         for shard in msg.shards.clone() {
             self.shard_assignments.insert(shard.shard_id, shard);
@@ -724,42 +675,8 @@ impl Message<RegisterLocalShards> for ClusterCoordinator {
         // Persist snapshot after shard registration (debounced)
         self.persist_snapshot();
 
-        // Exchange the whole map with every connected peer, whether or not every expected node
-        // is up: one that is down is no reason to keep the others waiting (OB26).
-        let local_node_id = self.cluster.local_node_id;
-        let all_shards = self.shard_assignments.clone();
-        let peers: Vec<Uuid> = self
-            .cluster
-            .peer_nodes
-            .iter()
-            .filter(|(id, info)| **id != local_node_id && info.status == NodeStatus::Connected)
-            .map(|(id, _)| *id)
-            .collect();
-        if peers.is_empty() {
-            return;
-        }
-        info!(
-            peer_count = peers.len(),
-            shard_count = all_shards.len(),
-            "ClusterCoordinator: exchanging shard assignments with peers"
-        );
-        let self_weak = ctx.actor_ref().downgrade();
-        let (generation, checksum) = self.get_cluster_state_info();
-        for peer_id in peers {
-            let self_weak = self_weak.clone();
-            let shards = all_shards.clone();
-            self.spawn_peer_task(async move {
-                if let Some(self_ref) = self_weak.upgrade() {
-                    let exchange = ExchangeShardsWithPeer {
-                        peer_id,
-                        generation,
-                        checksum,
-                        shards,
-                    };
-                    let _ = self_ref.tell(exchange).send().await;
-                }
-            });
-        }
+        // Shards are registered before the swarm starts, so normally there is no peer yet.
+        self.links.owe_everyone(Debt::ShardMap);
     }
 }
 
@@ -951,16 +868,17 @@ impl ClusterCoordinator {
     }
 
     /// Take out of `shards` those of every node this one has never known, when the cluster
-    /// holds an index, and tell each such node once (ROADMAP V1). A node this one knows — a
-    /// member restarting with its shards, its own snapshot's — is never refused, and nothing is
-    /// refused while no index exists, so a fresh cluster forms as before.
+    /// holds an index (ROADMAP V1). A node this one knows — a member restarting with its shards,
+    /// its own snapshot's — is never refused, and nothing is refused while no index exists, so a
+    /// fresh cluster forms as before.
     ///
-    /// Returns whether `sender` is one of the refused.
+    /// Answers what to tell `sender` when it is one of the refused. Any other one is told when
+    /// this node takes its map from itself.
     pub(crate) fn refuse_unknown_owners(
         &mut self,
         sender: Uuid,
         shards: &mut HashMap<Uuid, ShardMetadata>,
-    ) -> bool {
+    ) -> Option<JoinRefused> {
         let local = self.cluster.local_node_id;
         let unknown: std::collections::HashSet<Uuid> = shards
             .values()
@@ -973,41 +891,34 @@ impl ClusterCoordinator {
                         .any(|known| known.node_id == *owner)
             })
             .collect();
-        if unknown.is_empty() {
-            return false;
-        }
-        let Some(index) = self.live_index() else {
-            return false;
+        let index = if unknown.is_empty() {
+            None
+        } else {
+            self.live_index()
+        };
+        let Some(index) = index else {
+            self.refused_nodes.remove(&sender);
+            return None;
         };
         shards.retain(|_, meta| !unknown.contains(&meta.node_id));
         for owner in &unknown {
             self.expected_nodes.remove(owner);
-            if !self.refused_nodes.insert(*owner) {
+            if self.refused_nodes.insert(*owner) {
+                error!(node = %owner, index = %index, "ClusterCoordinator: refused a node that brings new shards (V1)");
+            } else {
                 debug!(node = %owner, "ClusterCoordinator: shards of a refused node left out again");
-                continue;
             }
-            let reason = format!(
-                "node {local} did not take the shards of node {owner} into its ring: the \
+        }
+        unknown.contains(&sender).then(|| JoinRefused {
+            by: local,
+            reason: format!(
+                "node {local} did not take the shards of node {sender} into its ring: the \
                  cluster holds index '{index}', and a node that brings shards the cluster has \
                  never known would take key ranges from it while no document moves, so a later \
                  write of an existing id would leave the old copy behind. Start the node on the \
                  data directory it had in this cluster, or start a new cluster for it."
-            );
-            error!(node = %owner, index = %index, "ClusterCoordinator: refused a node that brings new shards (V1)");
-            let refusal = JoinRefused { by: local, reason };
-            let pool = self.remote_peer_pool.clone();
-            let owner = *owner;
-            self.spawn_peer_task(async move {
-                let told = converse_with_coordinator(pool.as_ref(), owner, |remote| async move {
-                    remote.tell(&refusal).send().map_err(|e| e.to_string())
-                })
-                .await;
-                if let Err(e) = told {
-                    warn!(node = %owner, error = %e, "ClusterCoordinator: could not tell a refused node");
-                }
-            });
-        }
-        unknown.contains(&sender)
+            ),
+        })
     }
 
     fn node_address(&self, node_id: &Uuid) -> Option<String> {
@@ -1305,122 +1216,31 @@ impl Message<PeerDiscovered> for ClusterCoordinator {
         msg: PeerDiscovered,
         ctx: &mut Context<Self, Self::Reply>,
     ) -> Self::Reply {
+        // A peer's name comes with its shard map, which can arrive before this does.
+        let name = self
+            .expected_nodes
+            .get(&msg.node_id)
+            .and_then(|node| node.node_name.clone());
         self.cluster
-            .peer_discovered(msg.node_id, msg.address.clone());
+            .peer_discovered(msg.node_id, msg.address.clone(), name);
         let node_identity = self.format_node_identity(msg.node_id);
         info!(node = %node_identity, addr = %msg.address, "ClusterCoordinator: peer discovered");
 
         // Evaluate state (e.g., WaitingForPeers -> Active if all nodes joined)
         self.evaluate_and_transition_state();
 
-        // A peer back from being down may hold an index dropped meanwhile, or this node may:
-        // compare schema records once its orchestrator is reachable, and take the edits of
-        // MCP texts and answer shapes this node missed. The timer catches a peer that is not by then.
-        let weak = ctx.actor_ref().downgrade();
-        self.spawn_peer_task(async move {
-            tokio::time::sleep(SCHEMA_SWEEP_AFTER_CONNECT).await;
-            if let Some(coordinator) = weak.upgrade() {
-                super::sweep_schemas(&coordinator).await;
-                super::sweep_edits(&coordinator).await;
-            }
-        });
-
         // Persist snapshot after peer discovery (debounced)
         self.persist_snapshot();
 
-        // Push this node's map to the peer and pull the peer's, on every connection: not
-        // only once every expected node is up, which with one node down never happens (OB26).
-        let local_node_id = self.cluster.local_node_id;
-        let local_node_name = self.cluster.local_node_name.clone();
-        let all_shards = self.shard_assignments.clone();
-        let (local_generation, local_checksum) = self.get_cluster_state_info();
-
-        // Fetch shard metadata from remote coordinator AND push ALL shards in background task
-        let remote_coord_name = format!("coordinator-{}", msg.node_id);
-        let self_weak = ctx.actor_ref().downgrade();
-        let node_id = msg.node_id;
-        let pool = self.remote_peer_pool.clone();
-
-        self.spawn_peer_task(async move {
-            if let Some(self_ref) = self_weak.upgrade() {
-                let push_msg = MergeRemoteShards {
-                    node_id: local_node_id,
-                    node_name: local_node_name,
-                    shards: all_shards,
-                    generation: local_generation,
-                    shard_checksum: local_checksum,
-                };
-                // Push this node's map, then fetch the peer's — one conversation, under one
-                // deadline. A peer that has only just connected may not have registered its
-                // coordinator yet, so that one case is asked again, backing off.
-                let mut shards_result = Ok(None);
-                for attempt in 0..5 {
-                    let push_msg = push_msg.clone();
-                    let remote_coord_name = &remote_coord_name;
-                    shards_result = converse_with_coordinator(pool.as_ref(), node_id, |remote| async move {
-                        match remote.tell(&push_msg).send() {
-                            Ok(_) => {
-                                debug!(node = %node_id, "Successfully pushed ALL shards to new peer");
-                            }
-                            Err(e) => {
-                                warn!(node = %node_id, error = %e, "Failed to push ALL shards to new peer");
-                            }
-                        }
-                        info!(coordinator = %remote_coord_name, "Fetching shard assignments from peer");
-                        remote
-                            .ask(&GetShardAssignments)
-                            .await
-                            .map_err(|e| e.to_string())
-                    })
-                    .await;
-                    if !matches!(shards_result, Ok(None)) {
-                        break;
-                    }
-                    if attempt < 4 {
-                        let delay_ms = 100 * (1 << attempt); // 100, 200, 400, 800ms
-                        debug!(
-                            coordinator = %remote_coord_name,
-                            attempt = attempt + 1,
-                            delay_ms = delay_ms,
-                            "Remote coordinator not found, retrying..."
-                        );
-                        tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
-                    } else {
-                        info!(coordinator = %remote_coord_name, "Remote coordinator not found after 5 attempts");
-                    }
-                }
-
-                if let Some(shards_result) = shards_result.transpose() {
-                    match shards_result {
-                        Ok(remote_shards) => {
-                            if !remote_shards.is_empty() {
-                                info!(
-                                    node = %node_id,
-                                    shard_count = remote_shards.len(),
-                                    "Merging remote shard assignments"
-                                );
-                                // Merge remote shards into local coordinator
-                                // Note: node_name will be populated from the remote response
-                                // For DHT-received shards, we use placeholder generation/checksum (0) as they're from bootstrap
-                                let _ = self_ref
-                                    .tell::<MergeRemoteShards>(MergeRemoteShards {
-                                        node_id,
-                                        node_name: String::new(), // Placeholder, will be updated from peer info
-                                        shards: remote_shards,
-                                        generation: 0, // Placeholder for DHT bootstrap data
-                                        shard_checksum: 0, // Placeholder for DHT bootstrap data
-                                    })
-                                    .send()
-                                    .await;
-                            }
-                        }
-                        Err(e) => {
-                            warn!(node = %node_id, error = %e, "Failed to fetch remote shard assignments");
-                        }
-                    }
-                }
+        // On every connection, not only once every expected node is up, which with one node
+        // down never happens (OB26): the peer or this node may have changed while they were
+        // apart, or the peer may be a node this one refused, started again.
+        if let Some(link) = self.links.met(msg.node_id) {
+            let coordinator = ctx.actor_ref().downgrade();
+            for task in link.tasks(&coordinator, self.remote_peer_pool.as_ref()) {
+                self.spawn_peer_task(task);
             }
-        });
+        }
     }
 }
 
@@ -1485,6 +1305,7 @@ impl Message<GetDeleteTargets> for ClusterCoordinator {
             peers: self.members(),
             pool: self.remote_peer_pool.clone(),
             system_store: self.system_store.clone(),
+            links: self.links.clone(),
         }
     }
 }
@@ -1539,6 +1360,7 @@ pub(crate) async fn delete_index_cluster(
     // 2. Forward delete request to all remote nodes in parallel
     let known_peers = targets.peers;
     let pool = targets.pool;
+    let links = targets.links;
     let remote_delete_futures: Vec<_> = known_peers
         .into_iter()
         .map(|peer| {
@@ -1599,11 +1421,16 @@ pub(crate) async fn delete_index_cluster(
         })
         .collect();
 
-    let remote_results: Vec<_> = futures::future::join_all(remote_delete_futures)
-        .await
-        .into_iter()
-        .map(|(_peer, result)| result)
-        .collect();
+    let mut remote_results = Vec::new();
+    for (peer, result) in futures::future::join_all(remote_delete_futures).await {
+        // The records of a dropped index are compared again, which finishes the drop there. A
+        // delete that keeps the schema leaves no record to compare: that one is the caller's
+        // to send again.
+        if result.is_err() && msg.delete_schema {
+            links.owe(peer.node_id, Debt::Schemas);
+        }
+        remote_results.push(result);
+    }
 
     // Combine local and remote results
     let mut all_errors = Vec::new();
@@ -1614,6 +1441,10 @@ pub(crate) async fn delete_index_cluster(
     // caller's answer even when every peer succeeded.
     if let Err(err) = local_result {
         error!(error = %err, "Index deletion failed on local node");
+        // The peers may have dropped it, and their records finish it here.
+        if msg.delete_schema {
+            links.owe_everyone(Debt::Schemas);
+        }
         return Err(err);
     }
     info!("Index deletion succeeded on local node");
@@ -1683,6 +1514,7 @@ impl Message<PeerLost> for ClusterCoordinator {
         self.cluster.peer_lost(msg.node_id);
         let node_identity = self.format_node_identity(msg.node_id);
         warn!(node = %node_identity, "ClusterCoordinator: peer lost");
+        self.links.lost(msg.node_id);
 
         // Invalidate cached remote actor refs for this peer
         if let Some(pool) = &self.remote_peer_pool {
@@ -1705,40 +1537,79 @@ impl Message<MergeRemoteShards> for ClusterCoordinator {
         msg: MergeRemoteShards,
         _ctx: &mut Context<Self, Self::Reply>,
     ) -> Self::Reply {
-        self.mapped_nodes.insert(msg.node_id);
-        self.merge_remote_shards(msg);
-        self.tell_changed_gap();
+        // A refusal is told by this node's own exchange with the sender, which is confirmed.
+        let _ = self.merge_remote_shards(msg);
+    }
+}
+
+/// A connected peer's own map, taken from it by the exchange of [`super::link`]. Answered with
+/// what to send back: this node's map, or why the peer's shards were refused.
+impl Message<PeerShardMap> for ClusterCoordinator {
+    type Reply = Result<MergeRemoteShards, JoinRefused>;
+
+    async fn handle(
+        &mut self,
+        msg: PeerShardMap,
+        _ctx: &mut Context<Self, Self::Reply>,
+    ) -> Self::Reply {
+        let taken = MergeRemoteShards {
+            node_id: msg.peer,
+            // Neither is part of the answer a peer gives; its own push carries them.
+            node_name: String::new(),
+            generation: 0,
+            shard_checksum: 0,
+            shards: msg.shards,
+        };
+        if let Some(refusal) = self.merge_remote_shards(taken) {
+            return Err(refusal);
+        }
+        let (generation, shard_checksum) = self.get_cluster_state_info();
+        Ok(MergeRemoteShards {
+            node_id: self.cluster.local_node_id,
+            node_name: self.cluster.local_node_name.clone(),
+            shards: self.shard_assignments.clone(),
+            generation,
+            shard_checksum,
+        })
     }
 }
 
 impl ClusterCoordinator {
-    pub(crate) fn merge_remote_shards(&mut self, msg: MergeRemoteShards) {
-        let node_id = msg.node_id;
-        let node_name = msg.node_name;
-        let mut actual_shards = msg.shards;
-        let remote_generation = msg.generation;
-        let remote_checksum = msg.shard_checksum;
+    /// Merge the shard map `msg` brings. What the sender says of its own shards wins; what it
+    /// says of another node's only fills in an owner nothing is known of, so a map it has not
+    /// brought up to date cannot undo what that owner said itself.
+    ///
+    /// Answers the refusal to send when the sender's shards are not taken in (V1).
+    pub(crate) fn merge_remote_shards(&mut self, msg: MergeRemoteShards) -> Option<JoinRefused> {
+        let MergeRemoteShards {
+            node_id: sender,
+            node_name,
+            mut shards,
+            generation: remote_generation,
+            shard_checksum: remote_checksum,
+        } = msg;
 
-        // Check if we actually need this update
+        if let Some(refusal) = self.refuse_unknown_owners(sender, &mut shards) {
+            return Some(refusal);
+        }
+        self.mapped_nodes.insert(sender);
+        let owned = shards.values().filter(|meta| meta.node_id == sender);
+        self.note_sender(sender, node_name, owned.count());
+
+        // Identical data needs no merge, only the higher generation.
         let (local_generation, local_checksum) = self.get_cluster_state_info();
-
-        // Check if data is identical - if so, just sync generations and skip merge
         if local_checksum == remote_checksum {
             self.sync_generation_if_needed(remote_generation, remote_checksum);
             debug!(
-                remote_node = %node_id,
+                remote_node = %sender,
                 remote_generation,
                 remote_checksum,
                 local_generation,
                 local_checksum,
                 "ClusterCoordinator: skipping merge - data identical, synced generations"
             );
-            return;
-        }
-
-        // Shards of a node this cluster never knew are left out while it holds an index (V1).
-        if self.refuse_unknown_owners(node_id, &mut actual_shards) {
-            return;
+            self.tell_changed_gap();
+            return None;
         }
 
         // No "seen this state from this node before" skip. It keyed on the (generation,
@@ -1748,203 +1619,170 @@ impl ClusterCoordinator {
         // carries the placeholder pair (0, 0), so only a node's first pull from a peer merged —
         // a ring that missed a peer in the formation burst stayed partial for good (OB20). The
         // merge is idempotent and what it costs is decided below by what actually changed.
-        debug!(
-            remote_node = %node_id,
-            remote_generation,
-            remote_checksum,
-            "ClusterCoordinator: processing shard push"
-        );
+        self.keep_only_news(sender, &mut shards);
+        self.log_against_snapshot(sender, &shards);
 
-        // Skip tracking if this is our own node (avoid double-counting in peer_nodes)
-        let is_local_node = node_id == self.cluster.local_node_id;
+        // The sender's shards it no longer names are gone.
+        let before = self.shard_assignments.len();
+        self.shard_assignments
+            .retain(|shard_id, meta| meta.node_id != sender || shards.contains_key(shard_id));
+        let removed = before - self.shard_assignments.len();
 
-        // What the sender owns, not what it sent: a push carries the sender's whole map, other
-        // nodes' shards included.
-        let owned_by_sender = actual_shards
-            .values()
-            .filter(|meta| meta.node_id == node_id)
-            .count();
-
-        if !is_local_node {
-            // Ensure node is tracked in peer_nodes (may arrive before PeerDiscovered event)
-            self.cluster
-                .peer_nodes
-                .entry(node_id)
-                .and_modify(|peer| {
-                    if !node_name.is_empty() {
-                        peer.node_name = Some(node_name.clone());
-                    }
-                    peer.shard_count = owned_by_sender;
-                    peer.status = NodeStatus::Connected;
-                })
-                .or_insert_with(|| NodeInfo {
-                    node_id,
-                    node_name: if node_name.is_empty() {
-                        None
-                    } else {
-                        Some(node_name.clone())
-                    },
-                    address: String::new(), // Will be updated by PeerDiscovered
-                    status: NodeStatus::Connected,
-                    shard_count: owned_by_sender,
-                });
-
-            // Ensure node is tracked in expected_nodes (authoritative registry)
-            self.expected_nodes
-                .entry(node_id)
-                .and_modify(|expected| {
-                    if !node_name.is_empty() {
-                        expected.node_name = Some(node_name.clone());
-                    }
-                    expected.shard_count = owned_by_sender;
-                    expected.status = NodeStatus::Connected;
-                })
-                .or_insert_with(|| NodeInfo {
-                    node_id,
-                    node_name: if node_name.is_empty() {
-                        None
-                    } else {
-                        Some(node_name.clone())
-                    },
-                    address: String::new(),
-                    status: NodeStatus::Connected,
-                    shard_count: owned_by_sender,
-                });
+        // Only a change to where shards live moves the generation, the ring and the snapshot.
+        // Document counts and sizes differ between any two nodes under writes, so a merge that
+        // bumped the generation for them would do so on nearly every exchange.
+        let mut merged = 0;
+        for (shard_id, meta) in shards {
+            let routing_changed = self.shard_assignments.get(&shard_id).is_none_or(|known| {
+                known.node_id != meta.node_id || known.vnode_tokens != meta.vnode_tokens
+            });
+            merged += usize::from(routing_changed);
+            // Confirmed by its owner, so no longer only what the snapshot says.
+            if meta.node_id == sender {
+                self.expected_shards.remove(&shard_id);
+            }
+            self.shard_assignments.insert(shard_id, meta);
         }
 
-        self.publish_lost_peers();
+        if merged > 0 || removed > 0 {
+            self.generation += 1;
+            self.rebuild_ring();
+            info!(
+                node = %sender,
+                merged_shards = merged,
+                removed_shards = removed,
+                total_shards = self.shard_assignments.len(),
+                remaining_expected = self.expected_shards.len(),
+                "ClusterCoordinator: merged remote shard assignments, ring rebuilt"
+            );
+            self.evaluate_and_transition_state();
+            self.persist_snapshot();
+        }
+        self.tell_changed_gap();
+        None
+    }
 
-        let node_identity = self.format_node_identity(node_id);
-        debug!(
-            node = %node_identity,
-            shard_count = actual_shards.len(),
-            "ClusterCoordinator: receiving remote shard push"
-        );
+    /// Record what a peer says of itself: its name, and how many shards it holds. Not whether it
+    /// is connected, which only its connection says: a map still on its way when the connection
+    /// closed used to bring the peer back as connected, with nothing to end it.
+    fn note_sender(&mut self, sender: Uuid, name: String, shard_count: usize) {
+        let expected = self
+            .expected_nodes
+            .entry(sender)
+            .or_insert_with(|| NodeInfo {
+                node_id: sender,
+                node_name: None,
+                address: String::new(),
+                status: NodeStatus::Disconnected,
+                shard_count: 0,
+            });
+        for node in [Some(expected), self.cluster.peer_nodes.get_mut(&sender)]
+            .into_iter()
+            .flatten()
+        {
+            node.shard_count = shard_count;
+            if !name.is_empty() {
+                node.node_name = Some(name.clone());
+            }
+        }
+    }
 
-        // Extract expected shards for this node from snapshot
-        let expected_for_node: HashMap<Uuid, &ShardMetadata> = self
+    /// Drop from a map `sender` sent what it does not decide: another node's shards when that
+    /// node has said itself which it holds, or this node knows of any it holds; and a shard this
+    /// node holds.
+    fn keep_only_news(&self, sender: Uuid, shards: &mut HashMap<Uuid, ShardMetadata>) {
+        let local = self.cluster.local_node_id;
+        let known_owners: std::collections::HashSet<Uuid> = self
+            .shard_assignments
+            .values()
+            .map(|meta| meta.node_id)
+            .chain(self.mapped_nodes.iter().copied())
+            .chain([local])
+            .collect();
+        shards.retain(|shard_id, meta| {
+            let held_as = self.shard_assignments.get(shard_id).map(|m| m.node_id);
+            if meta.node_id != sender {
+                return held_as.is_none() && !known_owners.contains(&meta.node_id);
+            }
+            if held_as == Some(local) {
+                warn!(node = %sender, shard = %shard_id, "ClusterCoordinator: a peer claims a shard this node holds; it stays this node's");
+                return false;
+            }
+            true
+        });
+    }
+
+    /// Log what `sender` reports of its shards against what the snapshot said of them.
+    fn log_against_snapshot(&self, sender: Uuid, shards: &HashMap<Uuid, ShardMetadata>) {
+        let reported: HashMap<Uuid, &ShardMetadata> = shards
+            .iter()
+            .filter(|(_, meta)| meta.node_id == sender)
+            .map(|(id, meta)| (*id, meta))
+            .collect();
+        let expected: HashMap<Uuid, &ShardMetadata> = self
             .expected_shards
             .iter()
-            .filter(|(_, meta)| meta.node_id == node_id)
+            .filter(|(_, meta)| meta.node_id == sender)
             .map(|(id, meta)| (*id, meta))
             .collect();
 
-        // Reconcile: compare expected vs actual
         let mut added = Vec::new();
-        let mut matched = Vec::new();
+        let mut matched = 0;
         let mut changed = Vec::new();
-        let mut missing = Vec::new();
-
-        // Check actual shards against expected
-        for (shard_id, actual_meta) in &actual_shards {
-            if let Some(expected_meta) = expected_for_node.get(shard_id) {
-                // Shard was expected - check if it changed
-                if actual_meta.document_count != expected_meta.document_count
-                    || actual_meta.storage_bytes != expected_meta.storage_bytes
+        for (shard_id, actual) in &reported {
+            match expected.get(shard_id) {
+                Some(known)
+                    if actual.document_count != known.document_count
+                        || actual.storage_bytes != known.storage_bytes =>
                 {
-                    changed.push((*shard_id, expected_meta, actual_meta));
-                } else {
-                    matched.push(*shard_id);
+                    changed.push((*shard_id, *known, *actual));
                 }
-            } else {
-                // Shard not in snapshot - new shard on this node
-                added.push(*shard_id);
+                Some(_) => matched += 1,
+                None => added.push(*shard_id),
             }
         }
+        let missing: Vec<Uuid> = expected
+            .keys()
+            .filter(|shard_id| !reported.contains_key(shard_id))
+            .copied()
+            .collect();
 
-        // Check for shards we expected but didn't receive
-        for shard_id in expected_for_node.keys() {
-            if !actual_shards.contains_key(shard_id) {
-                missing.push(*shard_id);
-            }
-        }
-
-        // Log reconciliation results
-        if !matched.is_empty() || !added.is_empty() || !changed.is_empty() || !missing.is_empty() {
+        if matched > 0 || !added.is_empty() || !changed.is_empty() || !missing.is_empty() {
             info!(
-                node = %node_id,
-                matched = matched.len(),
+                node = %sender,
+                matched,
                 added = added.len(),
                 changed = changed.len(),
                 missing = missing.len(),
                 "ClusterCoordinator: reconciling node state with snapshot"
             );
-
-            if !added.is_empty() {
-                info!(node = %node_id, shards = ?added, "New shards not in snapshot");
-            }
-            if !changed.is_empty() {
-                for (shard_id, expected, actual) in &changed {
-                    info!(
-                        node = %node_id,
-                        shard = %shard_id,
-                        expected_docs = expected.document_count,
-                        actual_docs = actual.document_count,
-                        expected_bytes = expected.storage_bytes,
-                        actual_bytes = actual.storage_bytes,
-                        "Shard state changed since snapshot"
-                    );
-                }
-            }
-            if !missing.is_empty() {
-                warn!(
-                    node = %node_id,
-                    shards = ?missing,
-                    "Expected shards from snapshot not reported by node"
-                );
-            }
         }
-
-        // Update local state with actual reported shards (source of truth)
-        // First, remove any existing assignments for this node that are NOT in the new list
-        let mut removed_count = 0;
-        self.shard_assignments.retain(|shard_id, meta| {
-            if meta.node_id == node_id && !actual_shards.contains_key(shard_id) {
-                removed_count += 1;
-                return false;
-            }
-            true
-        });
-
-        // Only a change to where shards live moves the generation, the ring and the snapshot.
-        // Document counts and sizes differ between any two nodes under writes, so a merge that
-        // bumped the generation for them would do so on nearly every periodic sync.
-        let mut merged_count = 0;
-        for (shard_id, actual_meta) in actual_shards {
-            let routing_changed = self.shard_assignments.get(&shard_id).is_none_or(|known| {
-                known.node_id != actual_meta.node_id
-                    || known.vnode_tokens != actual_meta.vnode_tokens
-            });
-            // Always use the node's reported state as source of truth
-            self.shard_assignments.insert(shard_id, actual_meta);
-            if routing_changed {
-                merged_count += 1;
-            }
-
-            // Remove from expected if present (now confirmed)
-            self.expected_shards.remove(&shard_id);
+        if !added.is_empty() {
+            info!(node = %sender, shards = ?added, "New shards not in snapshot");
         }
-
-        if merged_count > 0 || removed_count > 0 {
-            self.generation += 1;
-            self.rebuild_ring();
+        for (shard_id, expected, actual) in &changed {
             info!(
-                node = %node_id,
-                merged_shards = merged_count,
-                removed_shards = removed_count,
-                total_shards = self.shard_assignments.len(),
-                remaining_expected = self.expected_shards.len(),
-                "ClusterCoordinator: merged remote shard assignments, ring rebuilt"
+                node = %sender,
+                shard = %shard_id,
+                expected_docs = expected.document_count,
+                actual_docs = actual.document_count,
+                expected_bytes = expected.storage_bytes,
+                actual_bytes = actual.storage_bytes,
+                "Shard state changed since snapshot"
             );
-
-            // Persist snapshot after reconciliation
-            self.evaluate_and_transition_state();
-            self.persist_snapshot();
+        }
+        if !missing.is_empty() {
+            warn!(
+                node = %sender,
+                shards = ?missing,
+                "Expected shards from snapshot not reported by node"
+            );
         }
     }
 }
 
-/// Remote message handler to query cluster state version for deduplication.
+/// Whether the caller, a node of 0.3, should push its map: those ask before they do. A node of
+/// this version pushes its map on every exchange and does not ask.
 #[remote_message("cameo.coordinator.query_cluster_state")]
 impl Message<QueryClusterState> for ClusterCoordinator {
     type Reply = Result<ClusterStateResponse, String>;
@@ -1997,68 +1835,7 @@ impl Message<RouteOperation> for ClusterCoordinator {
     }
 }
 
-impl Message<ExchangeShardsWithPeer> for ClusterCoordinator {
-    type Reply = ();
-
-    /// Snapshots what the exchange reads and runs it in a task of its own: the exchange waits
-    /// on the peer's coordinator, which is running this same exchange against this node. Awaited
-    /// here, each held its own mailbox while waiting on the other's — see
-    /// `exchange_shards_with_peer`. What comes back arrives as messages (`MergeRemoteShards`),
-    /// so nothing needs the coordinator's state after the snapshot.
-    async fn handle(
-        &mut self,
-        msg: ExchangeShardsWithPeer,
-        _ctx: &mut Context<Self, Self::Reply>,
-    ) -> Self::Reply {
-        let local = LocalShardExchange {
-            pool: self.remote_peer_pool.clone(),
-            node_id: self.cluster.local_node_id,
-            node_name: self.cluster.local_node_name.clone(),
-        };
-        self.spawn_peer_task(async move {
-            // Clone shards for fallback in case the main exchange fails
-            let fallback_shards = msg.shards.clone();
-
-            match Self::exchange_shards_with_peer(
-                &local,
-                msg.peer_id,
-                msg.generation,
-                msg.checksum,
-                msg.shards,
-            )
-            .await
-            {
-                Ok(_) => {
-                    // Success logged in exchange_shards_with_peer
-                }
-                Err(e) => {
-                    warn!(peer = %msg.peer_id, error = %e, "Failed to exchange shards with peer");
-                    // Fall back to traditional push for reliability
-                    let fallback_msg = MergeRemoteShards {
-                        node_id: local.node_id,
-                        node_name: local.node_name.clone(),
-                        shards: fallback_shards,
-                        generation: msg.generation,
-                        shard_checksum: msg.checksum,
-                    };
-                    let pushed = converse_with_coordinator(
-                        local.pool.as_ref(),
-                        msg.peer_id,
-                        |remote| async move {
-                            remote.tell(&fallback_msg).send().map_err(|e| e.to_string())
-                        },
-                    )
-                    .await;
-                    if let Err(e) = pushed {
-                        debug!(peer = %msg.peer_id, error = %e, "fallback shard push failed");
-                    }
-                }
-            }
-        });
-    }
-}
-
-/// How often each node pulls its peers' shard maps.
+/// How often every connected peer is owed the shard map, whether or not anything changed.
 const SHARD_MAP_SYNC_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
 /// Bound on one conversation with a peer's coordinator — the lookup and the ask together — so
 /// a dead peer costs a task a few seconds, not forever: kameo remote asks carry no reply
@@ -2068,12 +1845,9 @@ const SHARD_MAP_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_s
 /// One conversation with a peer's coordinator — finding it, then whatever `ask` does with it —
 /// under [`SHARD_MAP_FETCH_TIMEOUT`] as a whole.
 ///
-/// Every shard-map exchange goes through here. Before, the exchange on a peer's discovery, the
-/// stability push and the exchange's fallback looked the peer up and asked it with no deadline
-/// at all, so a wedged peer held the task that asked it until shutdown (ROADMAP O2). A peer the
-/// pool knows is lost is not asked. `Ok(None)` is a peer whose coordinator is not registered
-/// yet — kept apart from a failure, because a peer that has only just connected registers in a
-/// moment and is worth asking again.
+/// Kameo's remote asks carry no deadline of their own, so a wedged peer would hold the task that
+/// asked it until shutdown (ROADMAP O2). A peer the pool knows is lost is not asked. `Ok(None)`
+/// is a peer whose coordinator is not registered yet.
 pub(super) async fn converse_with_coordinator<T, Fut>(
     pool: Option<&Arc<RemotePeerPool>>,
     peer: Uuid,
@@ -2116,69 +1890,50 @@ where
     }
 }
 
-/// How long after a peer connects its schema records are compared with this node's.
-const SCHEMA_SWEEP_AFTER_CONNECT: std::time::Duration = std::time::Duration::from_secs(2);
-/// How often each node compares its schema records, MCP texts and answer shapes with
-/// its peers' — see
-/// `sweep_schemas` and `sweep_edits`.
+/// How often every connected peer is owed the schema records and the edits.
 const SCHEMA_SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 
 impl Message<StartPeriodicSync> for ClusterCoordinator {
     type Reply = ();
 
-    /// Start a clustered node's two timers: the shard-map sync and the schema sweep. Each is a
-    /// peer task, ended by `ShutdownSwarm` with the rest, since either can be waiting on a peer
-    /// when the swarm stops. Nodes are phase-shifted by their id, so nodes started together do
-    /// not tick in the same instant.
+    /// Start a clustered node's two timers, which owe every connected peer an exchange nothing
+    /// asked for. Phase-shifted by the node's id, so nodes started together do not tick in the
+    /// same instant.
     async fn handle(
         &mut self,
         _msg: StartPeriodicSync,
-        ctx: &mut Context<Self, Self::Reply>,
+        _ctx: &mut Context<Self, Self::Reply>,
     ) -> Self::Reply {
         let id = *self.cluster.local_node_id.as_bytes();
-        self.spawn_peer_task(sync_shard_maps_every(
-            ctx.actor_ref().downgrade(),
+        self.spawn_peer_task(owe_every(
+            SHARD_MAP_SYNC_INTERVAL,
             std::time::Duration::from_millis(u64::from(id[0]) * 20),
+            self.links.clone(),
+            &[Debt::ShardMap],
         ));
-        self.spawn_peer_task(sweep_schemas_every(
-            ctx.actor_ref().downgrade(),
+        self.spawn_peer_task(owe_every(
+            SCHEMA_SWEEP_INTERVAL,
             std::time::Duration::from_millis(u64::from(id[1]) * 40),
+            self.links.clone(),
+            &[Debt::Schemas, Debt::Edits],
         ));
     }
 }
 
-/// The periodic schema sweep. Ends with the coordinator.
-async fn sweep_schemas_every(weak: WeakActorRef<ClusterCoordinator>, phase: std::time::Duration) {
-    let start = tokio::time::Instant::now() + SCHEMA_SWEEP_INTERVAL + phase;
-    let mut ticks = tokio::time::interval_at(start, SCHEMA_SWEEP_INTERVAL);
+/// Owe every connected peer `debts`, every `interval`.
+async fn owe_every(
+    interval: std::time::Duration,
+    phase: std::time::Duration,
+    links: PeerLinks,
+    debts: &'static [Debt],
+) {
+    let start = tokio::time::Instant::now() + interval + phase;
+    let mut ticks = tokio::time::interval_at(start, interval);
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         ticks.tick().await;
-        let Some(coordinator) = weak.upgrade() else {
-            break;
-        };
-        super::sweep_schemas(&coordinator).await;
-        super::sweep_edits(&coordinator).await;
-    }
-}
-
-/// The periodic shard-map sync.
-///
-/// Shard maps otherwise move only when a node's own shards change, and a fresh cluster trades
-/// them in one burst of tens of milliseconds, so a map missed in that burst stayed missed (OB20).
-/// Each tick pulls every connected peer's map and merges it; a map that matches costs one ask per
-/// peer and changes nothing. Ends with the coordinator.
-async fn sync_shard_maps_every(weak: WeakActorRef<ClusterCoordinator>, phase: std::time::Duration) {
-    let start = tokio::time::Instant::now() + SHARD_MAP_SYNC_INTERVAL + phase;
-    let mut ticks = tokio::time::interval_at(start, SHARD_MAP_SYNC_INTERVAL);
-    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    loop {
-        ticks.tick().await;
-        let Some(coordinator) = weak.upgrade() else {
-            break;
-        };
-        if coordinator.tell(SyncShardMaps).await.is_err() {
-            break;
+        for debt in debts {
+            links.owe_everyone(*debt);
         }
     }
 }
@@ -2224,76 +1979,6 @@ async fn write_snapshots(
             Err(e) => error!(error = %e, "Cluster snapshot write did not finish"),
         }
     }
-}
-
-impl Message<SyncShardMaps> for ClusterCoordinator {
-    type Reply = ();
-
-    /// Snapshots who to ask and fetches from a task per peer: the fetch waits on the peer's
-    /// coordinator, and awaiting it here would hold this mailbox while the peer runs the same
-    /// sync against it (the OB19 shape). What comes back arrives as `MergeRemoteShards`.
-    async fn handle(
-        &mut self,
-        _msg: SyncShardMaps,
-        ctx: &mut Context<Self, Self::Reply>,
-    ) -> Self::Reply {
-        let Some(pool) = self.remote_peer_pool.clone() else {
-            return;
-        };
-        let local_node_id = self.cluster.local_node_id;
-        let peers: Vec<Uuid> = self
-            .cluster
-            .peer_nodes
-            .iter()
-            .filter(|(id, info)| **id != local_node_id && info.status == NodeStatus::Connected)
-            .map(|(id, _)| *id)
-            .collect();
-        let self_ref = ctx.actor_ref().downgrade();
-        for peer in peers {
-            let pool = Arc::clone(&pool);
-            let self_ref = self_ref.clone();
-            self.spawn_peer_task(async move {
-                let fetched = converse_with_coordinator(Some(&pool), peer, |remote| async move {
-                    remote
-                        .ask(&GetShardAssignments)
-                        .await
-                        .map_err(|e| e.to_string())
-                })
-                .await;
-                let shards = match fetched {
-                    Ok(Some(shards)) => shards,
-                    Ok(None) => {
-                        debug!(peer = %peer, "shard-map sync: peer coordinator not registered");
-                        return;
-                    }
-                    Err(e) => {
-                        debug!(peer = %peer, error = %e, "shard-map sync: fetch failed");
-                        return;
-                    }
-                };
-                if let Some(coordinator) = self_ref.upgrade() {
-                    let _ = coordinator
-                        .tell(MergeRemoteShards {
-                            node_id: peer,
-                            node_name: String::new(),
-                            shards,
-                            // A pull has no pair of its own to report; the merge no longer keys
-                            // on it, and (0, 0) never equals a real checksum.
-                            generation: 0,
-                            shard_checksum: 0,
-                        })
-                        .await;
-                }
-            });
-        }
-    }
-}
-
-/// What a shard exchange reads of this coordinator, taken before it leaves the actor.
-struct LocalShardExchange {
-    pool: Option<Arc<RemotePeerPool>>,
-    node_id: Uuid,
-    node_name: String,
 }
 
 impl Message<RequestBootstrapRedial> for ClusterCoordinator {
@@ -2347,6 +2032,7 @@ impl Message<GetBroadcastPeers> for ClusterCoordinator {
 
 impl Drop for ClusterCoordinator {
     fn drop(&mut self) {
+        self.peer_tasks.cancel();
         if let Some(handle) = self.cluster.swarm_handle()
             && handle.is_running()
             && let Err(error) = handle.shutdown()

@@ -612,6 +612,26 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
   new `nodes_not_ready`, which the SDK and Studio show. Only a cluster being formed was exposed: a
   restarted node starts from the shard map it saved.
 
+- **A node the cluster had refused joined when it was started again.** A node that brings new
+  shards to a cluster holding an index is refused and stops. Each member told it so once, for as
+  long as that member ran: on its second start nobody did, it reported `green`, and it wrote
+  documents by a ring that included its own shards. 300 stored ids written again through it left
+  101 of them stored twice. A service that restarts a failed node, as the packaged Linux service
+  does, was enough. It is now told on every connection, until it answers, and stops each time.
+
+- **A peer that missed something while connected was brought in line only by a timer.** A shard
+  map, a schema change, a drop or an edited MCP text that a connected peer did not take was sent
+  once; the exchange gave up on the first timeout, and the next try was the 10 s or 30 s tick.
+  Each node now keeps what it owes every peer and tries again within 100 ms, then at most 5 s
+  apart, until the peer confirms it or disconnects. Records are compared with the peer that
+  connected as soon as it answers, not 2 s later with every peer.
+
+- **A shard map that arrived late could undo a newer one, or mark a lost peer as connected.** A
+  node took every shard in a peer's map as that peer described it, other nodes' included, so a
+  peer that was behind could put back what the owner had replaced; and any map marked its sender
+  connected, also when it arrived after the connection had closed. The node that holds a shard now
+  decides where it is, and only a connection says that a peer is connected.
+
 ## [0.3.11] - 2026-11-30
 
 **Windows: the first release with the C runtime linked in (files rebuilt 2026-12-03).**

@@ -212,7 +212,8 @@ pub struct SetLocalOrchestrator {
 /// A member refused to take the receiver's shards into its ring: the cluster holds an index,
 /// and a node that brings shards the cluster has never known would take key ranges from it
 /// while no document moves — a later write of an existing id would land on the new shard and
-/// leave the old copy where it was (ROADMAP V1). Sent once per member and refused node.
+/// leave the old copy where it was (ROADMAP V1). Sent on every connection, until it is answered:
+/// told once, a refused node that was started again joined.
 ///
 /// The receiver stops only if it holds no documents of its own: a node that does is not a
 /// newcomer but another cluster's member, and refuses the sender's shards in turn.
@@ -220,6 +221,12 @@ pub struct SetLocalOrchestrator {
 pub struct JoinRefused {
     pub by: Uuid,
     pub reason: String,
+}
+
+impl std::fmt::Display for JoinRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.reason)
+    }
 }
 
 /// An index deletion across all nodes: what [`delete_index_cluster`](super::delete_index_cluster)
@@ -243,15 +250,12 @@ pub struct DeleteTargets {
     pub peers: Vec<KnownPeer>,
     pub pool: Option<std::sync::Arc<crate::remote_peer_pool::RemotePeerPool>>,
     pub system_store: Option<std::sync::Arc<crate::system_store::SystemStore>>,
+    /// Where a peer that was not reached is noted, to be brought in line once it answers.
+    pub(crate) links: super::link::PeerLinks,
 }
 
-/// Periodic tick: pull every connected peer's shard map and merge it (see
-/// `StartPeriodicSync`). Local only; never crosses the wire.
-#[derive(Debug, Clone)]
-pub struct SyncShardMaps;
-
-/// Start a clustered node's timers — the shard-map sync and the schema sweep — as peer tasks,
-/// so shutdown ends them with the rest. Local only; sent once, after the swarm is up.
+/// Start a clustered node's two timers as peer tasks, so shutdown ends them with the rest. Local
+/// only; sent once, after the swarm is up.
 #[derive(Debug, Clone)]
 pub struct StartPeriodicSync;
 
@@ -267,7 +271,7 @@ pub struct MergeRemoteShards {
     pub shard_checksum: u64,
 }
 
-/// Message to query remote cluster state version before pushing
+/// Asked by a node of 0.3 before it pushes its shard map.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QueryClusterState {
     pub node_id: Uuid,
@@ -284,12 +288,11 @@ pub struct ClusterStateResponse {
     pub needs_full_sync: bool,
 }
 
-/// Internal message to perform intelligent shard exchange with a peer
+/// A connected peer's shard map, as it answered [`GetShardAssignments`]. Local only: sent by the
+/// exchange that asked for it, and answered with what to send back.
 #[derive(Debug, Clone)]
-pub struct ExchangeShardsWithPeer {
-    pub peer_id: Uuid,
-    pub generation: u64,
-    pub checksum: u64,
+pub struct PeerShardMap {
+    pub peer: Uuid,
     pub shards: HashMap<Uuid, ShardMetadata>,
 }
 
