@@ -353,6 +353,8 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
 - **A node that cannot read its data no longer fails a search its peers can answer.** Sent to that node,
   the search was a `500`; sent to another, it had the other nodes' hits and named the failed shards.
   It has them either way now.
+- **`GET /_cluster/_indexes` lists an index as `GET /_indexes` does.** `tenant`, `default_fields` and
+  `default_fields_truncated` were left out of the cluster's listing.
 - **`GET /_indexes` is answered by the node asked.** On a cluster the request went to every node and
   all but one answer was thrown away, so a listing took as long as the slowest peer, and could be
   another node's when this one's failed. `GET /_cluster/_indexes` asks them all, as before.

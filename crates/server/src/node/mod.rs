@@ -76,6 +76,7 @@ use storage::{IndexSchema, StoreError, TantivyFieldType, WalOp};
 
 mod admission;
 mod delete_query;
+mod listing;
 mod orchestrator;
 mod quota;
 mod router;

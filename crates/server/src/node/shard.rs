@@ -3,7 +3,7 @@
 
 use super::*;
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as AtomicOrdering},
@@ -95,26 +95,6 @@ pub(super) type BatchReplySegment = (
     usize,
     tokio::sync::oneshot::Sender<Result<Vec<u64>, StoreError>>,
 );
-
-/// Helper struct for aggregating index statistics across cluster nodes.
-#[derive(Debug, Clone)]
-pub(super) struct IndexStats {
-    pub(super) name: String,
-    pub(super) description: Option<String>,
-    pub(super) document_count: u64,
-    pub(super) index_size_bytes: u64,
-    pub(super) memory_bytes: u64,
-    pub(super) data_size_bytes: u64,
-    pub(super) total_size_bytes: u64,
-    pub(super) shard_count: usize,
-    pub(super) warm_shards: usize,
-    /// Field descriptions merged by name across nodes.
-    ///
-    /// A field is `searchable` in the cluster when any node can search it, for the same reason
-    /// the per-node union is a union: a scatter-gather asks every node, so one node holding the
-    /// column is enough to answer.
-    pub(super) fields: BTreeMap<String, JsonValue>,
-}
 
 /// One shard's storage and search, and the writer thread that serializes its writes.
 ///

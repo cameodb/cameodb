@@ -3,7 +3,6 @@
 use super::*;
 
 use futures::stream::StreamExt;
-use std::collections::{BTreeMap, HashMap};
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering as AtomicOrdering},
@@ -1274,9 +1273,7 @@ impl RouterActor {
 
         // Merge results based on operation type
         match &op {
-            ClientOp::ListClusterIndexes { include_data_size } => {
-                // Merge index statistics from all nodes
-                let mut index_map: HashMap<String, IndexStats> = HashMap::new();
+            ClientOp::ListClusterIndexes { .. } => {
                 let mut node_details: Vec<JsonValue> = Vec::new();
 
                 for result in &all_results {
@@ -1325,157 +1322,8 @@ impl RouterActor {
                     );
 
                     node_details.push(serde_json::Value::Object(node_detail_map));
-
-                    // Aggregate index stats across nodes
-                    if let Some(indexes) = result.get("indexes").and_then(|v| v.as_array()) {
-                        for idx in indexes {
-                            let name = idx
-                                .get("name")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("")
-                                .to_string();
-                            if name.is_empty() {
-                                continue;
-                            }
-
-                            let entry = index_map.entry(name.clone()).or_insert(IndexStats {
-                                name: name.clone(),
-                                description: None,
-                                document_count: 0,
-                                index_size_bytes: 0,
-                                memory_bytes: 0,
-                                data_size_bytes: 0,
-                                total_size_bytes: 0,
-                                shard_count: 0,
-                                warm_shards: 0,
-                                fields: BTreeMap::new(),
-                            });
-
-                            let sum =
-                                |key: &str| idx.get(key).and_then(|v| v.as_u64()).unwrap_or(0);
-                            entry.document_count += sum("document_count");
-                            entry.index_size_bytes += sum("index_size_bytes");
-                            entry.memory_bytes += sum("memory_bytes");
-                            entry.data_size_bytes += sum("data_size_bytes");
-                            entry.total_size_bytes += sum("total_size_bytes");
-                            entry.shard_count += sum("shard_count") as usize;
-                            entry.warm_shards += sum("warm_shards") as usize;
-
-                            if entry.description.is_none()
-                                && let Some(text) = idx.get("description").and_then(|v| v.as_str())
-                            {
-                                entry.description = Some(text.to_string());
-                            }
-
-                            // Merged by name. `searchable` and `sortable` are both OR-ed: one node
-                            // holding the column is enough, since the search reaches all of them
-                            // and each answers from what it has.
-                            if let Some(fields) = idx.get("fields").and_then(|v| v.as_array()) {
-                                for field in fields {
-                                    let Some(field_name) =
-                                        field.get("name").and_then(|v| v.as_str())
-                                    else {
-                                        continue;
-                                    };
-                                    match entry.fields.get_mut(field_name) {
-                                        Some(existing) => {
-                                            for flag in ["searchable", "sortable"] {
-                                                let set_here = field
-                                                    .get(flag)
-                                                    .and_then(|v| v.as_bool())
-                                                    .unwrap_or(false);
-                                                if set_here
-                                                    && let Some(obj) = existing.as_object_mut()
-                                                {
-                                                    obj.insert(
-                                                        flag.to_string(),
-                                                        JsonValue::Bool(true),
-                                                    );
-                                                }
-                                            }
-                                        }
-                                        None => {
-                                            entry
-                                                .fields
-                                                .insert(field_name.to_string(), field.clone());
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
                 }
-
-                // Convert to the same per-index shape a single node returns, so an index
-                // described by the cluster and by one of its nodes reads identically. The
-                // previous merge dropped `memory_*` and `warm_shards` entirely, so the same
-                // index had two shapes inside one response.
-                let mut cluster_indexes: Vec<(String, JsonValue)> = index_map
-                    .into_values()
-                    .map(|stats| {
-                        let name = stats.name.clone();
-                        let mut json_obj = serde_json::Map::new();
-                        json_obj.insert("name".to_string(), serde_json::json!(stats.name));
-                        if let Some(description) = stats.description {
-                            json_obj
-                                .insert("description".to_string(), serde_json::json!(description));
-                        }
-                        json_obj.insert(
-                            "document_count".to_string(),
-                            serde_json::json!(stats.document_count),
-                        );
-                        json_obj.insert(
-                            "index_size_bytes".to_string(),
-                            serde_json::json!(stats.index_size_bytes),
-                        );
-                        json_obj.insert(
-                            "memory_bytes".to_string(),
-                            serde_json::json!(stats.memory_bytes),
-                        );
-                        if *include_data_size {
-                            json_obj.insert(
-                                "data_size_bytes".to_string(),
-                                serde_json::json!(stats.data_size_bytes),
-                            );
-                            json_obj.insert(
-                                "total_size_bytes".to_string(),
-                                serde_json::json!(stats.total_size_bytes),
-                            );
-                        }
-                        json_obj.insert(
-                            "shard_count".to_string(),
-                            serde_json::json!(stats.shard_count),
-                        );
-                        json_obj.insert(
-                            "warm_shards".to_string(),
-                            serde_json::json!(stats.warm_shards),
-                        );
-
-                        // `id` first, then alphabetical — the order a single node uses.
-                        let mut fields: Vec<JsonValue> = stats.fields.into_values().collect();
-                        fields.sort_by(|a, b| {
-                            let key = |v: &JsonValue| {
-                                v.get("name")
-                                    .and_then(|n| n.as_str())
-                                    .unwrap_or_default()
-                                    .to_string()
-                            };
-                            match (key(a).as_str(), key(b).as_str()) {
-                                ("id", "id") => std::cmp::Ordering::Equal,
-                                ("id", _) => std::cmp::Ordering::Less,
-                                (_, "id") => std::cmp::Ordering::Greater,
-                                _ => key(a).cmp(&key(b)),
-                            }
-                        });
-                        json_obj.insert("field_count".to_string(), serde_json::json!(fields.len()));
-                        json_obj.insert("fields".to_string(), JsonValue::Array(fields));
-
-                        (name, serde_json::Value::Object(json_obj))
-                    })
-                    .collect();
-                cluster_indexes.sort_by(|a, b| a.0.cmp(&b.0));
-                let cluster_indexes: Vec<JsonValue> =
-                    cluster_indexes.into_iter().map(|(_, json)| json).collect();
+                let cluster_indexes = listing::merge_listings(&all_results);
 
                 Ok(serde_json::json!({
                     "indexes": cluster_indexes,
