@@ -32,7 +32,7 @@ use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
 use crate::cluster_coordinator::{
-    ClusterCoordinator, GetShardOwners, RegisterLocalShards, ShardMetadata,
+    ClusterCoordinator, GetShardOwners, RegisterLocalShards, RingGap, ShardMetadata,
 };
 use crate::query::parse_query_keywords;
 use crate::remote_peer_pool::{ConnectionChannel, RemotePeerPool};
@@ -3459,6 +3459,8 @@ pub(crate) struct NodeOrchestrator {
     pub(super) config: NodeConfig,
     /// Consistent hash ring for routing writes based on routing keys
     pub(super) routing_ring: ConsistentRing,
+    /// What `routing_ring` lacks, `None` when it is whole; set with it. See [`RingGap`].
+    pub(super) ring_gap: Option<RingGap>,
     /// Optional coordinator reference for shard registration
     pub(super) coordinator: Option<ActorRef<ClusterCoordinator>>,
     /// Shared routing ring snapshot (lock-free via ArcSwap).
@@ -3820,6 +3822,7 @@ impl NodeOrchestrator {
                      implicitly; create it with PUT /api/{index}/_config before writing"
                 )));
             }
+            self.check_ring_is_whole()?;
             // A mint is the one moment a tenant's index count grows, and this mailbox is the
             // only place one happens, so a count taken here cannot race another.
             if let Some(tenant) = tenant
@@ -4534,6 +4537,7 @@ impl NodeOrchestrator {
             identity,
             config,
             routing_ring: ConsistentRing::new(),
+            ring_gap: None,
             coordinator: None,
             shared_routing_ring: Arc::new(ArcSwap::from_pointee(ConsistentRing::new())),
             core_layout: CoreLayout::detect(),
@@ -4562,6 +4566,26 @@ impl NodeOrchestrator {
     /// Set the coordinator ActorRef after it is spawned (used for shard registration).
     pub(crate) fn set_coordinator(&mut self, coordinator: ActorRef<ClusterCoordinator>) {
         self.coordinator = Some(coordinator);
+        // Until the coordinator's first word, what the ring lacks is not known.
+        if self.config.clustered {
+            self.ring_gap = Some(RingGap::default());
+        }
+    }
+
+    /// Refuse to create an index while this node's ring may lack a member's shards (AA16).
+    ///
+    /// By such a ring this node would store documents on its own shards that its peers look for
+    /// on another's, and the member that is missing would then bring shards to a cluster that
+    /// holds an index and be sent away as a newcomer (V1). Every node a creation reaches asks
+    /// this of itself, so no index exists beside a partial ring, and a write to one that does
+    /// exist needs no check.
+    fn check_ring_is_whole(&self) -> Result<(), OrchestratorError> {
+        match &self.ring_gap {
+            None => Ok(()),
+            Some(gap) => Err(OrchestratorError::NotReady(format!(
+                "no index is created on this node yet: {gap}; retry in a moment"
+            ))),
+        }
     }
 
     /// Set the store of MCP text edits a peer's are kept in.
@@ -6382,6 +6406,9 @@ impl NodeOrchestrator {
         let held = current
             .as_deref()
             .filter(|current| current.state != storage::SchemaState::Dropped);
+        if held.is_none() {
+            self.check_ring_is_whole()?;
+        }
         let changes = held
             .map(|current| current.rebuild_changes(&schema))
             .unwrap_or_default();
@@ -7161,6 +7188,11 @@ impl NodeOrchestrator {
             .filter(|schema| schema.state == storage::SchemaState::Dropped)
             .cloned();
         let held = durable.filter(|schema| schema.state != storage::SchemaState::Dropped);
+        // Ahead of "minting" below: this node's own mint is refused too, so the asker would
+        // yield to a rival that creates nothing.
+        if held.is_none() && minting_by.is_some() {
+            self.check_ring_is_whole()?;
+        }
         match held {
             Some(schema) => serde_json::to_value(&*schema)
                 .map_err(|e| OrchestratorError::Io(std::io::Error::other(e))),
@@ -7772,10 +7804,11 @@ impl Message<UpdateTopology> for NodeOrchestrator {
         // `len()` is the number of vnode tokens, not of nodes — each node contributes many.
         // It was reported as `ring_nodes`, which reads as a cluster size and is not one.
         info!(
-            ring_tokens = msg.ring.len(),
+            ring_tokens = msg.topology.ring.len(),
             "NodeOrchestrator: received global topology update"
         );
-        self.routing_ring = msg.ring;
+        self.routing_ring = msg.topology.ring;
+        self.ring_gap = msg.topology.gap;
         self.publish_engine_state();
     }
 }

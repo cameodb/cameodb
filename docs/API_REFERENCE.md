@@ -176,6 +176,7 @@ close`, and a client mid-upload may see the connection close instead.
 |--------|---------------|-------------------------|
 | `503` + `Retry-After` | The node refused the work up front; nothing was executed | Retry after the header says, ideally with jitter |
 | `503`, *the node that owns this key (…) is not reachable* | On a cluster, a single-document write or delete whose owning node is down, still joining, or was never reached since this node started; nothing was written | Retry. If it lasts, the owner is down — or was started again with an empty data directory, which leaves its old identity owning those keys; see [Deployment](DEPLOYMENT.md#2-multi-node-cluster-deployment) |
+| `503`, *no index is created on this node yet: still waiting for …* | On a cluster being formed, a node does not know yet which shards another holds. A first write to a new index and `PUT /api/{index}/_config` for one are refused by every node until each has every other's shard map; nothing was created. Indexes that exist are not affected | Retry in a moment. If it lasts, `GET /_cluster/health` on the node named says which peer it waits for, under `nodes_not_ready` |
 | `503`, *request abandoned: spent …ms of a …ms budget* | On a cluster, the node that owns a share of the request refused it because the request's time was already spent by the time it got there — the first node passes on how much it has used, and the owner judges the share against what is left. A bulk write or delete may have landed on the other owners; one write or delete forwarded and retried may have landed on the owner before the retry was refused | Retry the whole request: writes and deletes are keyed by id, so applying one twice leaves the same document |
 | `503`, *… did not answer within …; not confirmed, it may still have taken effect* | On a cluster, the node that owns a write or delete was sent it and did not answer in time. It may still be running it, so the write is neither confirmed nor refused, and it is not resent. In a bulk answer the same text marks each document of a forwarded share that got no answer: those are counted under `errors`, but *not confirmed* means they may be stored | Treat as unknown, like a `408`: read the documents back, or retry, since writes and deletes are keyed by id |
 | `207` | A bulk write, a write stream or a bulk delete was run, and some or all of its documents were not applied. `status` is `partial` or `failed`, and `errors` has a reason for each | Read `errors`, and send again what it names: see [Bulk Write Documents](#bulk-write-documents) |
@@ -1834,6 +1835,11 @@ or a read pool saturated with no progress, turns the node `red`.
 "shards": 1}]` with the number of its shards affected, and turns the node `yellow`; it is absent
 when there are none. It names only indexes the caller's key reaches, while the status counts them
 all. See DEPLOYMENT, "When an index's `store.redb` is damaged".
+
+`nodes_not_ready` lists the members of the cluster this node cannot work with yet, as
+`[{"node_id": "…", "node_name": "7G2", "reason": "…"}]`, and turns the node `yellow`; it is absent
+when there are none. A node is on it from the moment it connects until it has said which shards it
+holds, which takes milliseconds unless it stalls, and no index is created meanwhile.
 
 The load fields are what an operator reads when a node starts answering `503`:
 

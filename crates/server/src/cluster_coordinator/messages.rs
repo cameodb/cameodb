@@ -16,7 +16,47 @@ use cluster::ConsistentRing;
 /// next change.
 #[derive(Debug, Clone)]
 pub struct SubscribeTopology {
-    pub subscriber: tokio::sync::watch::Sender<ConsistentRing>,
+    pub subscriber: tokio::sync::watch::Sender<Topology>,
+}
+
+/// The cluster as this node routes by it. The ring and what it lacks travel together, so a node
+/// never takes its ring for whole while it still routes by the one before.
+#[derive(Debug, Clone, Default)]
+pub struct Topology {
+    pub ring: ConsistentRing,
+    /// `None` once every member's shards are on the ring.
+    pub gap: Option<RingGap>,
+}
+
+/// Why this node's ring may lack a member's shards.
+///
+/// A member's map has arrived when the member itself said which shards it holds, none included,
+/// or when the map saved by the last run names shards of its. Being connected says nothing: a
+/// peer that stalls as it connects has given no map, and the ring goes on without its shards.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RingGap {
+    /// Members that have not said which shards they hold, in id order.
+    pub silent: Vec<Uuid>,
+    /// Configured members this node has not met.
+    pub unmet: usize,
+}
+
+impl std::fmt::Display for RingGap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut missing = Vec::new();
+        if !self.silent.is_empty() {
+            let nodes: Vec<String> = self.silent.iter().map(Uuid::to_string).collect();
+            missing.push(format!("the shard map of node {}", nodes.join(", ")));
+        }
+        if self.unmet > 0 {
+            missing.push(format!("{} configured node(s) it has not met", self.unmet));
+        }
+        // Before the coordinator's first word there is nothing to name.
+        if missing.is_empty() {
+            missing.push("the cluster's shard map".to_string());
+        }
+        write!(f, "still waiting for {}", missing.join(" and "))
+    }
 }
 
 /// Message to initialize the distributed swarm.

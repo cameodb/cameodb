@@ -828,10 +828,11 @@ async fn run(args: Vec<String>) -> Result<()> {
     }
 
     // Subscribe orchestrator to cluster topology updates to maintain global routing awareness
-    let (ring_tx, mut ring_rx) = tokio::sync::watch::channel(cluster::ConsistentRing::new());
+    let (topology_tx, mut topology_rx) =
+        tokio::sync::watch::channel(crate::cluster_coordinator::Topology::default());
     if let Err(e) = coordinator_actor
         .tell(SubscribeTopology {
-            subscriber: ring_tx,
+            subscriber: topology_tx,
         })
         .await
     {
@@ -842,9 +843,12 @@ async fn run(args: Vec<String>) -> Result<()> {
     // change while a `tell` waits on a busy mailbox collapse into the newest one.
     let orchestrator_for_updates = orchestrator_ref.clone();
     tokio::spawn(async move {
-        while ring_rx.changed().await.is_ok() {
-            let ring = ring_rx.borrow_and_update().clone();
-            if let Err(e) = orchestrator_for_updates.tell(UpdateTopology { ring }).await {
+        while topology_rx.changed().await.is_ok() {
+            let topology = topology_rx.borrow_and_update().clone();
+            if let Err(e) = orchestrator_for_updates
+                .tell(UpdateTopology { topology })
+                .await
+            {
                 tracing::warn!(error = %e, "Failed to forward topology update to orchestrator");
             }
         }

@@ -48,6 +48,7 @@ To ensure uniform data distribution without coordination:
 ### 2.3. Cluster Discovery
 * **Mechanism:** libp2p for connections and identity — nodes dial the configured seed list, and the Kademlia DHT maps each libp2p peer id to its node UUID — and Kameo actor messages between coordinators for the shard maps.
 * **Exchange:** when a peer connects, and when a node registers its shards, the coordinators push their whole shard map to each other and pull the other's (`MergeRemoteShards`, `GetShardAssignments`, `ClusterStateResponse`), whether or not every expected node is up; a periodic pull every 10 s catches a map missed in between. There is no bootstrap phase to wait out: a node that is down is the steady state a cluster serves in.
+* **Creating an index:** needs every member's map on every node. The coordinator tells the orchestrator its ring together with what the ring lacks (`Topology`, `RingGap`), and an orchestrator whose ring lacks a member's map refuses its part in creating an index: its own mint, a peer's canvass for one, `PrepareSchema`. So no index exists beside a partial ring, and a write to an index that exists needs no such check.
 * **Registry:** Each coordinator persists the aggregated shard map + consistent ring locally, replaying it on restart for deterministic routing.
 * **Ring Management:** Local consistent hashing with deterministic token generation; ring updates are broadcast to subscribers (e.g., `NodeOrchestrator`) via actor channels.
 

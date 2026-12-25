@@ -1,3 +1,4 @@
+use crate::cluster_coordinator::{RingGap, Topology};
 use crate::remote_peer_pool::RemotePeerPool;
 use anyhow::Result;
 use arc_swap::ArcSwap;
@@ -4878,6 +4879,84 @@ async fn a_first_write_whose_canvass_spent_its_budget_does_not_run() {
         .resolve()
         .await;
     assert!(in_time.is_ok(), "{in_time:?}");
+}
+
+/// While this node's ring lacks a member's shards, it takes part in creating no index: not by a
+/// first write of its own, not in a peer's canvass for one, not in a declaration. A lookup that
+/// creates nothing is answered, and so is all that concerns an index it holds (AA16).
+#[tokio::test]
+async fn no_index_is_created_while_the_ring_is_partial() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let mut orchestrator = clustered_orchestrator(dir.path()).await;
+    assert_eq!(orchestrator.create_initial_shards(1).await, 1);
+    let orchestrator = <NodeOrchestrator as kameo::actor::Spawn>::spawn(orchestrator);
+    let silent = Uuid::new_v4();
+    let ring_lacks = async |gap: Option<RingGap>| {
+        let ring = ConsistentRing::new();
+        let topology = Topology { ring, gap };
+        orchestrator
+            .ask(UpdateTopology { topology })
+            .await
+            .expect("told");
+    };
+    let mint = async |index: &str| {
+        orchestrator
+            .ask(MintAfterCanvass {
+                index: index.to_string(),
+                op: first_write(index),
+                lookup: PeerSchemaLookup::NoneHeld { dropped_at: 0 },
+                counted: false,
+                started: Instant::now(),
+            })
+            .await
+            .expect("the actor answers")
+            .resolve()
+            .await
+    };
+    let ask = async |op: ClientOp| orchestrator.ask(OnActor::in_request(op)).await;
+    let held_by_peer = |index: &str, minting_by| ClientOp::GetRawSchema {
+        index: index.to_string(),
+        minting_by,
+    };
+    let declare = |index: &str| ClientOp::PrepareSchema {
+        index: index.to_string(),
+        schema: {
+            let mut schema = IndexSchema::default();
+            for name in ["id", "title"] {
+                let field = FieldDef::new(name.to_string(), TantivyFieldType::Text);
+                schema.fields.insert(name.to_string(), field);
+            }
+            schema
+        },
+        change: Uuid::new_v4(),
+    };
+
+    mint("films").await.expect("the ring is whole");
+
+    ring_lacks(Some(RingGap {
+        silent: vec![silent],
+        unmet: 0,
+    }))
+    .await;
+    let refused = mint("books").await.expect_err("a partial ring");
+    assert_eq!(refused.verdict(), RemoteVerdict::Unavailable);
+    assert!(
+        refused.to_string().contains(&silent.to_string()),
+        "{refused}"
+    );
+    let rival = Some(Uuid::new_v4());
+    assert!(ask(held_by_peer("books", rival)).await.is_err());
+    assert!(ask(declare("books")).await.is_err());
+
+    let absent = ask(held_by_peer("books", None)).await;
+    assert_eq!(absent.expect("a lookup"), JsonValue::Null);
+    mint("films").await.expect("an index that exists");
+    ask(held_by_peer("films", rival)).await.expect("its schema");
+    ask(declare("films")).await.expect("a change to it");
+
+    ring_lacks(None).await;
+    ask(held_by_peer("books", rival)).await.expect("none held");
+    ask(declare("books")).await.expect("a new index");
 }
 
 /// A forward to a peer is handed back to run off the mailbox, never awaited inside it.

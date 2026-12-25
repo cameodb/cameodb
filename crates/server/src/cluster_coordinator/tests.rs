@@ -609,6 +609,126 @@ mod tests {
         }
     }
 
+    /// A coordinator of a cluster of `configured` nodes, holding one shard of its own.
+    fn coordinator_of(configured: usize) -> ClusterCoordinator {
+        let mut cluster = make_cluster();
+        cluster.cluster_config.enabled = true;
+        cluster.cluster_config.cluster_nodes =
+            (1..=configured).map(|n| format!("node{n}:9580")).collect();
+        let (shard, meta) = shard_of(cluster.local_node_id, 1);
+        let mut cc = ClusterCoordinator::new(cluster);
+        cc.shard_assignments.insert(shard, meta);
+        cc.rebuild_ring();
+        cc
+    }
+
+    async fn meet(coordinator: &kameo::actor::ActorRef<ClusterCoordinator>, node_id: Uuid) {
+        let address = "/ip4/127.0.0.1/tcp/9580".to_string();
+        coordinator
+            .ask(PeerDiscovered { node_id, address })
+            .await
+            .unwrap();
+    }
+
+    /// A peer that connects and gives no map is named, and the status is not green: the ring goes
+    /// on without its shards. What the orchestrator is told changes with the ring it is told.
+    #[tokio::test]
+    async fn a_connected_peer_that_gave_no_map_is_waited_for() {
+        let coordinator = <ClusterCoordinator as kameo::actor::Spawn>::spawn(coordinator_of(3));
+        let (tx, rx) = tokio::sync::watch::channel(Topology::default());
+        coordinator
+            .ask(SubscribeTopology { subscriber: tx })
+            .await
+            .unwrap();
+        let gap = || rx.borrow().gap.clone();
+        assert_eq!(gap().map(|gap| gap.unmet), Some(2), "nobody met yet");
+
+        let (quick, stalled) = (Uuid::new_v4(), Uuid::new_v4());
+        for node in [quick, stalled] {
+            meet(&coordinator, node).await;
+        }
+        let (shard, meta) = shard_of(quick, 10);
+        coordinator
+            .ask(merge_from(quick, HashMap::from([(shard, meta)])))
+            .await
+            .unwrap();
+        let waiting = RingGap {
+            silent: vec![stalled],
+            unmet: 0,
+        };
+        assert_eq!(gap(), Some(waiting));
+        let status = coordinator.ask(GetStatus).await.unwrap();
+        assert_eq!((status.connected_nodes, status.total_nodes), (3, 3));
+        assert_eq!(status.health, "yellow");
+        let named: Vec<Uuid> = status.nodes_not_ready.iter().map(|n| n.node_id).collect();
+        assert_eq!(named, [stalled]);
+
+        let (shard, meta) = shard_of(stalled, 20);
+        coordinator
+            .ask(merge_from(stalled, HashMap::from([(shard, meta)])))
+            .await
+            .unwrap();
+        let told = rx.borrow().clone();
+        assert_eq!((told.gap, told.ring.len()), (None, 3));
+        let status = coordinator.ask(GetStatus).await.unwrap();
+        assert_eq!(status.health, "green");
+        assert!(status.nodes_not_ready.is_empty());
+    }
+
+    /// A third node's map names shards of a peer this node has not heard from: they are on the
+    /// ring, so nothing is missing.
+    #[tokio::test]
+    async fn a_peer_s_shards_may_arrive_through_another() {
+        let mut cc = coordinator_of(3);
+        let (one, other) = (Uuid::new_v4(), Uuid::new_v4());
+        let shards = HashMap::from([shard_of(one, 10), shard_of(other, 20)]);
+        cc.mapped_nodes.insert(one);
+        cc.merge_remote_shards(merge_from(one, shards));
+        cc.evaluate_and_transition_state();
+        assert_eq!(cc.ring_gap(), None);
+    }
+
+    /// A node may be set to hold no shards. It says so, and is not waited for.
+    #[tokio::test]
+    async fn a_member_without_shards_is_not_waited_for() {
+        let coordinator = <ClusterCoordinator as kameo::actor::Spawn>::spawn(coordinator_of(2));
+        let empty = Uuid::new_v4();
+        meet(&coordinator, empty).await;
+        let status = coordinator.ask(GetStatus).await.unwrap();
+        assert_eq!(status.nodes_not_ready.len(), 1);
+
+        coordinator
+            .ask(merge_from(empty, HashMap::new()))
+            .await
+            .unwrap();
+        let status = coordinator.ask(GetStatus).await.unwrap();
+        assert_eq!(status.health, "green");
+        assert!(status.nodes_not_ready.is_empty());
+    }
+
+    /// A member that is down keeps its shards on the ring; a node sent away is not a member; and
+    /// a node on its own waits for nobody, whatever its file lists.
+    #[tokio::test]
+    async fn only_a_member_s_missing_map_is_a_gap() {
+        let mut cc = coordinator_of(2);
+        let (shard, meta) = shard_of(Uuid::new_v4(), 10);
+        cc.shard_assignments.insert(shard, meta);
+        cc.evaluate_and_transition_state();
+        assert_eq!(cc.ring_gap(), None, "known from the saved map");
+
+        let newcomer = Uuid::new_v4();
+        cc.cluster.peer_discovered(newcomer, String::new());
+        cc.evaluate_and_transition_state();
+        assert!(cc.ring_gap().is_some());
+        cc.refused_nodes.insert(newcomer);
+        assert_eq!(cc.ring_gap(), None, "sent away");
+
+        let mut alone = coordinator_of(3);
+        assert!(alone.ring_gap().is_some());
+        alone.cluster.cluster_config.enabled = false;
+        assert_eq!(alone.ring_gap(), None);
+    }
+
     /// V1: a node the cluster never knew brings shards while the cluster holds an index. Taken
     /// in, its tokens would own key ranges whose documents stay where they are. It is left out
     /// of the ring and the node registry, and a known member's shards in the same push are not.

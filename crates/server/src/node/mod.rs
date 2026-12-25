@@ -69,7 +69,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 // Re-export SortSpec and SortOrder from storage crate
-use cluster::{ConsistentRing, IdentityError};
+use cluster::IdentityError;
 use serde_json::Value as JsonValue;
 pub use storage::SortSpec;
 use storage::{IndexSchema, StoreError, TantivyFieldType, WalOp};
@@ -1449,10 +1449,10 @@ impl ClientOp {
     }
 }
 
-/// Message to update the global routing topology (consistent ring).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Message to update the global routing topology: the ring, and what it lacks.
+#[derive(Debug, Clone)]
 pub struct UpdateTopology {
-    pub ring: ConsistentRing,
+    pub topology: crate::cluster_coordinator::Topology,
 }
 
 /// Message to shutdown all shards gracefully.

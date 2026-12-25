@@ -258,6 +258,7 @@ impl DistributedCluster {
             ping_failures: self.ping_failures,
             bootstrap_successes: self.bootstrap_successes,
             routing_updates: self.routing_updates,
+            nodes_not_ready: Vec::new(), // the coordinator knows the shard maps
         }
     }
 }
@@ -288,4 +289,15 @@ pub struct ClusterStatus {
     pub ping_failures: u64,
     pub bootstrap_successes: u64,
     pub routing_updates: u64,
+    /// Members this node cannot work with yet, each with the reason.
+    pub nodes_not_ready: Vec<NodeNotReady>,
+}
+
+/// A member of the cluster this node cannot work with yet.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct NodeNotReady {
+    pub node_id: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_name: Option<String>,
+    pub reason: String,
 }

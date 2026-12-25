@@ -1813,6 +1813,10 @@ pub struct HealthResponse {
     /// reaches. Empty from a node older than the field.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub damaged_indexes: Vec<DamagedIndex>,
+    /// The members of the cluster this node cannot work with yet, each with the reason. Empty
+    /// from a node older than the field.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nodes_not_ready: Vec<NodeNotReady>,
     /// Which parts of the answer are fallbacks rather than readings, and so why a node may be
     /// yellow. Empty on a healthy answer.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1820,6 +1824,15 @@ pub struct HealthResponse {
     /// What else the node says, for a caller newer or older than this type.
     #[serde(flatten)]
     pub about: serde_json::Map<String, JsonValue>,
+}
+
+/// A member of the cluster a node cannot work with yet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeNotReady {
+    pub node_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_name: Option<String>,
+    pub reason: String,
 }
 
 /// An index whose file is damaged on some of a node's shards.
@@ -2428,6 +2441,7 @@ mod tests {
         kept::<HealthResponse>(serde_json::json!({
             "status": "yellow", "node_id": "n1", "node_name": "one", "queue_depth": 3,
             "degraded": ["total_indexes"], "added_later": {"a": 1},
+            "nodes_not_ready": [{"node_id": "n2", "reason": "it has not said"}],
         }));
         kept::<ListIndexesResponse>(serde_json::json!({
             "indexes": [], "total_indexes": 0, "total_shards": 1, "node_id": "n1",

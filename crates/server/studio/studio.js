@@ -940,7 +940,8 @@ const node = {
       + card('Refused or lost since start', kv([wk && ['Refused at the door', fmtNum(ds.refused_at_admission ?? 0)], ['Reads given up', fmtNum(d.read_pool_abandoned ?? 0)], wk && ['Jobs dropped', fmtNum(ds.jobs_dropped ?? 0)],
         ['Peer connection failures', fmtNum((d.dial_failures || 0) + (d.ping_failures || 0))]])));
     const hurt = d.damaged_indexes || [], open = $('#n-help') && !$('#n-help').classList.contains('hidden');
-    put($('#n-alert'), (d.degraded?.length ? `<div class="notice">The node is slow to answer: ${esc(d.degraded.join(', '))} could not be read in time.</div>` : '') + (hurt.length ? `<section class="alert"><div class="grow">
+    put($('#n-alert'), (d.degraded?.length ? `<div class="notice">The node is slow to answer: ${esc(d.degraded.join(', '))} could not be read in time.</div>` : '')
+      + (d.nodes_not_ready?.length ? `<div class="notice">Waiting for ${d.nodes_not_ready.map(n => `node ${esc(n.node_name || n.node_id.slice(0, 8))}: ${esc(n.reason)}`).join('. ')}.</div>` : '') + (hurt.length ? `<section class="alert"><div class="grow">
       <b>${hurt.length === 1 ? `${esc(hurt[0].index)} has a damaged file on ${plural(hurt[0].shards, 'shard')} of this node` : `${hurt.length} indexes have damaged files: ${hurt.map(x => `${esc(x.index)} (${plural(x.shards, 'shard')})`).join(', ')}`}</b>
       <div>Searches answer from the other shards and say what is missing. Writes that belong on a damaged shard are refused. Other indexes are not affected.</div>
       <ul id="n-help" class="${open ? '' : 'hidden'}"><li>Restore it: stop the node, put back the index's whole directory in that shard from one backup taken while the node was stopped, and start it. The node's log names the file.</li>

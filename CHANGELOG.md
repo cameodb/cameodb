@@ -601,6 +601,17 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
   AVX-512 backend). Two advisories remain excepted: RUSTSEC-2024-0436 (`paste`) and
   RUSTSEC-2026-0543 (`chrono`).
 
+- **An index created while a cluster was still forming could store documents twice, and stop a
+  node.** A node that stalled for more than 5 s just as it connected left its peers without its
+  shards: they went on with a partial ring, reported `green`, and created an index by it. Documents
+  that belong on the missing node were then stored on another, a later write of the same id
+  through a whole node left that copy behind, and some 10 s later the missing node was taken for a newcomer and shut
+  itself down. An index is now created only when every node has every other's shard map; until then
+  a first write to a new index and `PUT /api/{index}/_config` for one answer `503`, and nothing is
+  created. `GET /_cluster/health` is `yellow` meanwhile and names the node it waits for under the
+  new `nodes_not_ready`, which the SDK and Studio show. Only a cluster being formed was exposed: a
+  restarted node starts from the shard map it saved.
+
 ## [0.3.11] - 2026-11-30
 
 **Windows: the first release with the C runtime linked in (files rebuilt 2026-12-03).**

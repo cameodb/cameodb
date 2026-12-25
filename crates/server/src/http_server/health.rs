@@ -155,6 +155,7 @@ fn health_actor_budget(request_timeout: Duration) -> Duration {
 
 use crate::authz::Authz;
 use crate::cluster_coordinator::GetStatus;
+use crate::distributed::NodeNotReady;
 use crate::http_server::error::AppError;
 use crate::node::ClientOp;
 use crate::state::AppState;
@@ -234,6 +235,11 @@ pub struct HealthResponse {
     /// reaches. Absent when there is none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub damaged_indexes: Vec<DamagedIndex>,
+
+    /// The members of the cluster this node cannot work with yet, each with the reason. Absent
+    /// when there is none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nodes_not_ready: Vec<NodeNotReady>,
 
     /// Which parts of this body could not be filled in before the actor budget ran out.
     ///
@@ -434,6 +440,7 @@ pub(super) async fn health_handler(
         bootstrap_successes: cluster_status.as_ref().map(|s| s.bootstrap_successes),
         routing_updates: cluster_status.as_ref().map(|s| s.routing_updates),
         damaged_indexes,
+        nodes_not_ready: cluster_status.map_or_else(Vec::new, |s| s.nodes_not_ready),
         degraded: (!degraded.is_empty())
             .then(|| degraded.iter().map(|name| name.to_string()).collect()),
     };

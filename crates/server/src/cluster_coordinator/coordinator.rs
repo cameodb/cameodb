@@ -20,7 +20,7 @@ use crate::cluster_state::{
     ClusterStateStore, PersistedClusterConfig, PersistedClusterTopology, current_timestamp,
 };
 use crate::cluster_state_machine::ClusterState;
-use crate::distributed::{ClusterStatus, DistributedCluster, NodeInfo, NodeStatus};
+use crate::distributed::{ClusterStatus, DistributedCluster, NodeInfo, NodeNotReady, NodeStatus};
 use crate::swarm::CoordinatorEvent;
 use cluster::{ConsistentRing, NodeIdentity};
 
@@ -45,7 +45,11 @@ pub struct ClusterCoordinator {
     pub(crate) expected_shards: HashMap<Uuid, ShardMetadata>,
 
     // Subscribers for topology updates
-    pub(crate) topology_subscribers: Vec<tokio::sync::watch::Sender<ConsistentRing>>,
+    pub(crate) topology_subscribers: Vec<tokio::sync::watch::Sender<Topology>>,
+    /// What the subscribers were last told the ring lacks.
+    told_gap: Option<RingGap>,
+    /// Peers that said themselves, since this node started, which shards they hold.
+    pub(crate) mapped_nodes: std::collections::HashSet<Uuid>,
     /// Cancels every task this coordinator spawned to talk to a peer. Fired before the swarm
     /// stops: see [`ClusterCoordinator::spawn_peer_task`].
     pub(crate) peer_tasks: tokio_util::sync::CancellationToken,
@@ -121,6 +125,8 @@ impl ClusterCoordinator {
             local_orchestrator: None,
             expected_shards: HashMap::new(),
             topology_subscribers: Vec::new(),
+            told_gap: None,
+            mapped_nodes: std::collections::HashSet::new(),
             peer_tasks: tokio_util::sync::CancellationToken::new(),
             last_queued_generation: 0,
             snapshot_writer: None,
@@ -258,6 +264,8 @@ impl ClusterCoordinator {
             local_orchestrator: None,
             expected_shards,
             topology_subscribers: Vec::new(),
+            told_gap: None,
+            mapped_nodes: std::collections::HashSet::new(),
             peer_tasks: tokio_util::sync::CancellationToken::new(),
             last_queued_generation: generation,
             snapshot_writer: None,
@@ -446,7 +454,7 @@ impl ClusterCoordinator {
 
     /// Evaluate cluster state and transition if needed (reactive, message-driven).
     /// Called after PeerDiscovered/PeerLost to update cluster state.
-    fn evaluate_and_transition_state(&mut self) {
+    pub(crate) fn evaluate_and_transition_state(&mut self) {
         // First, sync expected_nodes with current peer connections and shard counts
         self.sync_expected_nodes();
         self.publish_lost_peers();
@@ -489,6 +497,7 @@ impl ClusterCoordinator {
         if self.state != target_state {
             self.set_state(target_state);
         }
+        self.tell_changed_gap();
     }
 
     /// `nodes` as the other actors are told of them, each with the shards the map gives it.
@@ -800,8 +809,12 @@ impl ClusterCoordinator {
             };
             self.ring.add_node(&identity);
         }
+        self.tell_topology();
+    }
 
-        // Notify subscribers of the new topology
+    /// Tell the subscribers the ring, and what it lacks.
+    fn tell_topology(&mut self) {
+        self.told_gap = self.ring_gap();
         if !self.topology_subscribers.is_empty() {
             info!(
                 subscriber_count = self.topology_subscribers.len(),
@@ -810,10 +823,58 @@ impl ClusterCoordinator {
 
             // Overwrites whatever the subscriber has not read yet: only the latest ring matters.
             // `send` fails only when the receiver is gone, which is the one reason to prune.
-            let ring = &self.ring;
+            let topology = Topology {
+                ring: self.ring.clone(),
+                gap: self.told_gap.clone(),
+            };
             self.topology_subscribers
-                .retain(|tx| tx.send(ring.clone()).is_ok());
+                .retain(|tx| tx.send(topology.clone()).is_ok());
         }
+    }
+
+    /// Tell the topology again when what the ring lacks changed and the ring itself did not: a
+    /// member met, or one that holds no shards and has said so.
+    fn tell_changed_gap(&mut self) {
+        if self.ring_gap() != self.told_gap {
+            self.tell_topology();
+        }
+    }
+
+    /// The members that have not told this node which shards they hold — see [`RingGap`].
+    fn silent_members(&self) -> Vec<&NodeInfo> {
+        let owners: std::collections::HashSet<Uuid> = self
+            .shard_assignments
+            .values()
+            .map(|meta| meta.node_id)
+            .collect();
+        let mut silent: Vec<&NodeInfo> = self
+            .expected_nodes
+            .values()
+            .filter(|node| {
+                node.node_id != self.cluster.local_node_id
+                    && !owners.contains(&node.node_id)
+                    && !self.mapped_nodes.contains(&node.node_id)
+                    && !self.refused_nodes.contains(&node.node_id)
+            })
+            .collect();
+        silent.sort_by_key(|node| node.node_id);
+        silent
+    }
+
+    /// What this node's ring lacks, `None` when every member's shards are on it.
+    pub(crate) fn ring_gap(&self) -> Option<RingGap> {
+        let config = &self.cluster.cluster_config;
+        if !config.enabled {
+            return None;
+        }
+        let gap = RingGap {
+            silent: self.silent_members().iter().map(|n| n.node_id).collect(),
+            unmet: config
+                .cluster_nodes
+                .len()
+                .saturating_sub(self.expected_nodes.len()),
+        };
+        (gap != RingGap::default()).then_some(gap)
     }
 
     /// Spawn a task that talks to a peer, and end it when the node starts shutting down.
@@ -970,8 +1031,13 @@ impl Message<SubscribeTopology> for ClusterCoordinator {
         _ctx: &mut Context<Self, Self::Reply>,
     ) -> Self::Reply {
         info!("ClusterCoordinator: new topology subscriber registered");
-        // Send current ring immediately
-        if msg.subscriber.send(self.ring.clone()).is_ok() {
+        // Send the current topology immediately
+        self.told_gap = self.ring_gap();
+        let topology = Topology {
+            ring: self.ring.clone(),
+            gap: self.told_gap.clone(),
+        };
+        if msg.subscriber.send(topology).is_ok() {
             self.topology_subscribers.push(msg.subscriber);
         }
     }
@@ -1156,6 +1222,19 @@ impl Message<GetStatus> for ClusterCoordinator {
             .values()
             .filter(|s| s.node_id == self.cluster.local_node_id)
             .count();
+        status.nodes_not_ready = self
+            .silent_members()
+            .into_iter()
+            .map(|node| NodeNotReady {
+                node_id: node.node_id,
+                node_name: node.node_name.clone(),
+                reason: "it has not said which shards it holds; no index is created until it does"
+                    .to_string(),
+            })
+            .collect();
+        if !status.nodes_not_ready.is_empty() && status.health == "green" {
+            status.health = "yellow".to_string();
+        }
 
         info!(
             cluster = %status.cluster_name,
@@ -1626,6 +1705,14 @@ impl Message<MergeRemoteShards> for ClusterCoordinator {
         msg: MergeRemoteShards,
         _ctx: &mut Context<Self, Self::Reply>,
     ) -> Self::Reply {
+        self.mapped_nodes.insert(msg.node_id);
+        self.merge_remote_shards(msg);
+        self.tell_changed_gap();
+    }
+}
+
+impl ClusterCoordinator {
+    pub(crate) fn merge_remote_shards(&mut self, msg: MergeRemoteShards) {
         let node_id = msg.node_id;
         let node_name = msg.node_name;
         let mut actual_shards = msg.shards;
