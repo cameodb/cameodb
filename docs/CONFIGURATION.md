@@ -1664,7 +1664,7 @@ queue_capacity = 8192                      # hand-off depth to the writer thread
 max_file_bytes = 104857600                 # rotate past 100 MiB
 max_files = 5                              # audit.jsonl.1 … .5, oldest discarded
 record_query_text = false                  # see the warning below
-rollup_secs = 10                           # how often counted totals are flushed
+rollup_secs = 10                           # counted totals are flushed this long after the first
 ```
 
 Authentication decides *who*, `allowed_indexes` decides *what*, `[security.limits]` decides
@@ -1674,7 +1674,8 @@ which is the question an incident actually asks.
 
 **Detail for reads, totals for writes.** A knowledge base ingests far more than it retrieves,
 so a record per write would bury the handful of reads worth looking at. Writes are folded
-into a per-key, per-index count flushed every `rollup_secs`; reads keep a line each:
+into a per-key, per-index count, flushed `rollup_secs` after the first write in it; reads keep a line
+each:
 
 ```json
 {"ts":"2026-08-09T14:22:31.118Z","event":"http","outcome":"allowed","key_id":"k_7f3a",

@@ -377,6 +377,10 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
 - **MCP: `search_across_indexes` refuses sorts that differ between its indexes.** The hits were merged
   under the first one named, so those of an index with another sort, or none, came last or fell off
   the page. The answer also carries `schema_divergence`, by index, which it lost.
+- **The audit trail's write totals are written while the node is busy.** They were flushed only when the
+  writer found its queue empty, so on a node whose audit queue stayed full they were not written until
+  the load let up. `rollup_secs` now counts from the first write in a window, and the writer sleeps
+  while there is nothing to write.
 - **`cameodb health` says why a node is yellow.** The client dropped every field it had no name for:
   `degraded` and the queue figures of the health answer, the requests refused in `admin workers`, the
   tenant and default fields of an index. They are printed, and the SDK's types hold them in `about`.

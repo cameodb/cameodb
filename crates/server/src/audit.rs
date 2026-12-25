@@ -34,7 +34,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::{SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
@@ -75,8 +75,9 @@ pub struct AuditConfig {
     /// forensic detail is worth that, and treat the audit file as sensitive when you do.
     pub record_query_text: bool,
 
-    /// How often rolled-up counts are flushed, in seconds. Also the interval at which the
-    /// file is flushed and any dropped-record gap is reported.
+    /// How long after its first record a window of rolled-up counts is flushed, in seconds. The
+    /// file is flushed then too, and any gap of dropped records reported. Nothing runs while
+    /// there is nothing to write.
     pub rollup_secs: u64,
 }
 
@@ -564,7 +565,8 @@ impl AuditSink {
     }
 }
 
-/// Drain records, fold the rolled ones, and flush on a timer until told to stop.
+/// Drain records and fold the rolled ones until told to stop. The first record after a flush sets
+/// when the next is due; with none, the thread waits for one.
 fn writer_loop(
     rx: Receiver<Message>,
     config: AuditConfig,
@@ -579,32 +581,37 @@ fn writer_loop(
     let mut rollups = Rollups::default();
     let mut reported_drops = 0u64;
     let interval = Duration::from_secs(config.rollup_secs.max(1));
-    let mut next_flush = std::time::Instant::now() + interval;
+    let mut flush_at: Option<Instant> = None;
 
     loop {
-        let timeout = next_flush.saturating_duration_since(std::time::Instant::now());
-        match rx.recv_timeout(timeout) {
+        let message = match flush_at {
+            None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            // Asked of the clock and not of the queue: one that is never empty has a message to
+            // give however late it is, and the counts would wait for the traffic to stop.
+            Some(at) => match at.checked_duration_since(Instant::now()) {
+                Some(left) => rx.recv_timeout(left),
+                None => Err(RecvTimeoutError::Timeout),
+            },
+        };
+        match message {
             Ok(Message::Detail(record)) => emit(*record, &ring, &mut file),
             Ok(Message::Rolled(record)) => rollups.fold(*record),
-            Ok(Message::Shutdown) | Err(RecvTimeoutError::Disconnected) => {
-                flush(&mut rollups, &ring, &mut file, &sink, &mut reported_drops);
-                if let Some(file) = file.as_mut() {
-                    file.flush();
-                }
-                return;
-            }
             Err(RecvTimeoutError::Timeout) => {
                 flush(&mut rollups, &ring, &mut file, &sink, &mut reported_drops);
-                if let Some(file) = file.as_mut() {
-                    file.flush();
-                }
-                next_flush = std::time::Instant::now() + interval;
+                flush_at = None;
+                continue;
+            }
+            Ok(Message::Shutdown) | Err(RecvTimeoutError::Disconnected) => {
+                flush(&mut rollups, &ring, &mut file, &sink, &mut reported_drops);
+                return;
             }
         }
+        flush_at.get_or_insert_with(|| Instant::now() + interval);
     }
 }
 
-/// Emit accumulated counts, plus a gap record if anything was lost since the last flush.
+/// Emit accumulated counts, plus a gap record if anything was lost since the last flush, and put
+/// the file on disk.
 fn flush(
     rollups: &mut Rollups,
     ring: &Arc<Mutex<Ring>>,
@@ -641,6 +648,9 @@ fn flush(
             ring,
             file,
         );
+    }
+    if let Some(file) = file.as_mut() {
+        file.flush();
     }
 }
 
@@ -746,6 +756,7 @@ impl FileSink {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicBool;
 
     fn http_record(key: &str, index: &str, status: u16) -> AuditRecord {
         AuditRecord::http("PUT", &format!("/api/{index}/document"))
@@ -960,6 +971,43 @@ mod tests {
         let recent = sink.recent(10);
         assert_eq!(recent.len(), 2, "got {recent:#?}");
         assert!(recent.iter().any(|r| r.event == "write_stats"));
+    }
+
+    /// The counts are written out an interval after the first of them, also while the queue never
+    /// runs empty: a node that busy is the one whose trail is read.
+    #[test]
+    fn counts_are_written_while_the_queue_stays_full() {
+        let sink = AuditSink::start(&AuditConfig {
+            enabled: true,
+            rollup_secs: 1,
+            ..AuditConfig::default()
+        });
+        let started = Instant::now();
+        let done = AtomicBool::new(false);
+        let written = std::thread::scope(|scope| {
+            let senders: Vec<_> = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        while !done.load(Ordering::Relaxed) {
+                            sink.record_rolled(http_record("k_w", "docs", 200));
+                        }
+                    })
+                })
+                .collect();
+            let written = || sink.recent(10).iter().any(|r| r.event == "write_stats");
+            while !written() && started.elapsed() < Duration::from_secs(4) {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let written = written();
+            done.store(true, Ordering::Relaxed);
+            senders
+                .into_iter()
+                .for_each(|sender| sender.join().unwrap());
+            written
+        });
+        assert!(sink.dropped() > 0, "the queue was never full");
+        assert!(written, "no totals after {:?}", started.elapsed());
+        sink.shutdown();
     }
 
     /// Loss must be visible in the trail itself, not only in a counter somebody has to know

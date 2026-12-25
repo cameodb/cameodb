@@ -218,7 +218,7 @@ max_field_description_chars = 200
 # buffer_capacity = 2048                 # records kept for /_admin/audit
 # max_file_bytes = 104857600             # rotate past 100 MiB, keeping max_files generations
 # max_files = 5
-# rollup_secs = 10                       # how often counted totals are flushed
+# rollup_secs = 10                       # counted totals are flushed this long after the first
 # record_query_text = false              # a search for a name RECORDS that name — see docs
 
 # OAuth for MCP clients that connect by URL (ChatGPT, claude.ai, Claude Desktop): the user signs
