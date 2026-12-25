@@ -326,6 +326,18 @@ pub struct SearchRequest {
     pub fields: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sort: Option<storage::SortSpec>,
+    /// Most elements kept of each array in a hit; `None` is the node's `[search]
+    /// default_array_limit`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub array: Option<usize>,
+    /// Most characters kept of each string in a hit. A hit that lost some names them under
+    /// `_truncated_strings`, with their lengths.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chars: Option<usize>,
+    /// Whether an array cut by `array` leads with the elements the query matched; `None` is the
+    /// node's `[search] match_elements_first`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub matches: Option<bool>,
     /// The lowest and highest value of fields, and the most frequent values of others with their
     /// counts, over every matching document, answered as `metrics`; with `limit: Some(0)`, the
     /// count and the measurements alone.
@@ -563,8 +575,7 @@ impl CameoClient {
                 offset,
                 fields,
                 sort,
-                metrics: None,
-                grep: None,
+                ..SearchRequest::default()
             },
         )
         .await
@@ -1802,6 +1813,13 @@ pub struct HealthResponse {
     /// reaches. Empty from a node older than the field.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub damaged_indexes: Vec<DamagedIndex>,
+    /// Which parts of the answer are fallbacks rather than readings, and so why a node may be
+    /// yellow. Empty on a healthy answer.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub degraded: Vec<String>,
+    /// What else the node says, for a caller newer or older than this type.
+    #[serde(flatten)]
+    pub about: serde_json::Map<String, JsonValue>,
 }
 
 /// An index whose file is damaged on some of a node's shards.
@@ -1817,6 +1835,9 @@ pub struct ListIndexesResponse {
     pub total_indexes: usize,
     pub total_shards: usize,
     pub node_id: String,
+    /// What else the node says, for a caller newer or older than this type.
+    #[serde(flatten)]
+    pub about: serde_json::Map<String, JsonValue>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1847,6 +1868,9 @@ pub struct IndexInfo {
     /// index cost a second request per index just to learn the types.
     #[serde(default)]
     pub fields: Vec<JsonValue>,
+    /// What else the node says, for a caller newer or older than this type.
+    #[serde(flatten)]
+    pub about: serde_json::Map<String, JsonValue>,
 }
 
 impl IndexInfo {
@@ -1878,6 +1902,9 @@ pub struct IndexConfigResponse {
     /// reused. Defaulted, so an older node that does not send it still parses.
     #[serde(default)]
     pub version: u64,
+    /// What else the node says, for a caller newer or older than this type.
+    #[serde(flatten)]
+    pub about: serde_json::Map<String, JsonValue>,
 }
 
 /// The readable part of a refusal body.
@@ -1914,6 +1941,9 @@ pub struct AdminMemoryResponse {
     pub jemalloc: Option<JemallocStats>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub purge_result: Option<i32>,
+    /// What else the node says, for a caller newer or older than this type.
+    #[serde(flatten)]
+    pub about: serde_json::Map<String, JsonValue>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -2012,6 +2042,9 @@ pub struct AdminWorkersResponse {
     pub workers: Vec<WorkerStatsResponse>,
     pub shards: Vec<ShardPlacementResponse>,
     pub dispatch: DispatchStatsResponse,
+    /// What else the node says, for a caller newer or older than this type.
+    #[serde(flatten)]
+    pub about: serde_json::Map<String, JsonValue>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -2053,6 +2086,9 @@ pub struct DispatchStatsResponse {
     pub affine_full_fallbacks: u64,
     pub round_robin_sends: u64,
     pub actor_mailbox_fallbacks: u64,
+    /// What else the node says, for a caller newer or older than this type.
+    #[serde(flatten)]
+    pub about: serde_json::Map<String, JsonValue>,
 }
 
 #[cfg(test)]
@@ -2375,6 +2411,44 @@ mod tests {
         .unwrap();
         assert_eq!(full.node_id.as_deref(), Some("n1"));
         assert_eq!(full.active_shards, Some(4));
+    }
+
+    /// A node says more than this client knows of as soon as it is newer, and what is printed is
+    /// what was read into the type: a field dropped here is one the operator never sees. That is
+    /// how `cameodb health` showed a yellow node without the reason.
+    #[test]
+    fn what_a_node_says_beyond_the_type_is_kept() {
+        fn kept<T: serde::de::DeserializeOwned + Serialize>(said: JsonValue) {
+            let read: T = serde_json::from_value(said.clone()).expect("an answer");
+            let shown = serde_json::to_value(&read).expect("json");
+            for (key, value) in said.as_object().expect("an object") {
+                assert_eq!(shown.get(key), Some(value), "{key} of {shown}");
+            }
+        }
+        kept::<HealthResponse>(serde_json::json!({
+            "status": "yellow", "node_id": "n1", "node_name": "one", "queue_depth": 3,
+            "degraded": ["total_indexes"], "added_later": {"a": 1},
+        }));
+        kept::<ListIndexesResponse>(serde_json::json!({
+            "indexes": [], "total_indexes": 0, "total_shards": 1, "node_id": "n1",
+            "node_name": "one", "took_ms": 2,
+        }));
+        kept::<IndexInfo>(serde_json::json!({
+            "name": "books", "document_count": 1, "shard_count": 1, "tenant": "acme",
+            "default_fields": ["title"], "default_fields_truncated": true,
+        }));
+        kept::<IndexConfigResponse>(serde_json::json!({
+            "name": "books", "version": 2, "thumbprint": "00ff", "routing_field_name": "id",
+        }));
+        kept::<AdminMemoryResponse>(serde_json::json!({
+            "process": {}, "indexes": {"cache_bytes": 1},
+        }));
+        kept::<AdminWorkersResponse>(serde_json::json!({
+            "worker_count": 1, "broadcasts": {"sent": 1, "nodes_failed": 0},
+        }));
+        kept::<DispatchStatsResponse>(serde_json::json!({
+            "affine_sends": 1, "abandoned": 2, "refused_at_admission": 3, "jobs_dropped": 0,
+        }));
     }
 
     #[test]

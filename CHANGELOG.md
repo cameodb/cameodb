@@ -368,6 +368,10 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
 - **MCP: `search_across_indexes` refuses sorts that differ between its indexes.** The hits were merged
   under the first one named, so those of an index with another sort, or none, came last or fell off
   the page. The answer also carries `schema_divergence`, by index, which it lost.
+- **`cameodb health` says why a node is yellow.** The client dropped every field it had no name for:
+  `degraded` and the queue figures of the health answer, the requests refused in `admin workers`, the
+  tenant and default fields of an index. They are printed, and the SDK's types hold them in `about`.
+  `SearchRequest` also takes `array`, `chars` and `matches`.
 - **`GET /_indexes` is answered by the node asked.** On a cluster the request went to every node and
   all but one answer was thrown away, so a listing took as long as the slowest peer, and could be
   another node's when this one's failed. `GET /_cluster/_indexes` asks them all, as before.
