@@ -678,14 +678,13 @@ fn launch_swarm_runtime(
                 event = swarm.select_next_some() => {
                     metrics.total_events += 1;
                     lost.observe(&event);
+                    redial.observe(&event, &swarm);
                     handle_swarm_event(event, &mut metrics, &event_tx, &mut swarm, &mut peer_book);
                 }
                 _ = tokio::time::sleep_until(lost.next_due()), if lost.has_peers() => {
                     lost.redial_due(&mut swarm);
                 }
-                _ = tokio::time::sleep_until(redial.next_check), if redial.has_seeds() => {
-                    redial.check(&mut swarm, &mut metrics);
-                }
+                () = until(redial.due) => redial.check(&mut swarm, &mut metrics),
             }
         }
 
@@ -694,6 +693,14 @@ fn launch_swarm_runtime(
     });
 
     SwarmRuntimeHandle::new(shutdown_signal_tx, cmd_tx, runtime_handle)
+}
+
+/// Wait for a deadline; for one that is not set, for good.
+async fn until(due: Option<tokio::time::Instant>) {
+    match due {
+        Some(due) => tokio::time::sleep_until(due).await,
+        None => std::future::pending().await,
+    }
 }
 
 /// Commands that can be sent to the swarm runtime
@@ -715,8 +722,6 @@ const LISTEN_ADDRESS_WAIT: Duration = Duration::from_secs(5);
 const SEED_REDIAL_FIRST: Duration = Duration::from_secs(1);
 /// Longest wait between redials of a node that stays cut off.
 const SEED_REDIAL_MAX: Duration = Duration::from_secs(30);
-/// How often a connected node looks again at whether it still is.
-const SEED_REDIAL_CONNECTED_CHECK: Duration = Duration::from_secs(5);
 
 /// Redials the seeds while the node has no peer at all.
 ///
@@ -731,27 +736,52 @@ const SEED_REDIAL_CONNECTED_CHECK: Duration = Duration::from_secs(5);
 /// collide the system holds that pair of addresses for a while. macOS then refuses each redial
 /// over it with "address already in use", which libp2p does not take as a reason to try another
 /// port, and both nodes redial in step: they stayed apart for over a minute.
+///
+/// Nothing is due while a peer is connected: the start and the loss of the last peer set the first
+/// check, and one that finds a peer sets no other.
 struct SeedRedial {
     seeds: Vec<Multiaddr>,
     backoff: Duration,
-    next_check: tokio::time::Instant,
+    /// When to look whether the node has a peer, and redial if not.
+    due: Option<tokio::time::Instant>,
 }
 
 impl SeedRedial {
     fn new(seeds: Vec<Multiaddr>) -> Self {
-        Self {
+        let mut redial = Self {
             seeds,
             backoff: SEED_REDIAL_FIRST,
-            next_check: tokio::time::Instant::now() + SEED_REDIAL_FIRST,
+            due: None,
+        };
+        redial.check_in(SEED_REDIAL_FIRST);
+        redial
+    }
+
+    /// Look in `wait` from now. A node without seeds has nobody to dial.
+    fn check_in(&mut self, wait: Duration) {
+        if !self.seeds.is_empty() {
+            self.due = Some(tokio::time::Instant::now() + wait);
         }
     }
 
-    fn has_seeds(&self) -> bool {
-        !self.seeds.is_empty()
+    fn check_now(&mut self) {
+        self.check_in(Duration::ZERO);
     }
 
-    fn check_now(&mut self) {
-        self.next_check = tokio::time::Instant::now();
+    /// The last connection to the last peer closed. A check already due stands, with its backoff.
+    fn observe(
+        &mut self,
+        event: &SwarmEvent<DhtBehaviourEvent>,
+        swarm: &libp2p::Swarm<DhtBehaviour>,
+    ) {
+        if let SwarmEvent::ConnectionClosed {
+            num_established: 0, ..
+        } = event
+            && self.due.is_none()
+            && swarm.connected_peers().next().is_none()
+        {
+            self.check_in(SEED_REDIAL_FIRST);
+        }
     }
 
     fn check(
@@ -759,10 +789,9 @@ impl SeedRedial {
         swarm: &mut libp2p::Swarm<DhtBehaviour>,
         metrics: &mut SwarmRuntimeMetrics,
     ) {
-        let now = tokio::time::Instant::now();
         if swarm.connected_peers().next().is_some() {
             self.backoff = SEED_REDIAL_FIRST;
-            self.next_check = now + SEED_REDIAL_CONNECTED_CHECK;
+            self.due = None;
             return;
         }
         info!(
@@ -782,7 +811,7 @@ impl SeedRedial {
         // Kademlia bootstraps on the first peer connection; let the next one do it again, since
         // whatever the routing table held when this node lost its last peer is stale.
         metrics.bootstrapped = false;
-        self.next_check = now + self.backoff;
+        self.check_in(self.backoff);
         self.backoff = (self.backoff * 2).min(SEED_REDIAL_MAX);
     }
 }
@@ -1388,6 +1417,50 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(10), routable)
             .await
             .expect("the seed can route to the late node");
+    }
+
+    /// The seed check is due from the start until it finds a peer, and again once the last one is
+    /// lost; never while one is connected, nor on a node without seeds.
+    #[tokio::test]
+    async fn the_seeds_are_looked_at_only_without_a_peer() {
+        let (mut here, mut there) = (dht_swarm(), dht_swarm());
+        listen(&mut there, "/ip4/127.0.0.1/tcp/0".parse().unwrap())
+            .await
+            .expect("listen");
+        let seed = there.listeners().next().expect("an address").clone();
+        let mut metrics = SwarmRuntimeMetrics::default();
+        assert_eq!(SeedRedial::new(Vec::new()).due, None, "nobody to dial");
+
+        let mut redial = SeedRedial::new(vec![seed]);
+        assert!(redial.due.is_some(), "the start sets the first");
+        redial.check(&mut here, &mut metrics);
+        assert!(redial.due.is_some(), "alone, it is tried again");
+
+        let there_peer = *there.local_peer_id();
+        let met_and_lost = async {
+            loop {
+                select! {
+                    event = here.select_next_some() => {
+                        redial.observe(&event, &here);
+                        match event {
+                            SwarmEvent::ConnectionEstablished { .. } => {
+                                redial.check(&mut here, &mut metrics);
+                                assert_eq!(redial.due, None, "a peer is connected");
+                                here.disconnect_peer_id(there_peer).expect("connected");
+                            }
+                            SwarmEvent::ConnectionClosed { num_established: 0, .. } => break,
+                            _ => {}
+                        }
+                    }
+                    _ = there.select_next_some() => {}
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), met_and_lost)
+            .await
+            .expect("met and lost");
+        assert!(redial.due.is_some(), "the last peer is gone");
+        assert_eq!(redial.backoff, SEED_REDIAL_FIRST);
     }
 
     /// Who a peer is comes from its connection, under the id the peer gave itself from its key. It

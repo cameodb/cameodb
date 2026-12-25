@@ -4,25 +4,25 @@
 //! header afterwards. Everything the registry knows is reachable only through the methods
 //! below, so the lock stays inside this module.
 
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use axum::response::sse::Event;
 use serde_json::Value as JsonValue;
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info};
 use uuid::Uuid;
 
-/// The most often the sweeper will run, and the least often.
+/// The least time between two sweeps, and so the longest a session outlives its idle timeout.
 ///
-/// The interval is derived from the idle timeout rather than configured beside it. Two
-/// independent knobs admit a config where the sweep is slower than the timeout, and then the
-/// sweep interval silently *becomes* the timeout — a session configured to last five minutes
-/// living for an hour, with nothing to read that says why. A tenth of the timeout keeps the
-/// overshoot under 10 %, and the bounds keep a very short timeout from spinning and a very long
-/// one from taking hours to notice a session it could have swept.
+/// A sweep is due when the first session's timeout runs out, and there is none to wait for while
+/// every session is connected. With many sessions those moments come close together; this makes
+/// one sweep of them.
 const MIN_SWEEP_INTERVAL: Duration = Duration::from_secs(1);
-const MAX_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 
 /// How long a session may sit idle, and how many the registry will hold.
 ///
@@ -58,6 +58,8 @@ pub(crate) struct McpTransportState {
     inner: Arc<Mutex<McpTransportInner>>,
     cancel: CancellationToken,
     limits: SessionLimits,
+    /// Wakes the sweeper when a session may have begun to idle and it was waiting for none.
+    idling: Arc<Notify>,
 }
 
 impl McpTransportState {
@@ -66,12 +68,8 @@ impl McpTransportState {
             inner: Arc::new(Mutex::new(McpTransportInner::default())),
             cancel: CancellationToken::new(),
             limits,
+            idling: Arc::new(Notify::new()),
         }
-    }
-
-    /// How often the sweeper looks for idle sessions, derived from the idle timeout.
-    fn sweep_interval(&self) -> Duration {
-        (self.limits.idle_timeout / 10).clamp(MIN_SWEEP_INTERVAL, MAX_SWEEP_INTERVAL)
     }
 
     /// Gracefully shut down all MCP sessions.
@@ -104,6 +102,7 @@ impl McpTransportState {
             session_id.clone(),
             McpSession::new(None, key_id, self.limits.max_in_flight),
         );
+        self.idling.notify_one();
         session_id
     }
 
@@ -170,7 +169,7 @@ impl McpTransportState {
         match inner.sessions.get_mut(session_id) {
             None => SessionClaim::Unknown,
             Some(session) if session.owned_by(key_id) => {
-                session.last_activity = std::time::Instant::now();
+                session.last_activity = Instant::now();
                 SessionClaim::Granted(session.clone())
             }
             Some(_) => SessionClaim::WrongKey,
@@ -193,7 +192,7 @@ impl McpTransportState {
         match inner.sessions.get_mut(session_id) {
             Some(session) => {
                 session.listeners += 1;
-                session.last_activity = std::time::Instant::now();
+                session.last_activity = Instant::now();
                 true
             }
             None => false,
@@ -209,24 +208,35 @@ impl McpTransportState {
         let mut inner = self.inner.lock().await;
         if let Some(session) = inner.sessions.get_mut(session_id) {
             session.listeners = session.listeners.saturating_sub(1);
-            session.last_activity = std::time::Instant::now();
+            session.last_activity = Instant::now();
+            self.idling.notify_one();
         }
     }
 }
 
-/// Sweep inactive sessions until the state is cancelled.
+/// Sweep inactive sessions until the state is cancelled, each time the first of them may have
+/// reached its idle timeout.
 pub(crate) fn spawn_cleanup_task(state: McpTransportState) {
     tokio::spawn(async move {
-        let mut interval = tokio::time::interval(state.sweep_interval());
         loop {
+            let next = state.inner.lock().await.sweep(state.limits.idle_timeout);
+            let next_sweep = async {
+                match next {
+                    // A session can only begin to idle later than this one did, so nothing brings
+                    // the moment forward.
+                    Some(at) => {
+                        let soonest = Instant::now() + MIN_SWEEP_INTERVAL;
+                        tokio::time::sleep_until(at.max(soonest).into()).await;
+                    }
+                    None => state.idling.notified().await,
+                }
+            };
             tokio::select! {
                 _ = state.cancel.cancelled() => {
                     debug!("MCP cleanup task: shutdown signal received");
                     break;
                 }
-                _ = interval.tick() => {
-                    state.inner.lock().await.sweep(state.limits.idle_timeout);
-                }
+                () = next_sweep => {}
             }
         }
         debug!("MCP cleanup task: exited");
@@ -284,18 +294,28 @@ impl McpTransportInner {
     /// A session is swept for being idle, not for being quiet: a connection the server is still
     /// holding open is proof the client is there, whichever transport it arrived on. Only
     /// sessions with no live connection reach the inactivity check.
-    fn sweep(&mut self, idle_timeout: Duration) {
-        let now = std::time::Instant::now();
+    ///
+    /// Answers when the next of those left reaches its timeout, `None` when all are connected.
+    fn sweep(&mut self, idle_timeout: Duration) -> Option<Instant> {
+        let now = Instant::now();
+        let mut next: Option<Instant> = None;
         self.sessions.retain(|session_id, session| {
             if session.is_connected() {
                 return true;
             }
-            let is_active = now.duration_since(session.last_activity) < idle_timeout;
-            if !is_active {
+            // Past what a clock can hold: configured to last for good.
+            let Some(expires) = session.last_activity.checked_add(idle_timeout) else {
+                return true;
+            };
+            let is_active = now < expires;
+            if is_active {
+                next = Some(next.map_or(expires, |next| next.min(expires)));
+            } else {
                 info!(session_id = %session_id, "Cleaning up inactive MCP session");
             }
             is_active
         });
+        next
     }
 
     /// Make room for one more session by evicting the longest-idle one at the cap.
@@ -332,7 +352,7 @@ pub(crate) struct McpSession {
     /// reports the disconnect — the count is maintained by the handler and its drop guard
     /// instead.
     listeners: u32,
-    last_activity: std::time::Instant,
+    last_activity: Instant,
     /// The key that created this session, if the host identified one.
     ///
     /// A session id travels in a header and names a conversation the server keeps state
@@ -411,7 +431,7 @@ impl McpSession {
         Self {
             sender,
             listeners: 0,
-            last_activity: std::time::Instant::now(),
+            last_activity: Instant::now(),
             key_id,
             in_flight: Arc::new(InFlight::default()),
             max_in_flight,
@@ -859,29 +879,56 @@ mod tests {
         assert!(!state.open_listener("never-existed").await);
     }
 
-    /// The sweep interval follows the idle timeout, and stays inside its bounds.
-    ///
-    /// The upper bound is what keeps a long timeout from being overshot by hours; the lower is
-    /// what keeps a short one from spinning the sweeper.
-    #[test]
-    fn the_sweep_interval_is_derived_from_the_idle_timeout() {
-        let interval = |secs| {
-            McpTransportState::new(SessionLimits {
-                idle_timeout: Duration::from_secs(secs),
-                ..TEST_LIMITS
-            })
-            .sweep_interval()
+    /// A session is swept when its idle timeout runs out, not at the next turn of a clock, and a
+    /// sweeper that had nothing to wait for hears of the first one.
+    #[tokio::test]
+    async fn a_session_is_swept_when_its_timeout_runs_out() {
+        let state = McpTransportState::new(SessionLimits {
+            idle_timeout: Duration::from_millis(1200),
+            ..TEST_LIMITS
+        });
+        spawn_cleanup_task(state.clone());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let held = |session: String| {
+            let inner = Arc::clone(&state.inner);
+            async move { inner.lock().await.sessions.contains_key(&session) }
         };
-        assert_eq!(interval(300), Duration::from_secs(30));
-        // Clamped rather than proportional at the extremes.
-        assert_eq!(interval(5), MIN_SWEEP_INTERVAL);
-        assert_eq!(interval(86_400), MAX_SWEEP_INTERVAL);
-        // Never slower than the timeout it is meant to enforce.
-        for secs in [1, 30, 300, 1800, 86_400] {
-            assert!(
-                interval(secs) <= Duration::from_secs(secs).max(MIN_SWEEP_INTERVAL),
-                "a {secs}s timeout is swept less often than it expires"
-            );
-        }
+
+        let (idle, listening) = (
+            state.create_session(None).await,
+            state.create_session(None).await,
+        );
+        assert!(state.open_listener(&listening).await);
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        assert!(held(idle.clone()).await, "swept before its timeout");
+        tokio::time::sleep(Duration::from_millis(1700)).await;
+        assert!(!held(idle).await, "still there after its timeout");
+        assert!(held(listening.clone()).await, "it is connected");
+
+        // Nothing idles now; the stream closing is what the sweeper hears of.
+        state.close_listener(&listening).await;
+        tokio::time::sleep(Duration::from_millis(2400)).await;
+        assert!(!held(listening).await, "nobody told the sweeper");
+    }
+
+    /// What the sweeper waits for: the first timeout to run out, and nothing while every session
+    /// is connected.
+    #[tokio::test]
+    async fn the_next_sweep_is_due_at_the_first_timeout() {
+        let state = state();
+        let timeout = TEST_LIMITS.idle_timeout;
+        assert_eq!(state.inner.lock().await.sweep(timeout), None);
+
+        let first = state.create_session(None).await;
+        let started = state.inner.lock().await.sessions[&first].last_activity;
+        state.create_session(None).await;
+        assert_eq!(
+            state.inner.lock().await.sweep(timeout),
+            Some(started + timeout)
+        );
+        let (_, _tx, _rx) = state.create_sse_session(None).await;
+        assert!(state.open_listener(&first).await);
+        let next = state.inner.lock().await.sweep(timeout);
+        assert!(next.is_some_and(|next| next > started + timeout));
     }
 }

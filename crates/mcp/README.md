@@ -823,7 +823,7 @@ For compatibility with some MCP client integrations, `POST /mcp/sse` is also acc
 - A session is never idle while the server is holding a connection open for it — a legacy SSE stream whose push channel is live, or a Streamable HTTP `GET /mcp` listening stream. A connection the server is writing keep-alives to says more about whether the client is there than the time since its last POST does
 - Once no connection is open, a session is swept after `session_idle_timeout_secs` of inactivity (default 1800 — thirty minutes). Closing a listening stream returns the session to that ordinary timeout rather than ending it, so a client whose stream was cut can still resume on its next POST
 - Keepalives are written every `sse_keepalive_secs` (default 15) on both transports
-- All four are set under `[mcp]` — see [docs/CONFIGURATION.md](../../docs/CONFIGURATION.md#the-mcp-endpoint-mcp). The sweep interval is deliberately not configurable: it is derived as a tenth of the idle timeout, because two independent knobs admit a config whose sweep is slower than its timeout
+- All four are set under `[mcp]` — see [docs/CONFIGURATION.md](../../docs/CONFIGURATION.md#the-mcp-endpoint-mcp). There is no sweep interval to configure: the sweep is due when the first idle session's timeout runs out, so a session is removed within a second of its own
 
 ### JSON-RPC Methods
 

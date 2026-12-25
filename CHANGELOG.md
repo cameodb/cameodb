@@ -231,6 +231,8 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
   could not be found, or did not answer, was counted as well as any: health said `green` while writes
   to it answered `503`. It is now under `nodes_not_ready` with the reason, and the status is `yellow`
   until the peer holds what this node holds.
+- **MCP sessions are swept when their idle timeout runs out**, within a second. They were looked for on a
+  clock, every tenth of the timeout, and could outlive it by up to a minute.
 - **`cameodb client data load` exits with an error when documents were not written**, once it has
   loaded the rest and printed its totals. It exited `0`, with the count in `failed=`.
 - **The packaged configurations meter each caller** — the DEB and RPM's, the Windows

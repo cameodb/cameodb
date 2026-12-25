@@ -470,10 +470,8 @@ learns to start over. This is how long that state survives.
 - **Re-initializing is cheap and needs no cleanup.** An `initialize` carrying a stale session id
   is allowed through and answers with a new one, so a client recovers in one round trip
   without clearing anything first.
-- **The sweep interval derives from it** — a tenth of the timeout, between 1 s and 60 s — so a
-  session outlives its timeout by at most 10 %. It is not separately configurable: two knobs
-  admit a config where the sweep is slower than the timeout, and then the sweep interval
-  silently becomes the timeout.
+- **A session is removed within a second of it running out.** The sweep is due when the first idle
+  session's timeout is, so there is no interval to configure beside it.
 - **`0` is refused.** It would expire every session before its next request could arrive.
 
 #### `sse_keepalive_secs` — holding a stream open through the middle
