@@ -376,6 +376,9 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
   node could not read were plain text. A body that is not what the route takes is a `400` now, not a
   `422`. An index or schema change on a node whose coordinator did not answer is a `503`, which can be
   sent again, not a `500`.
+- **A web page on a configured origin can edit keys, tenants and texts, and speak MCP.** Browsers refused
+  to send `If-Match` and `MCP-Protocol-Version`, and hid `Retry-After` and `ETag`, unless
+  `cors_allowed_origins` was `["*"]`.
 - **`GET /_indexes` is answered by the node asked.** On a cluster the request went to every node and
   all but one answer was thrown away, so a listing took as long as the slowest peer, and could be
   another node's when this one's failed. `GET /_cluster/_indexes` asks them all, as before.

@@ -17,7 +17,9 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{delete, get, patch, post, put},
 };
-use cameodb_mcp::{MCP_SESSION_ID_HEADER, McpShutdownHandle, mcp_router};
+use cameodb_mcp::{
+    MCP_PROTOCOL_VERSION_HEADER, MCP_SESSION_ID_HEADER, McpShutdownHandle, mcp_router,
+};
 use futures::StreamExt;
 use tower_http::{
     catch_panic::CatchPanicLayer,
@@ -186,53 +188,7 @@ pub fn create_router(state: AppState, config: &RouterConfig<'_>) -> (Router, Mcp
         }
     });
 
-    // Build the CORS layer from config. `CameoDbConfig::validate` has already rejected "*"
-    // mixed with specific origins, and origins that are not valid header values, so the parse
-    // below cannot silently drop an entry and turn a configured allow-list into deny-all.
-    //
-    // An empty list is not rejected there — it is the default, and deny-all is what it means.
-    // CORS governs browsers only, so no API or MCP client is affected.
-    let cors_layer = if cors_allowed_origins.iter().any(|o| o == "*") {
-        warn!("CORS: allowing any origin (cors_allowed_origins = [\"*\"])");
-        CorsLayer::permissive()
-    } else {
-        let origins: Vec<HeaderValue> = cors_allowed_origins
-            .iter()
-            .filter_map(|o| o.parse::<HeaderValue>().ok())
-            .collect();
-        if origins.is_empty() {
-            info!("CORS: no origins configured; browsers get no cross-origin access");
-        } else {
-            info!(origins = ?cors_allowed_origins, "CORS: restricting to configured origins");
-        }
-        // The OAuth endpoints a browser-based MCP client calls with `fetch` answer any origin,
-        // whatever the list says: they hold nothing a credentialed request could reach, and a
-        // client cannot be expected to be on an operator's list before it has registered.
-        // Credentials stay disallowed, so no cookie or key rides along.
-        let open_oauth = oauth.is_some();
-        CorsLayer::new()
-            .allow_origin(AllowOrigin::predicate(move |origin, parts| {
-                origins.contains(origin) || (open_oauth && is_open_oauth_path(parts.uri.path()))
-            }))
-            .allow_methods([
-                axum::http::Method::GET,
-                axum::http::Method::POST,
-                axum::http::Method::PUT,
-                axum::http::Method::PATCH,
-                axum::http::Method::DELETE,
-            ])
-            // `mcp-session-id` is required by the MCP Streamable HTTP transport: the
-            // client sends it on every follow-up request and must be able to read it off
-            // the initialize response, so it has to be both allowed and exposed. Without
-            // that, restricting origins silently breaks every browser-based MCP client.
-            .allow_headers([
-                header::CONTENT_TYPE,
-                header::AUTHORIZATION,
-                header::ACCEPT,
-                HeaderName::from_static(MCP_SESSION_ID_HEADER),
-            ])
-            .expose_headers([HeaderName::from_static(MCP_SESSION_ID_HEADER)])
-    };
+    let cors_layer = cors_layer(cors_allowed_origins, oauth.is_some());
 
     // `/mcp` is mounted unless an operator turned it off, in which case the routes are absent
     // rather than refusing — the same reasoning as `admin_enabled` below. The handle is still
@@ -502,6 +458,65 @@ async fn fault_panic_handler() -> axum::response::Response {
     panic!("fault-injection: handler panic");
 }
 
+/// The CORS layer as configured. `CameoDbConfig::validate` has already rejected "*"
+/// mixed with specific origins, and origins that are not valid header values, so the parse
+/// below cannot silently drop an entry and turn a configured allow-list into deny-all.
+///
+/// An empty list is not rejected there — it is the default, and deny-all is what it means.
+/// CORS governs browsers only, so no API or MCP client is affected.
+fn cors_layer(cors_allowed_origins: &[String], open_oauth: bool) -> CorsLayer {
+    if cors_allowed_origins.iter().any(|o| o == "*") {
+        warn!("CORS: allowing any origin (cors_allowed_origins = [\"*\"])");
+        CorsLayer::permissive()
+    } else {
+        let origins: Vec<HeaderValue> = cors_allowed_origins
+            .iter()
+            .filter_map(|o| o.parse::<HeaderValue>().ok())
+            .collect();
+        if origins.is_empty() {
+            info!("CORS: no origins configured; browsers get no cross-origin access");
+        } else {
+            info!(origins = ?cors_allowed_origins, "CORS: restricting to configured origins");
+        }
+        // The OAuth endpoints a browser-based MCP client calls with `fetch` answer any origin,
+        // whatever the list says: they hold nothing a credentialed request could reach, and a
+        // client cannot be expected to be on an operator's list before it has registered.
+        // Credentials stay disallowed, so no cookie or key rides along.
+        CorsLayer::new()
+            .allow_origin(AllowOrigin::predicate(move |origin, parts| {
+                origins.contains(origin) || (open_oauth && is_open_oauth_path(parts.uri.path()))
+            }))
+            .allow_methods([
+                axum::http::Method::GET,
+                axum::http::Method::POST,
+                axum::http::Method::PUT,
+                axum::http::Method::PATCH,
+                axum::http::Method::DELETE,
+            ])
+            // `mcp-session-id` is required by the MCP Streamable HTTP transport: the
+            // client sends it on every follow-up request and must be able to read it off
+            // the initialize response, so it has to be both allowed and exposed. Without
+            // that, restricting origins silently breaks every browser-based MCP client. So does
+            // leaving out `mcp-protocol-version`, which one sends once it has agreed a revision.
+            //
+            // `If-Match` is how an edit names the revision it was made on, and `Retry-After` is
+            // when a refused request may come back.
+            .allow_headers([
+                header::CONTENT_TYPE,
+                header::AUTHORIZATION,
+                header::ACCEPT,
+                header::IF_MATCH,
+                HeaderName::from_static(MCP_SESSION_ID_HEADER),
+                HeaderName::from_static(MCP_PROTOCOL_VERSION_HEADER),
+            ])
+            .expose_headers([
+                header::ETAG,
+                header::RETRY_AFTER,
+                HeaderName::from_static(MCP_SESSION_ID_HEADER),
+            ])
+    }
+}
+
 /// Marks a response whose body is produced after the handler returns — a streaming search —
 /// so the concurrency guard keeps the request's permit until the body ends.
 #[derive(Clone, Copy)]
@@ -602,6 +617,61 @@ mod tests {
         assert!(
             !String::from_utf8_lossy(&body).contains("blew up"),
             "the panic message must not reach the caller"
+        );
+    }
+
+    /// A page on a configured origin can do over HTTP what the API offers: edit on the revision it
+    /// read, and read when a refused request may come back. One on another origin can do nothing.
+    #[tokio::test]
+    async fn a_page_on_a_configured_origin_may_send_and_read_what_the_api_uses() {
+        use tower::ServiceExt as _;
+        let app = axum::Router::new()
+            .route("/_keys/k1", axum::routing::patch(|| async { "patched" }))
+            .layer(super::cors_layer(
+                &["https://app.example".to_string()],
+                false,
+            ));
+        let ask = async |method: &str, origin: &str, asked: &str| {
+            let request = axum::http::Request::builder()
+                .method(method)
+                .uri("/_keys/k1")
+                .header(header::ORIGIN, origin)
+                .header(header::ACCESS_CONTROL_REQUEST_METHOD, "PATCH")
+                .header(header::ACCESS_CONTROL_REQUEST_HEADERS, asked)
+                .body(axum::body::Body::empty())
+                .expect("request");
+            let answer = app.clone().oneshot(request).await.expect("an answer");
+            let said = |name| {
+                let value = answer
+                    .headers()
+                    .get(name)
+                    .map(|value| value.to_str().unwrap());
+                value.unwrap_or_default().to_lowercase()
+            };
+            (
+                said(header::ACCESS_CONTROL_ALLOW_ORIGIN),
+                said(header::ACCESS_CONTROL_ALLOW_HEADERS),
+                said(header::ACCESS_CONTROL_EXPOSE_HEADERS),
+            )
+        };
+
+        let (origin, allowed, _) = ask("OPTIONS", "https://app.example", "if-match").await;
+        assert_eq!(origin, "https://app.example");
+        for header in [
+            "if-match",
+            "authorization",
+            "mcp-session-id",
+            "mcp-protocol-version",
+        ] {
+            assert!(allowed.contains(header), "{header}: {allowed}");
+        }
+        let (_, _, exposed) = ask("PATCH", "https://app.example", "").await;
+        for header in ["retry-after", "etag", "mcp-session-id"] {
+            assert!(exposed.contains(header), "{header}: {exposed}");
+        }
+        assert_eq!(
+            ask("OPTIONS", "https://evil.example", "if-match").await.0,
+            ""
         );
     }
 

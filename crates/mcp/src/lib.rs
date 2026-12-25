@@ -34,7 +34,7 @@ pub use backend::{
     McpBackend, McpIndexSearchRequest, McpMetrics, McpSearchBounds, RateLimitVerdict, SortOrder,
     SortSpec, ToolCall, ToolError,
 };
-pub use protocol::MCP_SESSION_ID_HEADER;
+pub use protocol::{MCP_PROTOCOL_VERSION_HEADER, MCP_SESSION_ID_HEADER};
 pub use session::McpShutdownHandle;
 // The bounds the tool schemas advertise, and the check that enforces them. Public because the
 // host applies the same rule to the window a search runs with, which is not always the

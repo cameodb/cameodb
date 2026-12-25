@@ -20,7 +20,7 @@ const LATEST_PROTOCOL_VERSION: &str = SUPPORTED_PROTOCOL_VERSIONS[0];
 pub const MCP_SESSION_ID_HEADER: &str = "mcp-session-id";
 
 /// HTTP header carrying the negotiated protocol version on subsequent requests.
-pub(crate) const MCP_PROTOCOL_VERSION_HEADER: &str = "mcp-protocol-version";
+pub const MCP_PROTOCOL_VERSION_HEADER: &str = "mcp-protocol-version";
 
 /// Negotiate the protocol version: echo the client's requested version if we
 /// support it, otherwise fall back to our latest supported version (per MCP spec).
