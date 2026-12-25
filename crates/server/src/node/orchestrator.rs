@@ -7487,7 +7487,7 @@ impl NodeOrchestrator {
             let me = self.identity.uuid;
             let dropped_here = self.dropped_here(&index).await;
             let orchestrator = ctx.actor_ref().downgrade();
-            tokio::spawn(async move {
+            tokio::spawn(REQUEST_STARTED_AT.scope(arrived, async move {
                 let lookup = canvass
                     .peer_schema_for(&index, Some(me), dropped_here)
                     .await;
@@ -7498,6 +7498,7 @@ impl NodeOrchestrator {
                             op: msg,
                             lookup,
                             counted: true,
+                            started: arrived,
                         })
                         .await
                         .map_err(|err| {
@@ -7517,7 +7518,7 @@ impl NodeOrchestrator {
                 if let Some(reply) = reply {
                     reply.send(result);
                 }
-            });
+            }));
             self.mailbox_lane.record_service(class, started.elapsed());
             return delegated;
         }
@@ -7558,12 +7559,15 @@ impl NodeOrchestrator {
 ///
 /// Local only: sent by this node to itself, never over the wire.
 pub(super) struct MintAfterCanvass {
-    index: String,
-    op: ClientOp,
-    lookup: PeerSchemaLookup,
+    pub(super) index: String,
+    pub(super) op: ClientOp,
+    pub(super) lookup: PeerSchemaLookup,
     /// Whether this write holds a mark in `minting`, to be released when it has run. A write
     /// that yielded and comes back to adopt the winner's schema holds none.
-    counted: bool,
+    pub(super) counted: bool,
+    /// The request's clock — see [`OnActor::started`]. What the write forwards tells its peers how
+    /// much of the budget the canvass took.
+    pub(super) started: Instant,
 }
 
 /// How long a node that lost a race to mint an index waits for the winner's schema to appear.
@@ -7612,6 +7616,7 @@ async fn adopt_when_minted(
                     op,
                     lookup: PeerSchemaLookup::Found(schema),
                     counted: false,
+                    started: request_started_at(),
                 })
                 .await
                 .map_err(|err| {
@@ -7643,11 +7648,33 @@ impl Message<MintAfterCanvass> for NodeOrchestrator {
         msg: MintAfterCanvass,
         ctx: &mut Context<Self, Self::Reply>,
     ) -> Self::Reply {
+        let arrived = match within_budget(msg.started, self.read_budget) {
+            Ok(arrived) => arrived,
+            Err(spent) => {
+                self.release_mint(&msg.index, msg.counted);
+                return Answer::Now(Err(spent));
+            }
+        };
+        let me = ctx.actor_ref().downgrade();
+        REQUEST_STARTED_AT
+            .scope(arrived, self.run_after_canvass(msg, me))
+            .await
+    }
+}
+
+impl NodeOrchestrator {
+    /// [`MintAfterCanvass`], on the request's clock.
+    async fn run_after_canvass(
+        &mut self,
+        msg: MintAfterCanvass,
+        me: kameo::actor::WeakActorRef<NodeOrchestrator>,
+    ) -> Answer {
         let MintAfterCanvass {
             index: minted,
             op,
             lookup,
             counted,
+            started: _,
         } = msg;
         let class = OpClass::of(&op);
         let started = Instant::now();
@@ -7691,7 +7718,7 @@ impl Message<MintAfterCanvass> for NodeOrchestrator {
                         );
                         let rest = adopt_when_minted(
                             self.schema_canvass(),
-                            ctx.actor_ref().downgrade(),
+                            me,
                             minted.clone(),
                             op,
                             winner,
@@ -7753,9 +7780,7 @@ impl Message<MintAfterCanvass> for NodeOrchestrator {
         self.mailbox_lane.record_service(class, started.elapsed());
         result
     }
-}
 
-impl NodeOrchestrator {
     /// Release one write's mark on an index it was minting, and forget the index's rivals once
     /// no write here is minting it any more.
     fn release_mint(&mut self, index: &str, counted: bool) {

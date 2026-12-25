@@ -4542,6 +4542,7 @@ async fn a_stream_abandons_a_client_that_stops_reading() {
 async fn clustered_orchestrator(dir: &std::path::Path) -> NodeOrchestrator {
     let config = NodeConfig {
         storage_path: dir.to_path_buf(),
+        storage_paths: vec![dir.to_path_buf()],
         clustered: true,
         ..NodeConfig::default()
     };
@@ -4728,6 +4729,54 @@ async fn only_a_clustered_first_write_canvasses_outside_the_mailbox() {
         standalone.mint_canvass_needed(&first_write("books")).await,
         None
     );
+}
+
+/// A first write to a new index waits on its peers before it runs, and that wait is part of the
+/// request. Run on a clock started afresh, a write whose client had been answered "too late" was
+/// stored all the same, and its forwards told the peers none of the budget was spent.
+#[tokio::test]
+async fn a_first_write_whose_canvass_spent_its_budget_does_not_run() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let mut orchestrator = clustered_orchestrator(dir.path()).await;
+    assert_eq!(orchestrator.create_initial_shards(1).await, 1);
+    orchestrator.read_budget = Some(Duration::from_millis(500));
+    orchestrator.minting.insert("books".to_string(), 1);
+    let orchestrator = <NodeOrchestrator as kameo::actor::Spawn>::spawn(orchestrator);
+
+    let after = |canvass: Duration| MintAfterCanvass {
+        index: "books".to_string(),
+        op: first_write("books"),
+        lookup: PeerSchemaLookup::NoneHeld { dropped_at: 0 },
+        counted: true,
+        started: Instant::now().checked_sub(canvass).expect("a past instant"),
+    };
+    let late = orchestrator
+        .ask(after(Duration::from_secs(2)))
+        .await
+        .expect("the actor answers")
+        .resolve()
+        .await;
+    assert!(
+        matches!(late, Err(OrchestratorError::ReadDeadlineExpired { .. })),
+        "{late:?}"
+    );
+    // Nothing is left behind: the index is not being created any more, and does not exist.
+    let asked = orchestrator
+        .ask(OnActor::in_request(ClientOp::GetRawSchema {
+            index: "books".to_string(),
+            minting_by: None,
+        }))
+        .await
+        .expect("a lookup");
+    assert_eq!(asked, JsonValue::Null);
+
+    let in_time = orchestrator
+        .ask(after(Duration::ZERO))
+        .await
+        .expect("the actor answers")
+        .resolve()
+        .await;
+    assert!(in_time.is_ok(), "{in_time:?}");
 }
 
 /// A forward to a peer is handed back to run off the mailbox, never awaited inside it.
