@@ -30,7 +30,7 @@ fi
 
 # Start cameodb in background
 echo "🌟 Starting CameoDB on port $PORT..."
-cargo run --release --bin cameodb &
+CAMEODB_HTTP_PORT="$PORT" cargo run --release --bin cameodb &
 SERVER_PID=$!
 
 # Function to cleanup on exit
@@ -99,7 +99,7 @@ SEARCH_RESPONSE=$(curl -s -X POST \
     -d '{"query": "CameoDB", "limit": 5}' \
     "http://localhost:$PORT/api/development/search")
 
-RESULT_COUNT=$(echo "$SEARCH_RESPONSE" | jq length 2>/dev/null || echo "0")
+RESULT_COUNT=$(echo "$SEARCH_RESPONSE" | jq '.hits | length' 2>/dev/null || echo "0")
 echo "   Found $RESULT_COUNT documents matching 'CameoDB'"
 
 # Test streaming search

@@ -74,13 +74,13 @@ print_status "INFO" "Active shards: $ACTIVE_SHARDS"
 # Check 3: API Endpoints
 print_status "INFO" "Testing API endpoints..."
 
-# Test search endpoint (should handle empty index gracefully)
+# Test search endpoint (before the first run there is no such index, which is an answer too)
 SEARCH_TEST=$(curl -s --max-time $TIMEOUT -X POST \
     -H "Content-Type: application/json" \
     -d '{"query": "test", "limit": 1}' \
     "http://localhost:$PORT/api/healthcheck/search")
 
-if echo "$SEARCH_TEST" | jq -e 'type == "array"' &> /dev/null; then
+if echo "$SEARCH_TEST" | jq -e 'has("hits") or .code == "index_not_found"' &> /dev/null; then
     print_status "OK" "Search endpoint responding correctly"
 else
     print_status "WARN" "Search endpoint response format unexpected"

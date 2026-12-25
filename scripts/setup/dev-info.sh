@@ -32,7 +32,7 @@ echo "📋 Quick Start:"
 echo "   1. Setup:      ./scripts/setup/install-deps.sh"
 echo "   2. Build:      cargo build --release"
 echo "   3. Start:      cargo run --release --bin cameodb"
-echo "   4. Test:       ./scripts/testing/test-api.sh"
+echo "   4. Test:       cargo test --workspace"
 echo "   5. Load data:  ./examples/data/sample-data.sh"
 echo ""
 
