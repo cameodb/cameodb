@@ -227,6 +227,10 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
   anything had changed: 0.7–1.1 MB per node each minute with 1,000 indexes. Two nodes in sync now
   exchange nothing but liveness pings, and what one of them misses is sent as soon as it can take
   it, by another member too when the node it was made on cannot reach it.
+- **Health names a connected peer that this node is not in sync with.** A peer that was connected but
+  could not be found, or did not answer, was counted as well as any: health said `green` while writes
+  to it answered `503`. It is now under `nodes_not_ready` with the reason, and the status is `yellow`
+  until the peer holds what this node holds.
 - **`cameodb client data load` exits with an error when documents were not written**, once it has
   loaded the rest and printed its totals. It exited `0`, with the count in `failed=`.
 - **The packaged configurations meter each caller** — the DEB and RPM's, the Windows

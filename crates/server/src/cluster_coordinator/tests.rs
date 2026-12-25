@@ -12,7 +12,9 @@ mod tests {
     use super::*;
     use crate::config::ClusterConfig;
     use crate::distributed::NodeStatus;
+    use crate::remote_peer_pool::{ConnectionChannel, RemotePeerPool};
     use std::collections::{HashMap, HashSet};
+    use std::sync::Arc;
 
     fn make_cluster() -> DistributedCluster {
         let cfg = ClusterConfig::default();
@@ -630,6 +632,12 @@ mod tests {
             .unwrap();
     }
 
+    /// `peer` has answered every exchange, as far as `coordinator` knows.
+    async fn in_sync(coordinator: &kameo::actor::ActorRef<ClusterCoordinator>, peer: Uuid) {
+        let targets = coordinator.ask(GetDeleteTargets).await.unwrap();
+        targets.links.in_sync_with(peer);
+    }
+
     /// A peer that connects and gives no map is named, and the status is not green: the ring goes
     /// on without its shards. What the orchestrator is told changes with the ring it is told.
     #[tokio::test]
@@ -646,6 +654,7 @@ mod tests {
         let (quick, stalled) = (Uuid::new_v4(), Uuid::new_v4());
         for node in [quick, stalled] {
             meet(&coordinator, node).await;
+            in_sync(&coordinator, node).await;
         }
         let (shard, meta) = shard_of(quick, 10);
         coordinator
@@ -688,12 +697,59 @@ mod tests {
         assert_eq!(cc.ring_gap(), None);
     }
 
+    /// A peer in sync and connected that a request cannot find is named with the reason, though
+    /// nothing was owed to it: health said `green` while every write to it was refused (AA14).
+    #[tokio::test]
+    async fn a_connected_peer_that_is_not_found_is_named() {
+        let pool = Arc::new(RemotePeerPool::new());
+        let mut cc = coordinator_of(2);
+        cc.set_remote_peer_pool(Arc::clone(&pool));
+        let coordinator = <ClusterCoordinator as kameo::actor::Spawn>::spawn(cc);
+        let peer = Uuid::new_v4();
+        meet(&coordinator, peer).await;
+        let (shard, meta) = shard_of(peer, 10);
+        coordinator
+            .ask(merge_from(peer, HashMap::from([(shard, meta)])))
+            .await
+            .unwrap();
+        in_sync(&coordinator, peer).await;
+        let status = coordinator.ask(GetStatus).await.unwrap();
+        assert_eq!(
+            (status.health.as_str(), status.nodes_not_ready),
+            ("green", vec![])
+        );
+
+        // Nothing is registered in a test, so the lookup of a request finds nothing.
+        let found = pool
+            .get_orchestrator(peer, ConnectionChannel::Operations)
+            .await;
+        assert!(!matches!(found, Ok(Some(_))));
+        let named = async {
+            loop {
+                let status = coordinator.ask(GetStatus).await.unwrap();
+                if let [node] = &status.nodes_not_ready[..] {
+                    break (status.health, node.node_id, node.reason.clone());
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        };
+        let (health, node, reason) = tokio::time::timeout(std::time::Duration::from_secs(4), named)
+            .await
+            .expect("not named");
+        assert_eq!((health.as_str(), node), ("yellow", peer));
+        assert!(
+            reason.starts_with("exchanging the schema records failed"),
+            "{reason}"
+        );
+    }
+
     /// A node may be set to hold no shards. It says so, and is not waited for.
     #[tokio::test]
     async fn a_member_without_shards_is_not_waited_for() {
         let coordinator = <ClusterCoordinator as kameo::actor::Spawn>::spawn(coordinator_of(2));
         let empty = Uuid::new_v4();
         meet(&coordinator, empty).await;
+        in_sync(&coordinator, empty).await;
         let status = coordinator.ask(GetStatus).await.unwrap();
         assert_eq!(status.nodes_not_ready.len(), 1);
 

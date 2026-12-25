@@ -1813,8 +1813,8 @@ pub struct HealthResponse {
     /// reaches. Empty from a node older than the field.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub damaged_indexes: Vec<DamagedIndex>,
-    /// The members of the cluster this node cannot work with yet, each with the reason. Empty
-    /// from a node older than the field.
+    /// The members of the cluster this node cannot work with yet, or is connected to and not in
+    /// sync with, each with the reason. Empty from a node older than the field.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub nodes_not_ready: Vec<NodeNotReady>,
     /// Which parts of the answer are fallbacks rather than readings, and so why a node may be

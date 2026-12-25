@@ -236,8 +236,8 @@ pub struct HealthResponse {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub damaged_indexes: Vec<DamagedIndex>,
 
-    /// The members of the cluster this node cannot work with yet, each with the reason. Absent
-    /// when there is none.
+    /// The members of the cluster this node cannot work with yet, or is connected to and not in
+    /// sync with, each with the reason. Absent when there is none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub nodes_not_ready: Vec<NodeNotReady>,
 

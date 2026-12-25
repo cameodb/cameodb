@@ -13,7 +13,7 @@ mod tests;
 
 pub use coordinator::*;
 pub(crate) use edits::{MissedNode, send_edit};
-pub(crate) use link::Debt;
+pub(crate) use link::{Debt, PeerLinks};
 pub use messages::*;
 pub(crate) use schema_change::{
     FieldEdit, OwnerChange, SchemaReconciler, change_owner_cluster, change_schema_cluster,

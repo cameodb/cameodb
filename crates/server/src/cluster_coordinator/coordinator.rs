@@ -8,7 +8,7 @@ use kameo::actor::RemoteActorRef;
 use kameo::message::{Context, Message};
 use kameo::{Actor, RemoteActor, remote_message};
 use serde_json::Value as JsonValue;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use tokio::task;
 use tracing::{debug, error, info, warn};
@@ -283,6 +283,7 @@ impl ClusterCoordinator {
 
     /// Set the shared remote peer pool for cached actor ref lookups.
     pub fn set_remote_peer_pool(&mut self, pool: Arc<RemotePeerPool>) {
+        pool.set_links(self.links.clone());
         self.remote_peer_pool = Some(pool);
     }
 
@@ -778,6 +779,37 @@ impl ClusterCoordinator {
         silent
     }
 
+    /// The members health names, each with the reason: one that has not said which shards it holds,
+    /// and a connected one that this node cannot find, or is not in sync with.
+    fn nodes_not_ready(&self) -> Vec<NodeNotReady> {
+        let mut reasons: BTreeMap<Uuid, String> = self
+            .links
+            .out_of_sync()
+            .into_iter()
+            .filter(|(node, _)| !self.refused_nodes.contains(node))
+            .collect();
+        for node in self.silent_members() {
+            let mut reason =
+                "it has not said which shards it holds; no index is created until it does"
+                    .to_string();
+            if let Some(why) = reasons.get(&node.node_id) {
+                reason = format!("{reason} ({why})");
+            }
+            reasons.insert(node.node_id, reason);
+        }
+        reasons
+            .into_iter()
+            .map(|(node_id, reason)| NodeNotReady {
+                node_id,
+                node_name: self
+                    .expected_nodes
+                    .get(&node_id)
+                    .and_then(|node| node.node_name.clone()),
+                reason,
+            })
+            .collect()
+    }
+
     /// What this node's ring lacks, `None` when every member's shards are on it.
     pub(crate) fn ring_gap(&self) -> Option<RingGap> {
         let config = &self.cluster.cluster_config;
@@ -1133,16 +1165,7 @@ impl Message<GetStatus> for ClusterCoordinator {
             .values()
             .filter(|s| s.node_id == self.cluster.local_node_id)
             .count();
-        status.nodes_not_ready = self
-            .silent_members()
-            .into_iter()
-            .map(|node| NodeNotReady {
-                node_id: node.node_id,
-                node_name: node.node_name.clone(),
-                reason: "it has not said which shards it holds; no index is created until it does"
-                    .to_string(),
-            })
-            .collect();
+        status.nodes_not_ready = self.nodes_not_ready();
         if !status.nodes_not_ready.is_empty() && status.health == "green" {
             status.health = "yellow".to_string();
         }

@@ -279,11 +279,11 @@ pub struct ClusterStatus {
     pub ping_failures: u64,
     pub bootstrap_successes: u64,
     pub routing_updates: u64,
-    /// Members this node cannot work with yet, each with the reason.
+    /// Members this node cannot work with yet, or is not in sync with, each with the reason.
     pub nodes_not_ready: Vec<NodeNotReady>,
 }
 
-/// A member of the cluster this node cannot work with yet.
+/// A member of the cluster this node cannot work with yet, or is not in sync with.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct NodeNotReady {
     pub node_id: Uuid,

@@ -21,12 +21,12 @@
 use kameo::actor::RemoteActorRef;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
-use std::sync::RwLock;
+use std::sync::{OnceLock, RwLock};
 use std::time::Duration;
 use tracing::debug;
 use uuid::Uuid;
 
-use crate::cluster_coordinator::ClusterCoordinator;
+use crate::cluster_coordinator::{ClusterCoordinator, PeerLinks};
 use crate::node::{NodeOrchestrator, OrchestratorError, orchestrator_remote_name};
 
 // ============================================================================
@@ -76,6 +76,8 @@ pub struct RemotePeerPool {
     peer_timeout: Duration,
     /// Peers the coordinator has marked lost; [`converse`](Self::converse) answers them at once.
     lost_peers: RwLock<HashSet<Uuid>>,
+    /// The coordinator's links, told when a peer's orchestrator is not found.
+    links: OnceLock<PeerLinks>,
 }
 
 /// What [`RemotePeerPool::new`] waits on a peer, for a pool nobody configured: the default
@@ -95,7 +97,13 @@ impl RemotePeerPool {
             coordinator_refs: RwLock::new(HashMap::new()),
             peer_timeout,
             lost_peers: RwLock::new(HashSet::new()),
+            links: OnceLock::new(),
         }
+    }
+
+    /// Tell `links` of a peer whose orchestrator is not found. Set once, by the coordinator.
+    pub(crate) fn set_links(&self, links: PeerLinks) {
+        let _ = self.links.set(links);
     }
 
     /// Replace the set of peers known to be lost. Written by the coordinator whenever a peer's
@@ -193,15 +201,21 @@ impl RemotePeerPool {
         let name = orchestrator_remote_name(&node_id);
         debug!(node_id = %node_id, name = %name, "RemotePeerPool: cache miss, performing lookup");
 
-        let remote_ref = RemoteActorRef::<NodeOrchestrator>::lookup(name)
+        let found = RemoteActorRef::<NodeOrchestrator>::lookup(name)
             .await
-            .map_err(|e| RemotePeerPoolError::LookupFailed(e.to_string()))?;
+            .map_err(|e| RemotePeerPoolError::LookupFailed(e.to_string()));
 
-        if let Some(ref r) = remote_ref {
-            self.cache_orchestrator(node_id, channel, r.clone());
+        match &found {
+            Ok(Some(remote_ref)) => self.cache_orchestrator(node_id, channel, remote_ref.clone()),
+            // Every request for a peer comes this way, so this is where one that is connected
+            // and cannot be found is noticed.
+            _ => {
+                if let Some(links) = self.links.get() {
+                    links.not_found(node_id);
+                }
+            }
         }
-
-        Ok(remote_ref)
+        found
     }
 
     /// Get a cached `RemoteActorRef<NodeOrchestrator>`, performing a fresh

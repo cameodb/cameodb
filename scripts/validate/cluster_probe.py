@@ -5,7 +5,8 @@ Every subcommand exits 0 when its property holds and 1 when it does not, and pri
 saw either way, so the shell side can turn the exit code into a PASS or FAIL line and still
 show the evidence. Nodes come from CLUSTER_NODES, a comma-separated list of base URLs.
 
-  converge <seconds>                       every node sees every node, and agrees on the ring
+  converge <seconds>                       every node sees every node, names none as not in sync
+                                           (AA15), and agrees on the ring
   nodes <n>                                every node counts <n> nodes in the cluster
   storm <seconds> <writers> <deleters>     the actor-cycle load; prints METRIC lines
   probe <timeout>                          a fresh-index write and an index delete on every node
@@ -103,14 +104,17 @@ def ring_view():
             lines.append(f"{node} no health")
         else:
             lines.append(f"{node} connected {v.get('connected_nodes')}/{len(NODES)} "
-                         f"ring {v.get('cluster_total_shards')} local {v.get('active_shards')}")
+                         f"ring {v.get('cluster_total_shards')} local {v.get('active_shards')}"
+                         + "".join(f", waiting for {n.get('node_name') or n['node_id']}: {n['reason']}"
+                                   for n in v.get("nodes_not_ready", [])))
     if any(v is None for v in views):
         return False, lines
     # The ring every node should hold is the sum of what each node owns. Agreeing with each
     # other is not enough: three nodes that all missed the same peer agree too.
     owned = sum(v.get("active_shards") or 0 for v in views)
     ok = owned > 0 and all(v.get("connected_nodes") == len(NODES)
-                           and v.get("cluster_total_shards") == owned for v in views)
+                           and v.get("cluster_total_shards") == owned
+                           and not v.get("nodes_not_ready") for v in views)
     return ok, lines
 
 
@@ -895,6 +899,14 @@ def cmd_fault(seconds, fault_from, fault_to, index):
     print("METRIC fault node1 health noticed the fault "
           + (f"{noticed - fault_from:.0f}s after it began" if noticed is not None
              else f"never (stayed {healthy_view})"))
+    # Health can name the peer as not in sync before its connection is given up: a request that did
+    # not find it is enough. The loss is when it counts one node fewer, and only from then on is a
+    # request refused at once.
+    lost = next((e[0] for e in health
+                 if fault_from <= e[0] < fault_to and e[4] and healthy_view
+                 and e[4][0] < healthy_view[0]), None)
+    print("METRIC fault node1 counted one node fewer "
+          + (f"{lost - fault_from:.0f}s after it began" if lost is not None else "never"))
 
     # RESULT lines are verdicts the shell side turns into PASS/FAIL, one per property.
     answered = [e for e in events if e[1] == "bulk" and e[4]]
@@ -912,18 +924,20 @@ def cmd_fault(seconds, fault_from, fault_to, index):
               + ("(never)" if noticed is None else f"({noticed - fault_from:.0f}s)"))
 
     # Once the peer is known lost, a request for it should be answered at once, not waited on.
-    if noticed is not None:
-        settled = noticed + 2
+    if lost is not None:
+        settled = lost + 2
         late = [e for e in events if e[1] in ("write", "bulk", "search")
                 and settled <= e[0] < fault_to - 1]
         slowest = max((e[3] for e in late), default=0.0)
         verdict = "PASS" if late and slowest < FAST_SECS else "FAIL"
-        print(f"RESULT {verdict} requests started after the loss was noticed answered within "
+        print(f"RESULT {verdict} requests started after the peer was counted lost answered within "
               f"{FAST_SECS:.0f}s ({len(late)} requests, slowest {slowest:.2f}s)")
+    else:
+        print("RESULT FAIL node1 counted the frozen peer lost (never)")
 
     failed = [e for e in health if e[2] != 200]
     verdict = "PASS" if health and not failed else "FAIL"
-    print(f"RESULT {verdict} node1 kept answering health while node3 was frozen "
+    print(f"RESULT {verdict} node1 kept answering health while a peer was frozen "
           f"({len(health) - len(failed)} of {len(health)} polls within 5s)")
     return 0
 

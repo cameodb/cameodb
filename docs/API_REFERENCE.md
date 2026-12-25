@@ -1838,8 +1838,17 @@ all. See DEPLOYMENT, "When an index's `store.redb` is damaged".
 
 `nodes_not_ready` lists the members of the cluster this node cannot work with yet, as
 `[{"node_id": "…", "node_name": "7G2", "reason": "…"}]`, and turns the node `yellow`; it is absent
-when there are none. A node is on it from the moment it connects until it has said which shards it
-holds, which takes milliseconds unless it stalls, and no index is created meanwhile.
+when there are none. `reason` says which of two it is:
+
+- *it has not said which shards it holds*: from the moment a node connects until it does, which takes
+  milliseconds unless it stalls. No index is created meanwhile.
+- *exchanging the shard map* (or *the schema records*, *the edits*) *failed and is tried again*, with the
+  error, or *is not done after* so many seconds: the node is connected, but it cannot be found, does not
+  answer, or could not take what it lacks. Requests that need it may answer `503`. It is tried again
+  at least every 5 s, and the node is off the list as soon as one try succeeds.
+
+A member that is not connected is not listed; it is the difference between `connected_nodes` and
+`total_nodes`.
 
 The load fields are what an operator reads when a node starts answering `503`:
 

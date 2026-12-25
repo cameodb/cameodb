@@ -11,8 +11,12 @@
 //! Nothing compares two nodes in sync on a clock (AA18), so whatever can leave them different has
 //! to mark the debt. The events are: a peer met; this node's shards registered; a change that a
 //! peer did not confirm, noted here and, for a drop, on the peers that did
-//! ([`PeersMissed`](super::messages::PeersMissed)); an edit that was news to this node; and a
-//! peer lost, which may have told some of the others of a change and not the rest.
+//! ([`PeersMissed`](super::messages::PeersMissed)); an edit that was news to this node; a peer
+//! lost, which may have told some of the others of a change and not the rest; and a connected peer
+//! that a request could not find ([`PeerLinks::not_found`]).
+//!
+//! A peer that is owed something and does not take it is what health names (AA15,
+//! [`PeerLinks::out_of_sync`]).
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -22,6 +26,7 @@ use std::time::Duration;
 use kameo::actor::{ActorRef, WeakActorRef};
 use kameo::error::SendError;
 use tokio::sync::watch;
+use tokio::time::Instant;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
@@ -35,7 +40,8 @@ const RETRY_FIRST: Duration = Duration::from_millis(100);
 /// The longest wait between two tries of one exchange.
 const RETRY_MAX: Duration = Duration::from_secs(5);
 /// How long an exchange fails before the log warns of it, once: a peer still starting is normal,
-/// one that has not answered for seconds is not.
+/// one that has not answered for seconds is not. Also how long one may run before health names the
+/// peer.
 const SAID_AFTER: Duration = Duration::from_secs(5);
 
 /// Something two nodes have to hold the same, exchanged as one.
@@ -62,6 +68,62 @@ impl Debt {
     }
 }
 
+/// How one debt stands.
+#[derive(Debug, Default)]
+struct Account {
+    /// How often it was asked for, and up to which of those it is settled. Counted rather than
+    /// flagged: a debt marked while its exchange runs is not settled by it.
+    asked: u64,
+    settled: u64,
+    /// When the exchange now owed could first have run: when it was asked for, or when the one
+    /// before it succeeded. Read only while something is owed.
+    since: Option<Instant>,
+    /// Why the last exchange failed, until one succeeds.
+    failed: Option<String>,
+}
+
+impl Account {
+    fn is_owed(&self) -> bool {
+        self.asked > self.settled
+    }
+
+    fn ask(&mut self) {
+        if !self.is_owed() {
+            self.since = Some(Instant::now());
+        }
+        self.asked += 1;
+    }
+
+    /// An exchange begun when `asked` was the count has succeeded.
+    fn settle(&mut self, asked: u64) {
+        self.settled = asked;
+        self.since = Some(Instant::now());
+        self.failed = None;
+    }
+
+    /// What health says of it: the reason the last exchange failed, or that the first one has
+    /// been running for [`SAID_AFTER`]. Nothing of one just asked for, which takes milliseconds.
+    fn trouble(&self, debt: Debt, now: Instant) -> Option<String> {
+        if !self.is_owed() {
+            return None;
+        }
+        if let Some(reason) = &self.failed {
+            return Some(format!(
+                "exchanging {} failed and is tried again: {reason}",
+                debt.what()
+            ));
+        }
+        let running = now.saturating_duration_since(self.since?);
+        (running >= SAID_AFTER).then(|| {
+            format!(
+                "exchanging {} is not done after {}s",
+                debt.what(),
+                running.as_secs()
+            )
+        })
+    }
+}
+
 /// One peer's connection and debts.
 #[derive(Debug, Default)]
 struct LinkState {
@@ -72,15 +134,12 @@ struct LinkState {
     /// This node refused the peer's shards (V1): it is not a member, and nothing is owed to it
     /// until it is met again.
     refused: bool,
-    /// Per debt, how often it was asked for, and up to which of those it is settled. Counted
-    /// rather than flagged: a debt marked while its exchange runs is not settled by it.
-    asked: [u64; Debt::ALL.len()],
-    settled: [u64; Debt::ALL.len()],
+    debts: [Account; Debt::ALL.len()],
 }
 
 impl LinkState {
     fn owes(&self, debt: Debt) -> bool {
-        self.asked[debt as usize] > self.settled[debt as usize]
+        self.debts[debt as usize].is_owed()
     }
 
     /// Whether `debt` can be settled now.
@@ -94,6 +153,31 @@ impl LinkState {
     /// Whether the connection `met` counted is over, or the peer on it was refused.
     fn ended(&self, met: u64) -> bool {
         !self.connected || self.refused || self.met != met
+    }
+
+    /// An exchange of `debt` begun when `asked` was its count has succeeded.
+    fn settle(&mut self, debt: Debt, asked: u64) {
+        self.debts[debt as usize].settle(asked);
+        if debt == Debt::ShardMap {
+            // The other two waited for it, and could first run now.
+            for waited in &mut self.debts {
+                waited.since = Some(Instant::now());
+            }
+        }
+    }
+
+    /// Why a connected peer is not known to hold what this node holds, `None` when it is: one
+    /// reason, since what fails one exchange mostly fails the next. The other two debts wait for
+    /// the shard map, so there is nothing to say of them while that is owed.
+    fn trouble(&self, now: Instant) -> Option<String> {
+        if !self.connected || self.refused {
+            return None;
+        }
+        let of = |debt: Debt| self.debts[debt as usize].trouble(debt, now);
+        if self.owes(Debt::ShardMap) {
+            return of(Debt::ShardMap);
+        }
+        of(Debt::Schemas).or_else(|| of(Debt::Edits))
     }
 }
 
@@ -114,7 +198,7 @@ impl PeerLink {
 
     fn owe(&self, debt: Debt) {
         self.state
-            .send_modify(|state| state.asked[debt as usize] += 1);
+            .send_modify(|state| state.debts[debt as usize].ask());
     }
 
     /// The tasks that settle this link's debts, one each, so that one the peer cannot answer
@@ -148,7 +232,7 @@ impl PeerLink {
         let mut failing: Option<Failing> = None;
         loop {
             let (now, asked) = match state.wait_for(|state| state.is_due(debt)).await {
-                Ok(state) => (state.met, state.asked[debt as usize]),
+                Ok(state) => (state.met, state.debts[debt as usize].asked),
                 Err(_) => return,
             };
             if now != met {
@@ -161,8 +245,7 @@ impl PeerLink {
                 _ = state.wait_for(|state| state.ended(met)) => continue,
             };
             let Err(reason) = outcome else {
-                self.state
-                    .send_modify(|state| state.settled[debt as usize] = asked);
+                self.state.send_modify(|state| state.settle(debt, asked));
                 if failing.take().is_some_and(|failing| failing.said) {
                     info!(node = %self.peer, what = debt.what(), "In sync with a peer again");
                 }
@@ -170,6 +253,8 @@ impl PeerLink {
                 continue;
             };
             debug!(node = %self.peer, what = debt.what(), reason = %reason, "Not settled yet");
+            self.state
+                .send_modify(|state| state.debts[debt as usize].failed = Some(reason.clone()));
             if failing.get_or_insert_with(Failing::now).is_to_be_said() {
                 warn!(
                     node = %self.peer,
@@ -190,14 +275,14 @@ impl PeerLink {
 /// Something tried again and again that has not succeeded since `since`, and whether the log says
 /// so.
 pub(super) struct Failing {
-    since: tokio::time::Instant,
+    since: Instant,
     said: bool,
 }
 
 impl Failing {
     pub(super) fn now() -> Self {
         Self {
-            since: tokio::time::Instant::now(),
+            since: Instant::now(),
             said: false,
         }
     }
@@ -235,7 +320,11 @@ impl PeerLinks {
                 state.connected = true;
                 state.refused = false;
                 state.met += 1;
-                state.asked.iter_mut().for_each(|asked| *asked += 1);
+                for debt in &mut state.debts {
+                    // What the connection before came to says nothing of this one.
+                    (debt.since, debt.failed) = (Some(Instant::now()), None);
+                    debt.asked += 1;
+                }
             });
             new.then(|| link.clone())
         });
@@ -276,6 +365,41 @@ impl PeerLinks {
     /// As [`owe`](Self::owe), for every peer.
     pub(super) fn owe_everyone(&self, debt: Debt) {
         self.with(|links| links.values().for_each(|link| link.owe(debt)));
+    }
+
+    /// A request for `peer` found no orchestrator of it. While it is connected that is news, and
+    /// comparing the schema records begins with the same lookup: it is tried until the peer is
+    /// found, with no request needed to find out, and health names the peer meanwhile.
+    pub(crate) fn not_found(&self, peer: Uuid) {
+        self.owe(peer, Debt::Schemas);
+    }
+
+    /// The connected peers this node is not in sync with, each with the reason.
+    pub(super) fn out_of_sync(&self) -> Vec<(Uuid, String)> {
+        self.out_of_sync_at(Instant::now())
+    }
+
+    fn out_of_sync_at(&self, now: Instant) -> Vec<(Uuid, String)> {
+        self.with(|links| {
+            links
+                .values()
+                .filter_map(|link| Some((link.peer, link.state.borrow().trouble(now)?)))
+                .collect()
+        })
+    }
+}
+
+#[cfg(test)]
+impl PeerLinks {
+    /// As if `peer` had answered every exchange, for a test whose peers are not there to.
+    pub(super) fn in_sync_with(&self, peer: Uuid) {
+        self.with(|links| {
+            links[&peer].state.send_modify(|state| {
+                for debt in &mut state.debts {
+                    debt.settle(debt.asked);
+                }
+            });
+        });
     }
 }
 
@@ -457,14 +581,92 @@ mod tests {
         let links = PeerLinks::default();
         let (lost, left) = (Uuid::new_v4(), Uuid::new_v4());
         for peer in [lost, left] {
-            links.met(peer).unwrap().state.send_modify(|state| {
-                state.settled = state.asked;
-            });
+            let _ = links.met(peer);
+            links.in_sync_with(peer);
         }
         links.lost(lost);
         let owed = |peer| Debt::ALL.map(|debt| links.state(peer).borrow().owes(debt));
         assert_eq!(owed(left), [false, true, true]);
         assert_eq!(owed(lost), [false; 3], "met again, it is owed everything");
+    }
+
+    /// What health names: a connected peer whose exchange failed, until one succeeds, or has been
+    /// running for long. Not one that has only just been asked for, nor a peer that is lost or
+    /// refused, which health tells by other means.
+    #[tokio::test]
+    async fn a_peer_not_in_sync_is_named_with_the_reason() {
+        let links = PeerLinks::default();
+        let peer = Uuid::new_v4();
+        let link = links.met(peer).unwrap();
+        let reason = |after| {
+            let named = links.out_of_sync_at(Instant::now() + after);
+            named.into_iter().next().map(|(_, reason)| reason)
+        };
+        let fail = |debt: Debt, why: &str| {
+            link.state
+                .send_modify(|state| state.debts[debt as usize].failed = Some(why.into()));
+        };
+        assert_eq!(reason(Duration::ZERO), None, "asked for just now");
+        assert_eq!(
+            reason(SAID_AFTER).as_deref(),
+            Some("exchanging the shard map is not done after 5s")
+        );
+        links.in_sync_with(peer);
+        assert_eq!(reason(SAID_AFTER), None);
+
+        links.owe(peer, Debt::Edits);
+        fail(Debt::Edits, "no answer");
+        assert_eq!(
+            reason(Duration::ZERO).as_deref(),
+            Some("exchanging the edits failed and is tried again: no answer")
+        );
+        links.not_found(peer);
+        fail(Debt::Schemas, "not found");
+        assert_eq!(
+            reason(Duration::ZERO).as_deref(),
+            Some("exchanging the schema records failed and is tried again: not found")
+        );
+        links.owe(peer, Debt::ShardMap);
+        assert_eq!(
+            reason(Duration::ZERO),
+            None,
+            "the others wait for the shard map"
+        );
+        link.state.send_modify(|state| state.refused = true);
+        assert_eq!(reason(SAID_AFTER), None, "a refused node is not a member");
+
+        links.lost(peer);
+        assert_eq!(reason(SAID_AFTER), None, "a lost peer is counted as one");
+        assert!(links.met(peer).is_none());
+        assert_eq!(reason(Duration::ZERO), None, "a new connection is new");
+    }
+
+    /// An exchange that succeeds while more is asked for is not one that takes long; and what
+    /// waited for the shard map has not been running meanwhile.
+    #[tokio::test]
+    async fn only_the_time_without_an_answer_counts() {
+        let links = PeerLinks::default();
+        let peer = Uuid::new_v4();
+        let link = links.met(peer).unwrap();
+        let settled_late = |debt: Debt| {
+            link.state.send_modify(|state| {
+                for debt in &mut state.debts {
+                    debt.since = debt.since.and_then(|at| at.checked_sub(SAID_AFTER));
+                }
+                let asked = state.debts[debt as usize].asked;
+                state.debts[debt as usize].asked += 1;
+                state.settle(debt, asked);
+            });
+        };
+        settled_late(Debt::ShardMap);
+        links.owe(peer, Debt::Edits);
+        assert_eq!(links.out_of_sync(), [], "a second one has just begun");
+        links.in_sync_with(peer);
+        links.owe(peer, Debt::Edits);
+        settled_late(Debt::Edits);
+        assert!(link.state.borrow().owes(Debt::Edits));
+        assert_eq!(links.out_of_sync(), []);
+        assert_eq!(links.out_of_sync_at(Instant::now() + SAID_AFTER).len(), 1);
     }
 
     /// The other two wait for the shard map, which is what says whether the peer is a member; a
@@ -480,7 +682,7 @@ mod tests {
         };
         assert_eq!(due(), [true, false, false]);
         link.state
-            .send_modify(|state| state.settled[0] = state.asked[0]);
+            .send_modify(|state| state.settle(Debt::ShardMap, state.debts[0].asked));
         assert_eq!(due(), [false, true, true]);
         link.state.send_modify(|state| state.refused = true);
         assert_eq!(due(), [false; 3]);
