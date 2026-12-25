@@ -508,6 +508,32 @@ impl ClusterCoordinator {
             .collect()
     }
 
+    /// Every other member of the cluster: the discovered peers, then each expected node not
+    /// discovered yet, as not connected.
+    ///
+    /// A node restarting knows the cluster from its snapshot before it has rediscovered it.
+    /// Reaching the discovered peers alone, a search on it skipped a peer it had not met again
+    /// and answered 5 of 9 shards as `failed: 0` — a partial answer claiming to be whole (ROADMAP
+    /// OB25) — and a delete said an index was gone everywhere while that peer still held it.
+    fn members(&self) -> Vec<KnownPeer> {
+        let local = self.cluster.local_node_id;
+        let peer_nodes = &self.cluster.peer_nodes;
+        let undiscovered = self
+            .expected_nodes
+            .values()
+            .filter(|node| node.node_id != local && !peer_nodes.contains_key(&node.node_id));
+        let mut peers = self.known_peers(peer_nodes.values());
+        peers.extend(
+            self.known_peers(undiscovered)
+                .into_iter()
+                .map(|peer| KnownPeer {
+                    connected: false,
+                    ..peer
+                }),
+        );
+        peers
+    }
+
     /// Sync expected_nodes registry with current peer connections and shard counts
     fn sync_expected_nodes(&mut self) {
         // 1. Calculate authoritative shard counts from assignments
@@ -1454,7 +1480,7 @@ impl Message<GetDeleteTargets> for ClusterCoordinator {
     ) -> Self::Reply {
         DeleteTargets {
             local_orchestrator: self.local_orchestrator.clone(),
-            peers: self.known_peers(self.cluster.peer_nodes.values()),
+            peers: self.members(),
             pool: self.remote_peer_pool.clone(),
             system_store: self.system_store.clone(),
         }
@@ -1528,6 +1554,10 @@ pub(crate) async fn delete_index_cluster(
                 // past the remote timeout. `remote_answer` keeps the verdict of a peer that ran
                 // the delete and refused it apart from one that never received the message.
                 let answer = match &pool {
+                    // It may hold the index and cannot be asked, so the delete is not confirmed.
+                    _ if !peer.connected => Err(crate::node::OrchestratorError::PeerUnreachable {
+                        message: "not connected".to_string(),
+                    }),
                     Some(pool) => {
                         pool.converse(peer.node_id, async {
                             let remote =
@@ -2291,34 +2321,13 @@ impl Message<GetKnownPeers> for ClusterCoordinator {
 impl Message<GetBroadcastPeers> for ClusterCoordinator {
     type Reply = Vec<KnownPeer>;
 
-    /// The discovered peers, then every expected node not discovered yet, as not connected.
-    ///
-    /// A node restarting knows the cluster from its snapshot before it has rediscovered it.
-    /// Fanning out to the discovered peers alone, a search on it skipped a peer it had not met
-    /// again and answered 5 of 9 shards as `failed: 0` — a partial answer claiming to be whole
-    /// (ROADMAP OB25). Listed here, that peer is counted as a node that did not answer, the way
-    /// a lost one already is.
+    /// Every other member, so that one not connected is counted as a node that did not answer.
     async fn handle(
         &mut self,
         _msg: GetBroadcastPeers,
         _ctx: &mut Context<Self, Self::Reply>,
     ) -> Self::Reply {
-        let local = self.cluster.local_node_id;
-        let peer_nodes = &self.cluster.peer_nodes;
-        let undiscovered = self
-            .expected_nodes
-            .values()
-            .filter(|node| node.node_id != local && !peer_nodes.contains_key(&node.node_id));
-        let mut peers = self.known_peers(peer_nodes.values());
-        peers.extend(
-            self.known_peers(undiscovered)
-                .into_iter()
-                .map(|peer| KnownPeer {
-                    connected: false,
-                    ..peer
-                }),
-        );
-        peers
+        self.members()
     }
 }
 

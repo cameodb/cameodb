@@ -338,6 +338,9 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
   not be reached, and the write was sent again while the first might still run. It is a `503` saying
   that the write may have taken effect, as one that ran out of time already was. A search is asked
   again, as before.
+- **Deleting an index right after a node restarts names the peers it has not met again.** They were left
+  out, so the delete said the index was gone from every node while such a peer still held it. The
+  answer names them now, as it does a peer that is down.
 - **`GET /_indexes` is answered by the node asked.** On a cluster the request went to every node and
   all but one answer was thrown away, so a listing took as long as the slowest peer, and could be
   another node's when this one's failed. `GET /_cluster/_indexes` asks them all, as before.

@@ -416,6 +416,21 @@ mod tests {
             "every expected peer once, the local node never, only the connected one as connected"
         );
         assert_eq!(known, HashSet::from([connected, lost]));
+
+        // An index is deleted on every member, so one not met again yet is a member that has not
+        // confirmed it. Left out, the delete said the index was gone everywhere.
+        let to_delete_on: HashMap<Uuid, bool> = actor
+            .ask(GetDeleteTargets)
+            .await
+            .expect("delete targets")
+            .peers
+            .into_iter()
+            .map(|peer| (peer.node_id, peer.connected))
+            .collect();
+        assert_eq!(
+            to_delete_on,
+            HashMap::from([(connected, true), (lost, false), (undiscovered, false)])
+        );
     }
 
     /// A shard-map conversation with a peer the pool knows is lost is answered at once, and
