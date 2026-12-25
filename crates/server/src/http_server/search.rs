@@ -11,6 +11,7 @@ use serde::Deserialize;
 use tracing::debug;
 
 use crate::cluster_coordinator::OperationType;
+use crate::http_server::body::ApiJson;
 use crate::http_server::caller_of;
 use crate::http_server::error::AppError;
 use crate::node::{ClientOp, SearchWindow};
@@ -57,7 +58,7 @@ pub(super) async fn search_handler(
     Path(index): Path<String>,
     State(state): State<AppState>,
     caller: Option<Extension<Caller>>,
-    Json(payload): Json<SearchPayload>,
+    ApiJson(payload): ApiJson<SearchPayload>,
 ) -> Result<Response, AppError> {
     // The same token bucket the MCP surface has, charged to the same subject the gate decided
     // on, off by the same default (`tool_calls_per_minute: 0` means `Verdict::Allow`). A search
@@ -167,7 +168,7 @@ pub(super) async fn search_stream_handler(
     Path(index): Path<String>,
     State(state): State<AppState>,
     caller: Option<Extension<Caller>>,
-    Json(payload): Json<SearchPayload>,
+    ApiJson(payload): ApiJson<SearchPayload>,
 ) -> Result<Response, AppError> {
     // Same rate limit as the non-streaming search, for the same reason.
     let caller = caller_of(caller);

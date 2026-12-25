@@ -627,13 +627,6 @@ impl QueueLoad {
         self.budget
     }
 
-    /// Seconds until the refused backlog is predicted to clear — the `Retry-After` a refusal
-    /// should carry. The number the refusal was made on, so the answer is the advice rather
-    /// than a fixed delay that could send a client back into the same backlog.
-    pub(crate) fn retry_after_secs(&self, predicted: Duration) -> u64 {
-        (predicted.as_millis() as u64).div_ceil(1000).max(1)
-    }
-
     /// Count a request refused at the door. See [`DispatchCounters::refused_at_admission`].
     pub(super) fn record_refused(&self) {
         self.dispatch_stats

@@ -21,6 +21,8 @@ use serde_json::Value as JsonValue;
 use crate::auth::IndexGroups;
 use crate::authz::{AuditedQuery, Authz};
 use crate::cluster_coordinator::{OperationType, OwnerChange};
+use crate::http_server::body::ApiJson;
+use crate::http_server::cluster::cluster_targets_and_status;
 use crate::http_server::error::AppError;
 use crate::node::ClientOp;
 use crate::ratelimit::Rate;
@@ -66,7 +68,7 @@ pub(super) async fn put_tenant_handler(
     State(state): State<AppState>,
     authz: Option<Extension<Authz>>,
     headers: HeaderMap,
-    Json(spec): Json<TenantSpec>,
+    ApiJson(spec): ApiJson<TenantSpec>,
 ) -> Result<Response, AppError> {
     check_tenant(authz.as_deref(), &tenant)?;
     check_not_administrator(authz.as_deref(), "a tenant's settings")?;
@@ -229,16 +231,7 @@ async fn set_owner(
     }
     let base: IndexSchema = serde_json::from_value(found)
         .map_err(|e| AppError::from(anyhow::anyhow!("Failed to read the schema found: {e}")))?;
-    let targets = state
-        .coordinator
-        .ask(crate::cluster_coordinator::GetDeleteTargets)
-        .await
-        .map_err(|e| AppError::from(anyhow::anyhow!("Failed to reach the cluster: {e}")))?;
-    let status = state
-        .coordinator
-        .ask(crate::cluster_coordinator::GetStatus)
-        .await
-        .ok();
+    let (targets, status) = cluster_targets_and_status(state).await?;
     let owner = change.owner_after().unwrap_or("").to_string();
     let result =
         crate::cluster_coordinator::change_owner_cluster(targets, status, index, base, change)
@@ -258,7 +251,7 @@ pub(super) async fn create_tenant_key_handler(
     State(state): State<AppState>,
     authz: Option<Extension<Authz>>,
     headers: HeaderMap,
-    Json(spec): Json<KeySpec>,
+    ApiJson(spec): ApiJson<KeySpec>,
 ) -> Result<Response, AppError> {
     check_tenant(authz.as_deref(), &tenant)?;
     check_divided_rates(&state, authz.as_deref(), &tenant, spec.limits.as_ref())?;
@@ -332,7 +325,7 @@ pub(super) async fn update_tenant_key_handler(
     State(state): State<AppState>,
     authz: Option<Extension<Authz>>,
     headers: HeaderMap,
-    Json(patch): Json<KeyPatch>,
+    ApiJson(patch): ApiJson<KeyPatch>,
 ) -> Result<Response, AppError> {
     check_tenant(authz.as_deref(), &tenant)?;
     check_patch(
@@ -384,7 +377,7 @@ pub(super) async fn create_key_handler(
     State(state): State<AppState>,
     authz: Option<Extension<Authz>>,
     headers: HeaderMap,
-    Json(spec): Json<KeySpec>,
+    ApiJson(spec): ApiJson<KeySpec>,
 ) -> Result<Response, AppError> {
     check_unbounded(authz.as_deref())?;
     check_grant(
@@ -415,7 +408,7 @@ pub(super) async fn update_key_handler(
     State(state): State<AppState>,
     authz: Option<Extension<Authz>>,
     headers: HeaderMap,
-    Json(patch): Json<KeyPatch>,
+    ApiJson(patch): ApiJson<KeyPatch>,
 ) -> Result<Response, AppError> {
     check_unbounded(authz.as_deref())?;
     check_patch(
@@ -496,7 +489,7 @@ pub(super) async fn put_group_handler(
     State(state): State<AppState>,
     authz: Option<Extension<Authz>>,
     headers: HeaderMap,
-    Json(spec): Json<GroupSpec>,
+    ApiJson(spec): ApiJson<GroupSpec>,
 ) -> Result<Response, AppError> {
     check_unbounded_groups(authz.as_deref())?;
     let groups = state.tenants.groups();
@@ -725,16 +718,7 @@ pub(super) fn if_match(headers: &HeaderMap) -> Result<Option<u64>, AppError> {
 /// The indexes whose schema names `tenant` as owner on any node of the cluster: what removing
 /// the tenant would leave without one.
 async fn owned_indexes_in_cluster(state: &AppState, tenant: &str) -> Result<Vec<String>, AppError> {
-    let targets = state
-        .coordinator
-        .ask(crate::cluster_coordinator::GetDeleteTargets)
-        .await
-        .map_err(|e| AppError::from(anyhow::anyhow!("Failed to reach the cluster: {}", e)))?;
-    let status = state
-        .coordinator
-        .ask(crate::cluster_coordinator::GetStatus)
-        .await
-        .ok();
+    let (targets, status) = cluster_targets_and_status(state).await?;
     crate::cluster_coordinator::tenant_indexes_cluster(targets, status, tenant)
         .await
         .map_err(AppError::from_route)

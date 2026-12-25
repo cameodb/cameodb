@@ -11,6 +11,8 @@ use tracing::info;
 
 use crate::authz::Authz;
 use crate::cluster_coordinator::OperationType;
+use crate::http_server::body::ApiJson;
+use crate::http_server::cluster::{cluster_targets, cluster_targets_and_status};
 use crate::http_server::error::AppError;
 use crate::node::{ClientOp, is_damaged_index};
 use crate::state::AppState;
@@ -95,7 +97,7 @@ pub(super) async fn create_config_handler(
     Path(index): Path<String>,
     State(state): State<AppState>,
     authz: Option<Extension<crate::authz::Authz>>,
-    Json(body): Json<JsonValue>,
+    ApiJson(body): ApiJson<JsonValue>,
 ) -> Result<Json<JsonValue>, AppError> {
     validate_index_name(&index)?;
     // Read here rather than by the extractor, whose refusal of a declaration it cannot read is a
@@ -122,16 +124,7 @@ pub(super) async fn create_config_handler(
     // Decided once for the whole cluster and applied on every node — see
     // `change_schema_cluster`. The coordinator says who to reach and this task reaches them,
     // as a cluster-wide delete does.
-    let targets = state
-        .coordinator
-        .ask(crate::cluster_coordinator::GetDeleteTargets)
-        .await
-        .map_err(|e| AppError::from(anyhow::anyhow!("Failed to reach the cluster: {}", e)))?;
-    let status = state
-        .coordinator
-        .ask(crate::cluster_coordinator::GetStatus)
-        .await
-        .ok();
+    let (targets, status) = cluster_targets_and_status(&state).await?;
     let result = crate::cluster_coordinator::change_schema_cluster(targets, status, index, schema)
         .await
         .map_err(AppError::from_route)?;
@@ -209,7 +202,7 @@ pub(super) async fn list_indexes_handler(
 pub(super) async fn update_schema_handler(
     Path(index): Path<String>,
     State(state): State<AppState>,
-    Json(payload): Json<SchemaUpdatePayload>,
+    ApiJson(payload): ApiJson<SchemaUpdatePayload>,
 ) -> Result<Json<JsonValue>, AppError> {
     info!(
         index = %index,
@@ -247,16 +240,7 @@ pub(super) async fn update_schema_handler(
     }
     let base: IndexSchema = serde_json::from_value(found)
         .map_err(|e| AppError::from(anyhow::anyhow!("Failed to read the schema found: {e}")))?;
-    let targets = state
-        .coordinator
-        .ask(crate::cluster_coordinator::GetDeleteTargets)
-        .await
-        .map_err(|e| AppError::from(anyhow::anyhow!("Failed to reach the cluster: {}", e)))?;
-    let status = state
-        .coordinator
-        .ask(crate::cluster_coordinator::GetStatus)
-        .await
-        .ok();
+    let (targets, status) = cluster_targets_and_status(&state).await?;
     let edit = crate::cluster_coordinator::FieldEdit {
         field_updates: payload.field_updates.into_iter().collect(),
         default_fields: payload.default_fields,
@@ -374,16 +358,7 @@ pub(super) async fn delete_index_handler(
     // The coordinator says who to reach and this task reaches them: the delete does not run
     // inside the coordinator's mailbox (see `delete_index_cluster`). A coordinator that does not
     // answer is a fault of this node.
-    let targets = state
-        .coordinator
-        .ask(crate::cluster_coordinator::GetDeleteTargets)
-        .await
-        .map_err(|e| {
-            AppError::from(anyhow::anyhow!(
-                "Failed to delete index across cluster: {}",
-                e
-            ))
-        })?;
+    let targets = cluster_targets(&state).await?;
 
     // Its own error when it produced one, classified by its verdict — so a delete that could
     // not reach every node answers `503` and invites the retry that will finish it, rather

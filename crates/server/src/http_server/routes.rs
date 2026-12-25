@@ -42,6 +42,7 @@ use crate::http_server::catalogue::{
     list_indexes_handler, update_schema_handler,
 };
 use crate::http_server::door::{DoorClass, DoorPermits, drain_refused_body, is_for_the_operator};
+use crate::http_server::error::AppError;
 use crate::http_server::health::health_handler;
 use crate::http_server::oauth::{
     authorization_server_handler, authorize_page_handler, authorize_submit_handler,
@@ -173,19 +174,14 @@ pub fn create_router(state: AppState, config: &RouterConfig<'_>) -> (Router, Mcp
                 // `refuse` counts it and builds the one refusal text — the dispatch path
                 // answers with the same error, so the two layers cannot drift.
                 let err = load.refuse(predicted);
-                // When the predicted backlog clears, not a fixed delay — a client retrying
-                // sooner than this is coming back into the overload it was shed from.
-                let retry_after = load.retry_after_secs(predicted).to_string();
-                return refuse_at_the_door(req, retry_after, err.to_string()).await;
+                return refuse_at_the_door(req, AppError::from_route(err)).await;
             }
             let class = DoorClass::of(req.method(), path);
             match door.try_admit(class) {
                 Ok(permit) => hold_permit_for_streamed_body(next.run(req).await, permit),
                 // A second: without a `Retry-After`, clients retry immediately and deepen
                 // the overload.
-                Err(full) => {
-                    refuse_at_the_door(req, "1".to_string(), full.message().to_string()).await
-                }
+                Err(full) => refuse_at_the_door(req, AppError::overloaded(full.message(), 1)).await,
             }
         }
     });
@@ -516,18 +512,9 @@ pub(crate) struct StreamedBody;
 /// The request's body is read first, within [`drain_refused_body`]'s bounds, so the client
 /// reads the refusal rather than finding the connection closed under the body it was still
 /// sending. A body left unread closes the connection, and the response says so.
-async fn refuse_at_the_door(
-    req: axum::extract::Request,
-    retry_after: String,
-    message: String,
-) -> Response {
+async fn refuse_at_the_door(req: axum::extract::Request, refusal: AppError) -> Response {
     let drained = drain_refused_body(req).await;
-    let mut response = (
-        StatusCode::SERVICE_UNAVAILABLE,
-        [(header::RETRY_AFTER, retry_after)],
-        message,
-    )
-        .into_response();
+    let mut response = refusal.into_response();
     if !drained {
         response
             .headers_mut()
@@ -595,7 +582,7 @@ pub(super) async fn fallback_handler(uri: axum::http::Uri) -> impl IntoResponse 
 #[cfg(test)]
 mod tests {
     use super::handle_panic;
-    use axum::http::StatusCode;
+    use axum::http::{StatusCode, header};
 
     /// A caught panic answers the masked 500, and the panic text never reaches the caller.
     #[tokio::test]
@@ -623,6 +610,24 @@ mod tests {
     fn a_non_string_panic_is_still_a_500() {
         let response = handle_panic(Box::new(42u32));
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    /// A request turned away at the door is told so as every other refusal is: in JSON, with when to
+    /// come back. The same overload from the worker pool was JSON, and this was plain text.
+    #[tokio::test]
+    async fn the_door_refuses_as_the_rest_of_the_api_does() {
+        let request = axum::extract::Request::new(axum::body::Body::from("{}"));
+        let refusal = super::AppError::overloaded("Too many concurrent requests", 3);
+        let response = super::refuse_at_the_door(request, refusal).await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers()[header::RETRY_AFTER], "3");
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("read body");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).expect("json body"),
+            serde_json::json!({ "error": "Too many concurrent requests" })
+        );
     }
 
     /// A streamed body holds the request's concurrency permit until the body ends; any other

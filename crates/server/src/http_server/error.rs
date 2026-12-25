@@ -73,6 +73,15 @@ impl AppError {
         }
     }
 
+    /// A `503` for work refused before it began, with when to come back.
+    pub fn overloaded(msg: impl Into<String>, retry_after_secs: u64) -> Self {
+        Self {
+            retry_after_secs: Some(retry_after_secs),
+            shed: true,
+            ..Self::service_unavailable(msg)
+        }
+    }
+
     /// Any status with an explicit, client-safe message, for an answer none of the named
     /// constructors covers — a `409` conflict, a `412` failed precondition.
     pub fn with_status(status: StatusCode, msg: impl Into<String>) -> Self {

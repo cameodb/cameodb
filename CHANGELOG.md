@@ -372,6 +372,10 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
   `degraded` and the queue figures of the health answer, the requests refused in `admin workers`, the
   tenant and default fields of an index. They are printed, and the SDK's types hold them in `about`.
   `SearchRequest` also takes `array`, `chars` and `matches`.
+- **Every refusal over HTTP is JSON.** `Too many concurrent requests`, a predicted backlog and a body the
+  node could not read were plain text. A body that is not what the route takes is a `400` now, not a
+  `422`. An index or schema change on a node whose coordinator did not answer is a `503`, which can be
+  sent again, not a `500`.
 - **`GET /_indexes` is answered by the node asked.** On a cluster the request went to every node and
   all but one answer was thrown away, so a listing took as long as the slowest peer, and could be
   another node's when this one's failed. `GET /_cluster/_indexes` asks them all, as before.

@@ -21,7 +21,8 @@ refused. Refusals are:
 | `401 Unauthorized` | No key, a key this node does not know, or a key past its `expires_at`. Carries `WWW-Authenticate: Bearer realm="cameodb"`, with `error="invalid_token"` when a key or token was presented and refused, and on the MCP routes of a node with [OAuth](#-oauth-for-mcp-clients) on, `resource_metadata="<issuer>/.well-known/oauth-protected-resource/mcp"` |
 | `403 Forbidden` | Authenticated, but the role, `allowed_indexes` or `index_overrides` do not cover this request — or the request would take the index owner's tenant past a quota ([Tenant quotas](CONFIGURATION.md#tenant-quotas-securitytenants)) — or the key, or its tenant, is suspended (`disabled`) |
 
-Both return `{"error": …, "message": …}`. An unknown path answers `401` without a key and
+Both return `{"error": …, "message": …}`. Every other refusal is JSON as well, with the reason in
+`error`; a body that is not JSON, or not what the route takes, is a `400`. An unknown path answers `401` without a key and
 `404` with one, so path probing tells an unauthenticated caller nothing.
 
 With authentication off, a node refuses what only a web page would send: `421 Misdirected Request`

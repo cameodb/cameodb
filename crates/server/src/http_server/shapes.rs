@@ -15,6 +15,7 @@ use serde_json::{Value as JsonValue, json};
 
 use crate::answer_shapes::{AnswerShape, EVERY_INDEX};
 use crate::authz::Authz;
+use crate::http_server::body::ApiJson;
 use crate::http_server::error::AppError;
 use crate::http_server::tenants::{audited_json, if_match};
 use crate::http_server::texts::change_everywhere;
@@ -60,7 +61,7 @@ pub(super) async fn put_shape_handler(
     State(state): State<AppState>,
     authz: Option<Extension<Authz>>,
     headers: HeaderMap,
-    Json(body): Json<ShapeBody>,
+    ApiJson(body): ApiJson<ShapeBody>,
 ) -> Result<Response, AppError> {
     named(&index)?;
     let change = match (body.shape, body.restore) {

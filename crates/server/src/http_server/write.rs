@@ -16,6 +16,7 @@ use serde_json::Value as JsonValue;
 use tracing::{debug, info, warn};
 
 use crate::cluster_coordinator::OperationType;
+use crate::http_server::body::ApiJson;
 use crate::http_server::error::AppError;
 use crate::http_server::{caller_of, tenant_of};
 use crate::node::{ClientOp, DeleteMode, DeletePayload, DeleteTally, DocPayload};
@@ -121,7 +122,7 @@ pub(super) async fn write_handler(
     State(state): State<AppState>,
     caller: Option<Extension<Caller>>,
     authz: Option<Extension<crate::authz::Authz>>,
-    Json(payload): Json<DocPayload>,
+    ApiJson(payload): ApiJson<DocPayload>,
 ) -> Result<Json<JsonValue>, AppError> {
     debug!("Write request - index: {}, doc_id: {}", index, payload.id);
 
@@ -229,7 +230,7 @@ pub(super) async fn bulk_delete_handler(
     Path(index): Path<String>,
     State(state): State<AppState>,
     caller: Option<Extension<Caller>>,
-    Json(docs): Json<Vec<DeletePayload>>,
+    ApiJson(docs): ApiJson<Vec<DeletePayload>>,
 ) -> Result<Response, AppError> {
     info!(
         "Bulk delete request - index: {}, ids: {}",
@@ -268,7 +269,7 @@ pub(super) async fn bulk_write_handler(
     State(state): State<AppState>,
     caller: Option<Extension<Caller>>,
     authz: Option<Extension<crate::authz::Authz>>,
-    Json(docs): Json<Vec<DocPayload>>,
+    ApiJson(docs): ApiJson<Vec<DocPayload>>,
 ) -> Result<Response, AppError> {
     info!(
         "Bulk write request - index: {}, docs: {}",
@@ -857,7 +858,7 @@ pub(super) async fn delete_by_query_handler(
     Path(index): Path<String>,
     State(state): State<AppState>,
     caller: Option<Extension<Caller>>,
-    Json(payload): Json<DeleteByQueryPayload>,
+    ApiJson(payload): ApiJson<DeleteByQueryPayload>,
 ) -> Result<Response, AppError> {
     let start = std::time::Instant::now();
     let DeleteByQueryPayload {

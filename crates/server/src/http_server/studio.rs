@@ -23,6 +23,7 @@ use serde_json::{Value as JsonValue, json};
 use xxhash_rust::xxh3::xxh3_64;
 
 use crate::authz::Authz;
+use crate::http_server::body::ApiJson;
 use crate::http_server::error::AppError;
 use crate::http_server::routes::fallback_handler;
 use crate::http_server::tenants::{audited_json, if_match};
@@ -206,7 +207,7 @@ pub(super) async fn put_files_handler(
     State(state): State<AppState>,
     authz: Option<Extension<Authz>>,
     headers: HeaderMap,
-    Json(body): Json<FilesBody>,
+    ApiJson(body): ApiJson<FilesBody>,
 ) -> Result<Response, AppError> {
     let change = match (body.files, body.restore, body.accept) {
         (Some(files), None, false) => {

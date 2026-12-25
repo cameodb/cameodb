@@ -18,6 +18,7 @@ use serde_json::{Value as JsonValue, json};
 
 use crate::authz::Authz;
 use crate::cluster_coordinator::MissedNode;
+use crate::http_server::body::ApiJson;
 use crate::http_server::error::AppError;
 use crate::http_server::tenants::{audited_json, if_match};
 use crate::state::AppState;
@@ -55,7 +56,7 @@ pub(super) async fn put_text_handler(
     State(state): State<AppState>,
     authz: Option<Extension<Authz>>,
     headers: HeaderMap,
-    Json(body): Json<TextBody>,
+    ApiJson(body): ApiJson<TextBody>,
 ) -> Result<Response, AppError> {
     let change = match (body.text, body.restore) {
         (Some(text), None) => Change::Set(text),
