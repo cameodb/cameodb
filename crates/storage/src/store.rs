@@ -4367,7 +4367,8 @@ impl HybridStore {
             .filter(|name| !failed.contains(name))
             .cloned()
             .collect();
-        pending_warmup.sort_by_key(|name| {
+        // Each measured once: the size is a look at every file of the index.
+        pending_warmup.sort_by_cached_key(|name| {
             self.index_dir(name)
                 .ok()
                 .and_then(|path| index_size_bytes(&path))

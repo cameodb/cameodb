@@ -4618,3 +4618,72 @@ mod derived_schema {
         assert!(!derived.fields.contains_key("id"));
     }
 }
+
+/// What a shard says of its own files: their size (ROADMAP AA8).
+mod index_files {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn put(n: usize) -> WalOp {
+        WalOp::Put {
+            id: format!("d{n}"),
+            json_blob: Some(serde_json::json!({"title": format!("the sea {n}")})),
+        }
+    }
+
+    fn store(dir: &TempDir) -> HybridStore {
+        let config = StorageConfig {
+            shard_path: dir.path().to_path_buf(),
+            ..StorageConfig::default()
+        };
+        HybridStore::new(config, 1).expect("store")
+    }
+
+    /// Every file the segments are made of is in the size, the norms and the delete files too: a
+    /// list of extensions left those two out.
+    #[test]
+    fn the_size_of_an_index_counts_every_file_of_its_segments() {
+        let dir = TempDir::new().unwrap();
+        let store = store(&dir);
+        store
+            .apply_batch("books", (0..200).map(put).collect())
+            .expect("write");
+        store.commit_index("books").expect("commit");
+        let gone = (0..50).map(|n| WalOp::Delete {
+            id: format!("d{n}"),
+        });
+        store
+            .apply_batch("books", gone.collect())
+            .expect("delete them");
+        store.commit_index("books").expect("commit the deletes");
+
+        let path = store.index_dir("books").unwrap();
+        let index = Index::open_in_dir(&path).unwrap();
+        let mut held = 0;
+        let mut kinds = Vec::new();
+        for file in index
+            .searchable_segment_metas()
+            .unwrap()
+            .iter()
+            .flat_map(|segment| segment.list_files())
+        {
+            if let Ok(metadata) = std::fs::metadata(path.join(&file)) {
+                held += metadata.len();
+                kinds.push(file.extension().unwrap().to_string_lossy().into_owned());
+            }
+        }
+        for kind in ["fieldnorm", "del"] {
+            assert!(kinds.iter().any(|held| held == kind), "{kinds:?}");
+        }
+
+        let measured = store.measure_tantivy_bytes("books").unwrap();
+        assert!(measured >= held, "{measured} of {held}");
+        // And not the redb file, which is the other half of the index's size.
+        let whole: u64 = std::fs::read_dir(&path)
+            .unwrap()
+            .map(|entry| entry.unwrap().metadata().unwrap().len())
+            .sum();
+        let redb = store.measure_redb_bytes("books").unwrap();
+        assert_eq!(measured + redb, whole);
+    }
+}

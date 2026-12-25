@@ -23,7 +23,6 @@ use serde_json::Value as JsonValue;
 use tantivy::schema::{Document, Value as TantivyValue};
 use tantivy::{Index, IndexReader};
 use tracing::{debug, trace, warn};
-use walkdir::WalkDir;
 
 /// What `search_documents` needs beyond the query string: how long it may run, which
 /// fields the answer has to carry, and how many elements of each array.
@@ -199,9 +198,6 @@ pub(crate) enum SearchResult {
     /// and answers the resolve stage outright.
     Sorted(Vec<(Option<SortKey>, tantivy::DocAddress)>),
 }
-
-pub(crate) const TANTIVY_DATA_FILE_EXTENSIONS: &[&str] =
-    &["store", "fast", "idx", "doc", "pos", "term"];
 
 /// Measure the on-disk size of a Tantivy index.
 ///
@@ -2290,27 +2286,9 @@ impl HybridStore {
         Ok(records)
     }
 
+    /// The size of `index_name`'s Tantivy files on disk; zero when it has none.
     pub(crate) fn measure_tantivy_bytes(&self, index_name: &str) -> Result<u64, StoreError> {
-        let index_dir = self.index_dir(index_name)?;
-        if !index_dir.exists() {
-            return Ok(0);
-        }
-
-        let mut total_size = 0u64;
-        for entry in WalkDir::new(&index_dir)
-            .follow_links(false)
-            .into_iter()
-            .filter_map(Result::ok)
-        {
-            if let Ok(metadata) = entry.metadata()
-                && metadata.is_file()
-                && Self::is_tantivy_data_file(entry.path())
-            {
-                total_size += metadata.len();
-            }
-        }
-
-        Ok(total_size)
+        Ok(index_size_bytes(&self.index_dir(index_name)?).unwrap_or(0))
     }
 
     /// The size of `index`'s redb file on disk: exact, its data, WAL and metadata, with the
@@ -2457,13 +2435,6 @@ impl HybridStore {
         }
 
         Ok(results)
-    }
-
-    pub(crate) fn is_tantivy_data_file(path: &std::path::Path) -> bool {
-        path.extension()
-            .and_then(|ext| ext.to_str())
-            .map(|ext| TANTIVY_DATA_FILE_EXTENSIONS.contains(&ext))
-            .unwrap_or(false)
     }
 }
 

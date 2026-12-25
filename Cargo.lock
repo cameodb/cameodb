@@ -4522,7 +4522,6 @@ dependencies = [
  "thiserror 2.0.21",
  "tracing",
  "uuid",
- "walkdir",
  "xxhash-rust",
  "zstd-safe 7.4.1",
 ]
