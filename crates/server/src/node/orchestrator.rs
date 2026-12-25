@@ -1186,31 +1186,11 @@ impl BroadcastStats {
     }
 }
 
-/// Whether a shard's failure is the request's fault rather than this node's.
-///
-/// Everything crossing a shard actor arrives as an `io::Error` carrying a kind and a message —
-/// `handle_search` maps the engine's error into one — so the kind is the whole classification.
-/// `InvalidInput` and `InvalidData` are what the engine raises for a query or a field the index
-/// cannot answer; anything else is this node failing to read data it owns, which says nothing
-/// about what was asked.
+/// Whether a failure is the request's fault rather than this node's: the verdict it is answered
+/// with. A list of its own called every search no shard could run the caller's, those included
+/// where the shards had failed, and one failing node then failed the cluster's search.
 pub(super) fn is_caller_error(err: &OrchestratorError) -> bool {
-    match err {
-        // `Validation` is the dedicated form; the `Io` arm stays because a genuine
-        // `io::Error` can still arrive with the same kind from the `#[from]` conversion.
-        OrchestratorError::Validation(_) => true,
-        OrchestratorError::Io(io) => matches!(
-            io.kind(),
-            std::io::ErrorKind::InvalidInput | std::io::ErrorKind::InvalidData
-        ),
-        OrchestratorError::UnsortableField { .. }
-        | OrchestratorError::UnmeasurableField { .. }
-        | OrchestratorError::UncountableField { .. }
-        | OrchestratorError::UnrunnableQuery { .. }
-        | OrchestratorError::SearchDeadlineExceeded { .. }
-        | OrchestratorError::NoShardAnswered { .. } => true,
-        OrchestratorError::Storage(storage::StoreError::InvalidFieldValue { .. }) => true,
-        _ => false,
-    }
+    err.verdict() == RemoteVerdict::BadRequest
 }
 
 /// Who this node is, and how many shards it holds.

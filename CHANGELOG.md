@@ -350,6 +350,9 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
   been answered that it was too late.
 - **`GET /_config` on a busy node asks its peers too.** When every worker's queue was full, an index that
   only other nodes held was answered with `404`.
+- **A node that cannot read its data no longer fails a search its peers can answer.** Sent to that node,
+  the search was a `500`; sent to another, it had the other nodes' hits and named the failed shards.
+  It has them either way now.
 - **`GET /_indexes` is answered by the node asked.** On a cluster the request went to every node and
   all but one answer was thrown away, so a listing took as long as the slowest peer, and could be
   another node's when this one's failed. `GET /_cluster/_indexes` asks them all, as before.

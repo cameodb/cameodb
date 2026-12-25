@@ -4011,6 +4011,19 @@ fn a_gather_whose_every_shard_was_shed_is_a_shed_not_a_fault() {
         !caller_error,
         "a shard that could not read its data stays this node's problem"
     );
+
+    // A node none of whose shards answered says itself whose fault that was, and one that could
+    // not read its data did not become the caller's by being asked from another node.
+    for caller_error in [true, false] {
+        assert_eq!(
+            is_caller_error(&OrchestratorError::NoShardAnswered {
+                index: "papers".to_string(),
+                reasons: "every shard failed".to_string(),
+                caller_error,
+            }),
+            caller_error
+        );
+    }
 }
 
 /// A search that outran its deadline is the request's to fix, not this node's.
