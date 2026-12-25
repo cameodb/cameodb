@@ -2228,6 +2228,16 @@ impl KeyRing {
     }
 }
 
+/// A `[security]` read, checked and not in force yet: [`Self::adopt`] puts it in force.
+///
+/// Holds the reloader's turn, so nothing read earlier is put in force after it.
+pub struct PreparedKeys<'a> {
+    keys: &'a KeyReloader,
+    security: SecurityConfig,
+    ring: KeyRing,
+    _turn: std::sync::MutexGuard<'a, ()>,
+}
+
 /// The live key ring, and what re-resolving it takes.
 ///
 /// One type rather than a swap cell for the gate plus reload inputs somewhere else, because
@@ -2319,14 +2329,27 @@ impl KeyReloader {
     /// One at a time: when this returns, what is in force is what the files held after it was
     /// called, or later.
     pub fn reload(&self) -> Result<KeyReloadReport> {
+        Ok(self.prepare(None)?.adopt())
+    }
+
+    /// Read and check what [`Self::reload`] would put in force, without doing so.
+    ///
+    /// With `planned`, as it will be once that file is written or deleted. A change to a key file
+    /// is checked so before the disk is touched, and then written and adopted: checked after, a
+    /// node stopped in between was left with a file it does not start with.
+    pub fn prepare(
+        &self,
+        planned: Option<crate::config::PlannedFile<'_>>,
+    ) -> Result<PreparedKeys<'_>> {
         // Nothing is left half done by a panic here: each value is swapped in whole.
-        let _reloading = self
+        let turn = self
             .reloading
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let security = crate::config::CameoDbConfig::reload(&self.cli, self.source.as_deref())
-            .context("key reload refused — the previous key ring is still in effect")?
-            .security;
+        let security =
+            crate::config::CameoDbConfig::reload(&self.cli, self.source.as_deref(), planned)
+                .context("key reload refused — the previous key ring is still in effect")?
+                .security;
         let ring = security
             .load_keyring()
             .context("key reload refused — the previous key ring is still in effect")?;
@@ -2350,7 +2373,16 @@ impl KeyReloader {
                  admin key usable and reload again; the previous key ring is still in effect"
             );
         }
+        Ok(PreparedKeys {
+            keys: self,
+            security,
+            ring,
+            _turn: turn,
+        })
+    }
 
+    /// Put what [`Self::prepare`] read in force.
+    fn adopt(&self, security: SecurityConfig, ring: KeyRing) -> KeyReloadReport {
         // What the swap does not move. These are bound into the node, the rate limiter and
         // the audit sink at startup, so a changed value in the file changes nothing until a
         // restart — reported rather than left to surprise whoever changed it.
@@ -2409,7 +2441,7 @@ impl KeyReloader {
             );
         }
 
-        Ok(KeyReloadReport {
+        KeyReloadReport {
             enabled: ring.enabled(),
             source: self.source.clone(),
             keys: ring
@@ -2424,7 +2456,7 @@ impl KeyReloader {
                 .collect(),
             summary: ring.summary(),
             not_applied,
-        })
+        }
     }
 
     /// A handle over a ready-made ring, for tests that have no config file to reload from.
@@ -2448,6 +2480,13 @@ impl KeyReloader {
     #[cfg(test)]
     pub fn swap_for_test(&self, ring: KeyRing) {
         self.ring.store(Arc::new(ring));
+    }
+}
+
+impl PreparedKeys<'_> {
+    /// Decide requests by it from here on.
+    pub fn adopt(self) -> KeyReloadReport {
+        self.keys.adopt(self.security, self.ring)
     }
 }
 

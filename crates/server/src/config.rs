@@ -47,6 +47,7 @@ const IMPLICIT_CONFIG_PATHS: &[&str] = &[
 #[cfg(test)]
 mod tests;
 
+pub use include::{KeyFile, PlannedFile};
 pub use overrides::*;
 
 /// Configuration errors that can occur during loading or validation
@@ -1133,13 +1134,21 @@ impl CameoDbConfig {
     /// Read and parse one config file. The "📄 Loading" line sits between the read and the
     /// parse, as startup has always done, so which file was picked is logged before any
     /// complaint about its contents.
-    fn load_config_file(path: &PathBuf) -> Result<Self> {
+    fn load_config_file(path: &std::path::Path) -> Result<Self> {
+        Self::load_config_file_with(path, None)
+    }
+
+    /// [`Self::load_config_file`], with an included file read as `planned` has it.
+    fn load_config_file_with(
+        path: &std::path::Path,
+        planned: Option<PlannedFile<'_>>,
+    ) -> Result<Self> {
         let content = fs::read_to_string(path)
             .with_context(|| format!("Failed to read config file: {}", path.display()))?;
         info!("📄 Loading configuration from: {}", path.display());
         let mut config = Self::parse_config_content(&content, &path.to_string_lossy())
             .with_context(|| format!("Failed to parse config file: {}", path.display()))?;
-        config.apply_includes(path)?;
+        config.apply_includes(path, planned)?;
         Ok(config)
     }
 
@@ -1185,9 +1194,16 @@ impl CameoDbConfig {
     /// how an `--api-key-hash` override survives the file being re-read), then the full
     /// [`Self::validate`]. A config this node would refuse to boot with is a config it
     /// refuses to adopt.
-    pub fn reload(cli: &CliOverrides, source: Option<&std::path::Path>) -> Result<Self> {
+    ///
+    /// With `planned`, an included file is read as the change about to be made to it would leave
+    /// it: whether the node could load what is about to be written, asked before it is.
+    pub fn reload(
+        cli: &CliOverrides,
+        source: Option<&std::path::Path>,
+        planned: Option<PlannedFile<'_>>,
+    ) -> Result<Self> {
         let mut config = match source {
-            Some(path) => Self::load_config_file(&path.to_path_buf())?,
+            Some(path) => Self::load_config_file_with(path, planned)?,
             None => Self::default(),
         };
         config = Self::apply_overrides(config, cli)?;

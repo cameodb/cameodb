@@ -2201,8 +2201,8 @@ recorded. Field-by-field detail is in [CONFIGURATION.md](CONFIGURATION.md).
 
 Mint and revoke keys for users and agents on a running node, each scoped by its own
 `allowed_indexes` — no tenant involved. The keys live in the one file `[security.managed_files]
-keys` names (see the configuration guide), which the node writes, reloads through the same
-loader startup uses, and restores if that loader refuses a change.
+keys` names (see the configuration guide), which the node writes once the loader startup uses has
+read the configuration with the change made; one it refuses is never written.
 
 Every route needs `key-manage` — the `provisioner` role, or `admin` — held without
 `allowed_tenants` and outside a tenant: a key bounded to some tenants, or a tenant's
@@ -2244,9 +2244,11 @@ configured every change answers `409`.
 #### 🏢 Tenants and Their Keys
 
 Create tenants, mint and revoke their keys, on a running node. Each managed tenant is one file
-where `[security.managed_files] tenant` says (see the configuration guide); the node writes it, reloads
-the key ring through the same loader startup uses, and undoes a change that loader refuses. A
-tenant written by hand is listed and never changed (`409`).
+where `[security.managed_files] tenant` says (see the configuration guide). The node writes it once
+the loader startup uses has read the configuration with the change made; one it refuses is never
+written. A tenant written by hand is listed and never changed (`409`). So is a file of the node's
+that a hand edit left with something the loader refuses: the `409` says what, and the file is as you
+left it.
 
 Every route needs `key-manage` — the `provisioner` role, or `admin`. A key with
 `allowed_tenants` reaches only those tenants (`403` otherwise), sees only them in a listing, and
@@ -2398,8 +2400,9 @@ curl -s -X PUT http://localhost:9480/_tenants/publisher/indexes/bulletin_hr \
 
 Gather indexes under one name that keys and tenants name `@group` in their scopes (see
 [Groups of indexes](CONFIGURATION.md#groups-of-indexes-securitygroups)). The node writes them to
-the file `[security.managed_files] groups` names, reloads the key ring, and undoes a change the
-loader refuses. A group defined anywhere else is listed and never changed (`409`).
+the file `[security.managed_files] groups` names, once the loader has read the configuration with
+the change made; one it refuses is never written. A group defined anywhere else is listed and never
+changed (`409`).
 
 Every route needs `key-manage` held without `allowed_tenants` (`403`): a group reaches keys of
 every tenant. A caller with its own `allowed_indexes` sees and changes only groups lying wholly

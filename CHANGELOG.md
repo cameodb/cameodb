@@ -395,6 +395,10 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
   marked damaged, refused every write, and the log said to restore a backup, though the file was whole.
 - **An `allowed_indexes` or `read_shares` entry that can match no index is a warning.** `"acme docs"`
   loaded without a word and reached nothing, where a group with the same entry is refused.
+- **A change to a managed key file is checked before it is written.** The file was written, loaded and
+  put back when the loader refused it, so a node that stopped in between did not start again.
+- **A managed key file that a hand edit broke is not written over.** The next change through the API
+  dropped what the loader did not know, without a word. It is now a `409` with the loader's reason.
 - **`GET /_indexes` is answered by the node asked.** On a cluster the request went to every node and
   all but one answer was thrown away, so a listing took as long as the slowest peer, and could be
   another node's when this one's failed. `GET /_cluster/_indexes` asks them all, as before.

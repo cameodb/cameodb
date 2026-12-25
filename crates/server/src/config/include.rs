@@ -30,6 +30,33 @@ use crate::auth::{ApiKeyConfig, GroupConfig, ProvisioningStamp, TenantQuota, Ten
 /// another is caught at startup rather than on the tenant it misses.
 const SAMPLE_TENANTS: &[&str] = &["t", "0", "acme", "a.b_c-d"];
 
+/// A file the node is about to write, or delete, among those `include` names.
+#[derive(Clone, Copy)]
+pub struct PlannedFile<'a> {
+    pub path: &'a Path,
+    /// `None` when it is to be deleted.
+    pub content: Option<&'a str>,
+}
+
+impl PlannedFile<'_> {
+    /// Whether `path` is this file. The folders are compared as the disk has them: an `include`
+    /// through a symlinked folder spells the path another way than `[security.managed_files]`.
+    fn is(&self, path: &Path) -> bool {
+        let folder = |path: &Path| path.parent().and_then(|dir| dir.canonicalize().ok());
+        path.file_name() == self.path.file_name() && folder(path) == folder(self.path)
+    }
+}
+
+/// What one included file holds, read and checked as the loader reads it: what the loader adds to
+/// `[security]`, and what the node goes by when it changes a file of its own.
+#[derive(Debug, Default)]
+pub struct KeyFile {
+    pub provisioning: Option<ProvisioningStamp>,
+    pub api_keys: Vec<ApiKeyConfig>,
+    pub tenants: HashMap<String, TenantQuota>,
+    pub groups: HashMap<String, GroupConfig>,
+}
+
 /// One included file, exactly as written.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -58,7 +85,13 @@ impl CameoDbConfig {
     ///
     /// Tenants the main file defines are recorded as its own first, so a later duplicate names
     /// both files whichever of them it was.
-    pub(super) fn apply_includes(&mut self, config_path: &Path) -> Result<()> {
+    ///
+    /// The file `planned` names is read as it would be once written, or passed over as deleted.
+    pub(super) fn apply_includes(
+        &mut self,
+        config_path: &Path,
+        planned: Option<PlannedFile<'_>>,
+    ) -> Result<()> {
         let main = TenantSource {
             file: config_path.to_path_buf(),
             provisioning: None,
@@ -86,7 +119,7 @@ impl CameoDbConfig {
         let mut files = Vec::new();
         for pattern in &self.include {
             files.extend(
-                resolve_pattern(base, pattern)
+                resolve_pattern(base, pattern, planned)
                     .with_context(|| format!("{}: include '{pattern}'", config_path.display()))?,
             );
             // The folder, not the file: an editor saves by renaming over the old file, and a
@@ -106,7 +139,16 @@ impl CameoDbConfig {
             // Two patterns naming one file would add its keys twice, refused as duplicates
             // with a message pointing at the same file twice. Read it once instead.
             if seen.insert(file.clone()) {
-                self.merge_included(&file)?;
+                let content = match planned.filter(|planned| planned.is(&file)) {
+                    Some(PlannedFile {
+                        content: Some(content),
+                        ..
+                    }) => content.to_string(),
+                    _ => std::fs::read_to_string(&file)
+                        .with_context(|| format!("cannot read included file {}", file.display()))?,
+                };
+                tracing::info!("📄 Including keys and tenants from: {}", file.display());
+                self.merge_included(&file, KeyFile::parse(&file, &content)?)?;
             }
         }
         Ok(())
@@ -188,14 +230,55 @@ impl CameoDbConfig {
         Ok(())
     }
 
-    /// Parse one included file and add its keys and tenants.
-    fn merge_included(&mut self, file: &Path) -> Result<()> {
-        let content = std::fs::read_to_string(file)
-            .with_context(|| format!("cannot read included file {}", file.display()))?;
-        let included: IncludedFile = toml::from_str(&content)
-            .with_context(|| format!("cannot parse included file {}", file.display()))?;
-        tracing::info!("📄 Including keys and tenants from: {}", file.display());
+    /// Add the keys, tenants and groups of the included file at `file`.
+    fn merge_included(&mut self, file: &Path, included: KeyFile) -> Result<()> {
+        for (tenant, quota) in included.tenants {
+            if let Some(existing) = self.security.tenant_sources.get(&tenant) {
+                bail!(
+                    "{}: tenant '{tenant}' is already defined in {}. A tenant is defined once",
+                    file.display(),
+                    existing.file.display()
+                );
+            }
+            self.security.tenant_sources.insert(
+                tenant.clone(),
+                TenantSource {
+                    file: file.to_path_buf(),
+                    provisioning: included.provisioning.clone(),
+                },
+            );
+            self.security.tenants.insert(tenant, quota);
+        }
+        for (group, config) in included.groups {
+            if let Some(existing) = self.security.group_sources.get(&group) {
+                bail!(
+                    "{}: group '{group}' is already defined in {}. A group is defined once",
+                    file.display(),
+                    existing.file.display()
+                );
+            }
+            self.security.group_sources.insert(
+                group.clone(),
+                TenantSource {
+                    file: file.to_path_buf(),
+                    provisioning: included.provisioning.clone(),
+                },
+            );
+            self.security.groups.insert(group, config);
+        }
+        for mut entry in included.api_keys {
+            entry.source = Some(file.to_path_buf());
+            self.security.api_keys.push(entry);
+        }
+        Ok(())
+    }
+}
 
+impl KeyFile {
+    /// Read the content of the included file at `file`, which the errors name.
+    pub fn parse(file: &Path, content: &str) -> Result<Self> {
+        let included: IncludedFile = toml::from_str(content)
+            .with_context(|| format!("cannot parse included file {}", file.display()))?;
         let known_fields = api_key_fields();
         let mut keys = Vec::with_capacity(included.security.api_keys.len());
         for (i, table) in included.security.api_keys.into_iter().enumerate() {
@@ -206,10 +289,9 @@ impl CameoDbConfig {
             {
                 bail!("{origin}: unknown field '{unknown}'");
             }
-            let mut entry: ApiKeyConfig = toml::Value::Table(table)
+            let entry: ApiKeyConfig = toml::Value::Table(table)
                 .try_into()
                 .with_context(|| origin.clone())?;
-            entry.source = Some(file.to_path_buf());
             keys.push(entry);
         }
 
@@ -256,42 +338,12 @@ impl CameoDbConfig {
             }
         }
 
-        for (tenant, quota) in included.security.tenants {
-            if let Some(existing) = self.security.tenant_sources.get(&tenant) {
-                bail!(
-                    "{}: tenant '{tenant}' is already defined in {}. A tenant is defined once",
-                    file.display(),
-                    existing.file.display()
-                );
-            }
-            self.security.tenant_sources.insert(
-                tenant.clone(),
-                TenantSource {
-                    file: file.to_path_buf(),
-                    provisioning: included.provisioning.clone(),
-                },
-            );
-            self.security.tenants.insert(tenant, quota);
-        }
-        for (group, config) in included.security.groups {
-            if let Some(existing) = self.security.group_sources.get(&group) {
-                bail!(
-                    "{}: group '{group}' is already defined in {}. A group is defined once",
-                    file.display(),
-                    existing.file.display()
-                );
-            }
-            self.security.group_sources.insert(
-                group.clone(),
-                TenantSource {
-                    file: file.to_path_buf(),
-                    provisioning: included.provisioning.clone(),
-                },
-            );
-            self.security.groups.insert(group, config);
-        }
-        self.security.api_keys.extend(keys);
-        Ok(())
+        Ok(Self {
+            provisioning: included.provisioning,
+            api_keys: keys,
+            tenants: included.security.tenants,
+            groups: included.security.groups,
+        })
     }
 }
 
@@ -317,7 +369,13 @@ pub(super) fn api_key_fields() -> std::collections::HashSet<String> {
 /// which is an empty `keys.d` before the first tenant is written; its folder must exist. Files
 /// whose name starts with a dot are never matched by a wildcard, so a file being written as
 /// `.acme.toml.tmp` and renamed into place is never read half-done whatever the pattern.
-fn resolve_pattern(base: &Path, pattern: &str) -> Result<Vec<PathBuf>> {
+///
+/// A `planned` file is there if it is about to be written, and gone if it is about to be deleted.
+fn resolve_pattern(
+    base: &Path,
+    pattern: &str,
+    planned: Option<PlannedFile<'_>>,
+) -> Result<Vec<PathBuf>> {
     let path = base.join(pattern);
     let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
         bail!("names no file");
@@ -331,7 +389,11 @@ fn resolve_pattern(base: &Path, pattern: &str) -> Result<Vec<PathBuf>> {
         bail!("only `*` is accepted as a wildcard");
     }
     if !name.contains('*') {
-        if !path.is_file() {
+        let there = match planned.filter(|planned| planned.is(&path)) {
+            Some(planned) => planned.content.is_some(),
+            None => path.is_file(),
+        };
+        if !there {
             bail!("file not found: {}", path.display());
         }
         return Ok(vec![path]);
@@ -355,6 +417,16 @@ fn resolve_pattern(base: &Path, pattern: &str) -> Result<Vec<PathBuf>> {
             || entry.path().is_file()
         {
             files.push(entry.path());
+        }
+    }
+    if let Some(planned) = planned
+        && let Some(file_name) = planned.path.file_name().and_then(|name| name.to_str())
+        && wildcard_matches(name, file_name)
+        && planned.is(&dir.join(file_name))
+    {
+        files.retain(|file| !planned.is(file));
+        if planned.content.is_some() {
+            files.push(dir.join(file_name));
         }
     }
     files.sort();
@@ -406,7 +478,7 @@ mod tests {
     }
 
     fn load(path: &Path) -> Result<CameoDbConfig> {
-        CameoDbConfig::load_config_file(&path.to_path_buf())
+        CameoDbConfig::load_config_file(path)
     }
 
     fn key(label: &str, tenant: &str) -> String {
@@ -415,6 +487,31 @@ mod tests {
              tenant = \"{tenant}\"\n",
             digest()
         )
+    }
+
+    /// Every field a key entry can be written with is one the loader knows. The ones left out when
+    /// unset are listed by hand, and one missing there would be refused in the node's own files.
+    #[test]
+    fn every_field_of_a_key_entry_is_known() {
+        let written = ApiKeyConfig {
+            key_hash: Some(digest()),
+            key_hash_file: Some("key".into()),
+            role: Some(crate::auth::Role::Writer),
+            label: Some("jane".to_string()),
+            allowed_indexes: Some(vec!["docs".to_string()]),
+            index_overrides: Some(Default::default()),
+            tenant: Some("acme".to_string()),
+            allowed_tenants: Some(vec!["acme".to_string()]),
+            disabled: true,
+            expires_at: Some("2027-03-31T23:59:59Z".to_string()),
+            limits: Some(Default::default()),
+            source: Some("keys.d/acme.toml".into()),
+        };
+        let written = serde_json::to_value(written).unwrap();
+        let known = api_key_fields();
+        for field in written.as_object().unwrap().keys() {
+            assert!(known.contains(field), "{field}");
+        }
     }
 
     #[test]

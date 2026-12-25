@@ -8,11 +8,11 @@
 //! `[provisioning]` stamp that says the node wrote it.
 //!
 //! The file is the record: every change reads it, changes it, writes it to a temp name in the
-//! same folder and renames it into place, then reloads the key ring through the same loader
-//! startup uses. A change the loader refuses — a pattern it does not take, a scope overlapping
-//! another tenant's, a key reaching past its tenant — is undone, file and ring both, and
-//! answered with the loader's reason. So nothing the API writes can be a config the node would
-//! refuse to boot with.
+//! same folder and renames it into place, then swaps in the key ring read by the same loader
+//! startup uses. The loader reads the change first, as if it were made: one it refuses — a pattern
+//! it does not take, a scope overlapping another tenant's, a key reaching past its tenant — is
+//! answered with the loader's reason and never written. So nothing the API writes can be a config
+//! the node would refuse to boot with, wherever the node stops.
 //!
 //! Changes are serialised by one lock: a change is a read–change–write of a file, and two at
 //! once would lose one. A file the node did not write, and a tenant defined anywhere else, are
@@ -24,6 +24,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use crate::config::{KeyFile, PlannedFile};
 use crate::ratelimit::RateLimits;
 
 use crate::auth::{
@@ -63,6 +64,10 @@ pub enum TenantError {
     InUse(String),
     #[error("{0} exists and was not written by the node for this; it is never overwritten")]
     ForeignFile(PathBuf),
+    /// The node's own file, edited by hand into one it does not load. Written over, whatever the
+    /// edit was for would be gone without a word.
+    #[error("{file} does not load as it stands, so it is not rewritten: {reason}. Mend it first")]
+    Unloadable { file: PathBuf, reason: String },
     #[error("{place} is at revision {current}, not {expected}")]
     RevisionMismatch {
         place: String,
@@ -284,29 +289,25 @@ pub struct MintedKey {
 
 /// A managed file as the node writes it: the keys file has no tenant table, a tenant's file
 /// exactly one, and the groups file groups alone.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize)]
 struct ManagedFile {
     provisioning: ProvisioningStamp,
     security: FileSecurity,
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Default, Serialize)]
 struct FileSecurity {
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     tenants: BTreeMap<String, TenantQuota>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     groups: BTreeMap<String, GroupConfig>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     api_keys: Vec<ApiKeyConfig>,
 }
 
-/// The same file read leniently, to tell the node's own file from someone else's before
-/// trusting its shape.
-#[derive(Deserialize)]
-struct AnyFile {
-    provisioning: Option<ProvisioningStamp>,
-    #[serde(default)]
-    security: FileSecurity,
+/// Whether `content` carries the stamp of a file the node wrote, whatever else is in it.
+fn is_stamped(content: &str) -> bool {
+    toml::from_str::<toml::Table>(content).is_ok_and(|file| file.contains_key("provisioning"))
 }
 
 /// Which managed file a change is to.
@@ -563,14 +564,10 @@ impl TenantStore {
             )));
         }
 
-        let previous = std::fs::read_to_string(&path).map_err(|e| TenantError::Io(e.into()))?;
-        remove_durably(&path).map_err(TenantError::Io)?;
-        if let Err(err) = self.keys.reload() {
-            write_atomically(&path, &previous).map_err(TenantError::Io)?;
-            let _ = self.keys.reload();
-            return Err(TenantError::Refused(format!("{err:#}")));
-        }
-        Ok(())
+        self.write(PlannedFile {
+            path: &path,
+            content: None,
+        })
     }
 
     /// Mint a key for a tenant that exists. At most `writer`.
@@ -1078,33 +1075,45 @@ impl TenantStore {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok((path, None)),
             Err(err) => return Err(TenantError::Io(err.into())),
         };
-        let any: AnyFile =
-            toml::from_str(&content).map_err(|_| TenantError::ForeignFile(path.clone()))?;
-        let ours = any.provisioning.is_some()
-            && match slot {
-                Slot::Keys => {
-                    any.security.tenants.is_empty()
-                        && any.security.groups.is_empty()
-                        && any.security.api_keys.iter().all(|key| key.tenant.is_none())
-                }
-                Slot::Tenant(tenant) => {
-                    any.security.tenants.len() == 1
-                        && any.security.tenants.contains_key(tenant)
-                        && any.security.groups.is_empty()
-                }
-                Slot::Groups => any.security.tenants.is_empty() && any.security.api_keys.is_empty(),
-            };
-        if !ours {
+        let file = match KeyFile::parse(&path, &content) {
+            Ok(file) => file,
+            Err(err) if is_stamped(&content) => {
+                return Err(TenantError::Unloadable {
+                    reason: format!("{:#}", err.root_cause()),
+                    file: path,
+                });
+            }
+            Err(_) => return Err(TenantError::ForeignFile(path)),
+        };
+        let ours = match slot {
+            Slot::Keys => {
+                file.tenants.is_empty()
+                    && file.groups.is_empty()
+                    && file.api_keys.iter().all(|key| key.tenant.is_none())
+            }
+            Slot::Tenant(tenant) => {
+                file.tenants.len() == 1
+                    && file.tenants.contains_key(tenant)
+                    && file.groups.is_empty()
+            }
+            Slot::Groups => file.tenants.is_empty() && file.api_keys.is_empty(),
+        };
+        let (Some(provisioning), true) = (file.provisioning, ours) else {
             return Err(TenantError::ForeignFile(path));
-        }
+        };
+        let security = FileSecurity {
+            tenants: file.tenants.into_iter().collect(),
+            groups: file.groups.into_iter().collect(),
+            api_keys: file.api_keys,
+        };
         let file = ManagedFile {
-            provisioning: any.provisioning.expect("checked above"),
-            security: any.security,
+            provisioning,
+            security,
         };
         Ok((path, Some(file)))
     }
 
-    /// Write `file` as `slot`'s next revision and reload; undo both if the loader refuses it.
+    /// Write `file` as `slot`'s next revision and put it in force, unless the loader refuses it.
     /// Returns the revision written.
     fn commit(
         &self,
@@ -1112,12 +1121,6 @@ impl TenantStore {
         slot: Slot<'_>,
         mut file: ManagedFile,
     ) -> Result<u64, TenantError> {
-        let previous = match std::fs::read_to_string(path) {
-            Ok(content) => Some(content),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-            Err(err) => return Err(TenantError::Io(err.into())),
-        };
-
         file.provisioning = self.stamp(file.provisioning.revision + 1);
         let revision = file.provisioning.revision;
         let body = toml::to_string(&file).map_err(|e| TenantError::Io(e.into()))?;
@@ -1127,23 +1130,27 @@ impl TenantStore {
             slot.describe(),
             slot.route()
         );
-        write_atomically(path, &content).map_err(TenantError::Io)?;
-
-        if let Err(err) = self.keys.reload() {
-            let restored = match &previous {
-                Some(previous) => write_atomically(path, previous),
-                None => remove_durably(path),
-            };
-            if let Err(restore) = restored {
-                tracing::error!(
-                    path = %path.display(),
-                    "a refused key change could not be undone: {restore:#}"
-                );
-            }
-            let _ = self.keys.reload();
-            return Err(TenantError::Refused(format!("{err:#}")));
-        }
+        self.write(PlannedFile {
+            path,
+            content: Some(&content),
+        })?;
         Ok(revision)
+    }
+
+    /// Make `change` on disk and in the ring, once the loader has read the configuration with it
+    /// made. A refused change has touched neither.
+    fn write(&self, change: PlannedFile<'_>) -> Result<(), TenantError> {
+        let prepared = self
+            .keys
+            .prepare(Some(change))
+            .map_err(|err| TenantError::Refused(format!("{err:#}")))?;
+        match change.content {
+            Some(content) => write_atomically(change.path, content),
+            None => remove_durably(change.path),
+        }
+        .map_err(TenantError::Io)?;
+        prepared.adopt();
+        Ok(())
     }
 
     fn stamp(&self, revision: u64) -> ProvisioningStamp {
@@ -3085,16 +3092,124 @@ mod tests {
         assert_eq!(node.keys.current().rates_of(&minted.key_id), None);
     }
 
-    /// The loader decides, and a change it refuses is undone on disk and in the ring.
+    /// The file a name in `keys.d` is: another one once it has been written, whatever is in it.
+    #[cfg(unix)]
+    fn file_of(node: &Node, name: &str) -> u64 {
+        use std::os::unix::fs::MetadataExt;
+        let path = node.root.join("keys.d").join(name);
+        std::fs::metadata(path).unwrap().ino()
+    }
+
+    /// A refused change is never on the disk, not until it is undone either: a node stopped
+    /// there would not start again.
+    #[cfg(unix)]
     #[tokio::test]
-    async fn a_change_the_loader_refuses_is_undone() {
+    async fn a_change_the_loader_refuses_is_never_written() {
+        // Through a symlinked folder, where the file included and the file written are two paths.
+        let node = groups_node("");
+        node.store
+            .put_tenant("acme", TenantSpec::default(), None, None)
+            .await
+            .unwrap();
+        let written = file_of(&node, "acme.toml");
+        let past = KeySpec {
+            allowed_indexes: Some(vec!["beta-docs".to_string()]),
+            ..writer()
+        };
+        let err = node
+            .store
+            .create_tenant_key("acme", past, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, TenantError::Refused(_)), "{err}");
+        assert_eq!(file_of(&node, "acme.toml"), written);
+
+        // A delete too: of a file the main configuration names, without which it does not load.
+        let config = node.root.join("cameodb.toml");
+        let named = std::fs::read_to_string(&config).unwrap().replacen(
+            "\"keys.d/*.toml\"",
+            "\"keys.d/*.toml\", \"keys.d/acme.toml\"",
+            1,
+        );
+        std::fs::write(&config, named).unwrap();
+        node.keys.reload().unwrap();
+        let err = node.store.delete_tenant("acme", None).await.unwrap_err();
+        assert!(
+            matches!(&err, TenantError::Refused(why) if why.contains("file not found")),
+            "{err}"
+        );
+        assert_eq!(file_of(&node, "acme.toml"), written);
+
+        // One it takes is written, and what a start would read is what is in force.
+        let minted = node
+            .store
+            .create_tenant_key("acme", writer(), None)
+            .await
+            .unwrap();
+        assert_ne!(file_of(&node, "acme.toml"), written);
+        for keys in [node.keys.current(), reloader(&node.root).current()] {
+            assert!(keys.authenticate(&minted.key).is_some());
+        }
+    }
+
+    /// The node's file edited by hand into one it does not load is left for its editor: written
+    /// over, the field nobody reads was gone without a word.
+    #[tokio::test]
+    async fn a_managed_file_that_does_not_load_is_not_rewritten() {
+        let node = node("{tenant}.toml", "");
+        node.store
+            .put_tenant("acme", TenantSpec::default(), None, None)
+            .await
+            .unwrap();
+        node.store
+            .create_tenant_key("acme", writer(), None)
+            .await
+            .unwrap();
+        let path = node.root.join("keys.d/acme.toml");
+        let whole = std::fs::read_to_string(&path).unwrap();
+        for (written, says) in [
+            (
+                whole.replacen("max_bytes = 0", "max_bites = 5", 1),
+                "max_bites",
+            ),
+            (
+                whole.replacen("role = \"writer\"", "role = \"writer\"\nroll = 1", 1),
+                "roll",
+            ),
+            (
+                whole.replacen("tenant = \"acme\"", "tenant = \"beta\"", 1),
+                "beta",
+            ),
+        ] {
+            assert_ne!(written, whole, "{says}");
+            std::fs::write(&path, &written).unwrap();
+            let spec = TenantSpec {
+                max_indexes: Some(3),
+                ..Default::default()
+            };
+            let err = node
+                .store
+                .put_tenant("acme", spec, None, None)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&err, TenantError::Unloadable { reason, .. } if reason.contains(says)),
+                "{err}"
+            );
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), written);
+        }
+    }
+
+    /// The loader decides, and a change it refuses is neither on disk nor in the ring.
+    #[tokio::test]
+    async fn a_change_the_loader_refuses_is_not_made() {
         let node = node("{tenant}.toml", "");
         node.store
             .put_tenant("acme", TenantSpec::default(), None, None)
             .await
             .unwrap();
 
-        // A scope overlapping acme's: refused, and beta's file is gone again.
+        // A scope overlapping acme's: refused, and beta has no file.
         let overlapping = TenantSpec {
             allowed_indexes: Some(vec!["acme-eu-*".to_string()]),
             ..Default::default()

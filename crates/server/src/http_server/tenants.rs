@@ -776,6 +776,7 @@ fn to_app_error(err: TenantError) -> AppError {
         TenantError::NotConfigured(_)
         | TenantError::NotManaged { .. }
         | TenantError::ForeignFile(_)
+        | TenantError::Unloadable { .. }
         | TenantError::InUse(_) => AppError::with_status(StatusCode::CONFLICT, message),
         TenantError::InvalidName(_)
         | TenantError::InvalidGroupName(_)
