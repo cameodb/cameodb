@@ -4619,9 +4619,19 @@ mod derived_schema {
     }
 }
 
-/// What a shard says of its own files: their size (ROADMAP AA8).
+/// What a shard says of its own files: their size, and whether one is damaged (ROADMAP AA8).
 mod index_files {
     use super::*;
+    use std::io;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::path::Path;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use tantivy::directory::error::{DeleteError, LockError, OpenReadError, OpenWriteError};
+    use tantivy::directory::{
+        Directory, DirectoryLock, FileHandle, Lock, RamDirectory, WatchCallback, WatchHandle,
+        WritePtr,
+    };
     use tempfile::TempDir;
 
     fn put(n: usize) -> WalOp {
@@ -4685,5 +4695,78 @@ mod index_files {
             .sum();
         let redb = store.measure_redb_bytes("books").unwrap();
         assert_eq!(measured + redb, whole);
+    }
+
+    /// A directory whose reads panic, as a fault of Tantivy's would.
+    #[derive(Clone, Debug)]
+    struct Panicking {
+        inner: RamDirectory,
+        armed: Arc<AtomicBool>,
+    }
+
+    impl Directory for Panicking {
+        fn get_file_handle(&self, path: &Path) -> Result<Arc<dyn FileHandle>, OpenReadError> {
+            self.inner.get_file_handle(path)
+        }
+
+        fn delete(&self, path: &Path) -> Result<(), DeleteError> {
+            self.inner.delete(path)
+        }
+
+        fn exists(&self, path: &Path) -> Result<bool, OpenReadError> {
+            self.inner.exists(path)
+        }
+
+        fn open_write(&self, path: &Path) -> Result<WritePtr, OpenWriteError> {
+            self.inner.open_write(path)
+        }
+
+        fn atomic_read(&self, path: &Path) -> Result<Vec<u8>, OpenReadError> {
+            assert!(!self.armed.load(Ordering::SeqCst), "the search index broke");
+            self.inner.atomic_read(path)
+        }
+
+        fn atomic_write(&self, path: &Path, data: &[u8]) -> io::Result<()> {
+            self.inner.atomic_write(path, data)
+        }
+
+        fn sync_directory(&self) -> io::Result<()> {
+            self.inner.sync_directory()
+        }
+
+        fn acquire_lock(&self, lock: &Lock) -> Result<DirectoryLock, LockError> {
+            self.inner.acquire_lock(lock)
+        }
+
+        fn watch(&self, watch_callback: WatchCallback) -> tantivy::Result<WatchHandle> {
+            self.inner.watch(watch_callback)
+        }
+    }
+
+    /// A panic of the search index's in a replay is not damage to the redb file: marked so, the
+    /// index refused every write and its operator was told to restore a backup.
+    #[test]
+    fn a_panic_of_the_search_index_in_a_replay_does_not_condemn_the_redb_file() {
+        let dir = TempDir::new().unwrap();
+        let store = store(&dir);
+        store.apply_batch("books", vec![put(0)]).expect("write");
+
+        let armed = Arc::new(AtomicBool::new(false));
+        let directory = Panicking {
+            inner: RamDirectory::create(),
+            armed: Arc::clone(&armed),
+        };
+        let schema = Schema::builder().build();
+        let broken = Index::create(directory, schema, Default::default()).unwrap();
+        let mut writer = broken.writer_with_num_threads(1, 15_000_000).unwrap();
+        armed.store(true, Ordering::SeqCst);
+
+        let replay = catch_unwind(AssertUnwindSafe(|| {
+            store.recover_index("books", &mut writer, &broken)
+        }));
+        assert!(replay.is_err(), "the panic is the caller's to see");
+        assert!(store.damaged_indexes().is_empty());
+        store.apply_batch("books", vec![put(1)]).expect("write on");
+        assert!(store.get_by_key("books", "d0").unwrap().is_some());
     }
 }

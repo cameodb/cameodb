@@ -1596,18 +1596,13 @@ impl HybridStore {
     /// replaying a range Tantivy already has changes nothing, which is what lets recovery
     /// resume from a checkpoint that is behind rather than needing one that is exact.
     ///
+    /// Only what is read of the redb file goes through [`Self::on_index_file`]. A panic of
+    /// Tantivy's, or in the building of a document, says nothing of that file, and marking it
+    /// damaged would refuse the index's writes and send an operator to a backup.
+    ///
     /// Returns `(replayed_count, max_wal_seq, checkpoint_seq)` so the caller can seed the
     /// sequence counter without repeating the lookups.
     pub(crate) fn recover_index(
-        &self,
-        index: &str,
-        writer: &mut IndexWriter,
-        tantivy_index: &Index,
-    ) -> Result<(usize, u64, u64), StoreError> {
-        self.on_index_file(index, || self.replay_wal_tail(index, writer, tantivy_index))
-    }
-
-    fn replay_wal_tail(
         &self,
         index: &str,
         writer: &mut IndexWriter,
@@ -1673,17 +1668,18 @@ impl HybridStore {
         // A read transaction on the index's file, opened with its writer.
         let db = self.writer_db(index)?;
         let dict_epoch = self.dict_epoch();
-        let read_txn = db.begin_read()?;
+        let read_txn = self.on_index_file(index, || Ok(db.begin_read()?))?;
         let wal_table_name = format!("wal_{}", index);
         let wal_table_def = TableDefinition::<u64, &[u8]>::new(&wal_table_name);
 
-        let wal_table = match read_txn.open_table(wal_table_def) {
-            Ok(table) => table,
-            Err(redb::TableError::TableDoesNotExist(_)) => {
-                tracing::debug!(index = %index, "No WAL table found");
-                return Ok((0, max_wal_seq, last_committed_seq));
-            }
-            Err(err) => return Err(err.into()),
+        let tail = self.on_index_file(index, || match read_txn.open_table(wal_table_def) {
+            Ok(table) => Ok(Some(table.range(range_start..=max_wal_seq)?)),
+            Err(redb::TableError::TableDoesNotExist(_)) => Ok(None),
+            Err(err) => Err(err.into()),
+        })?;
+        let Some(mut tail) = tail else {
+            tracing::debug!(index = %index, "No WAL table found");
+            return Ok((0, max_wal_seq, last_committed_seq));
         };
 
         // The document bodies, read from the same snapshot as the WAL so the two cannot
@@ -1691,11 +1687,12 @@ impl HybridStore {
         // cannot be read means nothing, and fails the open rather than delete them all.
         let data_table_name = format!("data_{}", index);
         let data_table_def = TableDefinition::<&str, &[u8]>::new(&data_table_name);
-        let data_table = match read_txn.open_table(data_table_def) {
-            Ok(table) => Some(table),
-            Err(redb::TableError::TableDoesNotExist(_)) => None,
-            Err(err) => return Err(err.into()),
-        };
+        let data_table =
+            self.on_index_file(index, || match read_txn.open_table(data_table_def) {
+                Ok(table) => Ok(Some(table)),
+                Err(redb::TableError::TableDoesNotExist(_)) => Ok(None),
+                Err(err) => Err(err.into()),
+            })?;
 
         // Get schema for building documents
         let index_schema = self
@@ -1710,10 +1707,6 @@ impl HybridStore {
         // rather than one small segment per batch.
         let recovery_commit_threshold = self.recovery_commit_threshold();
 
-        // Zero-copy WAL replay: iterate range directly, process each entry in-place.
-        // AccessGuard::value() returns &[u8] pointing directly into redb's mmap'd pages,
-        // avoiding the need to allocate a Vec<u8> for every entry.
-        //
         // Each id is applied once. A tail that touched the same document repeatedly — the
         // shape a bursty updater produces, and the one most likely to be long — collapses to
         // one Tantivy operation per distinct id, because every entry for that id resolves to
@@ -1728,11 +1721,14 @@ impl HybridStore {
         let mut applied_ids: HashSet<String> = HashSet::new();
         let mut doc_dict = RowDict::new(&read_txn, dict_epoch);
 
-        for result in wal_table.range(range_start..=max_wal_seq)? {
-            let (seq_guard, wal_data_guard) = result?;
-            let seq_id = seq_guard.value();
-            let id = decode_wal_entry(wal_data_guard.value())?;
-            replayed_bytes_since_commit += wal_data_guard.value().len() as u64;
+        while let Some((seq_id, id, entry_bytes)) = self.on_index_file(index, || {
+            let Some((seq, entry)) = tail.next().transpose()? else {
+                return Ok(None);
+            };
+            let entry = entry.value();
+            Ok(Some((seq.value(), decode_wal_entry(entry)?, entry.len())))
+        })? {
+            replayed_bytes_since_commit += entry_bytes as u64;
 
             if !applied_ids.insert(id.clone()) {
                 skipped_duplicates += 1;
@@ -1745,14 +1741,19 @@ impl HybridStore {
             // stands as written; no row means it was deleted. Nothing else can be true — a put
             // always writes the row and a delete always removes it, in the same transaction
             // that appended the WAL entry being read here.
-            let stored = match data_table.as_ref() {
-                Some(table) => table.get(id.as_str())?,
-                None => None,
-            };
+            let stored = self.on_index_file(index, || {
+                let Some(table) = data_table.as_ref() else {
+                    return Ok(None);
+                };
+                let Some(row) = table.get(id.as_str())? else {
+                    return Ok(None);
+                };
+                let bytes = self.decode_row(index, row.value(), &mut doc_dict)?;
+                Ok(Some(bytes.into_owned()))
+            })?;
 
             match stored {
-                Some(doc_guard) => {
-                    let doc_bytes = self.decode_row(index, doc_guard.value(), &mut doc_dict)?;
+                Some(doc_bytes) => {
                     replayed_bytes_since_commit += doc_bytes.len() as u64;
                     let stored_doc: StoredDocOwned = serde_json::from_slice(&doc_bytes)
                         .map_err(|e| StoreError::Serialization(e.to_string()))?;

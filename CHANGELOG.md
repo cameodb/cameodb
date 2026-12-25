@@ -391,6 +391,8 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
 - **`index_size_bytes` counts every file of the search index.** The field norms and the delete files
   were left out, in the listings, in a merge's before and after, and in a tenant's byte quota, so all
   three rise a little.
+- **A fault while replaying into the search index is not reported as a damaged file.** The index was
+  marked damaged, refused every write, and the log said to restore a backup, though the file was whole.
 - **`GET /_indexes` is answered by the node asked.** On a cluster the request went to every node and
   all but one answer was thrown away, so a listing took as long as the slowest peer, and could be
   another node's when this one's failed. `GET /_cluster/_indexes` asks them all, as before.
