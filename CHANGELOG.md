@@ -542,6 +542,13 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
   5's `arena.4096.purge` (`?force=true`) and `arena.4096.decay`. A purge without `?force` was
   also refused with `400` (`missing field 'force'`), as was `cameodb client admin memory purge`
   without `--force`; `force` now defaults to `false`, as documented.
+- **A node is found by its peers however fast it starts.** A node dialed its seeds before its own
+  cluster listener had an address. When a connection came first, it told its peers that it had no
+  address, and they could not look it up until the next exchange, five minutes later. Until then
+  the cluster refused writes meant for that node and every write to a new index with `503`
+  ("remote orchestrator for node … not found"), while each node's health said `green`. A node
+  dials once it has its address now, and one that gets an address later tells its peers at once.
+  0.3 nodes can meet this too; restarting the node that is not found clears it.
 
 ### Security
 

@@ -406,8 +406,7 @@ async fn create_production_swarm(
     }
 
     // Start listening on the optimized address
-    swarm.listen_on(listen_addr.clone())?;
-    info!("Swarm listening on: {}", listen_addr);
+    listen(&mut swarm, listen_addr.clone()).await?;
     // Log all active listeners to show OS-resolved interfaces/ports (after potential port rebinding)
     for addr in swarm.listeners() {
         info!("   Active listener: {}", addr);
@@ -469,6 +468,32 @@ async fn create_production_swarm(
         runtime,
         events: Some(event_rx),
     })
+}
+
+/// Listen on `address`, and return once the listener has its address.
+///
+/// `listen_on` only starts a listener; the address is known when the swarm has been driven. A node
+/// that dialed before that could be connected first, and then told its peers through identify that
+/// it had no address. They could not add it to their routing tables, so they did not find its
+/// actors, and refused every write that needed them until identify ran again five minutes later.
+async fn listen(swarm: &mut libp2p::Swarm<DhtBehaviour>, address: Multiaddr) -> Result<()> {
+    swarm.listen_on(address.clone())?;
+    let ready = async {
+        loop {
+            match swarm.select_next_some().await {
+                SwarmEvent::NewListenAddr { address, .. } => break Ok(address),
+                SwarmEvent::ListenerClosed { reason, .. } => break Err(reason),
+                event => debug!("Swarm event before the listener is ready: {:?}", event),
+            }
+        }
+    };
+    match tokio::time::timeout(LISTEN_ADDRESS_WAIT, ready).await {
+        Ok(Ok(bound)) => info!("Swarm listening on: {}", bound),
+        Ok(Err(reason)) => anyhow::bail!("the cluster listener on {address} closed: {reason:?}"),
+        // An interface that comes up later is told to the peers when it does.
+        Err(_) => warn!("The cluster listener on {address} has no address yet"),
+    }
+    Ok(())
 }
 
 /// Whether the identity file is already owner-only. A missing file reports `true` — there is
@@ -682,6 +707,8 @@ pub enum SwarmCommand {
     RedialSeeds,
 }
 
+/// How long a start waits for the cluster listener's address before it dials the seeds without it.
+const LISTEN_ADDRESS_WAIT: Duration = Duration::from_secs(5);
 /// First wait before redialing the seeds of a node with no peers, doubled per attempt.
 const SEED_REDIAL_FIRST: Duration = Duration::from_secs(1);
 /// Longest wait between redials of a node that stays cut off.
@@ -1335,40 +1362,18 @@ mod tests {
                 .expect("the seed is dialed")
         }
 
-        let keypair = Keypair::generate_ed25519();
-        let behaviour = DhtBehaviour::new(
-            PeerId::from(keypair.public()),
-            Some(libp2p::kad::Mode::Server),
-            keypair.public(),
-            Uuid::new_v4(),
-            "redial".to_string(),
-            1024 * 1024,
-            5,
-        )
-        .expect("behaviour");
-        let mut swarm = SwarmBuilder::with_existing_identity(keypair)
-            .with_tokio()
-            .with_tcp(
-                tcp::Config::default(),
-                noise::Config::new,
-                yamux::Config::default,
-            )
-            .expect("transport")
-            .with_behaviour(|_| Ok(behaviour))
-            .expect("swarm")
-            .build();
-        swarm
-            .listen_on("/ip4/127.0.0.1/tcp/0".parse().unwrap())
+        let mut swarm = dht_swarm();
+        listen(&mut swarm, "/ip4/127.0.0.1/tcp/0".parse().unwrap())
+            .await
             .expect("listen");
-        let own = loop {
-            if let SwarmEvent::NewListenAddr { address, .. } = swarm.select_next_some().await {
-                let port = address.iter().find_map(|part| match part {
-                    libp2p::multiaddr::Protocol::Tcp(port) => Some(port),
-                    _ => None,
-                });
-                break port.expect("a TCP port");
-            }
-        };
+        let own = swarm
+            .listeners()
+            .flat_map(|address| address.iter())
+            .find_map(|part| match part {
+                libp2p::multiaddr::Protocol::Tcp(port) => Some(port),
+                _ => None,
+            })
+            .expect("a TCP port");
         // Accepts and never answers, so the swarm stays without a peer.
         let seed = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -1390,6 +1395,90 @@ mod tests {
             .insert(peer, (SEED_REDIAL_FIRST, tokio::time::Instant::now()));
         lost.redial_due(&mut swarm);
         assert_ne!(dialed_from(&mut swarm, &seed).await, own, "a lost peer's");
+    }
+
+    fn dht_swarm() -> libp2p::Swarm<DhtBehaviour> {
+        let keypair = Keypair::generate_ed25519();
+        let behaviour = DhtBehaviour::new(
+            PeerId::from(keypair.public()),
+            Some(libp2p::kad::Mode::Server),
+            keypair.public(),
+            Uuid::new_v4(),
+            "test".to_string(),
+            1024 * 1024,
+            5,
+        )
+        .expect("behaviour");
+        SwarmBuilder::with_existing_identity(keypair)
+            .with_tokio()
+            .with_tcp(
+                tcp::Config::default(),
+                noise::Config::new,
+                yamux::Config::default,
+            )
+            .expect("transport")
+            .with_behaviour(|_| Ok(behaviour))
+            .expect("swarm")
+            .build()
+    }
+
+    /// A node dials its seeds once its own listener has an address: identify tells a peer the
+    /// addresses the node has at that moment, and a peer told none cannot look the node up.
+    #[tokio::test]
+    async fn a_node_has_an_address_before_it_dials() {
+        let mut swarm = dht_swarm();
+        listen(&mut swarm, "/ip4/127.0.0.1/tcp/0".parse().unwrap())
+            .await
+            .expect("listen");
+        assert_eq!(swarm.listeners().count(), 1);
+    }
+
+    /// An address that comes after the first exchange with a peer reaches the peer when it comes,
+    /// not with the next periodic exchange five minutes later.
+    #[tokio::test]
+    async fn a_later_address_is_told_to_the_peers_already_met() {
+        let (mut seed, mut late) = (dht_swarm(), dht_swarm());
+        listen(&mut seed, "/ip4/127.0.0.1/tcp/0".parse().unwrap())
+            .await
+            .expect("listen");
+        let at = seed.listeners().next().expect("an address").clone();
+        late.dial(at).expect("dial");
+        let late_id = *late.local_peer_id();
+        let (event_tx, _events) = unbounded_channel();
+        let mut metrics = SwarmRuntimeMetrics::default();
+        let mut peer_book = PeerBook::default();
+        let mut listening = false;
+
+        let routable = async {
+            loop {
+                select! {
+                    event = seed.select_next_some() => {
+                        if let SwarmEvent::Behaviour(DhtBehaviourEvent::Identify(
+                            identify::Event::Received { info, .. },
+                        )) = &event
+                            && !listening
+                        {
+                            assert!(info.listen_addrs.is_empty(), "met without an address");
+                            late.listen_on("/ip4/127.0.0.1/tcp/0".parse().unwrap())
+                                .expect("listen");
+                            listening = true;
+                        }
+                        handle_swarm_event(event, &mut metrics, &event_tx, &mut seed, &mut peer_book);
+                    }
+                    _ = late.select_next_some() => {}
+                }
+                let kademlia = &mut seed.behaviour_mut().kademlia;
+                if kademlia
+                    .kbuckets()
+                    .any(|b| b.iter().any(|e| e.node.key.preimage() == &late_id))
+                {
+                    break;
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), routable)
+            .await
+            .expect("the seed can route to the late node");
     }
 
     /// A file that is there and cannot be used stops the start, and is left as it was for an

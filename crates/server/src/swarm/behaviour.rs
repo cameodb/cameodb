@@ -73,8 +73,13 @@ impl DhtBehaviour {
         // Embed Node UUID and name in agent version for immediate identification during handshake
         // Format: "cameodb/1.0.0/{NAME}/{UUID}"
         let agent_version = format!("cameodb/1.0.0/{}/{}", local_node_name, local_node_uuid);
-        let identify =
-            identify::Behaviour::new(identify::Config::new(agent_version, local_public_key));
+        // A change of address goes to the connected peers at once. Without the push they learn of it
+        // with the next periodic exchange, five minutes later, and until then a peer that was met
+        // before this node had an address cannot find its actors.
+        let identify = identify::Behaviour::new(
+            identify::Config::new(agent_version, local_public_key)
+                .with_push_listen_addr_updates(true),
+        );
 
         Ok(Self {
             kameo,
