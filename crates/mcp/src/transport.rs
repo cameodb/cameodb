@@ -396,15 +396,8 @@ async fn process_mcp_http_message<B: McpBackend>(
             Some(response) => (StatusCode::OK, Json(response)).into_response(),
             None => StatusCode::NO_CONTENT.into_response(),
         },
-        Err(err) => (
-            StatusCode::BAD_REQUEST,
-            Json(error_response(
-                None,
-                -32600,
-                format!("Invalid JSON-RPC request: {err}"),
-            )),
-        )
-            .into_response(),
+        // The refusal as it is: an error object already, naming the request it answers.
+        Err(refusal) => (StatusCode::BAD_REQUEST, Json(refusal)).into_response(),
     }
 }
 
@@ -498,15 +491,8 @@ async fn process_streamable_http<B: McpBackend>(
                 None => StatusCode::ACCEPTED.into_response(),
             }
         }
-        Err(err) => (
-            StatusCode::BAD_REQUEST,
-            Json(error_response(
-                None,
-                -32600,
-                format!("Invalid JSON-RPC request: {err}"),
-            )),
-        )
-            .into_response(),
+        // The refusal as it is: an error object already, naming the request it answers.
+        Err(refusal) => (StatusCode::BAD_REQUEST, Json(refusal)).into_response(),
     }
 }
 

@@ -360,6 +360,8 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
   by that count, so a node that had run for long could answer `503` with nothing to do.
   `/_admin/workers` also shows `broadcasts`, the searches and listings sent to every node and the
   nodes that failed them.
+- **MCP: a malformed JSON-RPC request is answered with its `id`.** The answer was an error that carried
+  another error as its message, and no `id`.
 - **`GET /_indexes` is answered by the node asked.** On a cluster the request went to every node and
   all but one answer was thrown away, so a listing took as long as the slowest peer, and could be
   another node's when this one's failed. `GET /_cluster/_indexes` asks them all, as before.

@@ -711,6 +711,22 @@ async fn a_search_on_an_index_that_does_not_exist_is_refused() {
     );
 }
 
+/// A request that is no JSON-RPC request is answered with one error that names it. It was an error
+/// whose message was the text of another, and named none.
+#[tokio::test]
+async fn a_malformed_request_is_answered_once_with_its_id() {
+    let node = TestNode::start().await;
+    let answer = node
+        .rpc_without_version(json!({"jsonrpc": "1.0", "id": 7, "method": "tools/list"}))
+        .await;
+    assert_eq!(answer["id"], json!(7), "{answer}");
+    assert_eq!(answer["error"]["code"], json!(-32600), "{answer}");
+    assert_eq!(
+        answer["error"]["message"],
+        json!("Invalid JSON-RPC request: jsonrpc must be \"2.0\", got \"1.0\"")
+    );
+}
+
 /// A query that legitimately matches nothing in an index that does exist is still an empty
 /// success — the refusal above must not have swallowed the ordinary no-results case.
 #[tokio::test]
