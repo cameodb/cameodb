@@ -399,6 +399,8 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
   put back when the loader refused it, so a node that stopped in between did not start again.
 - **A managed key file that a hand edit broke is not written over.** The next change through the API
   dropped what the loader did not know, without a word. It is now a `409` with the loader's reason.
+- **A tenant is never made with a default scope its maker may not grant.** One deleted by another
+  request at the same moment could be.
 - **`GET /_indexes` is answered by the node asked.** On a cluster the request went to every node and
   all but one answer was thrown away, so a listing took as long as the slowest peer, and could be
   another node's when this one's failed. `GET /_cluster/_indexes` asks them all, as before.

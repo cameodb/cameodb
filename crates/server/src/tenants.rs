@@ -243,6 +243,24 @@ pub struct KeysView {
     pub keys: Vec<KeyView>,
 }
 
+/// Refuse `caller` granting `grant` when it reaches past its own `allowed_indexes`; both and
+/// `tenant` are as in [`KeyEntry::grant_outside`].
+pub fn check_grant(
+    caller: &KeyEntry,
+    grant: Option<&[String]>,
+    groups: &IndexGroups,
+    tenant: Option<&str>,
+) -> Result<(), TenantError> {
+    match caller.grant_outside(grant, groups, tenant) {
+        Some(outside) => Err(TenantError::Forbidden(format!(
+            "this key grants only indexes within its own allowed_indexes ({}); {outside} is \
+             outside them",
+            caller.scope_summary()
+        ))),
+        None => Ok(()),
+    }
+}
+
 /// Refuse an expiring tenant administrator, `caller`, one that outlasts it: a mint, or a key
 /// resumed or extended, that would expire at `expires_at`; see [`KeyEntry::outlasted_by`].
 pub fn check_successor(
@@ -468,7 +486,8 @@ impl TenantStore {
         }
     }
 
-    /// Create a tenant, or change its settings.
+    /// Create a tenant, or change its settings. A new one given no `allowed_indexes` gets the
+    /// default scope, which `caller` has to be able to grant.
     pub async fn put_tenant(
         &self,
         tenant: &str,
@@ -480,6 +499,13 @@ impl TenantStore {
         let slot = Slot::Tenant(tenant);
         let (path, existing) = self.open(slot)?;
         check_revision(slot, existing.as_ref(), if_match)?;
+        if existing.is_none()
+            && spec.allowed_indexes.is_none()
+            && let Some(caller) = caller
+        {
+            let scope = crate::auth::default_tenant_scope(tenant);
+            check_grant(caller, Some(&scope), &self.groups(), None)?;
+        }
 
         let mut file = existing.unwrap_or_else(|| ManagedFile {
             provisioning: self.stamp(0),
@@ -3198,6 +3224,36 @@ mod tests {
             );
             assert_eq!(std::fs::read_to_string(&path).unwrap(), written);
         }
+    }
+
+    /// The scope a new tenant gets without a list is granted by whoever creates it, and an
+    /// existing tenant's is not granted again by a change that leaves it out.
+    #[tokio::test]
+    async fn a_new_tenants_default_scope_is_held_to_its_makers() {
+        let portal = ApiKey::generate().unwrap();
+        let node = node(
+            "{tenant}.toml",
+            &format!(
+                "[[security.api_keys]]\nkey_hash = \"{}\"\nrole = \"provisioner\"\n\
+                 allowed_indexes = [\"beta-*\"]\n",
+                portal.digest().to_config_value()
+            ),
+        );
+        let caller = node.keys.current().authenticate(portal.expose()).unwrap();
+        let put = |tenant| {
+            node.store
+                .put_tenant(tenant, TenantSpec::default(), None, Some(&caller))
+        };
+        let err = put("acme").await.unwrap_err();
+        assert!(matches!(err, TenantError::Forbidden(_)), "{err}");
+        assert!(!node.root.join("keys.d/acme.toml").exists());
+        put("beta").await.unwrap();
+
+        node.store
+            .put_tenant("acme", TenantSpec::default(), None, None)
+            .await
+            .unwrap();
+        assert_eq!(put("acme").await.unwrap().revision, Some(2));
     }
 
     /// The loader decides, and a change it refuses is neither on disk nor in the ring.

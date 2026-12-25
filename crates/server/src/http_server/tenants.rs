@@ -87,23 +87,12 @@ pub(super) async fn put_tenant_handler(
              scopes a tenant to indexes named after it"
         )));
     }
-    // A new tenant with no list is scoped to `{tenant}-*`; an update without one keeps its own.
-    let scope = match &spec.allowed_indexes {
-        Some(list) => Some(list.clone()),
-        None if state.tenants.get(&tenant).is_err() => {
-            Some(crate::auth::default_tenant_scope(&tenant))
-        }
-        None => None,
-    };
-    if let Some(scope) = scope {
+    // An update without a list keeps the tenant's own, and what a new tenant is given without one
+    // is the store's to check: only it knows, under its lock, which of the two this is.
+    if let Some(scope) = &spec.allowed_indexes {
         // The scope is reached with a key's whole role, so the caller's read shares are not its
         // to give here, its own tenant's or not.
-        check_grant(
-            authz.as_deref(),
-            Some(&scope),
-            &state.tenants.groups(),
-            None,
-        )?;
+        check_grant(authz.as_deref(), Some(scope), &state.tenants.groups(), None)?;
     }
     // Read shares reach past the tenant's scope, so they are held to the caller's own: a
     // service shares only what it may grant, and a partner bounded by allowed_tenants shares
@@ -673,14 +662,7 @@ fn check_grant(
     let Some(Authz::Key(entry)) = authz else {
         return Ok(());
     };
-    match entry.grant_outside(grant, groups, tenant) {
-        Some(outside) => Err(AppError::forbidden(format!(
-            "this key grants only indexes within its own allowed_indexes ({}); {outside} is \
-             outside them",
-            entry.scope_summary()
-        ))),
-        None => Ok(()),
-    }
+    crate::tenants::check_grant(entry, grant, groups, tenant).map_err(to_app_error)
 }
 
 /// With authentication off there is no caller to bound, as on every other route.
