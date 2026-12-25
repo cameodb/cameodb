@@ -33,6 +33,31 @@ mod tests {
         assert!(matches!(decision, RoutingDecision::Local));
     }
 
+    /// The owners asked for are the ones answered, and a shard nobody claims is left out.
+    #[tokio::test]
+    async fn the_owners_of_the_shards_at_hand_are_answered() {
+        let mut cc = ClusterCoordinator::new(make_cluster());
+        let (owner, owned, other) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        for shard_id in [owned, other] {
+            cc.shard_assignments.insert(
+                shard_id,
+                ShardMetadata {
+                    shard_id,
+                    node_id: owner,
+                    vnode_tokens: Vec::new(),
+                    storage_bytes: 0,
+                    document_count: 0,
+                },
+            );
+        }
+        let actor = <ClusterCoordinator as kameo::actor::Spawn>::spawn(cc);
+        let owners = actor
+            .ask(GetShardOwners(HashSet::from([owned, Uuid::new_v4()])))
+            .await
+            .expect("owners");
+        assert_eq!(owners, HashMap::from([(owned, owner)]));
+    }
+
     /// Every routing decision on a lone node is `Local`, whatever it is asked.
     ///
     /// This is what lets `RouterActor::resolve_local` answer for a *keyless* operation without a

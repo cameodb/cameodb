@@ -772,6 +772,21 @@ impl Message<GetShardAssignments> for ClusterCoordinator {
     }
 }
 
+impl Message<GetShardOwners> for ClusterCoordinator {
+    type Reply = HashMap<Uuid, Uuid>;
+
+    async fn handle(
+        &mut self,
+        GetShardOwners(shards): GetShardOwners,
+        _ctx: &mut Context<Self, Self::Reply>,
+    ) -> Self::Reply {
+        shards
+            .into_iter()
+            .filter_map(|shard| Some((shard, self.shard_assignments.get(&shard)?.node_id)))
+            .collect()
+    }
+}
+
 impl ClusterCoordinator {
     pub(crate) fn rebuild_ring(&mut self) {
         self.ring = ConsistentRing::new();

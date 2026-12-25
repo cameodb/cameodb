@@ -341,6 +341,10 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
 - **Deleting an index right after a node restarts names the peers it has not met again.** They were left
   out, so the delete said the index was gone from every node while such a peer still held it. The
   answer names them now, as it does a peer that is down.
+- **A write is refused with `503`, not `404` or `500`, while the cluster settles.** One for a shard whose
+  owner was not known yet, or that two nodes each took for the other's, was answered as a missing
+  thing or a failure of the node, so a client did not send it again. A bulk request gives the
+  document the same reason.
 - **`GET /_indexes` is answered by the node asked.** On a cluster the request went to every node and
   all but one answer was thrown away, so a listing took as long as the slowest peer, and could be
   another node's when this one's failed. `GET /_cluster/_indexes` asks them all, as before.

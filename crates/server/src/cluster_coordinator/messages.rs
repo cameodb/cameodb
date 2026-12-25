@@ -3,7 +3,7 @@
 
 use kameo::Reply;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 use cluster::ConsistentRing;
@@ -86,6 +86,11 @@ pub struct RegisterLocalShards {
 /// Get the current shard-to-node assignments.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GetShardAssignments;
+
+/// Which node owns each of these shards; one nobody claims is left out of the answer. Local only,
+/// and for the shards at hand: the whole map carries every shard's ring positions.
+#[derive(Debug, Clone)]
+pub struct GetShardOwners(pub HashSet<Uuid>);
 
 /// Response indicating where an operation should be routed.
 #[derive(Debug, Clone, Reply)]

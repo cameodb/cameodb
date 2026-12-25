@@ -4757,10 +4757,62 @@ async fn a_forward_runs_off_the_mailbox() {
         "a first hop's forward must be deferred"
     );
     match orchestrator.forward_later(target, true, delete(true), None) {
-        Answer::Now(Err(err)) => assert!(err.to_string().contains("disagree about who owns it")),
+        Answer::Now(Err(err)) => {
+            assert!(err.to_string().contains("disagree about who owns it"));
+            assert_eq!(err.verdict(), RemoteVerdict::Unavailable);
+        }
         Answer::Now(Ok(v)) => panic!("a second hop must be refused, got {v}"),
         Answer::Later(_) => panic!("a second hop is refused at once, not deferred"),
     }
+}
+
+/// A shard whose owner is not known is "not now": the shard map is still forming, and the same
+/// request runs once it has. Told as a missing thing or a failure, a client did not send it again.
+/// A coordinator that gave no answer is said to have given none, not read as "nobody owns it".
+#[tokio::test]
+async fn an_operation_whose_shard_has_no_known_owner_is_refused_as_not_now() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let mut orchestrator = clustered_orchestrator(dir.path()).await;
+    let delete = || ClientOp::Delete {
+        spent_ms: None,
+        index: "books".to_string(),
+        id: "d1".to_string(),
+        routing_key: None,
+        forwarded: false,
+    };
+    let coordinator =
+        <crate::cluster_coordinator::ClusterCoordinator as kameo::actor::Spawn>::spawn(
+            crate::cluster_coordinator::ClusterCoordinator::new(crate::DistributedCluster::new(
+                crate::config::ClusterConfig::default(),
+                Uuid::new_v4(),
+                "TST".to_string(),
+                libp2p::identity::Keypair::generate_ed25519(),
+                64 * 1024 * 1024,
+                60,
+            )),
+        );
+    orchestrator.set_coordinator(coordinator.clone());
+    orchestrator.set_remote_peer_pool(Arc::new(RemotePeerPool::new()));
+
+    let refusal = async || {
+        let refused = orchestrator
+            .forward_later(Uuid::new_v4(), false, delete(), None)
+            .resolve()
+            .await
+            .expect_err("nobody to forward to");
+        assert_eq!(refused.verdict(), RemoteVerdict::Unavailable);
+        refused.to_string()
+    };
+    let unclaimed = refusal().await;
+    assert!(unclaimed.contains("no node claims it"), "{unclaimed}");
+
+    coordinator.stop_gracefully().await.expect("stop");
+    coordinator.wait_for_shutdown().await;
+    let unasked = refusal().await;
+    assert!(
+        unasked.contains("the cluster coordinator did not answer"),
+        "{unasked}"
+    );
 }
 
 /// A peer's writes, shares and searches are served off the mailbox; what needs the actor is not.

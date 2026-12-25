@@ -32,7 +32,7 @@ use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
 use crate::cluster_coordinator::{
-    ClusterCoordinator, GetKnownPeers, GetShardAssignments, RegisterLocalShards, ShardMetadata,
+    ClusterCoordinator, GetShardOwners, RegisterLocalShards, ShardMetadata,
 };
 use crate::query::parse_query_keywords;
 use crate::remote_peer_pool::{ConnectionChannel, RemotePeerPool};
@@ -203,30 +203,15 @@ impl BulkCtx<'_> {
             ));
         }
 
-        // Both maps are read in the remote branch below and nowhere else: the local/remote split
-        // above uses `self.shards`, which this node already holds. Fetching them up front cost
-        // two coordinator mailbox round trips on **every** bulk write, including every bulk write
-        // on a single-node deployment, where the answer is always "everything is local". The
-        // delete path next door already asked for its peers lazily; this is the same shape.
-        let (shard_assignments, peer_addrs) = if remote_docs.is_empty() {
-            (HashMap::new(), HashMap::new())
-        } else if let Some(coord) = self.coordinator {
-            let assignments = coord.ask(GetShardAssignments).await.unwrap_or_default();
-            let addrs: HashMap<Uuid, String> = coord
-                .ask(GetKnownPeers)
-                .await
-                .unwrap_or_default()
-                .into_iter()
-                .map(|p| (p.node_id, p.address))
-                .collect();
-            (assignments, addrs)
-        } else {
-            (HashMap::new(), HashMap::new())
-        };
+        // Asked only for what is not local, which on a single node is nothing.
+        let owners = shard_owners(
+            self.coordinator,
+            remote_docs.iter().map(|(_, shard)| *shard),
+        )
+        .await;
 
         // Separate local and remote batches for parallel processing
         let mut local_batches = HashMap::new();
-        let mut remote_batches = Vec::new();
         let mut written = 0usize;
         // Seeded with the documents validation refused, so the response accounts for every
         // item it received: `items_written` counts what was stored, and each of the rest has a
@@ -241,36 +226,9 @@ impl BulkCtx<'_> {
         // Group remote documents by owning node
         let mut remote_by_node: HashMap<Uuid, Vec<Placed>> = HashMap::new();
         for (placed, target_shard) in remote_docs {
-            match shard_assignments.get(&target_shard) {
-                Some(shard_meta) => remote_by_node
-                    .entry(shard_meta.node_id)
-                    .or_default()
-                    .push(placed),
-                None => errors.push(format!(
-                    "document {}: shard {target_shard} owns this document and no node claims \
-                     that shard",
-                    placed.position
-                )),
-            }
-        }
-
-        // Convert remote batches to the expected format
-        for (node_id, batch) in remote_by_node {
-            match peer_addrs.get(&node_id) {
-                Some(addr) => {
-                    tracing::debug!(
-                        node = %node_id,
-                        count = batch.len(),
-                        "Forwarding bulk write batch to remote node"
-                    );
-                    remote_batches.push((node_id, addr.clone(), batch));
-                }
-                None => errors.extend(batch.iter().map(|placed| {
-                    format!(
-                        "document {}: node {node_id} owns this document and has no known address",
-                        placed.position
-                    )
-                })),
+            match node_owning(&owners, target_shard) {
+                Ok(node_id) => remote_by_node.entry(node_id).or_default().push(placed),
+                Err(err) => errors.push(format!("document {}: {err}", placed.position)),
             }
         }
 
@@ -280,21 +238,19 @@ impl BulkCtx<'_> {
         errors.extend(local_errors);
 
         // Phase 3.2: Parallel Remote Forwarding
-        if !remote_batches.is_empty() {
+        if !remote_by_node.is_empty() {
             use futures::future::join_all;
 
             // Borrowed once, outside: a shared reference is `Copy`, so each `async move`
             // below takes the reference and not the schema.
             let established: &IndexSchema = schema;
-            let remote_futures: Vec<_> = remote_batches
+            let remote_futures: Vec<_> = remote_by_node
                 .into_iter()
-                .map(|(node_id, addr, batch)| async move {
+                .map(|(node_id, batch)| async move {
                     // Kept so a call that never reached the node can still name what it carried.
                     let positions: Vec<usize> =
                         batch.iter().map(|placed| placed.position).collect();
-                    let outcome = self
-                        .forward_write(node_id, &addr, index, batch, established)
-                        .await;
+                    let outcome = self.forward_write(node_id, index, batch, established).await;
                     (node_id, positions, outcome)
                 })
                 .collect();
@@ -424,21 +380,12 @@ impl BulkCtx<'_> {
 
         let mut remote_by_node: HashMap<Uuid, Vec<DeletePayload>> = HashMap::new();
         if !off_node.is_empty() {
-            let shard_assignments = if let Some(coord) = self.coordinator {
-                coord.ask(GetShardAssignments).await.unwrap_or_default()
-            } else {
-                HashMap::new()
-            };
+            let owners =
+                shard_owners(self.coordinator, off_node.iter().map(|(shard, _)| *shard)).await;
             for (target, payload) in off_node {
-                match shard_assignments.get(&target) {
-                    Some(shard_meta) => remote_by_node
-                        .entry(shard_meta.node_id)
-                        .or_default()
-                        .push(payload),
-                    None => errors.push(format!(
-                        "{}: no shard assignment for shard {target}, so it was not deleted",
-                        payload.id()
-                    )),
+                match node_owning(&owners, target) {
+                    Ok(node_id) => remote_by_node.entry(node_id).or_default().push(payload),
+                    Err(err) => errors.push(format!("{}: {err}", payload.id())),
                 }
             }
         }
@@ -499,43 +446,15 @@ impl BulkCtx<'_> {
 
         // Peers that own the rest.
         if !remote_by_node.is_empty() {
-            let peer_addrs: HashMap<Uuid, String> = if let Some(coord) = self.coordinator {
-                coord
-                    .ask(GetKnownPeers)
-                    .await
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|peer| (peer.node_id, peer.address))
-                    .collect()
-            } else {
-                HashMap::new()
-            };
-
-            let mut remote_futures = Vec::new();
-            for (node_id, payloads) in remote_by_node {
-                match peer_addrs.get(&node_id) {
-                    Some(addr) => {
-                        let addr = addr.clone();
-                        remote_futures.push(async move {
-                            // Kept so a call that never reached the node can still name what it
-                            // carried.
-                            let ids: Vec<String> =
-                                payloads.iter().map(|doc| doc.id().to_string()).collect();
-                            let outcome =
-                                self.forward_delete(node_id, &addr, index, payloads).await;
-                            (node_id, ids, outcome)
-                        });
-                    }
-                    // One reason per id rather than one for the group: the group is not what the
-                    // caller sent or counts in.
-                    None => errors.extend(payloads.iter().map(|doc| {
-                        format!(
-                            "{}: no address known for node {node_id}, which owns its shard",
-                            doc.id()
-                        )
-                    })),
-                }
-            }
+            let remote_futures = remote_by_node
+                .into_iter()
+                .map(|(node_id, payloads)| async move {
+                    // Kept so a call that never reached the node can still name what it carried.
+                    let ids: Vec<String> =
+                        payloads.iter().map(|doc| doc.id().to_string()).collect();
+                    let outcome = self.forward_delete(node_id, index, payloads).await;
+                    (node_id, ids, outcome)
+                });
 
             for (node_id, ids, outcome) in futures::future::join_all(remote_futures).await {
                 match outcome {
@@ -711,15 +630,13 @@ impl BulkCtx<'_> {
     pub(super) async fn forward_write(
         &self,
         node_id: Uuid,
-        peer_addr: &str,
         index: &str,
         batch: Vec<Placed>,
         established: &IndexSchema,
     ) -> Result<(usize, Vec<String>), OrchestratorError> {
         info!(
-            "🔎 Forwarding bulk batch to remote: node_id={}, addr={}, docs={}",
+            "🔎 Forwarding bulk batch to remote: node_id={}, docs={}",
             node_id,
-            peer_addr,
             batch.len()
         );
 
@@ -799,13 +716,11 @@ impl BulkCtx<'_> {
     pub(super) async fn forward_delete(
         &self,
         node_id: Uuid,
-        peer_addr: &str,
         index: &str,
         docs: Vec<DeletePayload>,
     ) -> Result<(usize, Vec<String>), OrchestratorError> {
         debug!(
             %node_id,
-            %peer_addr,
             count = docs.len(),
             "Forwarding bulk delete batch to remote node"
         );
@@ -866,6 +781,41 @@ impl BulkCtx<'_> {
             deleted,
             remote_delete_rejections(node_id, &ids, deleted, &reasons),
         ))
+    }
+}
+
+/// The nodes that own `shards`, which this node does not host.
+async fn shard_owners(
+    coordinator: Option<&ActorRef<ClusterCoordinator>>,
+    shards: impl IntoIterator<Item = Uuid>,
+) -> Result<HashMap<Uuid, Uuid>, String> {
+    let shards: HashSet<Uuid> = shards.into_iter().collect();
+    match coordinator {
+        Some(coordinator) if !shards.is_empty() => coordinator
+            .ask(GetShardOwners(shards))
+            .await
+            .map_err(|err| format!("the cluster coordinator did not answer: {err}")),
+        _ => Ok(HashMap::new()),
+    }
+}
+
+/// The node to forward `shard`'s operations to. That none is known is "not now": the shard map is
+/// still forming, or changing.
+fn node_owning(
+    owners: &Result<HashMap<Uuid, Uuid>, String>,
+    shard: Uuid,
+) -> Result<Uuid, OrchestratorError> {
+    let unknown = |why: &str| OrchestratorError::PeerUnreachable {
+        message: format!(
+            "shard {shard} is not on this node, and {why}; retry once the cluster has settled"
+        ),
+    };
+    match owners {
+        Ok(owners) => owners
+            .get(&shard)
+            .copied()
+            .ok_or_else(|| unknown("no node claims it")),
+        Err(reason) => Err(unknown(reason)),
     }
 }
 
@@ -6143,11 +6093,13 @@ impl NodeOrchestrator {
         established: Option<Arc<IndexSchema>>,
     ) -> Answer {
         if already_forwarded {
-            return Answer::Now(Err(OrchestratorError::Io(std::io::Error::other(format!(
-                "shard {target} was forwarded here and is not local either: this node and the \
-                 one that forwarded disagree about who owns it. Retry once the cluster has \
-                 settled"
-            )))));
+            return Answer::Now(Err(OrchestratorError::PeerUnreachable {
+                message: format!(
+                    "shard {target} was forwarded here and is not local either: this node and \
+                     the one that forwarded disagree about who owns it. Retry once the cluster \
+                     has settled"
+                ),
+            }));
         }
         // Stamped now, inside the request's scope when there is one: the future runs later, in a
         // task of its own that the scope does not reach (O4).
@@ -6156,22 +6108,8 @@ impl NodeOrchestrator {
         let coordinator = self.coordinator.clone();
         let pool = self.remote_peer_pool.clone();
         Answer::Later(Box::pin(async move {
-            let node_id = if let Some(coord) = &coordinator {
-                coord
-                    .ask(GetShardAssignments)
-                    .await
-                    .unwrap_or_default()
-                    .get(&target)
-                    .map(|meta| meta.node_id)
-            } else {
-                None
-            };
-
-            let Some(node_id) = node_id else {
-                return Err(OrchestratorError::Missing(format!(
-                    "shard {target} is not local and no node owns it"
-                )));
-            };
+            let owners = shard_owners(coordinator.as_ref(), [target]).await;
+            let node_id = node_owning(&owners, target)?;
 
             let pool = pool.ok_or_else(|| {
                 OrchestratorError::NotReady("Remote peer pool not initialized".to_string())
