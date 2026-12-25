@@ -1710,7 +1710,7 @@ mod tests {
         }
         let store = open();
         assert_eq!(store.get_index_names().unwrap(), ["kept"]);
-        assert!(!store.index_exists("dropped"));
+        assert!(!store.index_exists("dropped").unwrap());
         let marker = store.get_schema("dropped").unwrap().expect("its marker");
         assert_eq!(marker.state, storage::SchemaState::Dropped);
     }

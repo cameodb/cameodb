@@ -173,3 +173,42 @@ impl Registry {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{HybridStore, StorageConfig, WalOp};
+
+    /// "No such index" is an answer about an index, and a registry that cannot be read has none
+    /// to give: a delete answered so was taken as one there was nothing to do for.
+    #[test]
+    fn a_registry_that_cannot_be_read_is_an_error_and_not_an_absent_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = StorageConfig {
+            shard_path: dir.path().to_path_buf(),
+            ..StorageConfig::default()
+        };
+        let store = HybridStore::new(config, 1).unwrap();
+        assert!(!store.index_exists("books").unwrap());
+        assert!(!store.index_was_dropped("books").unwrap());
+
+        // A table of another type under each name, which no read of it gets past.
+        let txn = store.registry.begin_write().unwrap();
+        for table in ["indexes", "dropped"] {
+            let _ = txn.delete_table(TableDefinition::<&str, ()>::new(table));
+            let _ = txn.delete_table(TableDefinition::<&str, u64>::new(table));
+            txn.open_table(TableDefinition::<u64, u64>::new(table))
+                .unwrap();
+        }
+        txn.commit().unwrap();
+
+        assert!(store.index_exists("books").is_err());
+        assert!(store.index_was_dropped("books").is_err());
+        let id = "d1".to_string();
+        let refused = store.apply_write("books", WalOp::Delete { id });
+        assert!(
+            !matches!(refused, Ok(_) | Err(StoreError::IndexNotFound(_))),
+            "{refused:?}"
+        );
+    }
+}

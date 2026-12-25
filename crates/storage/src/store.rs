@@ -2894,11 +2894,11 @@ impl HybridStore {
     ///
     /// Answered from the schema cache in the ordinary case, so a write pays a registry read only
     /// for a name this shard has not touched since it opened.
-    pub(crate) fn index_was_dropped(&self, index: &str) -> bool {
+    pub(crate) fn index_was_dropped(&self, index: &str) -> Result<bool, StoreError> {
         if let Some(cached) = self.indexes.schema(index) {
-            return cached.state == SchemaState::Dropped;
+            return Ok(cached.state == SchemaState::Dropped);
         }
-        matches!(self.registry.dropped_version(index), Ok(Some(_)))
+        Ok(self.registry.dropped_version(index)?.is_some())
     }
 
     /// Whether this shard holds `index`, without opening or creating anything.
@@ -2906,14 +2906,17 @@ impl HybridStore {
     /// The registry lists an index from the moment its file is complete, whether or not a
     /// document has ever been written to it, until its drop. The schema cache is checked first
     /// because it answers both questions at once and costs no transaction.
-    pub fn index_exists(&self, index: &str) -> bool {
+    ///
+    /// A registry that cannot be read is an error, not an absent index: a caller told "no such
+    /// index" would take the delete it asked for as made.
+    pub fn index_exists(&self, index: &str) -> Result<bool, StoreError> {
         if let Some(cached) = self.indexes.schema(index) {
-            return cached.state == SchemaState::Active;
+            return Ok(cached.state == SchemaState::Active);
         }
         if self.indexes.has_writer(index) {
-            return true;
+            return Ok(true);
         }
-        self.registry.is_live(index).unwrap_or(false)
+        self.registry.is_live(index)
     }
 
     /// Apply one write: a batch of one, so a single write and a batch cannot differ in what
@@ -3630,14 +3633,14 @@ impl HybridStore {
         // document that cannot be there wants. A batch carrying even one put may create the
         // index, because that put is a caller asking for it; a batch of nothing but deletes may
         // not.
-        if ops.iter().all(|op| matches!(op, WalOp::Delete { .. })) && !self.index_exists(index) {
+        if ops.iter().all(|op| matches!(op, WalOp::Delete { .. })) && !self.index_exists(index)? {
             return Err(StoreError::IndexNotFound(index.to_string()));
         }
 
         // Nor may a put recreate an index whose schema has been dropped. The caller settles a
         // schema before dispatching, replacing the record of the deletion, so a write that
         // still finds that record raced the drop and has no settled schema to be indexed under.
-        if self.index_was_dropped(index) {
+        if self.index_was_dropped(index)? {
             return Err(StoreError::IndexNotFound(index.to_string()));
         }
 

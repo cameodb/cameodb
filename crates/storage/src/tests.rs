@@ -529,14 +529,14 @@ mod tests {
             !indices.join("ghost").exists(),
             "nothing may be created on disk for an index that was never created"
         );
-        assert!(!store.index_exists("ghost"));
+        assert!(!store.index_exists("ghost").unwrap());
 
         // A created index accepts a delete for a document it does not hold: the id is absent,
         // which is not the same as the index being absent, and deletion is idempotent.
         store
             .store_schema_and_cache("real", &IndexSchema::default())
             .unwrap();
-        assert!(store.index_exists("real"));
+        assert!(store.index_exists("real").unwrap());
         store
             .apply_write(
                 "real",

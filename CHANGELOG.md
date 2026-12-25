@@ -386,6 +386,8 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
   `describe_index` and `get_catalog_stats` read the node they were sent to, while `search_index`
   searches them all: an index held elsewhere was "not found", and a count was of one node's part.
   When a node does not answer, `_warning` says the answer is without it.
+- **A delete on a shard whose registry cannot be read is an error.** It was answered as a delete
+  from an index that does not exist, so the client could take the document as gone.
 - **`GET /_indexes` is answered by the node asked.** On a cluster the request went to every node and
   all but one answer was thrown away, so a listing took as long as the slowest peer, and could be
   another node's when this one's failed. `GET /_cluster/_indexes` asks them all, as before.

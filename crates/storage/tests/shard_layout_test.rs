@@ -550,7 +550,7 @@ fn a_drop_stopped_after_its_marker_is_finished_on_the_next_start() {
     );
     let doomed = store.get_schema("doomed").unwrap().expect("its marker");
     assert_eq!((doomed.state, doomed.version), (SchemaState::Dropped, 7));
-    assert!(!store.index_exists("doomed"));
+    assert!(!store.index_exists("doomed").unwrap());
     assert_eq!(store.get_index_names().unwrap(), ["keep"]);
     assert_eq!(stored(&store, "keep", 3), Some(body("keep", 3)));
 }
@@ -656,7 +656,7 @@ fn a_dropped_index_is_its_directory_deleted() {
 
     // The name again is a new index: its marker goes, and nothing of the old one is read.
     fill(&store, "short", 3);
-    assert!(store.index_exists("short"));
+    assert!(store.index_exists("short").unwrap());
     assert_eq!(store.document_count("short").unwrap(), 3);
     assert_eq!(hits(&store, "short", "*"), 3);
 }
