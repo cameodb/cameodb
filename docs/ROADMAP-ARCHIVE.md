@@ -10849,3 +10849,51 @@ the cluster no shards are added.
   within 9 s, all three nodes kept running, and 300 ids counted 300. The first write after a normal start
   waits no longer (85 starts each way: a median of 6 ms against 7–9 ms before). An upgrade from 0.3.11 node by
   node, with a new index created at each step, and the cluster suite, 59 of 59, pass.
+
+### AA17 — One link per peer, which owes an exchange until it is answered
+
+✅ **Done 2026-12-25**, `a38c933`. What [N15](../ROADMAP.md#n15--per-index-state-and-node-state-each-with-one-owner)
+asked of the shard-map sync, and what makes
+[AA18](../ROADMAP.md#aa18--no-periodic-pull-and-no-periodic-sweep) possible.
+
+A peer connecting, or this node's shards registered, started one of five exchanges: a push and a pull with
+five tries, a query with a push and a fallback push, a schema sweep of every peer after 2 s. Each gave up on
+the first timeout, and no event asked again; the 10 s pull and the 30 s sweep were there for that. An edited
+MCP text that a connected peer could not keep was reported as missed and not sent again.
+
+- **Change:** one state per peer (`cluster_coordinator/link.rs`): connected or not, and which of three things
+  it is owed — the shard map, the schema records, the edits of MCP texts, answer shapes and Studio files. An
+  event only marks a debt: a peer connecting owes all three; this node's shards registered, a schema change, a
+  drop or an edit that did not reach a connected peer owe one. One parked task per debt settles it with that
+  peer alone, and leaves both ends the same: the peer's answer means that it has applied what it was given,
+  and a drop the peer missed is finished on it, where before only the peer's own sweep did. A failed exchange
+  is run again after 100 ms, doubling to 5 s, until the peer answers or is lost; a debt marked while its
+  exchange runs is not settled by it; a connection that ends takes its exchange with it. It uses the messages
+  0.3 answers, and still answers those it no longer sends.
+- **Whose word counts.** A node's own map decides which shards it holds; another's fills in only an owner
+  nothing is known of, and never a shard this node holds. A merge no longer marks its sender as connected,
+  which let a map that arrived after the connection had closed bring a lost peer back.
+- **A refused node was told once**
+  ([V1](#v1--a-node-that-brings-new-shards-cannot-join-a-cluster-that-holds-data)). Found while building this,
+  and the same on 0.3.11: each member told a node it refused once, for as long as the member ran. The node
+  stopped; started again on the directory it now had, it was told by nobody, reported `green` with 12 of 12
+  shards, and 300 stored ids written again through it left 101 stored twice. A service that restarts a failed
+  node, as the packaged Linux one does after 10 s, was enough. The refusal is now the answer to the node's shard
+  map, on every connection and confirmed, and such a node is owed nothing else.
+- **Checked** with both timers set to a day, so that nothing but the link was left: one of three nodes frozen
+  for 7 s in the first exchange, 0 of 117 rings stayed partial, against 4 of 78 without the change, and the
+  slowest was whole 0.6 s after the node was back; an edit a connected peer could not keep reached it 3.0 s
+  after it could, against never; a drop and an edit made while a peer was lost were on it within 0.3 s of the
+  cluster being whole; the refused node stopped on each of three starts. The cluster suite passes with the
+  timers and without them, 60 of 60 each, with the refused node started twice as a new check. An upgrade from
+  0.3.11 node by node passes its 64 checks, and one new node beside two of 0.3.11 settles every link at the
+  first try. First writes after a normal start take a median of 4 ms, against 6 ms (87 and 93 starts).
+
+**The half second after a start.** AA17 was filed with a note that in one start of ten a node loses a peer it
+has met and meets it again 0.5 s later. That was wrong: in 161 starts no connection closed. Two nodes had not
+met yet: the one that listened first dialed the other too early and was refused, the other dials only the seeds,
+and the DHT introduces the two half a second later. That is so in about half of the starts of three nodes at
+once (50 of 101, with this change and without it); a third node that has met both says `green` meanwhile. An
+index creation in that time answers `503`, as [AA16](#aa16--an-index-created-while-a-nodes-ring-was-partial)
+made it, and nothing has to be repaired. Once the last two meet, the ring is whole on every node within 6 ms, as
+before.
