@@ -348,6 +348,8 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
 - **The first write to a new index keeps to its request's time.** It waits for the peers to say whether
   they know the index, and that wait was not counted: a write could be stored after its client had
   been answered that it was too late.
+- **`GET /_config` on a busy node asks its peers too.** When every worker's queue was full, an index that
+  only other nodes held was answered with `404`.
 - **`GET /_indexes` is answered by the node asked.** On a cluster the request went to every node and
   all but one answer was thrown away, so a listing took as long as the slowest peer, and could be
   another node's when this one's failed. `GET /_cluster/_indexes` asks them all, as before.

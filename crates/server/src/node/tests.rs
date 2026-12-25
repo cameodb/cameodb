@@ -955,6 +955,34 @@ async fn a_config_this_node_does_not_hold_is_asked_of_its_peers() {
     }
 }
 
+/// The actor answers `GET /_config` for an index this node does not hold as a worker does: with
+/// its peers' schema, or not found once each has said it holds none. It reads this node alone
+/// only for one it holds, so a node whose workers were all busy said "not found" of an index its
+/// peers had.
+#[tokio::test]
+async fn the_actor_asks_the_peers_for_a_config_this_node_does_not_hold() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let mut orchestrator = clustered_orchestrator(dir.path()).await;
+    assert_eq!(orchestrator.create_initial_shards(1).await, 1);
+    let answer = orchestrator
+        .handle_client_op(ClientOp::GetConfig {
+            index: "books".to_string(),
+            paths_under: None,
+        })
+        .await;
+    let Answer::Later(asked) = answer else {
+        panic!("the peers are asked off the mailbox");
+    };
+    let answer = asked.await;
+    assert!(
+        matches!(
+            answer,
+            Err(OrchestratorError::Storage(StoreError::IndexNotFound(_)))
+        ),
+        "no peer holds it, as there is none: {answer:?}"
+    );
+}
+
 /// A worker operation whose future is boxed so the runner closures below can be named in
 /// a return type. The loop never inspects the op, only how many are running.
 type TestOp = std::pin::Pin<Box<dyn std::future::Future<Output = WorkerOutcome> + Send>>;

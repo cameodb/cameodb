@@ -5654,17 +5654,34 @@ impl NodeOrchestrator {
                     .map_err(|err| OrchestratorError::Io(std::io::Error::other(err))),
                 None => Err(system_store_not_ready()),
             },
-            ClientOp::GetConfig { index, paths_under } => {
-                self.orch_get_config(&index, paths_under.as_deref()).await
-            }
+            // As the worker answers it: for an index this node holds no schema for, its peers are
+            // asked, off the mailbox.
+            ClientOp::GetConfig { index, paths_under } => match self.durable_schema(&index).await {
+                Ok(Some(held)) if held.state != storage::SchemaState::Dropped => {
+                    self.orch_get_config(&index, paths_under.as_deref()).await
+                }
+                Ok(record) => {
+                    let dropped_here = drop_record_version(record.as_deref());
+                    let shards = self.shards.clone();
+                    let canvass = self.schema_canvass();
+                    return Answer::Later(Box::pin(async move {
+                        peer_config_response(&shards, &canvass, index, dropped_here).await
+                    }));
+                }
+                Err(err) => Err(err),
+            },
             ClientOp::GetRawSchema { index, minting_by } => {
                 self.raw_schema_for_peer(index, minting_by).await
             }
             // Normally a worker's — see `OrchestratorEngine::execute`. Here only when no worker
-            // took it, and still without holding this mailbox across the canvass for longer than
-            // the peers take to answer; the answer is the same either way.
+            // took it; the answer is the same either way.
             ClientOp::FindSchemaInCluster { index } => match self.durable_schema(&index).await {
-                Ok(held) => find_schema_in_cluster(held, &self.schema_canvass(), index).await,
+                Ok(held) => {
+                    let canvass = self.schema_canvass();
+                    return Answer::Later(Box::pin(async move {
+                        find_schema_in_cluster(held, &canvass, index).await
+                    }));
+                }
                 Err(err) => Err(err),
             },
             ClientOp::ValidateQuery { index, query } => {
