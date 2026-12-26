@@ -140,6 +140,35 @@ fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
         .build()
 }
 
+/// How long after a registration that failed the next one is tried.
+const REGISTER_AGAIN_AFTER: Duration = Duration::from_secs(1);
+
+/// Register `actor` under the `name` that peers look it up by.
+///
+/// One that fails, as with several peers that do not answer, leaves nothing for a peer to find: the
+/// node would serve its own clients and be asked by no other until it was started again. So it is
+/// tried until it succeeds; the start waits for the first try alone.
+async fn register_for_peers<A>(actor: &kameo::actor::ActorRef<A>, name: String)
+where
+    A: kameo::Actor + kameo::remote::RemoteActor,
+{
+    let Err(error) = actor.register(name.clone()).await else {
+        tracing::info!(%name, "Registered for remote access");
+        return;
+    };
+    tracing::warn!(%name, %error, "Failed to register for remote access; trying again until it succeeds");
+    let actor = actor.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(REGISTER_AGAIN_AFTER).await;
+            match actor.register(name.clone()).await {
+                Ok(()) => break tracing::info!(%name, "Registered for remote access"),
+                Err(error) => tracing::debug!(%name, %error, "Not registered yet"),
+            }
+        }
+    });
+}
+
 /// Whether the bundled client answers this first argument: the word `client`, or one of the
 /// client's own commands, each of which runs without that word too.
 fn is_client_command(word: &str) -> bool {
@@ -809,19 +838,10 @@ async fn run(args: Vec<String>) -> Result<()> {
             println!("  ✅ Connected: {}", status.connected_nodes);
         }
         // Where peers find both. Together, since each waits for the peers this node has met.
-        let name = format!("coordinator-{node_id}");
-        let (coordinator, orchestrator) = tokio::join!(
-            coordinator_actor.register(name.clone()),
-            orchestrator_ref.register(remote_name.clone())
+        tokio::join!(
+            register_for_peers(&coordinator_actor, format!("coordinator-{node_id}")),
+            register_for_peers(&orchestrator_ref, remote_name)
         );
-        for (name, registered) in [(name, coordinator), (remote_name, orchestrator)] {
-            match registered {
-                Ok(()) => tracing::info!(%name, "Registered for remote access"),
-                Err(e) => {
-                    tracing::warn!(%name, error = %e, "Failed to register for remote access")
-                }
-            }
-        }
     } else {
         println!("🏠 Running in single-node mode (cluster disabled)");
     }

@@ -1372,6 +1372,22 @@ fn handle_identify_event(
     swarm: &mut libp2p::Swarm<DhtBehaviour>,
     peer_book: &mut PeerBook,
 ) {
+    // A peer is announced once it has introduced itself, and on this connection it would try again
+    // only minutes later. A new one begins with it, and the peer is looked for as soon as it has no
+    // other ([`MissingPeers`]).
+    if let identify::Event::Error {
+        peer_id,
+        connection_id,
+        error,
+    } = &event
+        && peer_book
+            .get_mut(peer_id)
+            .is_some_and(|peer| !peer.announced)
+    {
+        warn!(peer = %peer_id, %error, "Peer did not introduce itself; closing the connection to begin anew");
+        swarm.close_connection(*connection_id);
+        return;
+    }
     if let identify::Event::Received {
         peer_id,
         info,

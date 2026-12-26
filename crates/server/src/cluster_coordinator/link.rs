@@ -172,6 +172,18 @@ impl LinkState {
         }
     }
 
+    /// How often the shard map was owed: more often than before means that something was decided
+    /// about the peer since.
+    fn maps_asked(&self) -> u64 {
+        self.debts[Debt::ShardMap as usize].asked
+    }
+
+    /// An exchange of shard maps begun when `asked` was its count has ended with the peer refused
+    /// and told so. Taken in while it was being told, it is owed a map again, and is not refused.
+    fn refused_in_exchange(&mut self, asked: u64) {
+        self.refused = self.maps_asked() == asked;
+    }
+
     /// Why a connected peer is not known to hold what this node holds, `None` when it is: one
     /// reason, since what fails one exchange mostly fails the next. The other debts wait for the
     /// shard map, so there is nothing to say of them while that is owed.
@@ -459,6 +471,7 @@ async fn exchange_shard_maps(
     link: &PeerLink,
 ) -> Result<(), String> {
     let peer = link.peer;
+    let asked = link.state.borrow().maps_asked();
     let refused = converse_with_coordinator(pool, peer, |remote| async move {
         let theirs = match remote.ask(&GetShardMap).await {
             Ok(map) => MergeRemoteShards {
@@ -487,7 +500,8 @@ async fn exchange_shard_maps(
     .await?
     .ok_or("its coordinator is not registered yet")?;
     if refused {
-        link.state.send_modify(|state| state.refused = true);
+        link.state
+            .send_modify(|state| state.refused_in_exchange(asked));
     }
     Ok(())
 }
@@ -753,5 +767,29 @@ mod tests {
         links.lost(peer);
         assert!(links.met(peer).is_none());
         assert_eq!(due(), [true, false, false, false]);
+    }
+
+    /// Telling a peer that it is refused takes a moment, and it can be taken in meanwhile. Noted as
+    /// refused all the same, it was given no map and no schema for as long as it stayed connected.
+    #[tokio::test]
+    async fn a_peer_taken_in_while_told_of_its_refusal_is_not_refused() {
+        let links = PeerLinks::default();
+        let peer = Uuid::new_v4();
+        let link = links.met(peer).unwrap();
+        let exchange_ends = |asked| {
+            link.state.send_modify(|state| {
+                state.refused_in_exchange(asked);
+                state.settle(Debt::ShardMap, asked);
+            });
+        };
+        let asked = link.state.borrow().maps_asked();
+        links.set_refused(peer, false);
+        links.owe(peer, Debt::ShardMap);
+        exchange_ends(asked);
+        assert!(link.state.borrow().is_due(Debt::ShardMap));
+
+        let asked = link.state.borrow().maps_asked();
+        exchange_ends(asked);
+        assert!(link.state.borrow().refused);
     }
 }

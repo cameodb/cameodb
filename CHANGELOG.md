@@ -333,6 +333,10 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
 
 ### Fixed
 
+- **A first step between two nodes that failed is tried again.** A node that could not register
+  its two addresses with its peers, with several of them not answering, was asked by no other until
+  it was started again. A peer whose introduction failed was unknown for up to five minutes, and one
+  taken in while it was being told that it was refused was sent nothing for as long as it stayed.
 - **A member that is stopping takes no new node in.** In the last moments of a stop its indexes
   are closed already, and it took a node that its cluster refuses for one of its own, and saved it.
 - **A member that lost its shard map is a member again.** Started once with clustering off, as
