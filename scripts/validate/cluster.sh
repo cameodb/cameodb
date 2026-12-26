@@ -14,7 +14,9 @@
 #               up for seconds in the middle of it too (AA16, AA17); a node started before its
 #               seeds joins once they are up
 #   moved seeds every node but the last goes away and comes back at another address: the last,
-#               alone meanwhile, looks their names up again and finds them (AA15)
+#               alone meanwhile, looks their names up again and finds them (AA15), and learns
+#               from them where a node that is no seed is now (AA25). Three times over, since who
+#               is back first decides who has to find whom
 #   storm       new-index writes and index deletes on every node at once leave every node
 #               answering — the load that once deadlocked orchestrator and coordinator mailboxes
 #               across nodes (OB19)
@@ -437,24 +439,32 @@ fi
 section "moved seeds (every node but $LAST back at another address)"
 # The nodes $LAST knows are gone, and their names lead elsewhere when they return: what it
 # looked up before is no use. Something else holds each address they had, so none comes back to it.
+MOVES=3
 address_of() {
     run_bounded 10 docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$1" 2> /dev/null
 }
-before="$(for node in "${OTHERS[@]}" "$LAST"; do address_of "$PROJECT-$node"; done)"
-compose rm -s -f "${OTHERS[@]}" > /dev/null 2>&1
-for node in "${OTHERS[@]}"; do
-    holders+=("$PROJECT-holder-$node")
-    run_bounded 60 docker run -d --rm --name "$PROJECT-holder-$node" --network "${PROJECT}_validate" \
-        -e CAMEODB_CLUSTER_ENABLED=false "$IMAGE" > /dev/null 2>&1
-done
-compose up -d "${OTHERS[@]}" > /dev/null 2>&1
-wait_nodes "${OTHER_PORTS[@]}"
 moved=0
-for node in "${OTHERS[@]}"; do
-    printf '%s\n' "$before" | grep -qx "$(address_of "$PROJECT-$node")" || moved=$((moved + 1))
+move_the_others() {
+    local before node
+    before="$(for node in "${OTHERS[@]}" "$LAST"; do address_of "$PROJECT-$node"; done)"
+    compose rm -s -f "${OTHERS[@]}" > /dev/null 2>&1
+    for node in "${OTHERS[@]}"; do
+        holders+=("$PROJECT-holder-$1-$node")
+        run_bounded 60 docker run -d --rm --name "$PROJECT-holder-$1-$node" --network "${PROJECT}_validate" \
+            -e CAMEODB_CLUSTER_ENABLED=false "$IMAGE" > /dev/null 2>&1
+    done
+    compose up -d "${OTHERS[@]}" > /dev/null 2>&1
+    wait_nodes "${OTHER_PORTS[@]}"
+    for node in "${OTHERS[@]}"; do
+        printf '%s\n' "$before" | grep -qx "$(address_of "$PROJECT-$node")" || moved=$((moved + 1))
+    done
+}
+for move in $(seq 1 "$MOVES"); do
+    move_the_others "$move"
+    check_cmd "$LAST finds them where they are now, move $move of $MOVES" probe converge "$FORM_SECS" \
+        || { collect_logs moved-seeds; break; }
 done
-check_eq "every node but $LAST has an address no node had" "$((SIZE - 1))" "$moved"
-check_cmd "$LAST finds them where they are now" probe converge "$FORM_SECS" || collect_logs moved-seeds
+check_eq "every node but $LAST had an address no node had, each time" "$((MOVES * (SIZE - 1)))" "$moved"
 run_bounded 60 docker rm -f "${holders[@]}" > /dev/null 2>&1
 holders=()
 

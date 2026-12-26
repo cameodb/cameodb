@@ -5,6 +5,7 @@
 //! swarm initialization and manages the event loop processing.
 
 pub mod behaviour;
+mod transport;
 pub mod utils;
 
 use crate::config::ClusterConfig;
@@ -12,9 +13,11 @@ use anyhow::Result;
 use behaviour::{DhtBehaviour, DhtBehaviourEvent};
 use cluster::NodeIdentity;
 use futures::StreamExt;
+use libp2p::core::Endpoint;
 use libp2p::core::Transport;
 use libp2p::core::transport::upgrade::Version;
 use libp2p::swarm::dial_opts::{DialOpts, PeerCondition};
+use libp2p::swarm::{ConnectionId, NetworkBehaviour};
 use libp2p::{
     Multiaddr, PeerId, SwarmBuilder, dns, identify,
     identity::Keypair,
@@ -31,6 +34,7 @@ use std::time::Duration;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::{select, sync::watch};
 use tracing::{debug, info, warn};
+use transport::FromNewPort;
 use uuid::Uuid;
 
 /// Concurrent substreams per peer connection: the most yamux 0.14 accepts at its default
@@ -315,6 +319,60 @@ fn name_lookup() -> Result<(dns::ResolverConfig, dns::ResolverOpts)> {
     Ok((config, options))
 }
 
+/// The swarm of `behaviour` over TCP, encrypted with `psk` when the cluster has one; without one,
+/// over QUIC as well, which cannot be wrapped in it.
+fn build_swarm(
+    keypair: Keypair,
+    behaviour: DhtBehaviour,
+    psk: Option<PreSharedKey>,
+) -> Result<libp2p::Swarm<DhtBehaviour>> {
+    // yamux 0.14 requires a connection's receive window (1 GiB, which libp2p-yamux 0.48 does
+    // not let us raise) to hold 256 KiB per stream, so 4096 is the most it accepts: 8192, the
+    // limit under yamux 0.12, panics when the connection is set up.
+    let mut yamux_config = yamux::Config::default();
+    yamux_config.set_max_num_streams(YAMUX_MAX_STREAMS);
+    let tcp = FromNewPort(tcp::tokio::Transport::new(
+        tcp::Config::default().nodelay(true),
+    ));
+    let (resolver, lookup) = name_lookup()?;
+    let connections = |config: libp2p::swarm::Config| {
+        config
+            .with_idle_connection_timeout(IDLE_CONNECTION_TIMEOUT)
+            .with_max_negotiating_inbound_streams(2048)
+    };
+
+    let builder = SwarmBuilder::with_existing_identity(keypair).with_tokio();
+    Ok(match psk {
+        Some(psk) => {
+            let pnet_config = PnetConfig::new(psk);
+            builder
+                .with_other_transport(|kp| {
+                    Ok(tcp
+                        .and_then(move |socket, _| pnet_config.handshake(socket))
+                        .upgrade(Version::V1Lazy)
+                        .authenticate(noise::Config::new(kp)?)
+                        .multiplex(yamux_config))
+                })?
+                .with_dns_config(resolver, lookup)
+                .with_behaviour(|_key| Ok(behaviour))?
+                .with_swarm_config(connections)
+                .build()
+        }
+        None => builder
+            .with_quic()
+            .with_other_transport(|kp| {
+                Ok(tcp
+                    .upgrade(Version::V1Lazy)
+                    .authenticate(noise::Config::new(kp)?)
+                    .multiplex(yamux_config))
+            })?
+            .with_dns_config(resolver, lookup)
+            .with_behaviour(|_key| Ok(behaviour))?
+            .with_swarm_config(connections)
+            .build(),
+    })
+}
+
 /// Create a production-ready libp2p swarm with custom behaviour
 async fn create_production_swarm(
     config: &ClusterConfig,
@@ -346,65 +404,16 @@ async fn create_production_swarm(
 
     info!("Created Kademlia DHT behaviour for peer discovery");
 
-    // Load pre-shared key for private network encryption, if configured.
-    // When PSK is set, we wrap TCP with PnetConfig (XSalsa20) and skip QUIC
-    // (pnet only supports TCP-based transports).
-    let cluster_psk = config.load_psk()?;
-    let names = name_lookup()?;
-
-    let mut swarm = if let Some(cluster_psk) = cluster_psk {
-        let psk = PreSharedKey::new(cluster_psk.bytes());
+    let cluster_psk = config
+        .load_psk()?
+        .map(|cluster_psk| PreSharedKey::new(cluster_psk.bytes()));
+    if let Some(psk) = &cluster_psk {
         info!(
             "Cluster PSK enabled — fingerprint: {} (QUIC disabled, TCP wrapped with XSalsa20)",
             psk.fingerprint()
         );
-        let pnet_config = PnetConfig::new(psk);
-
-        // yamux 0.14 requires a connection's receive window (1 GiB, which libp2p-yamux 0.48 does
-        // not let us raise) to hold 256 KiB per stream, so 4096 is the most it accepts: 8192, the
-        // limit under yamux 0.12, panics when the connection is set up.
-        let mut yamux_config = yamux::Config::default();
-        yamux_config.set_max_num_streams(YAMUX_MAX_STREAMS);
-
-        SwarmBuilder::with_existing_identity(keypair)
-            .with_tokio()
-            .with_other_transport(|kp| {
-                let tcp_transport =
-                    tcp::tokio::Transport::new(tcp::Config::default().nodelay(true))
-                        .and_then(move |socket, _| pnet_config.handshake(socket));
-                Ok(tcp_transport
-                    .upgrade(Version::V1Lazy)
-                    .authenticate(noise::Config::new(kp)?)
-                    .multiplex(yamux_config.clone()))
-            })?
-            .with_dns_config(names.0, names.1)
-            .with_behaviour(|_key| Ok(behaviour))?
-            .with_swarm_config(|c| {
-                c.with_idle_connection_timeout(IDLE_CONNECTION_TIMEOUT)
-                    .with_max_negotiating_inbound_streams(2048)
-            })
-            .build()
-    } else {
-        SwarmBuilder::with_existing_identity(keypair)
-            .with_tokio()
-            .with_tcp(
-                tcp::Config::default().nodelay(true),
-                noise::Config::new,
-                || {
-                    let mut config = yamux::Config::default();
-                    config.set_max_num_streams(YAMUX_MAX_STREAMS);
-                    config
-                },
-            )?
-            .with_quic()
-            .with_dns_config(names.0, names.1)
-            .with_behaviour(|_key| Ok(behaviour))?
-            .with_swarm_config(|c| {
-                c.with_idle_connection_timeout(IDLE_CONNECTION_TIMEOUT)
-                    .with_max_negotiating_inbound_streams(2048)
-            })
-            .build()
-    };
+    }
+    let mut swarm = build_swarm(keypair, behaviour, cluster_psk)?;
 
     // Initialize Kameo remote registry so remote actors can be registered/looked up.
     swarm.behaviour_mut().kameo.init_global();
@@ -678,7 +687,7 @@ fn launch_swarm_runtime(
         let mut metrics = SwarmRuntimeMetrics::default();
         let mut peer_book = PeerBook::default();
         let mut redial = SeedRedial::new(seeds);
-        let mut lost = LostPeerRedial::default();
+        let mut missing = MissingPeers::default();
 
         loop {
             select! {
@@ -691,12 +700,12 @@ fn launch_swarm_runtime(
                 Some(SwarmCommand::RedialSeeds) = cmd_rx.recv() => redial.check_now(),
                 event = swarm.select_next_some() => {
                     metrics.total_events += 1;
-                    lost.observe(&event);
+                    missing.observe(&event, &mut swarm);
                     redial.observe(&event, &swarm);
                     handle_swarm_event(event, &mut metrics, &event_tx, &mut swarm, &mut peer_book);
                 }
-                _ = tokio::time::sleep_until(lost.next_due()), if lost.has_peers() => {
-                    lost.redial_due(&mut swarm);
+                _ = tokio::time::sleep_until(missing.next_due()), if missing.has_peers() => {
+                    missing.step_due(&mut swarm);
                 }
                 () = until(redial.due) => redial.check(&mut swarm, &mut metrics),
             }
@@ -736,6 +745,8 @@ const LISTEN_ADDRESS_WAIT: Duration = Duration::from_secs(5);
 const SEED_REDIAL_FIRST: Duration = Duration::from_secs(1);
 /// Longest wait between redials of a node that stays cut off.
 const SEED_REDIAL_MAX: Duration = Duration::from_secs(30);
+/// First wait before the answers of a lookup are read, doubled until it ends.
+const ANSWER_FIRST: Duration = Duration::from_millis(50);
 
 /// Redials the seeds while the node has no peer at all.
 ///
@@ -745,14 +756,9 @@ const SEED_REDIAL_MAX: Duration = Duration::from_secs(30);
 /// connected peer is enough for Kademlia to find the rest, and dialing a seed by address alone
 /// while connected to it would open a duplicate connection.
 ///
-/// From a fresh port, never the listening one that libp2p dials from by default. Two nodes started
-/// together dial each other at once, between the same two listening ports, and when those dials
-/// collide the system holds that pair of addresses for a while. macOS then refuses each redial
-/// over it with "address already in use", which libp2p does not take as a reason to try another
-/// port, and both nodes redial in step: they stayed apart for over a minute.
-///
 /// Nothing is due while a peer is connected: the start and the loss of the last peer set the first
-/// check, and one that finds a peer sets no other.
+/// check, and a connection ends them, with the wait they had grown to. Kept over it, a node that had
+/// been alone for a while and lost its peers again soon after waited 30 s before it tried (AA25).
 struct SeedRedial {
     seeds: Vec<Multiaddr>,
     backoff: Duration,
@@ -782,19 +788,21 @@ impl SeedRedial {
         self.check_in(Duration::ZERO);
     }
 
-    /// The last connection to the last peer closed. A check already due stands, with its backoff.
+    /// Take note of a connection made, and of the last one to the last peer closed.
     fn observe(
         &mut self,
         event: &SwarmEvent<DhtBehaviourEvent>,
         swarm: &libp2p::Swarm<DhtBehaviour>,
     ) {
-        if let SwarmEvent::ConnectionClosed {
-            num_established: 0, ..
-        } = event
-            && self.due.is_none()
-            && swarm.connected_peers().next().is_none()
-        {
-            self.check_in(SEED_REDIAL_FIRST);
+        match event {
+            SwarmEvent::ConnectionEstablished { .. } => {
+                self.backoff = SEED_REDIAL_FIRST;
+                self.due = None;
+            }
+            SwarmEvent::ConnectionClosed {
+                num_established: 0, ..
+            } if swarm.connected_peers().next().is_none() => self.check_in(SEED_REDIAL_FIRST),
+            _ => {}
         }
     }
 
@@ -804,7 +812,6 @@ impl SeedRedial {
         metrics: &mut SwarmRuntimeMetrics,
     ) {
         if swarm.connected_peers().next().is_some() {
-            self.backoff = SEED_REDIAL_FIRST;
             self.due = None;
             return;
         }
@@ -814,11 +821,7 @@ impl SeedRedial {
             "No connected peers; redialing seed nodes"
         );
         for addr in &self.seeds {
-            let opts = DialOpts::unknown_peer_id()
-                .address(addr.clone())
-                .allocate_new_port()
-                .build();
-            if let Err(e) = swarm.dial(opts) {
+            if let Err(e) = swarm.dial(addr.clone()) {
                 debug!("Seed redial to {} not started: {}", addr, e);
             }
         }
@@ -830,20 +833,138 @@ impl SeedRedial {
     }
 }
 
-/// Redials peers this node has lost, until a connection to each is back.
+/// Finds the peers this node is not connected to and should be, until a connection to each is there:
+/// those it has lost, and those it heard of from another peer and could not reach.
 ///
-/// The seed redial covers a node with no peers at all. A node that loses one peer and keeps
-/// another — the lost one frozen, or cut off from this node alone — has nothing that dials it
-/// again: seeds are not redialed while any peer is connected, and Kademlia raises no event for a
-/// peer it already knows. Dialed by peer id, so Kademlia supplies the addresses it holds, and
-/// only when not connected or dialing, so a dial left hanging on a frozen peer is not stacked on:
-/// it completes when the peer resumes. From a fresh port, as [`SeedRedial`] does and why.
+/// The seed redial covers a node with no peers at all. For a node that has one and lacks another —
+/// frozen, moved, or cut off from this node alone — nothing else tries again: seeds are not redialed
+/// while any peer is connected, and Kademlia dials a peer once in a lookup and leaves it at that.
+///
+/// A try asks the connected peers where the missing one is, since it may be at an address this node
+/// has never seen, and dials what they answer. A lookup that ends without a connection is followed
+/// by a dial where the peer last was, as is a try with nobody to ask. Tries wait longer and longer,
+/// and begin anew at once when any peer introduces itself: it may be the one that knows (AA25).
 #[derive(Default)]
-struct LostPeerRedial {
-    peers: HashMap<PeerId, (Duration, tokio::time::Instant)>,
+struct MissingPeers {
+    peers: HashMap<PeerId, MissingPeer>,
 }
 
-impl LostPeerRedial {
+struct MissingPeer {
+    /// Where it last was, once it has been taken out of the routing table.
+    last_at: Vec<Multiaddr>,
+    /// The wait after this try.
+    backoff: Duration,
+    /// When to try again; while a lookup is under way, when to read its answers.
+    due: tokio::time::Instant,
+    lookup: Option<Lookup>,
+}
+
+/// A lookup under way.
+struct Lookup {
+    id: kad::QueryId,
+    /// The wait until its answers are read again.
+    wait: Duration,
+    /// Answered addresses that were dialed.
+    dialed: Vec<Multiaddr>,
+}
+
+impl MissingPeer {
+    fn new() -> Self {
+        Self {
+            last_at: Vec::new(),
+            backoff: SEED_REDIAL_FIRST,
+            due: tokio::time::Instant::now() + SEED_REDIAL_FIRST,
+            lookup: None,
+        }
+    }
+
+    /// The next step for `peer`, which is due.
+    fn step(&mut self, peer: PeerId, swarm: &mut libp2p::Swarm<DhtBehaviour>) {
+        if self.lookup.is_some() {
+            self.dial_answers(peer, swarm);
+        } else if swarm.connected_peers().next().is_some() {
+            self.look_up(peer, swarm);
+        } else {
+            self.dial_last(peer, swarm);
+        }
+    }
+
+    /// Ask the connected peers where `peer` is.
+    ///
+    /// It is taken out of the routing table first. A lookup begins with the peers in the table, so
+    /// it tried this one at its old address before anyone had answered, and then had no use for
+    /// the new address it was told: two nodes stayed apart until libp2p's own refresh, five
+    /// minutes later.
+    fn look_up(&mut self, peer: PeerId, swarm: &mut libp2p::Swarm<DhtBehaviour>) {
+        let kademlia = &mut swarm.behaviour_mut().kademlia;
+        if let Some(entry) = kademlia.remove_peer(&peer) {
+            self.last_at = entry.node.value.into_vec();
+        }
+        debug!(%peer, "Asking the connected peers where a missing one is");
+        self.lookup = Some(Lookup {
+            id: kademlia.get_closest_peers(peer),
+            wait: ANSWER_FIRST,
+            dialed: Vec::new(),
+        });
+        self.due = tokio::time::Instant::now() + ANSWER_FIRST;
+    }
+
+    /// Dial the addresses answered so far that are news.
+    ///
+    /// Kademlia dials an answer itself, but not while another dial of the peer is under way, and
+    /// one to a machine that is gone hangs for ten seconds. This one goes beside it.
+    fn dial_answers(&mut self, peer: PeerId, swarm: &mut libp2p::Swarm<DhtBehaviour>) {
+        let Some(lookup) = &mut self.lookup else {
+            return;
+        };
+        // What a lookup has been told, it hands to whoever dials the peer, and no event says it.
+        let answers = swarm
+            .behaviour_mut()
+            .kademlia
+            .handle_pending_outbound_connection(
+                ConnectionId::new_unchecked(0),
+                Some(peer),
+                &[],
+                Endpoint::Dialer,
+            );
+        let mut news = answers.unwrap_or_default();
+        news.retain(|at| !self.last_at.contains(at) && !lookup.dialed.contains(at));
+        lookup.wait = (lookup.wait * 2).min(SEED_REDIAL_MAX);
+        self.due = tokio::time::Instant::now() + lookup.wait;
+        if news.is_empty() {
+            return;
+        }
+        debug!(%peer, addresses = ?news, "Dialing a missing peer where another says it is");
+        lookup.dialed.extend(news.iter().cloned());
+        let opts = DialOpts::peer_id(peer)
+            .condition(PeerCondition::Disconnected)
+            .addresses(news)
+            .build();
+        if let Err(e) = swarm.dial(opts) {
+            debug!(%peer, error = %e, "Dial of a missing peer not started");
+        }
+    }
+
+    /// Dial `peer` where it last was, and wait for the next try. Only when no dial of it is under
+    /// way, so one left hanging on a frozen peer is not stacked on: it completes when the peer
+    /// resumes.
+    fn dial_last(&mut self, peer: PeerId, swarm: &mut libp2p::Swarm<DhtBehaviour>) {
+        self.lookup = None;
+        self.due = tokio::time::Instant::now() + self.backoff;
+        self.backoff = (self.backoff * 2).min(SEED_REDIAL_MAX);
+        let opts = DialOpts::peer_id(peer)
+            .condition(PeerCondition::DisconnectedAndNotDialing)
+            .addresses(self.last_at.clone())
+            .extend_addresses_through_behaviour()
+            .build();
+        match swarm.dial(opts) {
+            Ok(()) => debug!(%peer, "Dialing a missing peer where it last was"),
+            Err(e) => debug!(%peer, error = %e, "Dial of a missing peer not started"),
+        }
+    }
+}
+
+impl MissingPeers {
     fn has_peers(&self) -> bool {
         !self.peers.is_empty()
     }
@@ -851,53 +972,67 @@ impl LostPeerRedial {
     fn next_due(&self) -> tokio::time::Instant {
         self.peers
             .values()
-            .map(|(_, due)| *due)
+            .map(|missing| missing.due)
             .min()
             .unwrap_or_else(|| tokio::time::Instant::now() + SEED_REDIAL_MAX)
     }
 
-    /// Start tracking a peer whose last connection closed; stop once one is established.
-    fn observe(&mut self, event: &SwarmEvent<DhtBehaviourEvent>) {
+    /// Take note of what makes a peer missing, what brings it back, and what is a reason to try
+    /// again now.
+    fn observe(
+        &mut self,
+        event: &SwarmEvent<DhtBehaviourEvent>,
+        swarm: &mut libp2p::Swarm<DhtBehaviour>,
+    ) {
         match event {
             SwarmEvent::ConnectionClosed {
                 peer_id,
                 num_established: 0,
                 ..
             } => {
-                self.peers.insert(
-                    *peer_id,
-                    (
-                        SEED_REDIAL_FIRST,
-                        tokio::time::Instant::now() + SEED_REDIAL_FIRST,
-                    ),
-                );
+                self.peers.insert(*peer_id, MissingPeer::new());
+            }
+            SwarmEvent::OutgoingConnectionError {
+                peer_id: Some(peer),
+                ..
+            } if !swarm.is_connected(peer) => {
+                self.peers.entry(*peer).or_insert_with(MissingPeer::new);
             }
             SwarmEvent::ConnectionEstablished { peer_id, .. } => {
                 self.peers.remove(peer_id);
+            }
+            // Due rather than asked here: the peer is in the routing table, and so among those
+            // asked, once this event has been handled.
+            SwarmEvent::Behaviour(DhtBehaviourEvent::Identify(identify::Event::Received {
+                ..
+            })) => {
+                for missing in self.peers.values_mut() {
+                    missing.lookup = None;
+                    missing.backoff = SEED_REDIAL_FIRST;
+                    missing.due = tokio::time::Instant::now();
+                }
+            }
+            SwarmEvent::Behaviour(DhtBehaviourEvent::Kademlia(
+                kad::Event::OutboundQueryProgressed { id, .. },
+            )) => {
+                let ended = |missing: &MissingPeer| {
+                    let lookup = missing.lookup.as_ref();
+                    lookup.is_some_and(|lookup| lookup.id == *id)
+                };
+                let mut peers = self.peers.iter_mut();
+                if let Some((peer, missing)) = peers.find(|(_, missing)| ended(missing)) {
+                    missing.dial_last(*peer, swarm);
+                }
             }
             _ => {}
         }
     }
 
-    fn redial_due(&mut self, swarm: &mut libp2p::Swarm<DhtBehaviour>) {
+    /// The next step for each peer that is due.
+    fn step_due(&mut self, swarm: &mut libp2p::Swarm<DhtBehaviour>) {
         let now = tokio::time::Instant::now();
-        for (peer, (backoff, due)) in self.peers.iter_mut() {
-            if *due > now {
-                continue;
-            }
-            if swarm.is_connected(peer) {
-                continue;
-            }
-            let opts = DialOpts::peer_id(*peer)
-                .condition(PeerCondition::DisconnectedAndNotDialing)
-                .allocate_new_port()
-                .build();
-            match swarm.dial(opts) {
-                Ok(()) => debug!(%peer, next_in_secs = backoff.as_secs(), "Redialing lost peer"),
-                Err(e) => debug!(%peer, error = %e, "Lost-peer redial not started"),
-            }
-            *due = now + *backoff;
-            *backoff = (*backoff * 2).min(SEED_REDIAL_MAX);
+        for (peer, missing) in self.peers.iter_mut().filter(|(_, m)| m.due <= now) {
+            missing.step(*peer, swarm);
         }
     }
 }
@@ -1294,65 +1429,49 @@ mod tests {
         assert_eq!(first_key.public(), again_key.public());
     }
 
-    /// Redials leave from a port of their own: the listening port, where a plain dial starts, can
-    /// be refused for the pair of addresses it makes with the peer's.
+    /// No dial leaves from the listening port, whoever makes it. Two nodes that dial each other
+    /// from there at the same moment make one connection of it, on which both are the caller: the
+    /// handshake fails on both, and clusters of four did not form for it (AA25).
     #[tokio::test]
-    async fn redials_do_not_leave_from_the_listening_port() {
-        /// The port the next connection to `seed` comes from, with `swarm` driven meanwhile.
-        async fn dialed_from(
-            swarm: &mut libp2p::Swarm<DhtBehaviour>,
-            seed: &tokio::net::TcpListener,
-        ) -> u16 {
-            let accepted = async {
+    async fn no_dial_leaves_from_the_listening_port() {
+        for psk in [None, Some(PreSharedKey::new([7; 32]))] {
+            let (mut here, mut there) = (dht_swarm_with(psk), dht_swarm_with(psk));
+            let mut listening = Vec::new();
+            for swarm in [&mut here, &mut there] {
+                listen(swarm, "/ip4/127.0.0.1/tcp/0".parse().unwrap())
+                    .await
+                    .expect("listen");
+                listening.push(swarm.listeners().next().expect("an address").clone());
+            }
+            there.dial(listening[0].clone()).expect("dial");
+            let dialed_from = async {
                 loop {
                     select! {
-                        accepted = seed.accept() => break accepted.expect("accept").1.port(),
-                        _ = swarm.select_next_some() => {}
+                        event = here.select_next_some() => {
+                            if let SwarmEvent::IncomingConnection { send_back_addr, .. } = event {
+                                break send_back_addr;
+                            }
+                        }
+                        _ = there.select_next_some() => {}
                     }
                 }
             };
-            tokio::time::timeout(Duration::from_secs(10), accepted)
+            let from = tokio::time::timeout(Duration::from_secs(10), dialed_from)
                 .await
-                .expect("the seed is dialed")
+                .expect("dialed");
+            assert_ne!(from, listening[1], "from the port it listens on");
         }
-
-        let mut swarm = dht_swarm();
-        listen(&mut swarm, "/ip4/127.0.0.1/tcp/0".parse().unwrap())
-            .await
-            .expect("listen");
-        let own = swarm
-            .listeners()
-            .flat_map(|address| address.iter())
-            .find_map(|part| match part {
-                libp2p::multiaddr::Protocol::Tcp(port) => Some(port),
-                _ => None,
-            })
-            .expect("a TCP port");
-        // Accepts and never answers, so the swarm stays without a peer.
-        let seed = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("seed");
-        let addr: Multiaddr = format!("/ip4/127.0.0.1/tcp/{}", seed.local_addr().unwrap().port())
-            .parse()
-            .unwrap();
-
-        swarm.dial(addr.clone()).expect("dial");
-        assert_eq!(dialed_from(&mut swarm, &seed).await, own, "a plain dial");
-
-        SeedRedial::new(vec![addr.clone()]).check(&mut swarm, &mut SwarmRuntimeMetrics::default());
-        assert_ne!(dialed_from(&mut swarm, &seed).await, own, "a seed redial");
-
-        let peer = PeerId::random();
-        swarm.behaviour_mut().kademlia.add_address(&peer, addr);
-        let mut lost = LostPeerRedial::default();
-        lost.peers
-            .insert(peer, (SEED_REDIAL_FIRST, tokio::time::Instant::now()));
-        lost.redial_due(&mut swarm);
-        assert_ne!(dialed_from(&mut swarm, &seed).await, own, "a lost peer's");
     }
 
     fn dht_swarm() -> libp2p::Swarm<DhtBehaviour> {
-        let keypair = Keypair::generate_ed25519();
+        dht_swarm_with(None)
+    }
+
+    fn dht_swarm_with(psk: Option<PreSharedKey>) -> libp2p::Swarm<DhtBehaviour> {
+        dht_swarm_of(Keypair::generate_ed25519(), psk)
+    }
+
+    fn dht_swarm_of(keypair: Keypair, psk: Option<PreSharedKey>) -> libp2p::Swarm<DhtBehaviour> {
         let behaviour = DhtBehaviour::new(
             PeerId::from(keypair.public()),
             Some(libp2p::kad::Mode::Server),
@@ -1361,17 +1480,7 @@ mod tests {
             5,
         )
         .expect("behaviour");
-        SwarmBuilder::with_existing_identity(keypair)
-            .with_tokio()
-            .with_tcp(
-                tcp::Config::default(),
-                noise::Config::new,
-                yamux::Config::default,
-            )
-            .expect("transport")
-            .with_behaviour(|_| Ok(behaviour))
-            .expect("swarm")
-            .build()
+        build_swarm(keypair, behaviour, psk).expect("swarm")
     }
 
     /// A node dials its seeds once its own listener has an address: identify tells a peer the
@@ -1449,6 +1558,7 @@ mod tests {
         assert!(redial.due.is_some(), "the start sets the first");
         redial.check(&mut here, &mut metrics);
         assert!(redial.due.is_some(), "alone, it is tried again");
+        assert!(redial.backoff > SEED_REDIAL_FIRST, "and waits longer");
 
         let there_peer = *there.local_peer_id();
         let met_and_lost = async {
@@ -1458,7 +1568,6 @@ mod tests {
                         redial.observe(&event, &here);
                         match event {
                             SwarmEvent::ConnectionEstablished { .. } => {
-                                redial.check(&mut here, &mut metrics);
                                 assert_eq!(redial.due, None, "a peer is connected");
                                 here.disconnect_peer_id(there_peer).expect("connected");
                             }
@@ -1473,8 +1582,190 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(10), met_and_lost)
             .await
             .expect("met and lost");
-        assert!(redial.due.is_some(), "the last peer is gone");
+        let due = redial.due.expect("the last peer is gone");
+        assert!(due <= tokio::time::Instant::now() + SEED_REDIAL_FIRST);
         assert_eq!(redial.backoff, SEED_REDIAL_FIRST);
+    }
+
+    /// A node as it runs.
+    struct Running {
+        runtime: SwarmRuntimeHandle,
+        events: UnboundedReceiver<CoordinatorEvent>,
+        at: Multiaddr,
+    }
+
+    impl Running {
+        async fn start(key: &Keypair, at: &str, seeds: &[&Multiaddr]) -> Self {
+            let mut swarm = dht_swarm_of(key.clone(), None);
+            listen(&mut swarm, at.parse().unwrap())
+                .await
+                .expect("listen");
+            let at = swarm.listeners().next().expect("an address").clone();
+            let seeds: Vec<Multiaddr> = seeds.iter().copied().cloned().collect();
+            for seed in &seeds {
+                swarm.dial(seed.clone()).expect("dial");
+            }
+            let (event_tx, events) = unbounded_channel();
+            let (cmd_tx, cmd_rx) = unbounded_channel();
+            let runtime = launch_swarm_runtime(swarm, event_tx, cmd_rx, cmd_tx, seeds);
+            Self {
+                runtime,
+                events,
+                at,
+            }
+        }
+
+        async fn stop(self) {
+            self.runtime.shutdown().expect("running");
+            let wait = Duration::from_secs(5);
+            self.runtime.wait_for_shutdown(wait).await.expect("stopped");
+        }
+
+        async fn meets(&mut self, peer: &Keypair) {
+            let peer = node_of(&PeerId::from(peer.public()));
+            let met = async {
+                while !matches!(
+                    self.events.recv().await.expect("running"),
+                    CoordinatorEvent::PeerDiscovered { node_id, .. } if node_id == peer
+                ) {}
+            };
+            let met = tokio::time::timeout(Duration::from_secs(10), met).await;
+            assert!(met.is_ok(), "{peer} not met");
+        }
+    }
+
+    /// A seed, a node back at a new address that has met it, and one that has the other only where
+    /// it was: that one's swarm, the peer to find, and the two that run.
+    async fn one_that_stayed() -> (libp2p::Swarm<DhtBehaviour>, PeerId, [Running; 2]) {
+        const ANY: &str = "/ip4/127.0.0.1/tcp/0";
+        let moved_key = Keypair::generate_ed25519();
+        let mut seed = Running::start(&Keypair::generate_ed25519(), ANY, &[]).await;
+        let moved = Running::start(&moved_key, ANY, &[&seed.at]).await;
+        seed.meets(&moved_key).await;
+        // Until it has asked the seed who else there is: it is not to find the third by itself.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+
+        let mut stayed = dht_swarm();
+        let gone = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let left = format!("/ip4/127.0.0.1/tcp/{}", gone.local_addr().unwrap().port());
+        drop(gone);
+        let moved_peer = PeerId::from(moved_key.public());
+        let kademlia = &mut stayed.behaviour_mut().kademlia;
+        kademlia.add_address(&moved_peer, left.parse().unwrap());
+        (stayed, moved_peer, [seed, moved])
+    }
+
+    /// The peer and address of an introduction.
+    fn introduced(event: &SwarmEvent<DhtBehaviourEvent>) -> Option<(PeerId, Multiaddr)> {
+        match event {
+            SwarmEvent::Behaviour(DhtBehaviourEvent::Identify(identify::Event::Received {
+                peer_id,
+                info,
+                ..
+            })) => Some((*peer_id, info.listen_addrs[0].clone())),
+            _ => None,
+        }
+    }
+
+    /// One lookup is enough to reach a peer that the routing table still has at the address it left:
+    /// what another peer answers is dialed.
+    #[tokio::test]
+    async fn a_lookup_goes_by_the_answer_and_not_by_the_routing_table() {
+        let (mut stayed, moved, [seed, other]) = one_that_stayed().await;
+        stayed.dial(seed.at.clone()).expect("dial");
+        let found = async {
+            loop {
+                let event = stayed.select_next_some().await;
+                if let SwarmEvent::ConnectionEstablished { peer_id, .. } = event
+                    && peer_id == moved
+                {
+                    break;
+                }
+                if let Some((peer, at)) = introduced(&event)
+                    && peer != moved
+                {
+                    stayed.behaviour_mut().kademlia.add_address(&peer, at);
+                    MissingPeer::new().look_up(moved, &mut stayed);
+                }
+            }
+        };
+        let done = tokio::time::timeout(Duration::from_secs(5), found).await;
+        assert!(done.is_ok(), "not dialed where the seed said it is");
+        tokio::join!(seed.stop(), other.stop());
+    }
+
+    /// A dial that hangs, as one to a machine that is gone does, keeps nobody from the address
+    /// another peer answered.
+    #[tokio::test]
+    async fn a_dial_that_hangs_is_not_waited_for() {
+        let (mut stayed, moved, [seed, other]) = one_that_stayed().await;
+        // Takes the connection and never says a word.
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = format!("/ip4/127.0.0.1/tcp/{}", silent.local_addr().unwrap().port());
+        let hanging = DialOpts::peer_id(moved)
+            .addresses(vec![at.parse().unwrap()])
+            .build();
+        stayed.dial(hanging).expect("dial");
+        stayed.dial(seed.at.clone()).expect("dial");
+
+        let mut missing = MissingPeers::default();
+        missing.peers.insert(moved, MissingPeer::new());
+        let found = async {
+            while missing.has_peers() {
+                select! {
+                    event = stayed.select_next_some() => {
+                        missing.observe(&event, &mut stayed);
+                        if let Some((peer, at)) = introduced(&event) {
+                            stayed.behaviour_mut().kademlia.add_address(&peer, at);
+                        }
+                    }
+                    _ = tokio::time::sleep_until(missing.next_due()) => {
+                        missing.step_due(&mut stayed);
+                    }
+                }
+            }
+        };
+        let done = tokio::time::timeout(Duration::from_secs(5), found).await;
+        assert!(done.is_ok(), "waited for the dial that hangs");
+        tokio::join!(seed.stop(), other.stop());
+    }
+
+    /// A peer that could not be reached is missing from then on, met before or not; a peer that
+    /// introduces itself is asked for it at once, and it is no longer missing once connected.
+    #[tokio::test]
+    async fn a_peer_that_was_not_reached_is_looked_for_until_it_is() {
+        let (mut stayed, moved, [seed, other]) = one_that_stayed().await;
+        let mut missing = MissingPeers::default();
+        stayed.dial(moved).expect("dial where it was");
+        let found = async {
+            let mut asked = false;
+            loop {
+                let event = stayed.select_next_some().await;
+                missing.observe(&event, &mut stayed);
+                if let SwarmEvent::OutgoingConnectionError { .. } = event
+                    && !asked
+                {
+                    let wait = missing.peers[&moved].due - tokio::time::Instant::now();
+                    assert!(wait > SEED_REDIAL_FIRST / 2, "tried again in {wait:?}");
+                    stayed.dial(seed.at.clone()).expect("dial");
+                }
+                if let Some((peer, at)) = introduced(&event)
+                    && peer != moved
+                {
+                    stayed.behaviour_mut().kademlia.add_address(&peer, at);
+                    missing.step_due(&mut stayed);
+                    assert!(missing.peers[&moved].lookup.is_some(), "asked at once");
+                    asked = true;
+                }
+                if !missing.has_peers() && asked {
+                    break;
+                }
+            }
+        };
+        let done = tokio::time::timeout(Duration::from_secs(5), found).await;
+        assert!(done.is_ok(), "still missing");
+        assert!(stayed.is_connected(&moved));
+        tokio::join!(seed.stop(), other.stop());
     }
 
     /// Who a peer is comes from its connection, under the id the peer gave itself from its key. It
@@ -1494,11 +1785,7 @@ mod tests {
         let mut peer_book = PeerBook::default();
         // Two connections, as when two nodes dial each other at once: two introductions.
         for _ in 0..2 {
-            let dial = DialOpts::unknown_peer_id()
-                .address(at.clone())
-                .allocate_new_port()
-                .build();
-            there.dial(dial).expect("dial");
+            there.dial(at.clone()).expect("dial");
         }
         let there_peer = *there.local_peer_id();
         let mut introductions = 0;

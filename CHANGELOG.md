@@ -513,6 +513,15 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
   keys answered `503`. The member that refuses now tells the others, which leave the node out as well.
   Clusters with a declared index, or with more than a few documents, were not exposed.
   Members still on 0.3 do as before until they are upgraded.
+- **Members of a cluster find each other in every case.** Two members could stay apart for up to five
+  minutes, each connected to the others: no index could be created meanwhile (`503`), and each answered `503`
+  for the keys of the other. It happened when nodes were started together, now and then with four or more, as
+  each dialed the other at the same moment; and about every second time in a cluster of four when several
+  members came back at new addresses at once, since the one that had stayed did not use the address its seeds
+  told it. A member now looks for one it lacks until it is connected. And a node that met its cluster after a
+  while alone and lost it again soon after tries again within a second, not after up to 30.
+- **Connections between members leave from a port of their own,** no longer from the cluster port: a
+  firewall that lets members' traffic through by its *source* port has to go by the destination.
 - **A delete by query judges its limit on a whole count.** A shard or a node that could not count was
   left out of the sum compared with `max_docs`, and the delete still went ahead, to a node only slow to count
   as well. It is refused now with `503` and `"code": "delete_count_incomplete"`, naming what is missing, and

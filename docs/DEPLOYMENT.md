@@ -204,7 +204,8 @@ one is refused while the cluster holds an index; see above).
    the directory, names the old host, and the start is refused until it is removed. With step 1 certain,
    run `sudo -u cameodb cameodb unlock <path>` for each data path; see
    [One process per data directory](#one-process-per-data-directory).
-5. **Start it.** It dials its seeds; the members learn its new address from that connection, and
+5. **Start it.** It dials its seeds; the members learn its new address from that connection, one that was
+   itself away meanwhile from any member that has it, and
    their node registry, and the snapshot they keep of it, takes the new address. Check
    `/_cluster/health` on every node: `connected_nodes` and `total_nodes` as before the failure
    (the node is counted once, under its new address), and `cluster_total_shards` unchanged.
