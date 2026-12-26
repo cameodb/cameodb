@@ -1028,9 +1028,13 @@ def cmd_alike(seconds):
     pass on stays different, and only a comparison from outside finds it.
 
     An index some nodes do not hold is no difference: a node takes one with its first share of it,
-    or the first lookup. One named gone* every node held, and its drop is made on all or on none."""
+    or the first lookup. One named gone* every node held, and its drop is made on all or on none.
+
+    What fails is a look begun after `seconds`. With thousands of schemas to read, one look takes
+    longer than that, and begins with a listing from before the last changes were through."""
     started = time.time()
     while True:
+        begun = time.time() - started
         whole, ring = ring_view()
         nodes = {node: held_by(node) for node in NODES}
         unlike = [] if whole else ["the ring: " + "; ".join(ring)]
@@ -1055,10 +1059,10 @@ def cmd_alike(seconds):
             print(f"the ring, the cluster's ID, {len(names)} schemas and the edits are the same on every node "
                   f"({took:.1f}s)")
             return 0
-        if took >= seconds:
+        if begun >= seconds:
             for line in unlike[:10]:
                 print(f"  {line}")
-            print(f"{len(unlike)} differences after {took:.0f}s")
+            print(f"{len(unlike)} differences {begun:.0f}s after the changes")
             return 1
         time.sleep(0.5)
 
