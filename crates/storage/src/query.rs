@@ -12,7 +12,7 @@ use tantivy::schema::Field;
 
 use crate::lexer::{Leaf, Lexer, Piece};
 use crate::nesting::{check_depth, check_rewritten_depth, is_foreign_space, parse_lenient};
-use crate::query_build::{complete_exclusions, excludes_only};
+use crate::query_build::{alternatives, complete_exclusions, excludes_only};
 
 /// Write the space between a query's clauses, names and values as the grammar reads it. Text of the
 /// caller's own, a phrase or a pattern, keeps what it holds.
@@ -859,7 +859,7 @@ fn screen_trigram_leaf(
     trigram_fields: &[String],
     notes: &mut Vec<String>,
 ) -> Result<Option<tantivy::query_grammar::UserInputAst>, tantivy::query_grammar::UserInputLeaf> {
-    use tantivy::query_grammar::{Delimiter, Occur, UserInputAst, UserInputLeaf, UserInputLiteral};
+    use tantivy::query_grammar::{UserInputAst, UserInputLeaf};
     let is_trigram = |field: &Option<String>| {
         field
             .as_deref()
@@ -897,31 +897,14 @@ fn screen_trigram_leaf(
             )))))
         }
         UserInputLeaf::Set { field, elements } if is_trigram(&field) => {
-            let name = field.clone().unwrap_or_default();
-            let either: Vec<_> = elements
+            let name = field.as_deref().unwrap_or_default();
+            let (long, too_short): (Vec<String>, Vec<String>) = elements
                 .into_iter()
-                .filter(|value| {
-                    let long_enough = value.chars().count() >= TRIGRAM_WIDTH;
-                    if !long_enough {
-                        push_note(notes, short(&name, value));
-                    }
-                    long_enough
-                })
-                .map(|value| {
-                    let literal = UserInputLiteral {
-                        field_name: field.clone(),
-                        phrase: value,
-                        delimiter: Delimiter::DoubleQuotes,
-                        slop: 0,
-                        prefix: false,
-                    };
-                    (
-                        Some(Occur::Should),
-                        UserInputAst::Leaf(Box::new(UserInputLeaf::Literal(literal))),
-                    )
-                })
-                .collect();
-            Ok((!either.is_empty()).then_some(UserInputAst::Clause(either)))
+                .partition(|value| value.chars().count() >= TRIGRAM_WIDTH);
+            for value in &too_short {
+                push_note(notes, short(name, value));
+            }
+            Ok((!long.is_empty()).then(|| UserInputAst::Clause(alternatives(field, long))))
         }
         UserInputLeaf::Range { field, .. } if is_trigram(&field) => {
             let field = field.unwrap_or_default();

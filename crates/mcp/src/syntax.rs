@@ -406,7 +406,9 @@ pub const OPERATORS: &[Operator] = &[
             Caveat::all(
                 "Ranges and comparisons at a path run from the field's fast column, which a json \
                  field with paths has unless it was declared `fast: false`; without one the \
-                 clause is dropped and reported. The field itself takes no range.",
+                 clause is dropped and reported. Numbers compare with numbers, timestamps with \
+                 any date form, `cells.when:>2024-06-01`, and strings by their text. The field \
+                 itself takes no range.",
             ),
             Caveat::all(
                 "A key holding a dot is written escaped, `cells.k8s\\.node:n1`, unless the field \

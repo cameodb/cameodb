@@ -43,6 +43,7 @@ pub mod doc_codec;
 mod ghost_fn;
 pub mod grep;
 mod index_state;
+mod json_range;
 mod json_sort;
 mod layout;
 mod leading_wildcard;

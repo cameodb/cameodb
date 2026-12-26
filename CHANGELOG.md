@@ -372,6 +372,10 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
   was left out without a note. On an index with a json field, a clause on a field the index does not
   have was reported as dropped and still counted, so a search with it found nothing. Each is dropped
   and named now. An `IN` set runs with the values its field can hold and names the others.
+- **A range at a path of a json field compares every kind of value.** `cells.amount:[1 TO 2.5]`, a full
+  timestamp beside a date and `cells.paid:>false` were a `500`. `cells.amount:>2.5` found 2 where the
+  values are whole numbers, and `cells.when:>2024-06-01` found no timestamp. A set at a path finds
+  what each of its values finds alone: `cells.unit: IN [EUR]` found nothing.
 - **An exclusion in a group is an exclusion.** `rust AND (-tag:draft)`, `lang:en AND title:(NOT alpha)`
   and `title:(go OR NOT rust)` matched nothing for the group. `-tag:draft` alone no longer reports a
   dropped clause beside its right answer.

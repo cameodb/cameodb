@@ -91,8 +91,12 @@ fn rows() -> Vec<(&'static str, serde_json::Value)> {
 
 /// The ids a query finds, sorted, with what it reported dropped.
 fn found(store: &HybridStore, query: &str) -> (Vec<String>, Vec<String>) {
+    found_up_to(store, query, 10)
+}
+
+fn found_up_to(store: &HybridStore, query: &str, limit: usize) -> (Vec<String>, Vec<String>) {
     let outcome = store
-        .search_documents("t", query, 10, None)
+        .search_documents("t", query, limit, None)
         .unwrap_or_else(|err| panic!("{query:?} failed: {err}"));
     let mut ids: Vec<String> = outcome
         .hits
@@ -563,4 +567,80 @@ fn a_wide_field_is_listed_a_part_at_a_time() {
     assert!(under("deps").unwrap().truncated, "250 keys under one path");
     // Another field, or none named, is not listed.
     assert!(store.json_paths_under("t", Some(("tag", ""))).is_empty());
+}
+
+/// A range compares each value as what it is — whole numbers, fractions, dates, strings — whichever
+/// of them its bounds are, and whichever a segment happens to hold.
+#[test]
+fn a_range_at_a_path_compares_each_kind_of_value() {
+    let temp = TempDir::new().unwrap();
+    let store = store_with(&temp, cells(true), &[]);
+    // A commit after each group, so that whole numbers, fractions and strings stand in columns of
+    // their own.
+    let groups = [
+        vec![
+            ("w0", json!(0)),
+            ("w1", json!(1)),
+            ("w2", json!(2)),
+            ("w3", json!(3)),
+            ("neg", json!(-4)),
+        ],
+        vec![("f1", json!(1.5)), ("f2", json!(2.5)), ("f3", json!(3.0))],
+        vec![("big", json!(u64::MAX)), ("w9", json!(9))],
+        vec![
+            ("d1", json!("2024-06-01T00:00:00Z")),
+            ("d2", json!("2024-06-15T12:00:00.5Z")),
+        ],
+        vec![
+            ("s1", json!("2024-06-10")),
+            ("s2", json!("kiwi")),
+            ("yes", json!(true)),
+        ],
+    ];
+    for group in groups {
+        let puts = group
+            .into_iter()
+            .map(|(id, value)| WalOp::Put {
+                id: id.to_string(),
+                json_blob: Some(json!({"cells": {"v": value}})),
+            })
+            .collect();
+        store.apply_batch("t", puts).unwrap();
+        store.commit_index("t").unwrap();
+    }
+    for (query, want) in [
+        ("cells.v:[1 TO 2.5]", &["f1", "f2", "w1", "w2"][..]),
+        ("cells.v:[0.5 TO 3]", &["f1", "f2", "f3", "w1", "w2", "w3"]),
+        ("cells.v:>2.5", &["big", "f3", "w3", "w9"]),
+        ("cells.v:>=2.5", &["big", "f2", "f3", "w3", "w9"]),
+        ("cells.v:{1 TO 3}", &["f1", "f2", "w2"]),
+        ("cells.v:<-0.5", &["neg"]),
+        ("cells.v:<-1e19", &[]),
+        ("cells.v:>9223372036854775807", &["big"]),
+        ("cells.v:[4 TO 18446744073709551615]", &["big", "w9"]),
+        ("cells.v:[-4 TO 0]", &["neg", "w0"]),
+        // A date compares the date-times, and the strings by their text.
+        ("cells.v:>2024-06-05", &["d2", "s1", "s2"]),
+        ("cells.v:[2024-06-01 TO 2024-06-30]", &["d1", "d2", "s1"]),
+        (
+            "cells.v:[2024-06-01T00:00:00Z TO 2024-06-30]",
+            &["d1", "d2", "s1"],
+        ),
+        ("cells.v:<2024-06-15T12:00:00.5Z", &["d1"]),
+        ("cells.v:>2024-06-15T12:00:00Z", &["d2"]),
+        ("cells.v:[2024 TO 2025}", &["d1", "d2"]),
+        // A number beside a word is a string.
+        ("cells.v:[1 TO l}", &["s1", "s2"]),
+        (
+            "cells.v: IN [Kiwi 9 2.5 2024-06-01T00:00:00Z]",
+            &["d1", "f2", "s2", "w9"],
+        ),
+    ] {
+        let (hits, dropped) = found_up_to(&store, query, 50);
+        assert_eq!(hits, ids(want), "{query:?}");
+        assert!(dropped.is_empty(), "{query:?}: {dropped:?}");
+    }
+    let (hits, dropped) = found_up_to(&store, "cells.v:9 OR cells.v:>false", 50);
+    assert_eq!(hits, ids(&["w9"]));
+    assert!(dropped[0].contains("`cells.v:true`"), "{dropped:?}");
 }

@@ -15,12 +15,14 @@
 use tantivy::query::{
     AllQuery, BooleanQuery, BoostQuery, EmptyQuery, Occur, Query, QueryParser, QueryParserError,
 };
-use tantivy::query_grammar::{UserInputAst, UserInputLeaf};
-use tantivy::schema::Schema;
+use tantivy::query_grammar::{
+    Delimiter, UserInputAst, UserInputBound, UserInputLeaf, UserInputLiteral,
+};
+use tantivy::schema::{Field, Schema};
 
 use crate::query::push_note;
 
-type Members = Vec<(Option<Occur>, UserInputAst)>;
+pub(crate) type Members = Vec<(Option<Occur>, UserInputAst)>;
 
 /// Whether `ast` is a group that says only what to leave out.
 pub(crate) fn excludes_only(ast: &UserInputAst) -> bool {
@@ -179,13 +181,28 @@ impl Builder<'_> {
             self.errors.push(unknown);
             return Part::Dropped;
         }
-        if let UserInputLeaf::Set {
-            field: Some(field),
-            elements,
-        } = leaf
-        {
-            return self.set(field, elements);
-        }
+        let leaf = match (self.json_path(&leaf), leaf) {
+            (
+                Some((column, path)),
+                UserInputLeaf::Range {
+                    field: Some(field),
+                    lower,
+                    upper,
+                },
+            ) => return self.range_at_path(&field, column, &path, &lower, &upper),
+            // Each element as the value it is alone: by its words, a number or a date.
+            (Some(_), UserInputLeaf::Set { field, elements }) => {
+                return self.group(alternatives(field, elements));
+            }
+            (
+                None,
+                UserInputLeaf::Set {
+                    field: Some(field),
+                    elements,
+                },
+            ) => return self.set(field, elements),
+            (_, leaf) => leaf,
+        };
         let value = match &leaf {
             UserInputLeaf::Literal(literal) => Some(match &literal.field_name {
                 Some(name) => format!("{name}:{:?}", literal.phrase),
@@ -202,6 +219,36 @@ impl Builder<'_> {
         match value {
             Some(value) if query.is::<EmptyQuery>() => Part::FindsNothing(value),
             _ => Part::Runs(query),
+        }
+    }
+
+    /// The json field a leaf names, and the path inside it.
+    fn json_path(&self, leaf: &UserInputLeaf) -> Option<(Field, String)> {
+        let (field, path) = self.schema.find_field(named(leaf)?)?;
+        let json = self.schema.get_field_entry(field).field_type().is_json();
+        (json && !path.is_empty()).then(|| (field, path.to_string()))
+    }
+
+    fn range_at_path(
+        &mut self,
+        name: &str,
+        field: Field,
+        path: &str,
+        lower: &UserInputBound,
+        upper: &UserInputBound,
+    ) -> Part {
+        match crate::json_range::range_at_path(self.schema, field, path, lower, upper) {
+            Some(query) => Part::Runs(query),
+            None => {
+                push_note(
+                    self.notes,
+                    format!(
+                        "the range on `{name}` is bounded by a boolean, which has no order, so the \
+                         clause was dropped; match it, `{name}:true`"
+                    ),
+                );
+                Part::Dropped
+            }
         }
     }
 
@@ -266,6 +313,22 @@ impl Builder<'_> {
             ),
         );
     }
+}
+
+/// Any of `elements` as values of `field`.
+pub(crate) fn alternatives(field: Option<String>, elements: Vec<String>) -> Members {
+    let literal = |phrase| UserInputLiteral {
+        field_name: field.clone(),
+        phrase,
+        delimiter: Delimiter::DoubleQuotes,
+        slop: 0,
+        prefix: false,
+    };
+    elements
+        .into_iter()
+        .map(|element| UserInputLeaf::Literal(literal(element)))
+        .map(|leaf| (Some(Occur::Should), UserInputAst::Leaf(Box::new(leaf))))
+        .collect()
 }
 
 /// The field a leaf names.

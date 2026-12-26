@@ -1396,7 +1396,11 @@ cells.lines.sku:A-17                       each object of an array, under the sa
 
 A range or comparison at a path runs from the field's fast column, a column per path, which a json
 field with paths has unless it declares `fast: false`; without one the clause is dropped and
-reported, as is a range on the field itself. A key holding a dot is a path written escaped —
+reported, as is a range on the field itself. It compares each value as the kind it is: `>2.5` the
+whole numbers and the fractions, `[2024-06-01 TO 2024-06-30]` the timestamps, and the strings by
+their text; between booleans there is no order, and a range of them is dropped and reported. A set
+holds a value at a path as `field.path:value` does: `cells.unit: IN [EUR kn]`. A key holding a dot is
+a path written escaped —
 `cells.k8s\.node:n1` — unless the field declares `expand_dots: true`, which reads it as nested keys
 (`cells.k8s.node:n1`). The stored document is returned as it was written.
 
