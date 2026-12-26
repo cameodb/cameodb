@@ -140,6 +140,12 @@ fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
         .build()
 }
 
+/// Whether the bundled client answers this first argument: the word `client`, or one of the
+/// client's own commands, each of which runs without that word too.
+fn is_client_command(word: &str) -> bool {
+    word == "client" || client::command_names().iter().any(|name| name == word)
+}
+
 /// Everything `cameodb` does from its command line: a subcommand, or the node itself.
 async fn run(args: Vec<String>) -> Result<()> {
     // Subcommands are dispatched on the first argument only. Matching anywhere in the
@@ -151,22 +157,7 @@ async fn run(args: Vec<String>) -> Result<()> {
         .skip(1)
         .any(|arg| arg == "-i" || arg == "--interactive");
 
-    if interactive_requested
-        || matches!(
-            subcommand,
-            // The client's own top-level commands, so each also runs without `client`.
-            "client"
-                | "health"
-                | "list"
-                | "search"
-                | "schema"
-                | "data"
-                | "delete"
-                | "admin"
-                | "mcp"
-                | "studio"
-        )
-    {
+    if interactive_requested || is_client_command(subcommand) {
         return client::run_cli().await;
     }
 
@@ -461,7 +452,8 @@ async fn run(args: Vec<String>) -> Result<()> {
              unlock           Remove the record that claims a data directory for a process that is\n  \
              \u{20}                 gone: one on another host, such as a removed container\n  \
              service          Windows: what the installed CameoDB service runs; not for a console\n  \
-             client           Run the bundled client CLI (health, list, search, schema, data, delete, admin)\n\n\
+             client           Run the bundled client CLI: {}.\n  \
+             \u{20}                 Each also runs without the word client: cameodb health\n\n\
              `cameodb <command> --help` describes each command.\n\n\
              Client examples:\n  \
              cameodb client health\n  \
@@ -471,6 +463,7 @@ async fn run(args: Vec<String>) -> Result<()> {
              CAMEODB_* environment variables shown above, then the config file, then defaults.",
             env!("CARGO_PKG_VERSION"),
             config::cli_help(),
+            client::command_names().join(", "),
         );
         return Ok(());
     }
@@ -1364,4 +1357,34 @@ async fn run(args: Vec<String>) -> Result<()> {
         anyhow::bail!("this node was refused by the cluster: {reason}");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod command_line_tests {
+    use super::is_client_command;
+
+    /// `cameodb keys` said "Unknown option: keys" while its own help was headed `cameodb keys`: the
+    /// list of the client's commands was kept here by hand. And the client may not take a word the
+    /// node answers itself, nor an option.
+    #[test]
+    fn the_client_s_commands_run_without_the_word_client() {
+        for word in [
+            "client", "health", "search", "mcp", "studio", "keys", "tenants", "groups",
+        ] {
+            assert!(is_client_command(word), "{word}");
+        }
+        for word in [
+            "generate-config",
+            "check-config",
+            "keygen",
+            "compact",
+            "migrate",
+            "unlock",
+            "service",
+            "--config",
+            "",
+        ] {
+            assert!(!is_client_command(word), "{word}");
+        }
+    }
 }

@@ -305,16 +305,37 @@ old.toml: search.total_memory_limit_mb is now total_memory_limit_mb = 96000 unde
 The old names are no longer read; move them and start again.
 ```
 
+#### The settings that are gone
+
+Eight more were accepted until 0.4.0 and never did anything. A file that sets one is refused in the same way, with
+every one it sets named at once: **delete their lines**, and the node runs as it did with them. The configuration
+that 0.3's packages installed sets the first five, so expect this when you upgrade a node whose file you edited.
+
+| Setting | What to know instead |
+|---|---|
+| `node.zone`, `CAMEODB_NODE_ZONE`, `--node-zone` | No node places documents by zone |
+| `storage.disk_usage_threshold_percent` | The node does not watch the disk's free space: have your monitoring do it |
+| `storage.wal_segment_size_mb` | There are no WAL segments |
+| `search.enable_streaming_search` | A cluster's answers are merged in one way |
+| `search.enable_early_termination` | A search waits for every node it asked, up to its deadline |
+| `network.cluster.bootstrap_peers` | The nodes to dial are `seed_nodes` |
+| `network.cluster.messaging.max_concurrent_requests` | `[search] max_concurrent_remote_searches` and `broadcast_fanout_limit` bound the requests to other nodes |
+| `network.cluster.messaging.connection_pool_size` | libp2p keeps the connections to the other nodes |
+
+This prints a file without them, for you to look at before it replaces the old one. It leaves a
+`max_concurrent_requests` alone, since `[network.http]` has one that is a setting:
+
+```bash
+sed -E '/^[[:space:]]*(zone|disk_usage_threshold_percent|wal_segment_size_mb|enable_streaming_search|enable_early_termination|connection_pool_size)[[:space:]]*=/d' \
+  /etc/cameodb/cameodb.toml
+```
+
 ### Node Configuration
 
 ```toml
 [node]
 # Human-readable label for this node (optional)
 label = "cameo-node-01"
-
-# A note of where the node stands (default: "default"). Nothing reads it: placement does not
-# know zones.
-zone = "default"
 ```
 
 ### Logging (`[logging]`)
@@ -2007,7 +2028,6 @@ A switch, given by a variable or a flag, takes `true`, `1`, `yes` or `on`, and `
 
 ### Node Configuration
 - `CAMEODB_NODE_LABEL`: Node label
-- `CAMEODB_NODE_ZONE`: Topology zone
 
 ### Network Configuration
 - `CAMEODB_HTTP_PORT`: HTTP port
@@ -2390,7 +2410,6 @@ any commit that recorded the state.
 ```toml
 [node]
 label = "cameo-prod-01"
-zone = "us-east-1a"
 # Required for a non-loopback bind. "external" is the strictest: TLS, authentication and
 # admin endpoints off are all enforced, and the node refuses to start without them.
 profile = "external"

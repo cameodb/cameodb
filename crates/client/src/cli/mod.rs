@@ -1317,6 +1317,15 @@ async fn delete_named_documents(
     client.delete_documents(index, &entries).await
 }
 
+/// The client's top-level commands, as its grammar names them. Each also runs without the word
+/// `client`, and `cameodb` asks here which they are.
+pub fn command_names() -> Vec<String> {
+    <ClientCli as clap::CommandFactory>::command()
+        .get_subcommands()
+        .map(|command| command.get_name().to_string())
+        .collect()
+}
+
 pub async fn run_cli() -> Result<()> {
     let raw_args: Vec<String> = std::env::args().collect();
     let program = raw_args

@@ -191,11 +191,6 @@ pub(crate) const OVERRIDES: &[Override] = &[
         apply: |c, v| { c.node.label = Some(v.to_string()); Ok(()) },
     },
     Override {
-        flag: "--node-zone", env: "CAMEODB_NODE_ZONE", kind: FlagKind::Value,
-        placeholder: "<ZONE>", help: "Availability zone this node reports",
-        apply: |c, v| { c.node.zone = v.to_string(); Ok(()) },
-    },
-    Override {
         flag: "--profile", env: "CAMEODB_PROFILE", kind: FlagKind::Value,
         placeholder: "<NAME>", help: "Security posture: local, internal, or external",
         apply: |c, v| {
@@ -427,6 +422,64 @@ pub(crate) fn unrecognized_keys(content: &str) -> Vec<String> {
     unknown.retain(|key| !NEVER_SERIALIZED_SETTINGS.contains(&key.as_str()));
     unknown.extend(unrecognized_key_fields(&parsed));
     unknown
+}
+
+/// Settings that were taken out in 0.4.0 because nothing read them, each with what an operator who
+/// set it should know instead.
+///
+/// Refused rather than reported as unknown: whoever wrote a disk threshold believes the node
+/// watches the disk. Not fields kept only to be refused, as the ones that moved to `[limits]` are:
+/// there is no value to repeat back.
+pub(super) const REMOVED_SETTINGS: &[(&str, &str)] = &[
+    ("node.zone", "no node places documents by zone"),
+    (
+        "storage.disk_usage_threshold_percent",
+        "the node does not watch the disk's free space; have your monitoring do it",
+    ),
+    ("storage.wal_segment_size_mb", "there are no WAL segments"),
+    (
+        "network.cluster.bootstrap_peers",
+        "the nodes to dial are seed_nodes",
+    ),
+    (
+        "network.cluster.messaging.max_concurrent_requests",
+        "what bounds the requests to other nodes is [search] max_concurrent_remote_searches and \
+         broadcast_fanout_limit",
+    ),
+    (
+        "network.cluster.messaging.connection_pool_size",
+        "libp2p keeps the connections to the other nodes",
+    ),
+    (
+        "search.enable_streaming_search",
+        "a cluster's answers are merged in one way",
+    ),
+    (
+        "search.enable_early_termination",
+        "a search waits for every node it asked, up to its deadline",
+    ),
+];
+
+/// The environment variable of `node.zone`, taken out with it.
+pub(super) const REMOVED_ENV: &str = "CAMEODB_NODE_ZONE";
+
+/// Which of [`REMOVED_SETTINGS`] this file sets, TOML or YAML.
+pub(super) fn removed_settings(content: &str) -> Vec<(&'static str, &'static str)> {
+    let Some(parsed) = toml::from_str::<serde_json::Value>(content)
+        .ok()
+        .or_else(|| serde_saphyr::from_str(content).ok())
+    else {
+        return Vec::new();
+    };
+    REMOVED_SETTINGS
+        .iter()
+        .copied()
+        .filter(|(name, _)| {
+            name.split('.')
+                .try_fold(&parsed, |table, key| table.get(key))
+                .is_some()
+        })
+        .collect()
 }
 
 /// The fields of `[[security.api_keys]]` entries that no key has, each entry named by its place

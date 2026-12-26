@@ -5,7 +5,6 @@
 
 [node]
 label = "cameodb"
-zone = "default"
 # Security posture: local (loopback only) | internal (trusted network) | external (untrusted).
 # Describes reach, not a lifecycle stage — pick by who can reach bind_address below, not by
 # whether this node is for development, testing or production.
@@ -132,13 +131,11 @@ seed_nodes = []
 
 [storage]
 data_paths = ["/var/lib/cameodb"]
-disk_usage_threshold_percent = 90
 wal_sync = true
 # Skip the full redb repair on a restart after a crash, at a second flush per commit.
 quick_repair = true
 # What stored documents are compressed with when written: "lz4" (default) or "zstd".
 document_compression = "lz4"
-wal_segment_size_mb = 64
 default_batch_size = 2000
 num_shards_init = 4
 max_shards_per_node = 8
@@ -156,10 +153,6 @@ memory_pressure_threshold_percent = 80
 search_threads = 8
 max_concurrent_shard_searches = 32
 max_concurrent_remote_searches = 8
-# Accepted and inert. It chose between two ways of merging a cluster's answers, and there is one
-# now: setting it either way changes nothing.
-enable_streaming_search = true
-enable_early_termination = true
 commit_interval_ms = 2000
 supervisor_timeout_secs = 3
 default_search_limit = 10

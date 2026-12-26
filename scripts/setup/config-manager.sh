@@ -99,7 +99,6 @@ export CAMEODB_HTTP_BIND_ADDRESS="127.0.0.1"
 
 # Node Configuration
 export CAMEODB_NODE_LABEL="cameo-node-01"
-export CAMEODB_NODE_ZONE="default"
 # Who can reach the node: local, internal or external. An address other than loopback above
 # needs internal or external.
 export CAMEODB_PROFILE="local"
@@ -166,9 +165,7 @@ data_paths = [
   "/mnt/ssd1/cameodb",
   "/mnt/ssd2/cameodb"
 ]
-disk_usage_threshold_percent = 85  # Conservative threshold
 wal_sync = true
-wal_segment_size_mb = 128    # Larger WAL segments
 max_shards_per_node = 50     # More shards for multi-disk setup
 
 [limits]
@@ -211,10 +208,8 @@ cors_allowed_origins = []    # Disable CORS for performance
 
 [storage]
 data_paths = ["./data/cameodb"]
-disk_usage_threshold_percent = 95  # Use more disk space
 wal_sync = false             # No fsync. Reloadable data only: a crash loses the writes
                              # since the last index commit.
-wal_segment_size_mb = 256    # Large WAL segments
 max_shards_per_node = 100    # Many shards for parallelism
 
 [limits]

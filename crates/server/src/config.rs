@@ -74,8 +74,8 @@ pub enum ConfigError {
     #[error("Logging configuration error: {message}")]
     LoggingConfig { message: String },
 
-    #[error("Moved settings: {message}")]
-    MovedSettings { message: String },
+    #[error("Settings of an earlier version: {message}")]
+    OldSettings { message: String },
 
     #[error("{message}\n\nRun `cameodb --help` for the list of options.")]
     CommandLine { message: String },
@@ -129,7 +129,7 @@ pub struct CameoDbConfig {
     pub logging: LoggingConfig,
 
     /// Moved to `[limits] max_record_size_mb`. Kept only to refuse a file that sets it here, naming the new
-    /// place; see `refuse_moved_settings`.
+    /// place; see `refuse_old_settings`.
     #[serde(default)]
     pub max_record_size_mb: Option<usize>,
 }
@@ -452,7 +452,7 @@ pub struct HttpConfig {
     pub tls: TlsConfig,
 
     /// Moved to `[limits] max_body_size_mb`. Kept only to refuse a file that sets it here, naming the new
-    /// place; see `refuse_moved_settings`.
+    /// place; see `refuse_old_settings`.
     #[serde(default)]
     pub max_body_size_mb: Option<usize>,
 }
@@ -484,10 +484,6 @@ pub struct NodeConfig {
     #[serde(default = "default_node_label_opt")]
     pub label: Option<String>,
 
-    /// Topology zone for rack/datacenter awareness (default: "default")
-    #[serde(default = "default_node_zone")]
-    pub zone: String,
-
     /// Security posture preset: `local`, `internal`, or `external`.
     ///
     /// Declares where this node sits on the network; the rules that go with that answer
@@ -506,10 +502,6 @@ pub struct StorageConfig {
     /// Each path serves as a mount point for data storage
     pub data_paths: Vec<PathBuf>,
 
-    /// Disk usage threshold in percent (0-100, default: 90)
-    #[serde(default = "default_disk_usage_threshold_percent")]
-    pub disk_usage_threshold_percent: u8,
-
     /// Enable WAL fsync for durability (default: true)
     #[serde(default = "default_wal_sync")]
     pub wal_sync: bool,
@@ -527,10 +519,6 @@ pub struct StorageConfig {
     /// may hold both, and changing it re-encodes nothing. Each node has its own.
     #[serde(default)]
     pub document_compression: storage::doc_codec::DocCompression,
-
-    /// WAL segment size in MB (default: 64)
-    #[serde(default = "default_wal_segment_size_mb")]
-    pub wal_segment_size_mb: usize,
 
     /// Default batch size for smart commit calculations (default: 1000)
     #[serde(default = "default_default_batch_size")]
@@ -660,10 +648,6 @@ pub struct ClusterConfig {
     #[serde(default)]
     pub listen_addrs: Vec<String>,
 
-    /// Bootstrap peers with peer IDs (format: "/ip4/1.2.3.4/tcp/9580/p2p/12D3KooW...")
-    #[serde(default)]
-    pub bootstrap_peers: Vec<String>,
-
     /// Inline pre-shared key (PSK) for cluster join authentication.
     /// 32-byte key hex-encoded (64 characters). When set, all TCP connections
     /// are wrapped with XSalsa20 encryption. Peers without the matching key
@@ -717,7 +701,6 @@ impl fmt::Debug for ClusterConfig {
             .field("cluster_nodes", &self.cluster_nodes)
             .field("cluster_name", &self.cluster_name)
             .field("listen_addrs", &self.listen_addrs)
-            .field("bootstrap_peers", &self.bootstrap_peers)
             .field("psk", &self.psk.as_ref().map(|_| "<redacted>"))
             .field("psk_file", &self.psk_file)
             .field("ping_interval_secs", &self.ping_interval_secs)
@@ -737,14 +720,6 @@ pub struct MessagingConfig {
     /// `Option` for the same reason as its HTTP counterpart.
     #[serde(default)]
     pub request_timeout_secs: Option<u64>,
-
-    /// Maximum concurrent requests per peer (default: 100)
-    #[serde(default = "default_messaging_max_concurrent_requests")]
-    pub max_concurrent_requests: usize,
-
-    /// Connection pool size (default: 10)
-    #[serde(default = "default_connection_pool_size")]
-    pub connection_pool_size: usize,
 
     /// How many remote retry attempts to perform before surfacing an error
     #[serde(default = "default_remote_retry_attempts")]
@@ -797,13 +772,6 @@ pub struct SearchConfig {
     #[serde(default = "default_search_threads")]
     pub search_threads: usize,
 
-    /// Accepted and inert. Kept so a config that sets it still loads.
-    ///
-    /// It chose between two merges of a cluster's answers, which had drifted apart: the default
-    /// one left out the notes that part of a query was dropped. There is one merge now.
-    #[serde(default = "default_enable_streaming_search")]
-    pub enable_streaming_search: bool,
-
     /// Most local shards one search reads at a time
     #[serde(default = "default_max_concurrent_shard_searches")]
     pub max_concurrent_shard_searches: usize,
@@ -811,22 +779,6 @@ pub struct SearchConfig {
     /// Most other nodes one search asks at a time
     #[serde(default = "default_max_concurrent_remote_searches")]
     pub max_concurrent_remote_searches: usize,
-
-    /// Accepted and inert. Kept so a config that sets it still loads.
-    ///
-    /// It gated one `break` in the streaming merge, and that `break` was only ever reachable
-    /// when no work remained to skip — so it saved nothing — while discarding a source's results
-    /// that had already arrived. Any search whose limit was below the match count lost a whole
-    /// node from both its count and its merge: `total_hits` came back 29 or 33 where the answer
-    /// was 46, and a sorted top-5 over three nodes returned the wrong five documents depending
-    /// on which node answered last.
-    ///
-    /// There is no safe early exit to put in its place. Stopping a scatter-gather before every
-    /// source has answered means a merged top-k that may not hold the top k, and a `total_hits`
-    /// that under-reports — both silently. A correct one would need a per-source bound on the
-    /// best score or sort value it could still contribute, which nothing here computes.
-    #[serde(default = "default_enable_early_termination")]
-    pub enable_early_termination: bool,
 
     /// Default search result limit when not specified in request (default: 10)
     #[serde(default = "default_search_limit")]
@@ -939,7 +891,7 @@ pub struct SearchConfig {
     pub grep_max_candidates: usize,
 
     /// Moved to `[limits] total_memory_limit_mb`. Kept only to refuse a file that sets it here, naming the new
-    /// place; see `refuse_moved_settings`.
+    /// place; see `refuse_old_settings`.
     #[serde(default)]
     pub total_memory_limit_mb: Option<usize>,
 }
@@ -1229,7 +1181,7 @@ impl CameoDbConfig {
                 .with_context(|| "Failed to parse configuration (tried TOML and YAML)")?
         };
 
-        config.refuse_moved_settings(path)?;
+        config.refuse_old_settings(content, path)?;
 
         for key in unrecognized_keys(content) {
             warn!("Ignoring unknown setting in {}: {}", path, key);
@@ -1239,14 +1191,14 @@ impl CameoDbConfig {
     }
 
     /// Refuse a file that still sets any of the four ceilings under the name it had before
-    /// `[limits]`, naming where each one went.
+    /// `[limits]`, naming where each one went, or any of [`REMOVED_SETTINGS`].
     ///
     /// The old names were read, with a warning, from 0.3.3 until 0.4.0. Refused rather than
     /// left to the unknown-key report, which is a line in the log and a node that starts: a
     /// memory limit or a record ceiling back at its default is not a node the operator
     /// configured, and the first sign of it would be the writes it refuses. All of them are
     /// named at once, so one edit fixes the file.
-    fn refuse_moved_settings(&self, path: &str) -> Result<()> {
+    fn refuse_old_settings(&self, content: &str, path: &str) -> Result<()> {
         let moved: Vec<String> = [
             (
                 "max_record_size_mb",
@@ -1274,14 +1226,30 @@ impl CameoDbConfig {
         .map(|(old, new, value)| format!("{old} is now {new} = {value} under [limits]"))
         .collect();
 
-        if moved.is_empty() {
+        let mut message = String::new();
+        if !moved.is_empty() {
+            message.push_str(&format!(
+                " {}. The old names are no longer read; move them and start again.",
+                moved.join("; ")
+            ));
+        }
+        let removed: Vec<String> = removed_settings(content)
+            .into_iter()
+            .map(|(name, why)| format!("{name} ({why})"))
+            .collect();
+        if !removed.is_empty() {
+            message.push_str(&format!(
+                " No longer settings, and never did anything: {}. Delete their lines and start \
+                 again; the node runs as it did with them.",
+                removed.join("; ")
+            ));
+        }
+
+        if message.is_empty() {
             return Ok(());
         }
-        Err(ConfigError::MovedSettings {
-            message: format!(
-                "{path}: {}. The old names are no longer read; move them and start again.",
-                moved.join("; ")
-            ),
+        Err(ConfigError::OldSettings {
+            message: format!("{path}:{message}"),
         }
         .into())
     }
@@ -1292,6 +1260,16 @@ impl CameoDbConfig {
     /// setter, so a flag and its environment variable cannot disagree about what a value
     /// means. The command line is applied second and therefore wins.
     fn apply_overrides(mut config: Self, cli: &CliOverrides) -> Result<Self> {
+        if cli.env_var(REMOVED_ENV).is_some() {
+            return Err(ConfigError::OldSettings {
+                message: format!(
+                    "{REMOVED_ENV} is no longer read, and never did anything: no node places \
+                     documents by zone. Unset it and start again."
+                ),
+            }
+            .into());
+        }
+
         for entry in OVERRIDES {
             if let Some(value) = cli.env_var(entry.env) {
                 (entry.apply)(&mut config, &value)
@@ -1716,7 +1694,6 @@ impl CameoDbConfig {
                 .listen_addrs
                 .iter()
                 .chain(self.network.cluster.seed_nodes.iter())
-                .chain(self.network.cluster.bootstrap_peers.iter())
                 .filter(|a| a.contains("/quic"))
                 .collect();
             if !quic_addrs.is_empty() {
@@ -1738,13 +1715,6 @@ impl CameoDbConfig {
         if self.storage.data_paths.is_empty() {
             return Err(ConfigError::StorageConfig {
                 message: "At least one data path must be specified".to_string(),
-            }
-            .into());
-        }
-
-        if self.storage.disk_usage_threshold_percent > 100 {
-            return Err(ConfigError::StorageConfig {
-                message: "Disk usage threshold must be between 0 and 100 percent".to_string(),
             }
             .into());
         }
@@ -1999,7 +1969,6 @@ impl Default for NodeConfig {
     fn default() -> Self {
         Self {
             label: default_node_label_opt(),
-            zone: default_node_zone(),
             profile: None,
         }
     }
@@ -2009,11 +1978,9 @@ impl Default for StorageConfig {
     fn default() -> Self {
         Self {
             data_paths: vec![PathBuf::from("./data/cameodb")],
-            disk_usage_threshold_percent: default_disk_usage_threshold_percent(),
             wal_sync: default_wal_sync(),
             quick_repair: default_quick_repair(),
             document_compression: Default::default(),
-            wal_segment_size_mb: default_wal_segment_size_mb(),
             default_batch_size: default_default_batch_size(),
             num_shards_init: default_num_shards_init(),
             max_shards_per_node: default_max_shards_per_node(),
@@ -2031,10 +1998,8 @@ impl Default for SearchConfig {
             indexer_memory_max_mb: default_indexer_memory_max_mb(),
             memory_pressure_threshold_percent: default_memory_pressure_threshold_percent(),
             search_threads: default_search_threads(),
-            enable_streaming_search: default_enable_streaming_search(),
             max_concurrent_shard_searches: default_max_concurrent_shard_searches(),
             max_concurrent_remote_searches: default_max_concurrent_remote_searches(),
-            enable_early_termination: default_enable_early_termination(),
             default_search_limit: default_search_limit(),
             default_array_limit: default_array_limit(),
             match_elements_first: default_match_elements_first(),
@@ -2055,8 +2020,6 @@ impl Default for MessagingConfig {
     fn default() -> Self {
         Self {
             request_timeout_secs: None,
-            max_concurrent_requests: default_messaging_max_concurrent_requests(),
-            connection_pool_size: default_connection_pool_size(),
             remote_retry_attempts: default_remote_retry_attempts(),
             broadcast_timeout_secs: default_broadcast_timeout_secs(),
             broadcast_fanout_limit: default_broadcast_fanout_limit(),
@@ -2179,7 +2142,6 @@ impl Default for ClusterConfig {
             cluster_nodes: Vec::new(),
             cluster_name: default_cluster_name(),
             listen_addrs: Vec::new(),
-            bootstrap_peers: Vec::new(),
             psk: None,
             psk_file: None,
             ping_interval_secs: default_ping_interval_secs(),
@@ -2231,11 +2193,8 @@ config_defaults! {
     /// the operator happened to visit — which mattered because no endpoint requires auth.
     default_cors_allowed_origins -> Vec<String> = Vec::new();
     default_node_label_opt -> Option<String> = Some("cameodb".to_string());
-    default_node_zone -> String = "default".to_string();
-    default_disk_usage_threshold_percent -> u8 = 90;
     default_wal_sync -> bool = true;
     default_quick_repair -> bool = true;
-    default_wal_segment_size_mb -> usize = 64;
     default_default_batch_size -> usize = 1000;
     default_num_shards_init -> usize = 4;
     default_max_shards_per_node -> usize = 8;
@@ -2263,14 +2222,10 @@ config_defaults! {
     default_cluster_bind_address -> String = "0.0.0.0".to_string();
     default_cluster_port -> u16 = 9580;
     default_cluster_name -> String = "cameodb-cluster".to_string();
-    default_messaging_max_concurrent_requests -> usize = 100;
-    default_connection_pool_size -> usize = 10;
     default_remote_retry_attempts -> u8 = 2;
     default_broadcast_timeout_secs -> u64 = 5;
     default_broadcast_fanout_limit -> usize = 16;
-    default_enable_streaming_search -> bool = true;
     default_max_concurrent_shard_searches -> usize = 32;
     default_max_concurrent_remote_searches -> usize = 8;
-    default_enable_early_termination -> bool = true;
     default_stream_batch_size -> usize = 400;
 }
