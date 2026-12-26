@@ -408,7 +408,8 @@ match_elements_first = true
 
 # Most documents a delete by query removes without `confirm` (default: 100000). A match past it
 # is refused with the count and nothing is deleted; the same request with "confirm": true
-# deletes them. A request's own `max_docs` takes its place for that request.
+# deletes them. A request's own `max_docs` takes its place for that request. When a shard or a
+# node cannot count its matches, the request is refused the same way.
 delete_max_docs = 100000
 
 # Longest a write waits to become searchable while writes to its index keep arriving, in

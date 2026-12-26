@@ -185,6 +185,7 @@ close`, and a client mid-upload may see the connection close instead.
 | `503`, *request abandoned: spent …ms of a …ms budget* | The request waited in the node's queue until its time was spent, and nothing of it ran. On a cluster it can also be the node that owns a share: the node that owns a share of the request refused it because the request's time was already spent by the time it got there — the first node passes on how much it has used, and the owner judges the share against what is left. A bulk write or delete may have landed on the other owners; one write or delete forwarded and retried may have landed on the owner before the retry was refused | Retry the whole request: writes and deletes are keyed by id, so applying one twice leaves the same document |
 | `503`, *… did not answer within …; not confirmed, it may still have taken effect* | On a cluster, the node that owns a write or delete was sent it and did not answer in time. It may still be running it, so the write is neither confirmed nor refused, and it is not resent. In a bulk answer the same text marks each document of a forwarded share that got no answer: those are counted under `errors`, but *not confirmed* means they may be stored | Treat as unknown, like a `408`: read the documents back, or retry, since writes and deletes are keyed by id |
 | `503` + `Retry-After: 60`, *index '…' is damaged on one of this node's shards* | The index's file on that shard cannot be read: it takes no writes there, and a search only that shard could answer has no answer | Do not retry: an administrator has to restore the file or load the index again. See [Deployment](DEPLOYMENT.md#when-an-indexs-storeredb-is-damaged) |
+| `503`, `"code": "delete_count_incomplete"` | A shard or a node could not count what a delete by query matches, so its limit could not be judged; nothing was deleted | Send it again once they answer, or with `confirm`; see [Delete by Query](#delete-by-query) |
 | `207` | A bulk write, a write stream or a bulk delete was run, and some or all of its documents were not applied. `status` is `partial` or `failed`, and `errors` has a reason for each | Read `errors`, and send again what it names: see [Bulk Write Documents](#bulk-write-documents) |
 | `408` | The request timeout fired on work already in progress. A search that uses up its own share of it answers `408` too: *search exceeded its … ms budget* | A write: treat as unknown, it may or may not have landed. A search: send it again narrower, sorted on a fast field, or with `limit` 0 for the count |
 | `429` + `Retry-After` | A rate limit, not a capacity limit — the per-caller token buckets in [`[security.limits]`](CONFIGURATION.md#rate-limiting-tool-calls-search-and-writes-securitylimits), or a key's or its tenant's own `limits`. One meters MCP tool calls and both search routes, and the count of a delete by query; the other meters the write routes and what a delete by query deletes, in documents. Both off by default | Wait what the header says; the node is not overloaded. The bundled client and SDK do |
@@ -908,7 +909,7 @@ POST /api/{index}/delete
 |---|---|
 | `query` | The documents to delete. Exact clauses only — see below |
 | `max_docs` | Most documents deleted without `confirm`; absent is the node's `[search] delete_max_docs` (100000) |
-| `confirm` | Delete even past `max_docs` — the operator has seen the count and decided |
+| `confirm` | Delete even past `max_docs`, or while a shard or a node cannot count — the operator has seen the count and decided |
 | `dry_run` | Count what would be deleted, and delete nothing, at any size |
 | `refresh` | Commit at the end, so search reflects the delete at once |
 
@@ -925,6 +926,18 @@ A match past `max_docs` is refused with the count, and nothing is deleted:
 409 {"error": "the query matches 240512 documents, above max_docs 100000; nothing was deleted. …",
      "code": "delete_limit_exceeded", "matched": 240512, "deleted": 0, "max_docs": 100000, …}
 ```
+
+So is one that a shard or a node could not count, since the limit cannot be judged without it. `matched` is
+then what the others counted, and `errors` says why the rest is missing:
+
+```json
+503 {"error": "the documents to delete could not all be counted: no count from 6af298e2-…; nothing was deleted. …",
+     "code": "delete_count_incomplete", "matched": 1200, "deleted": 0,
+     "nodes": {"contacted": 3, "failed": ["6af298e2-…"]}, "errors": ["node 6af298e2-…: …"], …}
+```
+
+So while a member of a cluster is down, a delete by query needs `confirm`, and leaves that member's documents.
+Deletes by id do not.
 
 The same request with `"confirm": true` deletes them:
 
@@ -975,9 +988,8 @@ matches more. The error names the clause and why.
 - **What matched at each shard's last commit.** A document written since is not deleted; one
   updated since is deleted all the same. There is no version check.
 - **Two phases across the cluster.** Every node counts its matches; the limit is decided once, on
-  the sum; then every node deletes. A node that does not answer the count is not in the sum, and the delete
-  still goes to it: `max_docs` then holds only for the nodes that answered. Where that matters, send a
-  `dry_run` first and look at its `nodes.failed`. Neither phase is atomic across nodes. `nodes.failed` names a node
+  the sum; then every node deletes. With `confirm`, a node that did not answer the count is still sent the
+  delete, unless the others matched nothing. Neither phase is atomic across nodes. `nodes.failed` names a node
   that did not answer in time, and its documents are *not confirmed* deleted: a node that was
   slow, not down, still deletes once the request reaches it. Send a `dry_run` of the same query
   to see what is left.
@@ -993,13 +1005,13 @@ matches more. The error names the clause and why.
   it. Past that limit a `text` clause's candidates are counted before their stored-value check, so
   `remaining` can then include some the check will turn away.
 - **The count is charged as a search**, against `tool_calls_per_minute` when that is on — a
-  `dry_run`, and a delete refused past `max_docs`, cost one search.
+  `dry_run`, and a delete refused past `max_docs` or without a whole count, cost one search.
 - **The delete is charged like a bulk delete**, against
   [`write_documents_per_minute`](CONFIGURATION.md#rate-limiting-tool-calls-search-and-writes-securitylimits)
   when that is on: admitted on the matched count, as a bulk delete is on its document count —
   at most the whole allowance, so a caller without it gets `429` before anything is deleted —
   and then charged only what it deleted. A delete that fails partway is charged what it was
-  admitted on. `confirm` skips only the `max_docs` check.
+  admitted on. `confirm` does not skip this check.
 - **Visibility** as for any delete — see above — or at once with `"refresh": true`. The disk is
   returned when a merge rewrites the segments (`POST /_admin/index/{index}/merge`, or without
   asking with `[search] reclaim_deleted_ratio`).

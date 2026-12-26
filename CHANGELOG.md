@@ -502,6 +502,12 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
   remedy, as with a damaged one. A node connected to another whose
   shards it leaves out, one of a second cluster that holds data for example, is `yellow` and names it
   under `nodes_not_ready`.
+- **A delete by query judges its limit on a whole count.** A shard or a node that could not count was
+  left out of the sum compared with `max_docs`, and the delete still went ahead, to a node only slow to count
+  as well. It is refused now with `503` and `"code": "delete_count_incomplete"`, naming what is missing, and
+  nothing is deleted; `"confirm": true` deletes without the count. **So while a cluster member is
+  down, or an index's file is damaged on a shard, a delete by query needs `confirm`.** Deletes by id do not,
+  and a `dry_run` counts what it can.
 - **`cameodb keys`, `tenants` and `groups` run without the word `client`**, as the other client commands
   do. The help shown for `cameodb --help` lists every one of them.
 - **`generate-config` no longer writes the core count of the machine it ran on** as

@@ -588,7 +588,8 @@ pub enum ClientCommand {
         /// With --query: count what would be deleted, and delete nothing
         #[arg(long, default_value_t = false)]
         dry_run: bool,
-        /// With --query: delete even past the limit, having seen the count
+        /// With --query: delete even past the limit, having seen the count, or while a shard or
+        /// a node cannot count
         #[arg(long, default_value_t = false)]
         confirm: bool,
         /// With --query: most documents deleted without --confirm (default: the node's

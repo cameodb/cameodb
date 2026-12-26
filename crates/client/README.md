@@ -79,7 +79,7 @@ word `client` (`cameodb search books rust`); `keys`, `tenants` and `groups` need
 | `schema load <index> <file> [--delimiter ...] [--id COL[,COL...]]` | Detect schema from CSV/TSV/JSON/JSONL/NDJSON, or read a schema file, and apply it to an index (supports compression & HTTP(S)) |
 | `data load <index> <file> [--delimiter ...] [--batch-size N] [--parallel N] [--id COL[,COL...]] [--recreate]` | Ingest CSV/TSV/JSON/JSONL/NDJSON data in batches, up to N at once (supports compression & HTTP(S)) |
 | `delete <index> --id <ID[,ID…]> [--routing-key K]` | Delete documents by id (comma-separated, or `--ids-file <PATH>` for one id per line) |
-| `delete <index> --query '<query>' [--dry-run] [--confirm] [--max-docs N] [--refresh]` | Delete the documents a query matches: exact clauses only (`status:expired`, `port:[1 TO 1024]`, `company:"Acme Corp"`). Past the limit it prints the count, deletes nothing and exits non-zero; `--confirm` deletes them |
+| `delete <index> --query '<query>' [--dry-run] [--confirm] [--max-docs N] [--refresh]` | Delete the documents a query matches: exact clauses only (`status:expired`, `port:[1 TO 1024]`, `company:"Acme Corp"`). Past the limit it prints the count, deletes nothing and exits non-zero, as it does when a shard or a node could not count its own; `--confirm` deletes them |
 | `delete <index> [--delete-schema]` | Delete an index with its documents, **at once and without asking**. Its schema is kept unless `--delete-schema` is given |
 | `admin memory stats` / `admin memory purge [--force]` | Read memory statistics / trigger a jemalloc purge |
 | `admin index <name> commit` / `merge` / `evict-writer` | Commit the index's writes on every shard / merge its segments, giving back the space of deleted documents / close its writers |

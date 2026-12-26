@@ -304,7 +304,7 @@ pub fn stream_stopped(error: &anyhow::Error) -> Option<&StreamStopped> {
 pub struct DeleteByQueryOptions {
     /// Most documents deleted without `confirm`; `None` is the node's `[search] delete_max_docs`.
     pub max_docs: Option<usize>,
-    /// Delete even past `max_docs`.
+    /// Delete even past `max_docs`, or without the count of a shard or node that gave none.
     pub confirm: bool,
     /// Count what would be deleted, and delete nothing.
     pub dry_run: bool,
@@ -707,7 +707,9 @@ impl CameoClient {
     /// Exact clauses only — the node refuses anything else, and a query with a dropped clause.
     /// A match larger than the limit is answered, not raised: the `409` body comes back as `Ok`,
     /// with `"code": "delete_limit_exceeded"` and the `"matched"` count, since the count is what
-    /// the caller decides on before sending the same request with `confirm`.
+    /// the caller decides on before sending the same request with `confirm`. Without `confirm`, a
+    /// count that a shard or a node is missing from is an error, a `503` naming what is missing,
+    /// and nothing was deleted.
     pub async fn delete_by_query(
         &self,
         index: &str,

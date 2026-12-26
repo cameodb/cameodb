@@ -116,6 +116,12 @@ max_shards_per_node = {SHARDS}
         answer
     }
 
+    async fn delete(&self, body: Value, expected: u16) -> Value {
+        let (status, answer) = self.call(Method::POST, "/api/tides/delete", body).await;
+        assert_eq!(status, expected, "{answer}");
+        answer
+    }
+
     async fn mcp_search(&self, query: &str) -> Value {
         self.mcp(
             "search_index",
@@ -296,6 +302,23 @@ async fn a_cluster_search_accounts_for_every_shard() {
         );
     }
 
+    // A delete by query's limit is judged on the count, so one with a shard missing from it is
+    // refused, whichever node is asked, and a dry run counts what it can (ROADMAP AA21).
+    for node in [&first, &second] {
+        let refused = node.delete(json!({"query": "rank:[0 TO 99]"}), 503).await;
+        assert_eq!(refused["code"], "delete_count_incomplete", "{refused}");
+        assert_eq!(refused["deleted"], 0, "{refused}");
+        assert_eq!(refused["shards"]["failed"], 1, "{refused}");
+        assert_eq!(refused["nodes"]["failed"], json!([]), "{refused}");
+        let errors = refused["errors"].to_string();
+        assert!(errors.contains("'tides' is damaged"), "{refused}");
+        let counted = node
+            .delete(json!({"query": "rank:[0 TO 99]", "dry_run": true}), 200)
+            .await;
+        assert_eq!(counted["matched"], refused["matched"], "{counted}");
+        assert_eq!(counted["shards"]["failed"], 1, "{counted}");
+    }
+
     // The whole node gone: every shard it held is missing.
     second.stop();
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -309,6 +332,26 @@ async fn a_cluster_search_accounts_for_every_shard() {
     assert_eq!(shards(&without), [2 * SHARDS, SHARDS, SHARDS], "{without}");
     let lost = without["stats"]["nodes"]["failed"][0].as_str().expect("id");
     assert!(without["errors"].to_string().contains(lost), "{without}");
+
+    // Nor is a delete's limit judged without a node's count, even where the rest match nothing;
+    // confirmed, what can be reached is deleted, and the answer is not complete.
+    for query in ["rank:[0 TO 99]", "rank:4000"] {
+        let refused = first.delete(json!({"query": query}), 503).await;
+        assert_eq!(refused["code"], "delete_count_incomplete", "{refused}");
+        assert_eq!(refused["nodes"]["failed"], json!([lost]), "{refused}");
+        assert!(refused["error"].as_str().unwrap().contains(lost));
+    }
+    let query = json!({"query": "rank:[0 TO 99]", "confirm": true, "refresh": true});
+    let done = first.delete(query, 200).await;
+    assert!(done["deleted"].as_u64() > Some(0), "{done}");
+    assert_eq!(done["deleted"], done["matched"], "{done}");
+    assert_eq!(done["complete"], false, "{done}");
+    let left = first.search().await;
+    assert_eq!(
+        left["total_hits"].as_u64().expect("hits") + done["deleted"].as_u64().expect("deleted"),
+        without["total_hits"].as_u64().expect("hits"),
+        "{left}"
+    );
 
     // And a description says it is without that node's part.
     let part = first

@@ -837,7 +837,8 @@ pub struct DeleteByQueryPayload {
     pub query: String,
     /// Most documents deleted without `confirm`; absent is `[search] delete_max_docs`.
     pub max_docs: Option<usize>,
-    /// Delete even past `max_docs`: the operator has seen the count and decided.
+    /// Delete even past `max_docs`, or without the count of a shard or node that gave none: the
+    /// operator has seen the count and decided.
     #[serde(default)]
     pub confirm: bool,
     /// Count what would be deleted, and delete nothing.
@@ -848,12 +849,27 @@ pub struct DeleteByQueryPayload {
     pub refresh: bool,
 }
 
+/// What a count has missing from it, for the refusal to name; `None` when it is whole.
+fn uncounted(count: &DeleteTally) -> Option<String> {
+    let mut missing = Vec::new();
+    match count.shards_failed {
+        0 => {}
+        1 => missing.push("1 shard failed".to_string()),
+        failed => missing.push(format!("{failed} shards failed")),
+    }
+    if !count.nodes_failed.is_empty() {
+        missing.push(format!("no count from {}", count.nodes_failed.join(", ")));
+    }
+    (!missing.is_empty()).then(|| missing.join(", "))
+}
+
 /// Handler for deleting the documents a query matches (ROADMAP S1).
 ///
 /// Two phases across the cluster: every node counts its matches, the limit is decided once on
 /// the sum, then every node deletes. Past `max_docs` without `confirm` the answer is `409` with
-/// the count, and nothing is deleted. The count is charged to the read allowance as a search
-/// is; the delete to the write allowance per document, as a bulk delete is.
+/// the count, and `503` when a shard or a node could not count; nothing is deleted. The count is
+/// charged to the read allowance as a search is; the delete to the write allowance per document,
+/// as a bulk delete is.
 pub(super) async fn delete_by_query_handler(
     Path(index): Path<String>,
     State(state): State<AppState>,
@@ -934,6 +950,21 @@ pub(super) async fn delete_by_query_handler(
         .map_err(AppError::from_route)?;
     if dry_run {
         return Ok(respond(counted, StatusCode::OK, JsonValue::Null, false));
+    }
+    // `max_docs` is judged on the count, so a count with a shard or a node missing from it says
+    // nothing about the limit — nor, at zero, that there is nothing to delete.
+    if !confirm && let Some(missing) = uncounted(&counted) {
+        let error = format!(
+            "the documents to delete could not all be counted: {missing}; nothing was deleted. \
+             Send the request again once they can be, or with \"confirm\": true to delete without \
+             their count"
+        );
+        return Ok(respond(
+            counted,
+            StatusCode::SERVICE_UNAVAILABLE,
+            serde_json::json!({"error": error, "code": "delete_count_incomplete"}),
+            false,
+        ));
     }
     if counted.matched == 0 {
         // Nothing to delete is a delete with nothing left to do.
