@@ -838,27 +838,31 @@ until it does: `check-config` names every line to delete, and
 - **Left-overs.** A `store.redb.old` kept by an earlier `compact --keep` stays at the shard level,
   untouched; delete it once the node is serving.
 
-### When `metadata.redb` is damaged
+### When `metadata.redb` is damaged or missing
 
 `metadata.redb`, in the first directory of `storage.data_paths`, holds the node's cluster
 bookkeeping: cluster configuration, shard assignments, the node registry and the ring snapshot.
 It holds no documents — each index's are in its own `store.redb` in each shard. The node checks it with redb's
 integrity check every time it starts, before reading it.
 
-- **Single node** (`[network.cluster] enabled = false`): a damaged file is renamed
+- **Single node** (`[network.cluster] enabled = false`): a missing file is made again from the shards. A damaged one is renamed
   `metadata.redb.damaged-<UTC timestamp>`, an error — shown at the default log level — names both
   files, and the node rebuilds the file from its shards and starts. Every document is served as before. The `.damaged-*` file is
   kept only for whoever wants to look at it; remove it once the node is serving.
-- **Cluster member**: the node refuses to start, names the file and leaves it in place. The shards beside it
-  are not affected. Put a good file in its place, either
+- **Cluster member**: the node refuses to start and names the file, damaged or missing; a damaged one is left in
+  place. A missing one is refused only when the node's shards hold an index: without one there is nothing to lose,
+  and the cluster decides whether to take the node in. The shards beside it are not affected. Put a good file in its place, either
   - the node's own, from a backup taken while it was stopped, or
   - another member's: stop that member, copy its `metadata.redb`, start it again. The file says which node
     holds which shard, which is the same on every member; who this node is, is in `node_identity.json`.
 
-  Do **not** start the node without the file, nor on an empty directory. Without it the node knows none of the
-  others, takes their shards for a stranger's and serves its own alone, while reporting `green`: its searches miss
-  the rest, and writes sent to it are stored a second time. On an empty directory it is a new node, which the
-  cluster refuses, and the documents in the directory set aside are on no other node.
+  Without the file the node would know none of the others, take their shards for a stranger's and serve its own
+  alone: its searches would miss the rest, and writes sent to it would be stored a second time. Do **not** start it
+  on an empty directory either: there it is a new node, which the cluster refuses, and the documents in the
+  directory set aside are on no other node.
+
+  A single node that is to become the first of a cluster has the file already, from its runs without a cluster. A node
+  restored from the shards alone, never in a cluster, makes it by one start with clustering off.
 
 `_system/store.redb`, beside it, holds the node's edited MCP texts, answer shapes and Studio files,
 and no documents.

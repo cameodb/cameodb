@@ -187,24 +187,37 @@ async fn a_damaged_metadata_redb_is_refused_in_a_cluster_and_rebuilt_on_a_single
     damage_table_root(&metadata);
     let damaged = std::fs::read(&metadata).expect("read");
 
-    // A cluster member refuses, before it binds anything.
+    // A cluster member refuses, before it binds anything: a file that is damaged, and one that is
+    // gone while the shards beside it hold an index.
     let clustered = write_config(dir.path(), &data, port, true);
-    let output = tokio::time::timeout(
-        Duration::from_secs(60),
-        tokio::process::Command::new(env!("CARGO_BIN_EXE_cameodb"))
-            .arg("-c")
-            .arg(&clustered)
-            .env("RUST_LOG", "warn")
-            .output(),
-    )
-    .await
-    .expect("the node must stop, not run")
-    .expect("run cameodb");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(!output.status.success(), "{stderr}");
+    let refusal = async || {
+        let output = tokio::time::timeout(
+            Duration::from_secs(60),
+            tokio::process::Command::new(env!("CARGO_BIN_EXE_cameodb"))
+                .arg("-c")
+                .arg(&clustered)
+                .env("RUST_LOG", "warn")
+                .output(),
+        )
+        .await
+        .expect("the node must stop, not run")
+        .expect("run cameodb");
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(!output.status.success(), "{stderr}");
+        stderr
+    };
+    let stderr = refusal().await;
     assert!(stderr.contains("metadata.redb is damaged"), "{stderr}");
     // Its own backup or another member's file: started empty, the cluster would refuse it.
     assert!(stderr.contains("another member's"), "{stderr}");
+
+    let elsewhere = dir.path().join("metadata.redb");
+    std::fs::rename(&metadata, &elsewhere).expect("take the file away");
+    let stderr = refusal().await;
+    assert!(stderr.contains("metadata.redb is missing"), "{stderr}");
+    assert!(stderr.contains("'ledger'"), "{stderr}");
+    assert!(!metadata.exists(), "a refused start makes no new file");
+    std::fs::rename(&elsewhere, &metadata).expect("put it back");
     assert!(
         set_aside(&data).is_empty(),
         "a cluster member sets nothing aside"

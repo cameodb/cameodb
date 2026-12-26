@@ -523,7 +523,8 @@ mod tests {
     async fn the_snapshot_on_disk_is_the_latest_one() {
         let dir = tempfile::TempDir::new().unwrap();
         let (store, _) =
-            crate::cluster_state::ClusterStateStore::open_for_startup(dir.path(), false).unwrap();
+            crate::cluster_state::ClusterStateStore::open_for_startup(dir.path(), false, None)
+                .unwrap();
         let store = std::sync::Arc::new(store);
         let mut cc = ClusterCoordinator::new(make_cluster());
         cc.set_state_store(std::sync::Arc::clone(&store));
@@ -852,10 +853,24 @@ mod tests {
                 }
                 other => panic!("start {start}: the newcomer was taken in: {other:?}"),
             }
+            // While it stays, this node's answers leave its shards out, and health says so (AA20).
+            let status = coordinator.ask(GetStatus).await.unwrap();
+            assert_eq!(status.health, "yellow");
+            assert_eq!(status.nodes_not_ready.len(), 1, "start {start}");
+            let named = &status.nodes_not_ready[0];
+            assert_eq!(named.node_id, newcomer);
+            assert!(named.reason.contains("never known"), "{}", named.reason);
+
             coordinator
                 .ask(PeerLost { node_id: newcomer })
                 .await
                 .unwrap();
+            let status = coordinator.ask(GetStatus).await.unwrap();
+            assert_eq!(
+                status.health, "green",
+                "one sent away and gone is no member"
+            );
+            assert!(status.nodes_not_ready.is_empty());
         }
 
         store.delete_index_data("docs", true).unwrap();

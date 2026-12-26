@@ -1870,7 +1870,7 @@ The full body adds the cluster:
 | `status` | When |
 |---|---|
 | `red` | A writer of this node ended or stalled, or its read pool is stuck. Or two or more members are not connected |
-| `yellow` | One member is not connected; a member is under `nodes_not_ready`; an index of this node is damaged; or part of the body could not be read in time (`degraded`) |
+| `yellow` | One member is not connected; a node is under `nodes_not_ready`; an index of this node is damaged; or part of the body could not be read in time (`degraded`) |
 
 `total_indexes` and `indexes_with_data` are counted in the background, at most every 30
 seconds and only while health is being asked, and `index_counts_age_secs` says how old the
@@ -1886,9 +1886,9 @@ or a read pool saturated with no progress, turns the node `red`.
 when there are none. It names only indexes the caller's key reaches, while the status counts them
 all. See DEPLOYMENT, "When an index's `store.redb` is damaged".
 
-`nodes_not_ready` lists the members of the cluster this node cannot work with yet, as
+`nodes_not_ready` lists the nodes this one is connected to, or waits for, and cannot work with, as
 `[{"node_id": "…", "node_name": "7G2", "reason": "…"}]`, and turns the node `yellow`; it is absent
-when there are none. `reason` says which of two it is:
+when there are none. `reason` says which of three it is:
 
 - *it has not said which shards it holds*: from the moment a node connects until it does, which takes
   milliseconds unless it stalls. No index is created meanwhile.
@@ -1896,6 +1896,11 @@ when there are none. `reason` says which of two it is:
   error, or *is not done after* so many seconds: the node is connected, but it cannot be found, does not
   answer, or could not take what it lacks. Requests that need it may answer `503`. It is tried again
   at least every 5 s, and the node is off the list as soon as one try succeeds.
+- *it holds shards this node has never known, while this node holds an index*: a new node was started beside
+  a cluster that holds data, or two clusters that each hold some have met. They leave each other's shards out,
+  so each answers from its own alone. A new node that holds no documents stops by itself, and is then off the
+  list; one that holds some stays on it until one of the two is stopped. See
+  [Deployment](DEPLOYMENT.md#2-multi-node-cluster-deployment).
 
 A member that is not connected is listed only if it never said which shards it holds; otherwise it is the
 difference between `connected_nodes` and `total_nodes`.

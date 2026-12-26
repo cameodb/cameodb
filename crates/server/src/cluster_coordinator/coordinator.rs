@@ -772,8 +772,12 @@ impl ClusterCoordinator {
         silent
     }
 
-    /// The members health names, each with the reason: one that has not said which shards it holds,
-    /// and a connected one that this node cannot find, or is not in sync with.
+    /// The nodes health names, each with the reason: a member that has not said which shards it
+    /// holds; a connected one that this node cannot find, or is not in sync with; and a node whose
+    /// shards this one refused (V1), for as long as it stays connected. An empty newcomer stops
+    /// when it is told, so one that stays holds documents: either it is a stranger with this
+    /// cluster's name and key, or this node has lost its map of the cluster (AA20) and answers for
+    /// its own shards alone, which was `green`.
     fn nodes_not_ready(&self) -> Vec<NodeNotReady> {
         let mut reasons: BTreeMap<Uuid, String> = self
             .links
@@ -789,6 +793,22 @@ impl ClusterCoordinator {
                 reason = format!("{reason} ({why})");
             }
             reasons.insert(node.node_id, reason);
+        }
+        for node in &self.refused_nodes {
+            let connected = self
+                .cluster
+                .peer_nodes
+                .get(node)
+                .is_some_and(|peer| peer.status == NodeStatus::Connected);
+            if connected {
+                reasons.insert(
+                    *node,
+                    "it holds shards this node has never known, while this node holds an index: \
+                     they are left out, so searches here miss what they hold and writes here do \
+                     not reach them"
+                        .to_string(),
+                );
+            }
         }
         reasons
             .into_iter()
@@ -861,16 +881,7 @@ impl ClusterCoordinator {
     /// so every member gives the same answer, which keeps their rings alike when they refuse a
     /// node — where a document count would differ from node to node.
     fn live_index(&self) -> Option<String> {
-        let records = self
-            .local_stores
-            .first()?
-            .upgrade()?
-            .schema_records()
-            .ok()?;
-        records
-            .into_iter()
-            .find(|record| !record.dropped)
-            .map(|record| record.index)
+        live_index_of(&self.local_stores.first()?.upgrade()?)
     }
 
     /// Whether any of this node's indexes holds a document. Unreadable counts as yes: the
@@ -952,6 +963,15 @@ impl ClusterCoordinator {
             .get(node_id)
             .map(|n| n.address.clone())
     }
+}
+
+/// The first live index a shard's store holds a schema for.
+pub(crate) fn live_index_of(store: &Arc<storage::HybridStore>) -> Option<String> {
+    let records = store.schema_records().ok()?;
+    records
+        .into_iter()
+        .find(|record| !record.dropped)
+        .map(|record| record.index)
 }
 
 // ============================================================================

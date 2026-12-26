@@ -230,8 +230,8 @@ It is written by one task that always takes the latest state, when a shard chang
 a node came or went. A change in document counts alone is not written.
 
 A file that fails redb's check at start is set aside and rebuilt on a single node; a member of a cluster
-refuses to start. See
-[When `metadata.redb` is damaged](../../docs/DEPLOYMENT.md#when-metadataredb-is-damaged).
+refuses to start, as it does without the file when its shards hold an index. See
+[When `metadata.redb` is damaged or missing](../../docs/DEPLOYMENT.md#when-metadataredb-is-damaged-or-missing).
 
 ### 6.2 Starting again
 

@@ -151,6 +151,23 @@ pub struct ClusterStateStore {
     db: Arc<Database>,
 }
 
+/// What a cluster member needs to be told when its `metadata.redb` is damaged or gone. `how` is
+/// what is to be done with one of the two files that will do.
+fn member_remedy(how: &str, db_path: &Path) -> String {
+    format!(
+        "The file holds this node's cluster bookkeeping — cluster configuration, shard \
+         assignments, the node registry and the ring snapshot — not documents; the \
+         shards' data is in their own store.redb files and is not affected by this.\n\
+         A cluster member does not rebuild it on its own. To proceed, {how}\n  \
+         - this node's own {name}, from a backup taken while the node was stopped, or\n  \
+         - another member's, copied while that member is stopped: which node holds which \
+         shard is the same on every member.\n\
+         Do not start the node on an empty directory: it would be a new node, which the cluster \
+         refuses, and this node's documents are on no other node.",
+        name = db_path.file_name().unwrap_or_default().to_string_lossy(),
+    )
+}
+
 impl ClusterStateStore {
     /// Open `metadata.redb` for a starting node, check it, and load what it holds.
     ///
@@ -170,11 +187,30 @@ impl ClusterStateStore {
     ///
     /// An error that is not damage — the file cannot be read for permissions, or another
     /// process holds it open — is returned as it is, and the file is left where it is.
+    ///
+    /// A file that is not there is a first start, unless `held_index` names an index the shards
+    /// beside it hold: every start opens this file before it creates a shard, so there the file has
+    /// been lost. A cluster member refuses that too (AA20). Started without the file it takes its
+    /// peers for nodes it never knew and refuses their shards, so its searches miss what they hold
+    /// and its writes store their documents a second time.
     pub fn open_for_startup(
         storage_path: &Path,
         clustered: bool,
+        held_index: Option<&str>,
     ) -> Result<(Self, Option<PersistedClusterTopology>)> {
         let db_path = storage_path.join("metadata.redb");
+        if let Some(index) = held_index
+            && clustered
+            && !db_path.try_exists().unwrap_or(true)
+        {
+            anyhow::bail!(
+                "{} is missing, and this node's shards hold index '{index}'.\n{}\n\
+                 If the node has never been in a cluster, start it once with clustering disabled: \
+                 that makes the file.",
+                db_path.display(),
+                member_remedy("put in its place", &db_path),
+            );
+        }
         let damage = match Self::open_checked(storage_path) {
             Ok(opened) => return Ok(opened),
             Err(Opening::Failed(e)) => return Err(e),
@@ -183,21 +219,11 @@ impl ClusterStateStore {
 
         if clustered {
             anyhow::bail!(
-                "{} is damaged and cannot be read: {damage}.\n\
-                 The file holds this node's cluster bookkeeping — cluster configuration, shard \
-                 assignments, the node registry and the ring snapshot — not documents; the \
-                 shards' data is in their own store.redb files and is not affected by this.\n\
-                 A cluster member does not rebuild it on its own. To proceed, replace {} with\n  \
-                 - this node's own, from a backup taken while the node was stopped, or\n  \
-                 - another member's, copied while that member is stopped: which node holds which \
-                 shard is the same on every member.\n\
-                 Do not start the node without the file or on an empty directory: it would not \
-                 know its peers' shards, or be a new node the cluster refuses, and this node's \
-                 documents are on no other node.\n\
+                "{} is damaged and cannot be read: {damage}.\n{}\n\
                  With clustering disabled, a single node sets the file aside and rebuilds it at \
                  start.",
                 db_path.display(),
-                db_path.display(),
+                member_remedy("replace it with", &db_path),
             );
         }
 
@@ -714,7 +740,7 @@ mod tests {
         write_metadata(dir.path(), 40);
         for clustered in [false, true] {
             let (_store, topology) =
-                ClusterStateStore::open_for_startup(dir.path(), clustered).unwrap();
+                ClusterStateStore::open_for_startup(dir.path(), clustered, None).unwrap();
             let topology = topology.expect("the persisted topology");
             assert_eq!(topology.config.generation, 7);
             assert_eq!(topology.shards.len(), 40);
@@ -727,7 +753,7 @@ mod tests {
     fn a_new_directory_starts_fresh() {
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().join("not-yet");
-        let (_store, topology) = ClusterStateStore::open_for_startup(&data, true).unwrap();
+        let (_store, topology) = ClusterStateStore::open_for_startup(&data, true, None).unwrap();
         assert!(topology.is_none());
         assert!(data.join("metadata.redb").is_file());
     }
@@ -738,7 +764,8 @@ mod tests {
         write_metadata(dir.path(), 40);
         damage_table_root(dir.path());
 
-        let (store, topology) = ClusterStateStore::open_for_startup(dir.path(), false).unwrap();
+        let (store, topology) =
+            ClusterStateStore::open_for_startup(dir.path(), false, None).unwrap();
         assert!(
             topology.is_none(),
             "a rebuilt file starts with nothing persisted"
@@ -765,7 +792,7 @@ mod tests {
             .unwrap();
         txn.commit().unwrap();
         drop(store);
-        let (_, topology) = ClusterStateStore::open_for_startup(dir.path(), false).unwrap();
+        let (_, topology) = ClusterStateStore::open_for_startup(dir.path(), false, None).unwrap();
         assert_eq!(topology.unwrap().config.cluster_name, "c");
         assert_eq!(set_aside(dir.path()).len(), 1);
     }
@@ -777,7 +804,7 @@ mod tests {
         damage_table_root(dir.path());
         let path = dir.path().join("metadata.redb");
 
-        let refusal = match ClusterStateStore::open_for_startup(dir.path(), true) {
+        let refusal = match ClusterStateStore::open_for_startup(dir.path(), true, None) {
             Ok(_) => panic!("a cluster member started on a damaged metadata.redb"),
             Err(e) => format!("{e:#}"),
         };
@@ -788,6 +815,42 @@ mod tests {
         assert!(refusal.contains("another member's"), "{refusal}");
         assert!(path.is_file());
         assert!(set_aside(dir.path()).is_empty());
+    }
+
+    /// Lost, not damaged: a member that starts without the file refuses its peers' shards, misses
+    /// what they hold and stores their documents again. A node with no index has nothing to
+    /// store twice, and a single node makes the file from its shards.
+    #[test]
+    fn a_member_that_lost_the_file_does_not_start_while_it_holds_an_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("metadata.redb");
+
+        let refusal = match ClusterStateStore::open_for_startup(dir.path(), true, Some("books")) {
+            Ok(_) => panic!("a cluster member started without its metadata.redb"),
+            Err(e) => format!("{e:#}"),
+        };
+        for said in [
+            path.display().to_string().as_str(),
+            "is missing",
+            "'books'",
+            "from a backup",
+            "another member's",
+            "clustering disabled",
+        ] {
+            assert!(refusal.contains(said), "{said:?} not in {refusal}");
+        }
+        assert!(!path.exists(), "the refused start left a new file behind");
+
+        for (clustered, index) in [(true, None), (false, Some("books"))] {
+            let fresh = tempfile::tempdir().unwrap();
+            let (_, topology) =
+                ClusterStateStore::open_for_startup(fresh.path(), clustered, index).unwrap();
+            assert!(topology.is_none());
+        }
+
+        // With the file there, an index is what every member holds.
+        let (_, _) = ClusterStateStore::open_for_startup(dir.path(), true, None).unwrap();
+        assert!(ClusterStateStore::open_for_startup(dir.path(), true, Some("books")).is_ok());
     }
 
     #[test]
@@ -806,9 +869,9 @@ mod tests {
         }
         std::fs::write(&path, bytes).unwrap();
 
-        assert!(ClusterStateStore::open_for_startup(dir.path(), true).is_err());
+        assert!(ClusterStateStore::open_for_startup(dir.path(), true, None).is_err());
         assert!(set_aside(dir.path()).is_empty());
-        let (_, topology) = ClusterStateStore::open_for_startup(dir.path(), false).unwrap();
+        let (_, topology) = ClusterStateStore::open_for_startup(dir.path(), false, None).unwrap();
         assert!(topology.is_none());
         assert_eq!(set_aside(dir.path()).len(), 1);
     }
@@ -823,9 +886,9 @@ mod tests {
         bytes[..4096].fill(0);
         std::fs::write(&path, bytes).unwrap();
 
-        let refusal = ClusterStateStore::open_for_startup(dir.path(), true).err();
+        let refusal = ClusterStateStore::open_for_startup(dir.path(), true, None).err();
         assert!(refusal.unwrap().to_string().contains("is damaged"));
-        assert!(ClusterStateStore::open_for_startup(dir.path(), false).is_ok());
+        assert!(ClusterStateStore::open_for_startup(dir.path(), false, None).is_ok());
         assert_eq!(set_aside(dir.path()).len(), 1);
     }
 
@@ -834,7 +897,7 @@ mod tests {
         // A directory where the file should be: an I/O error, not damage to set aside.
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("metadata.redb")).unwrap();
-        assert!(ClusterStateStore::open_for_startup(dir.path(), false).is_err());
+        assert!(ClusterStateStore::open_for_startup(dir.path(), false, None).is_err());
         assert!(dir.path().join("metadata.redb").is_dir());
         assert!(set_aside(dir.path()).is_empty());
     }

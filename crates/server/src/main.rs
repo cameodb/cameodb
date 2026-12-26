@@ -621,15 +621,21 @@ async fn run(args: Vec<String>) -> Result<()> {
     let node_name = orchestrator.identity().name.clone();
 
     // The cluster bookkeeping in `metadata.redb`, checked before it is read. A damaged file is
-    // set aside and rebuilt on a single node, and refused with its remedy on a cluster member.
-    let (state_store, persisted_cluster) =
-        match ClusterStateStore::open_for_startup(&primary_path, node_clustered) {
-            Ok(opened) => opened,
-            Err(e) => {
-                tracing::error!("Refusing to start: {e:#}");
-                return Err(e);
-            }
-        };
+    // set aside and rebuilt on a single node, and refused with its remedy on a cluster member, as
+    // is one that is gone from beside shards that hold an index.
+    let held_index = orchestrator
+        .shard_stores()
+        .iter()
+        .find_map(cluster_coordinator::live_index_of);
+    let opened =
+        ClusterStateStore::open_for_startup(&primary_path, node_clustered, held_index.as_deref());
+    let (state_store, persisted_cluster) = match opened {
+        Ok(opened) => opened,
+        Err(e) => {
+            tracing::error!("Refusing to start: {e:#}");
+            return Err(e);
+        }
+    };
     let state_store = Arc::new(state_store);
 
     // What was changed through the API about the node itself: the MCP texts and the

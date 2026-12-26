@@ -495,6 +495,13 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
   file cut short, the node stopped at start with "Not a redb database" as if the disk had failed.
   A single node now sets it aside and rebuilds it, and a cluster member names the remedy, as for
   damage inside the file.
+- **A cluster member that lost its `metadata.redb` does not start on its own shards alone.** It took
+  every other node's shards for a stranger's and left them out, and the others kept theirs: its
+  searches missed what they hold, writes sent to it were stored a second time, and its health said
+  `green`. A member without the file, whose shards hold an index, now refuses to start and names the
+  remedy, as with a damaged one. A node connected to another whose
+  shards it leaves out, one of a second cluster that holds data for example, is `yellow` and names it
+  under `nodes_not_ready`.
 - **`cameodb keys`, `tenants` and `groups` run without the word `client`**, as the other client commands
   do. The help shown for `cameodb --help` lists every one of them.
 - **`generate-config` no longer writes the core count of the machine it ran on** as
