@@ -13,8 +13,9 @@
 //!   slash is followed by more value, so the clause is not a regex but a path-shaped value, and it
 //!   is dropped with a note asking for quotes, as it always was. The grammar's lenient parse reads
 //!   it as a regex *and* a stray term, so the value is taken out of the text before it parses.
-//! - **What a pattern may cost.** A pattern longer than [`MAX_PATTERN_CHARS`], or one whose
-//!   automaton passes the size tantivy's regex builder bounds, is refused as a whole query.
+//! - **What a pattern may cost.** A pattern longer than [`MAX_PATTERN_CHARS`], one that unrolls to
+//!   more than [`MAX_PROGRAM_STEPS`], or one whose automaton passes the size tantivy's regex builder
+//!   bounds, is refused as a whole query.
 //! - **What a wide class compiles to.** tantivy builds a term regex as a DFA over UTF-8 bytes,
 //!   and a Unicode class of hundreds of ranges — `\w`, `\W`, `\p{L}` — costs 250–400 ms to build
 //!   and refuses `a\w{2,8}` outright. [`widen_classes`] writes each such class as its ASCII part
@@ -24,6 +25,8 @@
 use std::borrow::Cow;
 use std::collections::HashSet;
 
+use regex_syntax::hir::{Class, Hir, HirKind};
+use regex_syntax::utf8::Utf8Sequences;
 use tantivy::query_grammar::{UserInputAst, UserInputLeaf};
 
 use crate::StoreError;
@@ -32,6 +35,15 @@ use crate::schema::{IndexSchema, TantivyFieldType};
 
 /// Longest pattern, in characters, a term regex may be.
 pub(crate) const MAX_PATTERN_CHARS: usize = 1024;
+
+/// Most steps a pattern may compile to, its repetitions written out: `(a?){1000}` is 4,001.
+///
+/// tantivy's builder recurses once per step of a chain of optional ones, on a read thread's 2 MiB
+/// stack, and running out of that aborts the node. It also goes over every step for each of up to a
+/// thousand states and 256 bytes. Its own bound, 10 MiB of steps, held neither: the 25 characters
+/// of `((a?)?){100000}` stopped the node, and `(a?){200000}` ran for minutes. At this many it takes
+/// under 512 KiB of stack and about a second; `[^\w]+`, the largest in ordinary use, is 9,881.
+const MAX_PROGRAM_STEPS: usize = 1 << 14;
 
 /// What the pass made of a query.
 #[derive(Debug, Default)]
@@ -119,9 +131,9 @@ pub(crate) fn separate_path_values(query: &str, schema: &IndexSchema) -> PathVal
     out
 }
 
-/// Refuse a query holding a pattern past the cap: too long, or compiled into more than tantivy's
-/// regex builder allows. A pattern that is merely invalid is left to the parser, which drops its
-/// clause and reports why, as for any clause it cannot run.
+/// Refuse a query holding a pattern past a cap: too long, unrolling to too much to build, or
+/// compiled into more than tantivy's regex builder allows. A pattern that is merely invalid is left
+/// to the parser, which drops its clause and reports why, as for any clause it cannot run.
 pub(crate) fn check_patterns(text: &str) -> Result<(), StoreError> {
     if !text.contains('/') {
         return Ok(());
@@ -137,14 +149,7 @@ pub(crate) fn check_patterns(text: &str) -> Result<(), StoreError> {
             refusal = Some(format!(
                 "a regex of {length} characters is past the limit of {MAX_PATTERN_CHARS}"
             ));
-        } else if let Err(error) = tantivy_fst::Regex::new(&widen_classes(pattern))
-            // The error type is not public; its variants for a pattern that compiles too big
-            // are the two this names, the rest being syntax the parser reports.
-            && {
-                let kind = format!("{error:?}");
-                kind.starts_with("CompiledTooBig") || kind.starts_with("TooManyStates")
-            }
-        {
+        } else if too_large(&widen_classes(pattern)) {
             refusal = Some(
                 "a regex is too large: its automaton passes the size a search may build; write \
                  a shorter pattern or fewer alternatives and repetitions"
@@ -158,6 +163,45 @@ pub(crate) fn check_patterns(text: &str) -> Result<(), StoreError> {
         )),
         None => Ok(()),
     }
+}
+
+/// Whether building `pattern` costs more than a search may spend on it. Its size is worked out from
+/// the parsed pattern first, since the build itself is what does not survive a large one.
+fn too_large(pattern: &str) -> bool {
+    let Ok(parsed) = regex_syntax::Parser::new().parse(pattern) else {
+        return false;
+    };
+    program_steps(&parsed) > MAX_PROGRAM_STEPS
+        // The error type is not public; its variants for a pattern that compiles too big are the
+        // two this names, the rest being syntax the parser reports.
+        || tantivy_fst::Regex::new(pattern).is_err_and(|error| {
+            let kind = format!("{error:?}");
+            kind.starts_with("CompiledTooBig") || kind.starts_with("TooManyStates")
+        })
+}
+
+/// The steps tantivy's builder makes of a pattern, or a few more: one per byte or byte range, and
+/// one or two per choice. Every part counts for one at least, so that repeating nothing costs too.
+fn program_steps(pattern: &Hir) -> usize {
+    let steps = match pattern.kind() {
+        HirKind::Empty | HirKind::Look(_) | HirKind::Class(Class::Bytes(_)) => 0,
+        HirKind::Literal(literal) => literal.0.len(),
+        HirKind::Class(Class::Unicode(class)) => class
+            .iter()
+            .flat_map(|range| Utf8Sequences::new(range.start(), range.end()))
+            .map(|sequence| sequence.len() + 2)
+            .sum(),
+        HirKind::Capture(group) => program_steps(&group.sub),
+        HirKind::Repetition(repeated) => {
+            let times = repeated.max.unwrap_or(repeated.min.saturating_add(1));
+            program_steps(&repeated.sub).saturating_mul(times as usize)
+        }
+        HirKind::Concat(parts) | HirKind::Alternation(parts) => parts
+            .iter()
+            .map(program_steps)
+            .fold(parts.len(), usize::saturating_add),
+    };
+    steps.saturating_add(1)
 }
 
 /// A class with more non-ASCII ranges than this is widened: Unicode `\w` holds about 770 of
@@ -363,6 +407,45 @@ mod tests {
         assert_eq!(pass.text, "(f:pathvalue1)");
         let pass = separate_path_values("f:/a+/ OR (f:/b/)", &IndexSchema::default());
         assert_eq!(pass.text, "f:/a+/ OR (f:/b/)");
+    }
+
+    /// A pattern is measured before it is built. These took the stack of the thread they were built
+    /// on, and the node with it, or ran for minutes.
+    #[test]
+    fn a_pattern_that_unrolls_to_too_much_is_refused_unbuilt() {
+        let started = std::time::Instant::now();
+        for pattern in [
+            "((a?)?){100000}",
+            "(a?){200000}",
+            "(((a{1000}){1000}){1000}){1000}",
+            // Nothing, four billion times over.
+            r"[^\x00-\x{10FFFF}]{4000000000}",
+            r"([^\x00-\x{10FFFF}]{4000000000}){4000000000}",
+        ] {
+            let query = format!("f:/{pattern}/");
+            let refused = check_patterns(&query).expect_err(pattern).to_string();
+            assert!(refused.contains("too large"), "{refused}");
+        }
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    }
+
+    /// What a search can build it still builds, the widest classes included.
+    #[test]
+    fn a_pattern_a_search_can_build_is_let_through() {
+        for pattern in [
+            r"\d{4}-\d{2}-\d{2}",
+            r"[^\w]+",
+            r"[\w--_]+",
+            r"\w+_reload",
+            "[0-9a-f]{64}",
+            "(foo|bar|baz)+.*",
+            "a{900}",
+            // Left to the parser, which says what is wrong with it.
+            "a(",
+        ] {
+            let checked = check_patterns(&format!("f:/{pattern}/"));
+            assert!(checked.is_ok(), "{pattern}: {checked:?}");
+        }
     }
 
     #[test]

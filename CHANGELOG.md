@@ -659,6 +659,12 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
   such a query is not run. A bracket inside a single-quoted phrase or a regex is no longer counted
   as a level.
 
+- **A short regex can no longer stop a node.** `title:/((a?)?){100000}/`, 25 characters, overflowed
+  the stack while its automaton was built, and ended the process; `/(a?){200000}/` took gigabytes
+  and minutes instead. Anyone allowed to search or validate a query could send one. What a pattern
+  unrolls to is now worked out before it is built, and one past 16,384 steps is refused, as any
+  regex too large to run is. `[^\w]+`, the largest in ordinary use, is under 10,000.
+
 - **`CAMEODB_SECURITY_ENABLED=on` turned authentication off.** A switch given by a flag or an
   environment variable was on for `true`, `1` and `yes`, and off for anything else, a misspelling
   included, without a word. `on` is now on; `false`, `0`, `no` and `off` are off; and any other
