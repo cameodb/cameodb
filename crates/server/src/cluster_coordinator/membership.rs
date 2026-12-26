@@ -279,6 +279,9 @@ impl ClusterCoordinator {
     /// member with documents.
     pub(crate) fn leave_out(&mut self, refused: NodesRefused) {
         let NodesRefused { by, nodes, on } = refused;
+        if self.is_stopping() {
+            return;
+        }
         if !self.shard_assignments.values().any(|m| m.node_id == by) {
             warn!(%by, "ClusterCoordinator: a node that is no member named nodes to leave out; ignored");
             return;
@@ -400,14 +403,20 @@ impl ClusterCoordinator {
         live_index_of(&self.local_stores.first()?.upgrade()?)
     }
 
+    /// Whether this node's stores are closed, which they are for the last moments of a stop, while
+    /// the swarm still runs. It cannot tell then what it holds, and would take a node in that the
+    /// cluster refuses, and save it as a member.
+    pub(super) fn is_stopping(&self) -> bool {
+        let store = self.local_stores.first();
+        store.is_some_and(|store| store.strong_count() == 0)
+    }
+
     /// Whether this node has it on record that the index `on` was dropped, and not only an older
     /// one of its name.
     fn has_drop_of(&self, on: &HeldIndex) -> bool {
         let store = self.local_stores.first().and_then(std::sync::Weak::upgrade);
-        let records = store.and_then(|store| store.schema_records().ok());
-        records.into_iter().flatten().any(|record| {
-            record.dropped && record.index == on.index && on.dropped_by(record.version)
-        })
+        let dropped_at = store.and_then(|store| store.dropped_at(&on.index).ok());
+        dropped_at.is_some_and(|version| version > 0 && on.dropped_by(version))
     }
 
     /// Whether this node is no member of a cluster yet, and so stops when the one it is joining, or
@@ -458,12 +467,10 @@ impl ClusterCoordinator {
             let Some(store) = store.upgrade() else {
                 return true;
             };
-            store.schema_records().map_or(true, |records| {
-                !store.damaged_indexes().is_empty()
-                    || records
-                        .iter()
-                        .any(|record| store.document_count(&record.index).map_or(true, |n| n > 0))
-            })
+            let holds_any = |index: &String| store.document_count(index).map_or(true, |n| n > 0);
+            let indexes = store.get_index_names();
+            indexes.map_or(true, |indexes| indexes.iter().any(holds_any))
+                || !store.damaged_indexes().is_empty()
         })
     }
 
@@ -550,14 +557,13 @@ impl ClusterCoordinator {
 
 /// The first live index a shard's store holds a schema for.
 pub(crate) fn live_index_of(store: &Arc<storage::HybridStore>) -> Option<HeldIndex> {
-    let records = store.schema_records().ok()?;
-    records
-        .into_iter()
-        .find(|record| !record.dropped)
-        .map(|record| HeldIndex {
-            index: record.index,
-            version: record.version,
+    store.get_index_names().ok()?.into_iter().find_map(|index| {
+        let schema = store.get_schema(&index).ok()??;
+        (!schema.records_drop()).then_some(HeldIndex {
+            index,
+            version: schema.version,
         })
+    })
 }
 
 /// Signalled when a member refused this node's shards and this node holds no documents: the
@@ -593,6 +599,7 @@ impl Message<JoinRefused> for ClusterCoordinator {
                 "ClusterCoordinator: a node refused this node's shards; this node belongs to another cluster or holds documents of its own, so it keeps running"
             );
             if let Some(theirs) = msg.cluster_id.filter(|_| of_another)
+                && !self.is_stopping()
                 && self.live_index().is_none()
             {
                 self.drop_node(msg.by, Refusal::OtherCluster(theirs));

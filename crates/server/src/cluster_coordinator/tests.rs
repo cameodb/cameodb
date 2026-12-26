@@ -1290,6 +1290,27 @@ mod tests {
         assert_eq!(shards.len(), 1);
     }
 
+    /// Its stores are closed a moment before its swarm ends. It holds no index as far as it can
+    /// tell then, and took in a node that its cluster refuses, and saved it.
+    #[tokio::test]
+    async fn a_member_that_is_stopping_takes_nobody_in() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut cc = ClusterCoordinator::new(make_cluster());
+        let store = store_with_index(dir.path(), 1);
+        cc.local_stores = vec![std::sync::Arc::downgrade(&store)];
+        let member = Uuid::new_v4();
+        let (shard, meta) = shard_of(member, 10);
+        cc.shard_assignments.insert(shard, meta);
+        drop(store);
+
+        let newcomer = map_of(Uuid::new_v4(), 20, None);
+        let left_out = cc.merge_remote_shards(newcomer);
+        assert!(matches!(left_out, Some(LeftOut::Stopping)), "{left_out:?}");
+        cc.leave_out(refused_by(Uuid::new_v4(), &[member]));
+        assert_eq!(cc.shard_assignments.len(), 1);
+        assert!(cc.refused_nodes.is_empty());
+    }
+
     /// A refused node stops only when it is new: one with documents of its own is another
     /// cluster's member, and so is one of a cluster with an ID, documents or not (AA24). One that
     /// has been told an ID is new until every member has taken it in (AA27).

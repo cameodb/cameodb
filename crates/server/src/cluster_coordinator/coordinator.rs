@@ -1322,6 +1322,9 @@ impl ClusterCoordinator {
     /// Answers why, when the sender's shards are not taken in: it is of another cluster (AA27), or
     /// refused (V1).
     pub(crate) fn merge_remote_shards(&mut self, msg: MergeRemoteShards) -> Option<LeftOut> {
+        if self.is_stopping() {
+            return Some(LeftOut::Stopping);
+        }
         if let Some(left_out) = self.leave_out_other_cluster(&msg) {
             return Some(left_out);
         }

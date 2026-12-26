@@ -379,6 +379,8 @@ pub enum LeftOut {
     /// It is of a cluster with another name, which it sees by itself: told that it was refused, a
     /// new node would stop.
     Untold,
+    /// Nothing was decided: this node is about to end.
+    Stopping,
 }
 
 impl std::fmt::Display for LeftOut {
@@ -386,6 +388,7 @@ impl std::fmt::Display for LeftOut {
         match self {
             Self::Told(refusal) => refusal.fmt(f),
             Self::Untold => f.write_str("it is configured for a cluster of another name"),
+            Self::Stopping => f.write_str("this node is stopping"),
         }
     }
 }

@@ -333,6 +333,8 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
 
 ### Fixed
 
+- **A member that is stopping takes no new node in.** In the last moments of a stop its indexes
+  are closed already, and it took a node that its cluster refuses for one of its own, and saved it.
 - **A member that lost its shard map is a member again.** Started once with clustering off, as
   its refusal to start suggests to a node that never was in a cluster, it made a cluster ID of its
   own and knew nobody. The members then took each other for strangers, with one ID or two, or
