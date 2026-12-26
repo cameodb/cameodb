@@ -11161,7 +11161,7 @@ stopped; with schemas alone, all of them did.
 
 **Not covered.** A node that joins while the cluster holds no index and another member is away: that one can come back with an
 index dropped meanwhile, and refuse the new one, [AA26](#aa26--a-member-that-comes-back-stops-a-new-node-over-an-index-that-is-gone). A
-cluster that never held an index has no ID: [AA27](../ROADMAP.md#aa27--the-clusters-id-from-the-moment-it-is-formed-and-its-name-compared).
+cluster that never held an index had no ID: [AA27](#aa27--the-clusters-id-from-the-moment-it-is-formed-and-its-name-compared).
 
 ### AA25 — Two members that moved apart find each other after five minutes
 
@@ -11213,3 +11213,43 @@ Linux packages has such a node started again (read, not run); a container withou
 
 **Not covered.** With every member that knows of the drop down when the other returns, nobody can say so: the new node stops, and has to be
 started again once one of them is back (DEPLOYMENT says so). A member still on 0.3 names no index, and its refusal stops a new node as before.
+
+### AA27 — The cluster's ID from the moment it is formed, and its name compared
+
+✅ **Done 2026-12-26**, `0c162da`. From [AA26](#aa26--a-member-that-comes-back-stops-a-new-node-over-an-index-that-is-gone).
+
+Which cluster a node belongs to was known late, and what is known at its start was not used.
+
+- **The ID came with the first index** ([AA24](#aa24--a-strangers-refusal-stops-members-that-hold-no-documents)). Before that a node of
+  another cluster, with an index and the same key, was taken for the cluster that refuses new nodes. On real nodes, five runs: of
+  three members that never held an index two stopped, and once all three. A node that joined after a cluster's last
+  index was dropped was told no ID, and stopped each time.
+- **`cluster_name` was only shown.** Two nodes named `orders` and `invoices`, with one key or none, made one `green` cluster.
+
+What it is now:
+
+- **The ID is made when the cluster is first whole:** as many nodes as `cluster_nodes` lists, two at least, are connected, know each
+  other's shards, and have taken each other in. The one with the smallest node ID makes it. Without `cluster_nodes` it still comes
+  with the first index.
+- **A node that joins is told the ID by a member**, and is one itself once every member has taken it in, which each says by sending its
+  shard map. Until then a refusal by its own cluster stops it, unless it is out of date (AA26); one by another cluster does not.
+- **A node says its name and its ID when it is asked for its map** (`GetShardMap`), before its shards are judged. A node not known yet
+  with another name, or another ID, is left out by both sides, and neither stops; health and the log say why.
+- **Members that know each other stay together**, whatever their names, with a warning: an upgrade parts no cluster. Nodes of 0.3 say
+  neither, and are judged by their shards alone.
+- **Found on the way:** a node that lists only the others in `cluster_nodes` is whole, by the count, while it is alone. Two of them would
+  each have made an ID, and stayed apart: hence two nodes at least. Two members that met with an ID each, before the one that
+  knows both, would have gone on refusing each other with the same ID: a node now looks again at whom it left out when its ID changes.
+- **Checked:** every test of the workspace, among them three new ones with real nodes (members that never held an index, and one that
+  joined later, beside another cluster; a node with another name; two nodes that list only each other), repeated 12 times. 36 new
+  clusters of two to four nodes started at once, each with one ID made. A cluster of 0.3.11 upgraded one node at a time, also with a
+  different name on its nodes, with and without an index: never apart, one ID in the end. The cluster suite with two nodes
+  (81 checks, two skipped), three (89) and four (89), none failed. Index creation, writes and searches on three nodes are as fast as before.
+
+**Not covered.** A cluster that is not whole yet, and a new node, belong to none: one that meets a node of a cluster with an index first
+stops, as before. Two clusters formed apart without an index, which became one when they met, stay apart now; to move a node, start
+it on an empty data directory (DEPLOYMENT).
+
+Why not earlier still. An ID made by each node at its first start, as its node ID is, does not say whether the node is the first of a
+new cluster or a new one for a cluster that exists, and that is what the ID decides. One worked out of the name and the key is the
+same in two clusters that were given the same, and only those can meet: nodes with different keys cannot connect.

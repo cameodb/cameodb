@@ -318,9 +318,9 @@ Checked against `git log 6221e97..00b4e4b` (110 commits) and the tree.
   [AA23](docs/ROADMAP-ARCHIVE.md#aa23--members-do-not-always-agree-on-refusing-a-new-node),
   [AA24](docs/ROADMAP-ARCHIVE.md#aa24--a-strangers-refusal-stops-members-that-hold-no-documents) and
   [AA25](docs/ROADMAP-ARCHIVE.md#aa25--two-members-that-moved-apart-find-each-other-after-five-minutes) and
-  [AA26](docs/ROADMAP-ARCHIVE.md#aa26--a-member-that-comes-back-stops-a-new-node-over-an-index-that-is-gone), all done the same day;
-  and [AA27](#aa27--the-clusters-id-from-the-moment-it-is-formed-and-its-name-compared), open.
-- **Left before 0.4.0:** AA27, if it is taken in, and the release itself; AA19 to AA26 are done. Z6 and Z7 are not part of it.
+  [AA26](docs/ROADMAP-ARCHIVE.md#aa26--a-member-that-comes-back-stops-a-new-node-over-an-index-that-is-gone) and
+  [AA27](docs/ROADMAP-ARCHIVE.md#aa27--the-clusters-id-from-the-moment-it-is-formed-and-its-name-compared), all done the same day.
+- **Left before 0.4.0:** the release itself; AA19 to AA27 are done. Z6 and Z7 are not part of it.
 - **Nothing else moved:** N11, the rest of N12–N17, O3, O5, OB27's `forget`, CH3, CH13–CH15, A1, A3, A5, A11, B1,
   B2, E2, E3, F3, F10, F12, R3, V2–V12, Z6, Z7, AA9, AA10 and AA13 stand as filed.
 
@@ -701,7 +701,7 @@ first written down here, so the chronology stays visible under the cost ordering
 | [AA24](docs/ROADMAP-ARCHIVE.md#aa24--a-strangers-refusal-stops-members-that-hold-no-documents) | A stranger's refusal stops members that hold no documents — a cluster with schemas alone, whole; in 0.3.11 too; a cluster has an ID now; done 2026-12-26 | — | 2026-12-26 | ✅ |
 | [AA25](docs/ROADMAP-ARCHIVE.md#aa25--two-members-that-moved-apart-find-each-other-after-five-minutes) | Two members that moved apart find each other after five minutes — with four nodes, half the time; and new clusters that did not form; done 2026-12-26 | — | 2026-12-26 | ✅ |
 | [AA26](docs/ROADMAP-ARCHIVE.md#aa26--a-member-that-comes-back-stops-a-new-node-over-an-index-that-is-gone) | A member that comes back stops a new node over an index that is gone — every time, when the drop was made while it was away; done 2026-12-26 | — | 2026-12-26 | ✅ |
-| [AA27](#aa27--the-clusters-id-from-the-moment-it-is-formed-and-its-name-compared) | The cluster's ID from the moment it is formed, and its name compared — a cluster that never held an index is stopped by a node of another; two names, one cluster | — | 2026-12-26 | 📋 |
+| [AA27](docs/ROADMAP-ARCHIVE.md#aa27--the-clusters-id-from-the-moment-it-is-formed-and-its-name-compared) | The cluster's ID from the moment it is formed, and its name compared — a cluster that never held an index was stopped by a node of another; two names made one cluster; done 2026-12-26 | — | 2026-12-26 | ✅ |
 
 ---
 
@@ -3492,7 +3492,7 @@ items listed as copies and structure is [AA13](#aa13--the-copies-aa4-to-aa8-left
 on the code with those fixes, is done too. AA15 to AA18, filed after it, are done as well, with the cluster suite and the upgrade run again on them. AA11, the
 documents, is done 2026-12-26. It found [AA19](docs/ROADMAP-ARCHIVE.md#aa19--settings-that-nothing-reads-and-three-commands-that-need-client),
 [AA20](docs/ROADMAP-ARCHIVE.md#aa20--a-member-without-its-metadata-serves-its-own-shards-as-if-they-were-all) and
-[AA21](docs/ROADMAP-ARCHIVE.md#aa21--a-delete-by-query-judges-its-limit-on-the-nodes-that-answered), all small and done the same day. The cluster suite run on them found [AA22](docs/ROADMAP-ARCHIVE.md#aa22--a-refused-node-that-had-gone-kept-the-cluster-from-creating-an-index), done too, and [AA23](docs/ROADMAP-ARCHIVE.md#aa23--members-do-not-always-agree-on-refusing-a-new-node), done as well. Checking that one found [AA24](docs/ROADMAP-ARCHIVE.md#aa24--a-strangers-refusal-stops-members-that-hold-no-documents) and [AA25](docs/ROADMAP-ARCHIVE.md#aa25--two-members-that-moved-apart-find-each-other-after-five-minutes), both done too, and what AA24 left open is [AA26](docs/ROADMAP-ARCHIVE.md#aa26--a-member-that-comes-back-stops-a-new-node-over-an-index-that-is-gone), done as well. That one led to [AA27](#aa27--the-clusters-id-from-the-moment-it-is-formed-and-its-name-compared), which is open. AA10's moves come right after the release, while nothing else is open on those files.
+[AA21](docs/ROADMAP-ARCHIVE.md#aa21--a-delete-by-query-judges-its-limit-on-the-nodes-that-answered), all small and done the same day. The cluster suite run on them found [AA22](docs/ROADMAP-ARCHIVE.md#aa22--a-refused-node-that-had-gone-kept-the-cluster-from-creating-an-index), done too, and [AA23](docs/ROADMAP-ARCHIVE.md#aa23--members-do-not-always-agree-on-refusing-a-new-node), done as well. Checking that one found [AA24](docs/ROADMAP-ARCHIVE.md#aa24--a-strangers-refusal-stops-members-that-hold-no-documents) and [AA25](docs/ROADMAP-ARCHIVE.md#aa25--two-members-that-moved-apart-find-each-other-after-five-minutes), both done too, and what AA24 left open is [AA26](docs/ROADMAP-ARCHIVE.md#aa26--a-member-that-comes-back-stops-a-new-node-over-an-index-that-is-gone), done as well. That one led to [AA27](docs/ROADMAP-ARCHIVE.md#aa27--the-clusters-id-from-the-moment-it-is-formed-and-its-name-compared), done too. AA10's moves come right after the release, while nothing else is open on those files.
 AA9 and AA13 follow on the smaller files, and what touches a write path (N11, N15's bulk half) before the
 mirror (V2–V5), which would otherwise be written into both copies. N15's engine as the single owner of
 the node's state is the one step with real risk: it gets the full cluster suite and a write
@@ -3521,34 +3521,7 @@ benchmark of its own.
 - ✅ [**AA24 — A stranger's refusal stops members that hold no documents**](docs/ROADMAP-ARCHIVE.md#aa24--a-strangers-refusal-stops-members-that-hold-no-documents)
 - ✅ [**AA25 — Two members that moved apart find each other after five minutes**](docs/ROADMAP-ARCHIVE.md#aa25--two-members-that-moved-apart-find-each-other-after-five-minutes)
 - ✅ [**AA26 — A member that comes back stops a new node over an index that is gone**](docs/ROADMAP-ARCHIVE.md#aa26--a-member-that-comes-back-stops-a-new-node-over-an-index-that-is-gone)
-
-### AA27 — The cluster's ID from the moment it is formed, and its name compared
-
-📋 **Filed 2026-12-26**, from [AA26](docs/ROADMAP-ARCHIVE.md#aa26--a-member-that-comes-back-stops-a-new-node-over-an-index-that-is-gone); proposed for 0.4.0, not decided.
-
-Which cluster a node belongs to is known late, and what is known at its start is not used.
-
-- **The ID comes with the first index** ([AA24](docs/ROADMAP-ARCHIVE.md#aa24--a-strangers-refusal-stops-members-that-hold-no-documents)). Before
-  that a node of another cluster, with an index and the same key, is taken for the cluster that refuses new nodes. On real
-  nodes, five runs: of three members that never held an index two stopped, and once all three. And a node that joins a cluster
-  whose last index was dropped is told no ID: it stopped each time, where the two older members went on.
-- **`cluster_name` is only shown.** Two nodes named `orders` and `invoices`, with one key or none, made one `green` cluster,
-  each showing its own name. The configuration called it a name "for isolation"; the documents say what it does since AA26.
-
-Proposed:
-
-- **The ID is made when the cluster is first whole:** every node of `cluster_nodes` connected, each one's shards known, and
-  none refused, which is when an index can be created too. The coordinator knows that moment already (`ring_gap`). One node
-  makes it, the one with the smallest node ID. A node with no other to wait for has it at its first start.
-- **A node that joins is told the ID by whoever takes it in**, and has it for good once every member took it in. Until then a refusal by
-  its own cluster still stops it, unless it is out of date (AA26); one by another cluster does not.
-- **The name is compared when two nodes meet.** With different names a node not known yet is left out by both, and neither stops;
-  health and the log say why. Members that know each other stay together, with a warning, so an upgrade parts no cluster.
-
-Why not earlier still. An ID made by each node at its first start, as its node ID is, does not say whether the node is the first of a
-new cluster or a new one for a cluster that exists, and that is what the ID decides: a new node that is refused has to stop, or it takes
-writes beside the cluster it was meant for. One worked out of the name and the key is the same in two clusters
-that were given the same, and only those can meet: nodes with different keys cannot connect.
+- ✅ [**AA27 — The cluster's ID from the moment it is formed, and its name compared**](docs/ROADMAP-ARCHIVE.md#aa27--the-clusters-id-from-the-moment-it-is-formed-and-its-name-compared)
 
 ### AA9 — The shell reads the command line's grammar
 
