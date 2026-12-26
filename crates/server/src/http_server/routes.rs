@@ -72,8 +72,9 @@ use crate::http_server::texts::{
 };
 use crate::http_server::write::{
     bulk_delete_handler, bulk_write_handler, delete_by_query_handler, delete_document_handler,
-    write_handler, write_stream_handler,
+    write_handler,
 };
+use crate::http_server::write_stream::write_stream_handler;
 use crate::node::{OpClass, REQUEST_STARTED_AT};
 use crate::state::AppState;
 

@@ -1273,16 +1273,22 @@ impl JsonLinesChunkParser {
     }
 
     pub(crate) fn push_chunk(&mut self, chunk: &[u8]) -> Result<Vec<JsonValue>> {
-        self.buffer.extend_from_slice(chunk);
         let mut docs = Vec::new();
-
-        while let Some(pos) = self.buffer.iter().position(|byte| *byte == b'\n') {
-            let line_bytes: Vec<u8> = self.buffer.drain(..=pos).collect();
-            if let Some(doc) = self.parse_line_bytes(&line_bytes)? {
-                docs.push(doc);
-            }
+        // A line is parsed where the chunk holds it; only one that spans two chunks is copied.
+        let mut rest = chunk;
+        while let Some(end) = rest.iter().position(|byte| *byte == b'\n') {
+            let (line, after) = rest.split_at(end + 1);
+            rest = after;
+            let doc = if self.buffer.is_empty() {
+                self.parse_line_bytes(line)?
+            } else {
+                let mut begun = std::mem::take(&mut self.buffer);
+                begun.extend_from_slice(line);
+                self.parse_line_bytes(&begun)?
+            };
+            docs.extend(doc);
         }
-
+        self.buffer.extend_from_slice(rest);
         Ok(docs)
     }
 

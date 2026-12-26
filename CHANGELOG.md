@@ -342,6 +342,8 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
 
 ### Fixed
 
+- The write stream (`document/stream`) reported the empty line of a file with Windows line ends as a
+  document that does not parse. It is blank, and skipped.
 - **A node with clustering off is not red for `cluster_nodes` it still lists.** Health counted the
   listed nodes as missing. `connected_nodes` no longer counts a node that was refused, either.
 - **A first step between two nodes that failed is tried again.** A node that could not register

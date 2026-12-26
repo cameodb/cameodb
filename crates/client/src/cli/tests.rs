@@ -947,6 +947,38 @@ mod detect_tests {
         assert_eq!(cell(&declared, "code", "007"), json!(7));
     }
 
+    /// The documents of a remote source are the same wherever the network splits it, inside a
+    /// character too, and a bad line is named by its number.
+    #[test]
+    fn json_lines_are_the_same_wherever_the_source_is_split() {
+        use super::super::ingest::JsonLinesChunkParser;
+        let source = "{\"id\":\"a\"}\n\r\n{\"id\":\"č\"}\r\n{\"id\":\"c\"}".as_bytes();
+        let read = |chunks: &[&[u8]]| {
+            let mut parser = JsonLinesChunkParser::new();
+            let mut docs = Vec::new();
+            for chunk in chunks {
+                docs.extend(parser.push_chunk(chunk).expect("parses"));
+            }
+            docs.extend(parser.finish().expect("parses"));
+            docs
+        };
+        let whole = read(&[source]);
+        assert_eq!(
+            whole,
+            [json!({"id": "a"}), json!({"id": "č"}), json!({"id": "c"})]
+        );
+        for at in 0..=source.len() {
+            let (first, second) = source.split_at(at);
+            assert_eq!(read(&[first, second]), whole, "split at byte {at}");
+        }
+        assert_eq!(read(&source.chunks(1).collect::<Vec<_>>()), whole);
+
+        let mut parser = JsonLinesChunkParser::new();
+        parser.push_chunk(b"{}\n{}\n{\"id\"").expect("two lines");
+        let refused = parser.push_chunk(b":\n").expect_err("the third is cut");
+        assert!(format!("{refused:#}").contains("line 3"), "{refused:#}");
+    }
+
     /// A sniffed prefix that ends inside a multibyte character is still read as text, so a JSON
     /// Lines file is not taken for one JSON document because of where 64 KiB fell.
     #[test]

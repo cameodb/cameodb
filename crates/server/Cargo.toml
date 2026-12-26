@@ -66,6 +66,8 @@ core_affinity = "0.8"
 # features as tantivy has them, and a safe call (raw syscalls on Linux, no unsafe of ours).
 fs4 = "0.13"
 libc = "0.2"
+# Finds the newlines of an NDJSON body: already built for tantivy and regex.
+memchr = "2.8"
 # The host name in a data directory's owner record (data_lock.rs). Already a workspace
 # dependency through the storage crate, so nothing new is built or audited.
 sysinfo = { workspace = true }

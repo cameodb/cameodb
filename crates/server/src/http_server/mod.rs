@@ -22,6 +22,7 @@ mod studio;
 mod tenants;
 mod texts;
 mod write;
+mod write_stream;
 
 use crate::ratelimit::Caller;
 

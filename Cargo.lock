@@ -4303,6 +4303,7 @@ dependencies = [
  "kameo",
  "libc",
  "libp2p",
+ "memchr",
  "notify",
  "num_cpus",
  "rayon",
