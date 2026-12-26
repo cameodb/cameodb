@@ -345,6 +345,10 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
 
 ### Fixed
 
+- **A long query of clauses that cannot run, or of many `min(…)` or `max(…)` fields, no longer holds a
+  search thread for seconds.** Each note about a dropped clause was compared with all before it, and
+  each measured field too: a query of 1 MB naming 83,000 unknown fields took 24 s, and now 0.2 s. At
+  most 100 notes are listed in `_discarded_clauses`, with one more that counts the rest.
 - **A cluster can be IPv6 only, and `listen_addrs` is listened on.** A seed node's name was looked up
   for IPv4 addresses alone. A cluster `bind_address` of `::`, or another IPv6 address without
   brackets, was not understood, and the node listened on every IPv4 interface instead. `::` is every

@@ -565,7 +565,8 @@ curl -s -X POST http://localhost:9480/api/books/search \
 > ```
 >
 > The key is absent on a clean parse rather than present and empty, so testing for its presence is
-> enough. Execution stays lenient here — the hits are returned alongside the note, because a person
+> enough. At most 100 notes are listed, and past them a last one counts the rest.
+> Execution stays lenient here — the hits are returned alongside the note, because a person
 > reading a result page can see it. The one exception is a query with *nothing* left after the
 > drop, which is refused with `400` instead: there are no hits to attach the note to, and the zero
 > it would otherwise report cannot be told apart from a search that ran and matched nothing. The MCP tools make the opposite choice and fail the call, since

@@ -16,7 +16,7 @@
 //! a string field needs no column to be counted, only to be counted faster over few matches.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use chrono::{SecondsFormat, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
@@ -60,24 +60,12 @@ pub struct MetricsSpec {
 impl MetricsSpec {
     /// Every field whose extremes are asked for, once, in the order first named.
     pub fn fields(&self) -> Vec<&str> {
-        let mut fields: Vec<&str> = Vec::new();
-        for name in self.min.iter().chain(&self.max) {
-            if !fields.contains(&name.as_str()) {
-                fields.push(name);
-            }
-        }
-        fields
+        once(self.min.iter().chain(&self.max))
     }
 
     /// Every field whose values are asked for, once, in the order first named.
     pub fn value_fields(&self) -> Vec<&str> {
-        let mut fields: Vec<&str> = Vec::new();
-        for name in &self.values {
-            if !fields.contains(&name.as_str()) {
-                fields.push(name);
-            }
-        }
-        fields
+        once(self.values.iter())
     }
 
     /// How many values of each field the answer lists.
@@ -104,6 +92,15 @@ impl MetricsSpec {
             _ => None,
         }
     }
+}
+
+/// `names` with each given once, in the order first given.
+fn once<'a>(names: impl Iterator<Item = &'a String>) -> Vec<&'a str> {
+    let mut given = HashSet::new();
+    names
+        .map(String::as_str)
+        .filter(|name| given.insert(*name))
+        .collect()
 }
 
 /// How many matching documents hold one value of a field.

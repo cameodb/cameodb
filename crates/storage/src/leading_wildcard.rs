@@ -247,9 +247,7 @@ pub(crate) fn answer_leading_wildcards(
         match answer(schema, index, policy, field, def, written, shape) {
             Ok((target, clause)) => Some((Some(target), clause)),
             Err(note) => {
-                if !notes.contains(&note) {
-                    notes.push(note);
-                }
+                notes.push(note);
                 dropped.insert((field.to_string(), written.to_string()));
                 None
             }

@@ -432,7 +432,7 @@ impl PreparedQuery {
         let mut discarded = describe_discarded_all(&errors, &self.named, schema);
         discarded.extend(self.notes.iter().cloned());
         discarded.extend(notes);
-        let discarded = once_each(discarded);
+        let discarded = listed(discarded);
         let lost = !discarded.is_empty() || !syntax_errors.is_empty();
         ReadQuery {
             // Nothing to run is an answer only to a query that asks for nothing.
@@ -933,14 +933,25 @@ fn screen_trigram_leaf(
     }
 }
 
-/// `notes` with each said once, in order.
-fn once_each(notes: Vec<String>) -> Vec<String> {
+/// The most notes listed about one query. Every few characters of one can cost it a clause, and the
+/// notes are merged across shards and nodes and all sent to the caller.
+const MAX_NOTES: usize = 100;
+
+/// `notes` as they are listed: each said once, in order, and those past [`MAX_NOTES`] counted.
+fn listed(notes: Vec<String>) -> Vec<String> {
     let mut said = HashSet::new();
     let first = notes.iter().map(|note| said.insert(note.as_str()));
     let first: Vec<bool> = first.collect();
     let kept = notes.into_iter().zip(first);
-    kept.filter_map(|(note, first)| first.then_some(note))
-        .collect()
+    let mut kept: Vec<String> = kept
+        .filter_map(|(note, first)| first.then_some(note))
+        .collect();
+    if kept.len() > MAX_NOTES {
+        let more = kept.len() - MAX_NOTES;
+        kept.truncate(MAX_NOTES);
+        kept.push(format!("{more} more notes on this query are not listed"));
+    }
+    kept
 }
 
 /// An ip field's clauses, as the caller meant them. `None` when the leaf is dropped.
@@ -1855,10 +1866,7 @@ fn ignored_wildcards(
                 .is_some_and(|mut analyzer| !analyzer_keeps_star(&mut analyzer, phrase)),
         };
         if dropped {
-            let note = ignored_wildcard_note(field, phrase, unqualified_expansion);
-            if !notes.contains(&note) {
-                notes.push(note);
-            }
+            notes.push(ignored_wildcard_note(field, phrase, unqualified_expansion));
         }
     }
     notes
@@ -2421,6 +2429,20 @@ mod random_text_tests {
 #[cfg(test)]
 mod clause_boundary_tests {
     use super::*;
+
+    /// A query naming 83,000 unknown fields took 24 s: each note was compared with all before it.
+    #[test]
+    fn notes_are_said_once_and_past_a_hundred_counted() {
+        let notes = |count: usize| (0..count).flat_map(|n| [format!("n{n}"), "again".to_string()]);
+        assert_eq!(listed(notes(2).collect()), ["n0", "again", "n1"]);
+        assert_eq!(listed(notes(99).collect()).len(), 100);
+        let many = listed(notes(100_000).collect());
+        assert_eq!(many.len(), MAX_NOTES + 1);
+        assert_eq!(
+            many[MAX_NOTES],
+            "99901 more notes on this query are not listed"
+        );
+    }
 
     fn schema(fields: &[(&str, TantivyFieldType)]) -> IndexSchema {
         let mut schema = IndexSchema::default();
