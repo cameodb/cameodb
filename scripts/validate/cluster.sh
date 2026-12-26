@@ -565,7 +565,8 @@ check_cmd "writes to a fresh index before the freeze" probe seed frozen 3
 # Settle first: a node back from the restart rounds canvasses its peers for this index's
 # schema on its first write, and a freeze landing inside that canvass measures the timing.
 check_cmd "the fresh index answers fast through every node before the freeze" probe warm frozen
-check_cmd "an index to be dropped during the freeze" probe seed gone-frozen 6
+check_cmd "an index to be dropped during the freeze, on every node" probe declare gone-frozen
+check_cmd "documents in it" probe seed gone-frozen 6
 fault_from=5
 fault_to=$((fault_from + FREEZE_SECS))
 probe fault $((fault_to + 20)) "$fault_from" "$fault_to" frozen > "$WORK/fault.txt" 2>&1 &

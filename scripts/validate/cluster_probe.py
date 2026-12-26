@@ -11,6 +11,7 @@ show the evidence. Nodes come from CLUSTER_NODES, a comma-separated list of base
   storm <seconds> <writers> <deleters>     the actor-cycle load; prints METRIC lines
   probe <timeout>                          a fresh-index write and an index delete on every node
   seed <index> <count>                     write <count> documents, spread across the nodes
+  declare <index>                          declare an index, which puts it on every node
   count <index> <count>                    every node finds exactly <count> of them, and names no
                                            node or shard as missing from the answer
   stats                                    the swarm counters from each node's health body
@@ -423,6 +424,16 @@ def cmd_seed(index, count):
         failed += status not in (200, 201)
     print(f"wrote {count - failed}/{count} documents to '{index}'")
     return 0 if failed == 0 else 1
+
+
+def cmd_declare(index):
+    """An index every node holds, whichever its documents go to. One made by writes is only on the
+    nodes they went to, and a node without it refuses to drop it while a member is away."""
+    schema = {"fields": {"title": {"type": "text"}, "n": {"type": "i64"}}}
+    status, _, body = call("PUT", f"{NODES[0]}/api/{index}/_config", schema)
+    stored = body.get("nodes") if isinstance(body, dict) else None
+    print(f"declaring '{index}': {status}, stored on {stored} of {len(NODES)} nodes")
+    return 0 if status == 200 and stored == len(NODES) else 1
 
 
 def cmd_count(index, count):
@@ -1153,6 +1164,8 @@ def main():
         return cmd_ghosts(args[0])
     if cmd == "merges":
         return cmd_merges(args[0], int(args[1]))
+    if cmd == "declare":
+        return cmd_declare(args[0])
     if cmd == "missed":
         return cmd_missed(args[0])
     if cmd == "hangups":
