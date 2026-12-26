@@ -957,11 +957,18 @@ mod tests {
         assert!(!cc.expected_nodes.contains_key(&newcomer));
     }
 
+    fn docs_at(version: u64) -> HeldIndex {
+        HeldIndex {
+            index: "docs".to_string(),
+            version,
+        }
+    }
+
     fn refused_by(by: Uuid, nodes: &[Uuid]) -> NodesRefused {
         NodesRefused {
             by,
             nodes: nodes.to_vec(),
-            index: "docs".to_string(),
+            on: docs_at(1),
         }
     }
 
@@ -1099,10 +1106,65 @@ mod tests {
 
         let coordinator = <ClusterCoordinator as kameo::actor::Spawn>::spawn(cc);
         let told = coordinator.ask(GetRefusals).await.unwrap().unwrap();
-        assert_eq!((told.nodes, told.index), (vec![newcomer], "docs".into()));
+        assert_eq!((told.nodes, told.on.index), (vec![newcomer], "docs".into()));
         // With the index gone there is no ground to refuse it, here or there.
         store.delete_index_data("docs", true).unwrap();
         assert!(coordinator.ask(GetRefusals).await.unwrap().is_none());
+    }
+
+    /// A member that was away for a drop refuses a node on the index that is gone (AA26). One that
+    /// has the drop on record does not go by that, and says so to a newcomer of its own cluster
+    /// that asks; of an index created again since it knows no drop, and nothing of another cluster's.
+    #[tokio::test]
+    async fn a_refusal_on_a_dropped_index_is_out_of_date() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = store_with_index(dir.path(), 1);
+        let held = |store: &std::sync::Arc<storage::HybridStore>| {
+            let records = store.schema_records().unwrap();
+            (records[0].dropped, records[0].version)
+        };
+        let (_, before) = held(&store);
+        store.delete_index_data("docs", true).unwrap();
+        let (dropped, at) = held(&store);
+        assert!(dropped && at > before);
+
+        let (member, newcomer) = (Uuid::new_v4(), Uuid::new_v4());
+        let (mut cc, _) = coordinator_beside(member);
+        let ours = Uuid::new_v4();
+        cc.cluster_id = ClusterId::Is(ours);
+        cc.local_stores = vec![std::sync::Arc::downgrade(&store)];
+        let shards = HashMap::from([shard_of(newcomer, 20)]);
+        cc.merge_remote_shards(merge_from(newcomer, shards));
+        let taken_in = cc.shard_assignments.clone();
+        cc.leave_out(NodesRefused {
+            on: docs_at(before),
+            ..refused_by(member, &[newcomer])
+        });
+        assert!(holds_exactly(&cc, &taken_in));
+
+        let coordinator = <ClusterCoordinator as kameo::actor::Spawn>::spawn(cc);
+        let mut logs = docs_at(before);
+        logs.index = "logs".to_string();
+        for (on, cluster_id, yes) in [
+            (docs_at(before), ours, true),
+            (docs_at(at + 1), ours, false),
+            (logs, ours, false),
+            (docs_at(before), Uuid::new_v4(), false),
+        ] {
+            let question = WasDropped { on, cluster_id };
+            let answer = coordinator.ask(question.clone()).await.unwrap();
+            assert_eq!(answer, yes, "{question:?}");
+        }
+
+        coordinator
+            .ask(NodesRefused {
+                on: docs_at(at + 1),
+                ..refused_by(member, &[newcomer])
+            })
+            .await
+            .unwrap();
+        let left = coordinator.ask(GetShardAssignments).await.unwrap();
+        assert_eq!(left.len(), taken_in.len() - 1, "a new index of that name");
     }
 
     /// Whether a peer is connected is its connection's to say. A map still on its way when the
@@ -1332,6 +1394,7 @@ mod tests {
             by: stranger,
             reason: "said by the stranger".to_string(),
             cluster_id,
+            on: None,
         };
         let (mut cc, members) = coordinator_beside(member);
         cc.cluster_id = ClusterId::Is(ours);

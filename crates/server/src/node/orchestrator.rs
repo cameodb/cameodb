@@ -5717,6 +5717,8 @@ impl NodeOrchestrator {
             );
             self.orch_delete_index(index, true).await?;
             pass_on(self.coordinator.as_ref(), Debt::Schemas).await;
+            // A node refused on this index may be a member by now: the others' maps name it.
+            pass_on(self.coordinator.as_ref(), Debt::ShardMap).await;
         }
         Ok(JsonValue::Bool(missed))
     }

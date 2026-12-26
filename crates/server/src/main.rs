@@ -631,7 +631,8 @@ async fn run(args: Vec<String>) -> Result<()> {
     let held_index = orchestrator
         .shard_stores()
         .iter()
-        .find_map(cluster_coordinator::live_index_of);
+        .find_map(cluster_coordinator::live_index_of)
+        .map(|held| held.index);
     let opened =
         ClusterStateStore::open_for_startup(&primary_path, node_clustered, held_index.as_deref());
     let (state_store, persisted_cluster) = match opened {

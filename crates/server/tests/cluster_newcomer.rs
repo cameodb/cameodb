@@ -1,7 +1,8 @@
 //! What a cluster does with a node it has never known, through the real binary: nodes on loopback.
 //! While the cluster holds an index the node is refused (ROADMAP V1), and by every member alike,
-//! those that hold no part of that index too (ROADMAP AA23). A new node stops then; a node of
-//! another cluster goes on, and so do the members it refuses in turn (ROADMAP AA24).
+//! those that hold no part of that index too (ROADMAP AA23). A new node stops then, unless the
+//! index was dropped while the member that refuses it was away (ROADMAP AA26); a node of another
+//! cluster goes on, and so do the members it refuses in turn (ROADMAP AA24).
 
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -98,13 +99,18 @@ impl Node {
 
     /// Wait until the cluster is, as this node sees it, whole and made of `nodes` nodes.
     async fn sees(&self, nodes: u64, when: &str) {
+        self.sees_of(nodes, nodes, when).await;
+    }
+
+    /// As [`sees`](Self::sees), with only `connected` of the nodes there.
+    async fn sees_of(&self, connected: u64, nodes: u64, when: &str) {
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             let (_, health) = self
                 .call(Method::GET, "/_cluster/health", Value::Null)
                 .await;
-            if health["status"] == "green"
-                && health["connected_nodes"] == nodes
+            if (health["status"] == "green") == (connected == nodes)
+                && health["connected_nodes"] == connected
                 && health["total_nodes"] == nodes
                 && health["cluster_total_shards"] == nodes * SHARDS
             {
@@ -257,6 +263,47 @@ async fn a_member_without_the_index_leaves_a_refused_node_out_too() {
     let third = Node::start(&homes[2], ports[2], members).await;
     for node in [&first, &second, &third] {
         node.sees(3, "with no index left").await;
+    }
+}
+
+/// A member is away while the last index is dropped and a new node joins. It comes back with the
+/// index, and refuses the new node before it hears of the drop; the new node stopped, every time.
+#[tokio::test]
+async fn a_member_that_missed_a_drop_stops_no_new_node() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let homes = ["first", "away", "new"].map(|name| dir.path().join(name));
+    let ports = homes.each_ref().map(|_| common::reserve_port());
+    let members = &ports[..2];
+    let start = |n: usize| Node::start(&homes[n], ports[n], members);
+    let (first, away) = tokio::join!(start(0), start(1));
+    tokio::join!(first.sees(2, "formed"), away.sees(2, "formed"));
+    let schema = json!({"fields": {"title": {"type": "text"}}});
+    let (status, made) = first.call(Method::PUT, "/api/old/_config", schema).await;
+    assert_eq!(status, 200, "{made}");
+    assert!(away.holds("old").await, "or it has nothing to refuse on");
+
+    drop(away);
+    first.sees_of(1, 2, "one away").await;
+    let path = "/api/old?delete_schema=true";
+    let (status, gone) = first.call(Method::DELETE, path, Value::Null).await;
+    assert_eq!(status, 503, "dropped here, and one was not told: {gone}");
+    let mut new = start(2).await;
+    tokio::join!(
+        first.sees_of(2, 3, "a new node"),
+        new.sees_of(2, 3, "a new node")
+    );
+
+    let away = start(1).await;
+    for node in [&first, &away, &new] {
+        node.sees(3, "back").await;
+    }
+    assert!(new.child.try_wait().expect("poll node").is_none());
+    assert!(!away.holds("old").await, "it has finished the drop");
+    for (n, node) in [&first, &away, &new].into_iter().enumerate() {
+        let doc = json!({"id": "d1", "doc": {"title": "new"}});
+        let path = format!("/api/made-{n}/document");
+        let (status, stored) = node.call(Method::PUT, &path, doc).await;
+        assert_eq!(status, 200, "{stored}");
     }
 }
 

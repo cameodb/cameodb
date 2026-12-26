@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 use cluster::ConsistentRing;
+use storage::SchemaVersion;
 
 /// Message to subscribe to topology (ring) updates.
 ///
@@ -226,6 +227,33 @@ pub struct JoinRefused {
     /// The cluster `by` belongs to; not said by 0.3.
     #[serde(default)]
     pub cluster_id: Option<Uuid>,
+    /// The index it refuses on; not said by 0.3.
+    #[serde(default)]
+    pub on: Option<HeldIndex>,
+}
+
+/// An index, and the version of its schema that a node holds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldIndex {
+    pub index: String,
+    pub version: u64,
+}
+
+impl SchemaVersion for HeldIndex {
+    fn version(&self) -> u64 {
+        self.version
+    }
+    fn records_drop(&self) -> bool {
+        false
+    }
+}
+
+/// Asked by a newcomer that `cluster_id` refused on this index: is its drop on record there?
+/// (AA26)
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WasDropped {
+    pub on: HeldIndex,
+    pub cluster_id: Uuid,
 }
 
 impl std::fmt::Display for JoinRefused {
@@ -243,8 +271,8 @@ impl std::fmt::Display for JoinRefused {
 pub struct NodesRefused {
     pub by: Uuid,
     pub nodes: Vec<Uuid>,
-    /// The index the sender holds, for the log.
-    pub index: String,
+    /// The index the sender refused them on.
+    pub on: HeldIndex,
 }
 
 /// What this node has to tell its peers of the nodes it refused; `None` when there is nothing, or

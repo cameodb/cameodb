@@ -7,12 +7,17 @@
 //! tells the two apart is the cluster ID: the node that creates the cluster's first index makes it,
 //! and the members that hold an index tell it, with their shard map, to the nodes they take in. A
 //! node that was refused is told none.
+//!
+//! A member that was away judges by what it held when it left, and its first refusal can rest on an
+//! index dropped since. A member that has the drop on record goes by that, and a newcomer asks for
+//! one before it stops (AA26).
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use kameo::message::{Context, Message};
 use kameo::remote_message;
+use storage::SchemaVersion;
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
@@ -141,7 +146,7 @@ impl ClusterCoordinator {
     /// holds an index goes by its own map, in which a node that the sender does not know may be a
     /// member with documents.
     pub(crate) fn leave_out(&mut self, refused: NodesRefused) {
-        let NodesRefused { by, nodes, index } = refused;
+        let NodesRefused { by, nodes, on } = refused;
         if !self.shard_assignments.values().any(|m| m.node_id == by) {
             warn!(%by, "ClusterCoordinator: a node that is no member named nodes to leave out; ignored");
             return;
@@ -150,15 +155,20 @@ impl ClusterCoordinator {
             debug!(%by, ?nodes, "ClusterCoordinator: a member refused nodes; this one holds an index and goes by its own map");
             return;
         }
+        if self.has_drop_of(&on) {
+            // It takes them in once it has compared its records with this node's.
+            info!(%by, ?nodes, index = on.index, "ClusterCoordinator: a member refused nodes on an index that this one knows was dropped; not left out");
+            return;
+        }
         for node in nodes {
             if node == self.cluster.local_node_id || self.refused_nodes.contains_key(&node) {
                 continue;
             }
-            info!(%node, %by, index, "ClusterCoordinator: leaving out a node that a member refused (V1)");
+            info!(%node, %by, index = on.index, "ClusterCoordinator: leaving out a node that a member refused (V1)");
             self.drop_node(node, Refusal::Member(by));
             // The one that refused it may not be connected to it.
             if self.is_connected(&node) {
-                self.pass_on(node, self.refusal_by(by, node, &index));
+                self.pass_on(node, self.refusal_by(by, node, &on));
             }
         }
     }
@@ -190,8 +200,9 @@ impl ClusterCoordinator {
         }
     }
 
-    /// What `node` is told when `refuser`, which holds `index`, did not take its shards in.
-    fn refusal_by(&self, refuser: Uuid, node: Uuid, index: &str) -> JoinRefused {
+    /// What `node` is told when `refuser`, which holds the index `on`, did not take its shards in.
+    fn refusal_by(&self, refuser: Uuid, node: Uuid, on: &HeldIndex) -> JoinRefused {
+        let index = &on.index;
         let cluster_id = self.cluster_id.known();
         let cluster = cluster_id.map_or_else(String::new, |id| format!(" {id}"));
         JoinRefused {
@@ -204,6 +215,7 @@ impl ClusterCoordinator {
                  data directory it had in this cluster, or start a new cluster for it."
             ),
             cluster_id,
+            on: Some(on.clone()),
         }
     }
 
@@ -218,6 +230,7 @@ impl ClusterCoordinator {
                  have the same key, and stay apart. Give one of them another key."
             ),
             cluster_id,
+            on: None,
         }
     }
 
@@ -240,13 +253,55 @@ impl ClusterCoordinator {
     /// because a declared index has its schema on every member and its documents on some. One made
     /// by a write is on the members its documents went to, so the answer can differ from node to
     /// node: a member that refuses a node on it tells the others (AA23).
-    fn live_index(&self) -> Option<String> {
+    fn live_index(&self) -> Option<HeldIndex> {
         live_index_of(&self.local_stores.first()?.upgrade()?)
+    }
+
+    /// Whether this node has it on record that the index `on` was dropped, and not only an older
+    /// one of its name.
+    fn has_drop_of(&self, on: &HeldIndex) -> bool {
+        let store = self.local_stores.first().and_then(std::sync::Weak::upgrade);
+        let records = store.and_then(|store| store.schema_records().ok());
+        records.into_iter().flatten().any(|record| {
+            record.dropped && record.index == on.index && on.dropped_by(record.version)
+        })
     }
 
     /// Whether this node belongs to no cluster yet, and so stops when one refuses it.
     pub(crate) fn is_newcomer(&self) -> bool {
         self.cluster_id.known().is_none() && !self.holds_documents()
+    }
+
+    /// Stop, as a newcomer that a member refused, unless another member of that cluster has the
+    /// drop of the index it was refused on: the refuser was away for it, and takes this node in
+    /// once it has heard of it (AA26).
+    ///
+    /// Asked in a task, as a member asked here can be asking this node something at that moment.
+    fn stop_unless_outdated(&self, refusal: JoinRefused) {
+        let question = refusal.on.clone().zip(refusal.cluster_id);
+        let question = question.map(|(on, cluster_id)| WasDropped { on, cluster_id });
+        let peers = self.cluster.peer_nodes.keys().copied();
+        let others: Vec<Uuid> = peers
+            .filter(|peer| *peer != refusal.by && self.is_connected(peer))
+            .collect();
+        let pool = self.remote_peer_pool.clone();
+        self.spawn_peer_task(async move {
+            if let Some(question) = &question {
+                let answers = futures::future::join_all(others.into_iter().map(|member| {
+                    converse_with_coordinator(pool.as_ref(), member, |remote| async move {
+                        remote.ask(question).await.map_err(|err| err.to_string())
+                    })
+                }));
+                if answers.await.contains(&Ok(Some(true))) {
+                    warn!(by = %refusal.by, index = question.on.index, "ClusterCoordinator: a member refused this node's shards on an index that another knows was dropped; this node stays, and is taken in once that member has heard of it");
+                    return;
+                }
+            }
+            error!(by = %refusal.by, reason = %refusal.reason, "ClusterCoordinator: the cluster refused this node's shards; shutting down");
+            if JOIN_REFUSAL.set(refusal.reason).is_ok() {
+                JOIN_REFUSED.notify_one();
+            }
+        });
     }
 
     /// Whether any of this node's indexes holds a document. Unreadable counts as yes: the
@@ -301,12 +356,12 @@ impl ClusterCoordinator {
                         .any(|known| known.node_id == *owner)
             })
             .collect();
-        let index = if unknown.is_empty() {
+        let on = if unknown.is_empty() {
             None
         } else {
             self.live_index()
         };
-        let Some(index) = index else {
+        let Some(on) = on else {
             let stays_out = |node: &Uuid| match self.refused_nodes.get(node) {
                 Some(Refusal::OtherCluster(_)) => true,
                 Some(Refusal::Member(by)) => ![*node, *by].contains(&sender),
@@ -334,7 +389,7 @@ impl ClusterCoordinator {
                 .insert(*owner, Refusal::Unknown)
                 .is_none()
             {
-                error!(node = %owner, index = %index, "ClusterCoordinator: refused a node that brings new shards (V1)");
+                error!(node = %owner, index = on.index, "ClusterCoordinator: refused a node that brings new shards (V1)");
             } else {
                 debug!(node = %owner, "ClusterCoordinator: shards of a refused node left out again");
             }
@@ -345,17 +400,20 @@ impl ClusterCoordinator {
         }
         unknown
             .contains(&sender)
-            .then(|| self.refusal_by(local, sender, &index))
+            .then(|| self.refusal_by(local, sender, &on))
     }
 }
 
 /// The first live index a shard's store holds a schema for.
-pub(crate) fn live_index_of(store: &Arc<storage::HybridStore>) -> Option<String> {
+pub(crate) fn live_index_of(store: &Arc<storage::HybridStore>) -> Option<HeldIndex> {
     let records = store.schema_records().ok()?;
     records
         .into_iter()
         .find(|record| !record.dropped)
-        .map(|record| record.index)
+        .map(|record| HeldIndex {
+            index: record.index,
+            version: record.version,
+        })
 }
 
 /// Signalled when a member refused this node's shards and this node holds no documents: the
@@ -368,11 +426,11 @@ pub static JOIN_REFUSAL: std::sync::OnceLock<String> = std::sync::OnceLock::new(
 impl Message<JoinRefused> for ClusterCoordinator {
     type Reply = ();
 
-    /// A newcomer stops: it holds no documents, so stopping costs nothing, and serving would
-    /// write into key ranges the cluster does not route to it. A node that has a cluster's ID or
-    /// holds documents is no newcomer — two clusters met — so it keeps running. It refuses theirs
-    /// in turn when it holds an index. A member that holds none has no such ground, and goes by
-    /// what the other node says of its cluster.
+    /// A newcomer stops, unless the refusal is out of date: it holds no documents, so stopping
+    /// costs nothing, and serving would write into key ranges the cluster does not route to it. A
+    /// node that has a cluster's ID or holds documents is no newcomer — two clusters met — so it
+    /// keeps running. It refuses theirs in turn when it holds an index. A member that holds none
+    /// has no such ground, and goes by what the other node says of its cluster.
     async fn handle(
         &mut self,
         msg: JoinRefused,
@@ -394,10 +452,21 @@ impl Message<JoinRefused> for ClusterCoordinator {
             }
             return;
         }
-        error!(by = %msg.by, reason = %msg.reason, "ClusterCoordinator: the cluster refused this node's shards; shutting down");
-        if JOIN_REFUSAL.set(msg.reason).is_ok() {
-            JOIN_REFUSED.notify_one();
-        }
+        self.stop_unless_outdated(msg);
+    }
+}
+
+#[remote_message("cameo.coordinator.was_dropped")]
+impl Message<WasDropped> for ClusterCoordinator {
+    type Reply = bool;
+
+    /// Yes only within one cluster: another one's index of the same name is another index.
+    async fn handle(
+        &mut self,
+        msg: WasDropped,
+        _ctx: &mut Context<Self, Self::Reply>,
+    ) -> Self::Reply {
+        self.cluster_id.known() == Some(msg.cluster_id) && self.has_drop_of(&msg.on)
     }
 }
 
@@ -433,7 +502,7 @@ impl Message<GetRefusals> for ClusterCoordinator {
         Some(NodesRefused {
             by: self.cluster.local_node_id,
             nodes,
-            index: self.live_index()?,
+            on: self.live_index()?,
         })
     }
 }

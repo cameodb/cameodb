@@ -519,6 +519,10 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
   empty. A cluster now has an ID, made with its first index, kept by each member and shown as `cluster_id` in
   `/_cluster/health`. A member goes on, and the two clusters leave each other's nodes out. To move a node to
   another cluster, start it on an empty data directory. Clusters from 0.3 get their ID at the first start.
+- **A member that comes back no longer stops a new node over an index that is gone.** When a cluster's last
+  index was dropped while a member was away, and a node joined meanwhile, the member came back with the index,
+  refused the new node, and that one stopped; started again, it was taken in. The new node now asks the other
+  members first, and stays when one of them knows of the drop.
 - **`connected_nodes` in health counts members only.** A node that was refused and stayed connected was
   counted, so a cluster of two said three.
 - **Members of a cluster find each other in every case.** Two members could stay apart for up to five
