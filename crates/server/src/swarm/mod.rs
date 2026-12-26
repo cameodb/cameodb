@@ -312,11 +312,21 @@ pub async fn init_distributed_swarm(
 /// Names are looked up when a peer is dialed, which is rare, and a peer that is gone from its
 /// address is what most of those dials are for. With answers kept for as long as their records
 /// say, ten minutes in Docker, a node left alone went on dialing where its seeds had been.
-fn name_lookup() -> Result<(dns::ResolverConfig, dns::ResolverOpts)> {
-    let (config, mut options) = hickory_resolver::system_conf::read_system_conf()?;
+///
+/// A system that names no server to ask still has its hosts file, and peers given by address need
+/// neither.
+fn name_lookup() -> (dns::ResolverConfig, dns::ResolverOpts) {
+    let (config, mut options) = hickory_resolver::system_conf::read_system_conf()
+        .unwrap_or_else(|error| {
+            warn!(%error, "No name server is configured on this system; peers' host names are looked up in its hosts file alone");
+            (
+                dns::ResolverConfig::from_parts(None, Vec::new(), Vec::new()),
+                dns::ResolverOpts::default(),
+            )
+        });
     options.positive_max_ttl = Some(Duration::ZERO);
     options.negative_max_ttl = Some(Duration::ZERO);
-    Ok((config, options))
+    (config, options)
 }
 
 /// The swarm of `behaviour` over TCP, encrypted with `psk` when the cluster has one; without one,
@@ -334,7 +344,7 @@ fn build_swarm(
     let tcp = FromNewPort(tcp::tokio::Transport::new(
         tcp::Config::default().nodelay(true),
     ));
-    let (resolver, lookup) = name_lookup()?;
+    let (resolver, lookup) = name_lookup();
     let connections = |config: libp2p::swarm::Config| {
         config
             .with_idle_connection_timeout(IDLE_CONNECTION_TIMEOUT)
@@ -496,7 +506,11 @@ async fn create_production_swarm(
 /// it had no address. They could not add it to their routing tables, so they did not find its
 /// actors, and refused every write that needed them until identify ran again five minutes later.
 async fn listen(swarm: &mut libp2p::Swarm<DhtBehaviour>, address: Multiaddr) -> Result<()> {
-    swarm.listen_on(address.clone())?;
+    swarm.listen_on(address.clone()).map_err(|err| {
+        // Each layer of the transport repeats it.
+        let cause = anyhow::Error::from(err).root_cause().to_string();
+        anyhow::anyhow!("cannot listen for the other nodes on {address}: {cause}")
+    })?;
     let ready = async {
         loop {
             match swarm.select_next_some().await {

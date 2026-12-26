@@ -68,10 +68,6 @@ pub struct InitSwarm;
 #[derive(Debug, Clone)]
 pub struct ShutdownSwarm;
 
-/// Message to trigger peer discovery.
-#[derive(Debug, Clone)]
-pub struct DiscoverPeers;
-
 /// Message to get the current cluster status.
 #[derive(Debug, Clone)]
 pub struct GetStatus;

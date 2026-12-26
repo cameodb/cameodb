@@ -40,11 +40,11 @@ mod system_store;
 mod tenants;
 
 use cluster_coordinator::{
-    ClusterCoordinator, DiscoverPeers, GetStatus, InitSwarm, ShutdownSwarm, SubscribeTopology,
+    ClusterCoordinator, GetStatus, InitSwarm, ShutdownSwarm, SubscribeTopology,
 };
 use cluster_state::ClusterStateStore;
 use config::CameoDbConfig;
-use distributed::{ClusterStatus, DistributedCluster};
+use distributed::DistributedCluster;
 use http_server::create_router;
 use node::{
     NodeConfig, NodeOrchestrator, RouterActor, ShardAffineConfig, StreamingSearchConfig,
@@ -757,86 +757,21 @@ async fn run(args: Vec<String>) -> Result<()> {
         })
         .await;
 
-    // NOW initialize swarm via actor message (after shards are registered)
-    let (swarm_initialized, cluster_enabled) = match coordinator_actor.ask(InitSwarm).await {
-        Err(err) => {
-            tracing::warn!(error = ?err, "Failed to initialize distributed swarm");
-            println!("⚠️  Distributed swarm initialization failed, continuing in single-node mode");
-            (false, false)
-        }
-        Ok(peer_id) => {
-            let peer_id: String = peer_id;
-            // Get cluster status via actor
-            let status_result: Result<ClusterStatus, _> = coordinator_actor.ask(GetStatus).await;
-            if let Ok(cluster_status) = status_result {
-                if cluster_status.cluster_enabled {
-                    println!("🌐 Distributed swarm initialized:");
-                    println!("  📡 Cluster: {}", cluster_status.cluster_name);
-                    println!("  🆔 Peer ID: {}", peer_id);
-                    println!("  🔗 Total nodes: {}", cluster_status.total_nodes);
-                    println!("  ✅ Connected: {}", cluster_status.connected_nodes);
-
-                    // Discover peers via actor
-                    let discover_result: Result<Vec<crate::distributed::NodeInfo>, _> =
-                        coordinator_actor.ask(DiscoverPeers).await;
-                    if let Ok(peers) = discover_result
-                        && !peers.is_empty()
-                    {
-                        println!("  👥 Discovered {} peer nodes", peers.len());
-                    }
-                } else {
-                    println!("🏠 Running in single-node mode (cluster disabled)");
-                }
-                (true, cluster_status.cluster_enabled)
-            } else {
-                // If we can't get status, assume cluster is disabled for safety
-                println!("🏠 Running in single-node mode (cluster status unknown)");
-                (true, false)
-            }
-        }
-    };
-
-    // Register coordinator for remote access AFTER swarm is initialized
-    let coordinator_remote_name = format!("coordinator-{}", node_id);
-    if swarm_initialized && cluster_enabled {
-        if let Err(e) = coordinator_actor
-            .register(coordinator_remote_name.clone())
-            .await
-        {
-            tracing::warn!(name = %coordinator_remote_name, error = %e, "Failed to register coordinator for remote access");
-        } else {
-            tracing::info!(name = %coordinator_remote_name, "Registered coordinator for remote access");
-        }
-    } else if !cluster_enabled {
-        tracing::info!("Cluster disabled, skipping coordinator remote registration");
-    } else {
-        tracing::warn!("Swarm not initialized, skipping coordinator remote registration");
-    }
-
-    // Register orchestrator for remote access ONLY after swarm is initialized
-    if swarm_initialized && cluster_enabled {
-        if let Err(e) = orchestrator_ref.register(remote_name.clone()).await {
-            tracing::warn!(name = %remote_name, error = %e, "Failed to register orchestrator for remote access");
-        } else {
-            tracing::info!(name = %remote_name, "Registered orchestrator for remote access");
-        }
-    } else if !cluster_enabled {
-        tracing::info!("Cluster disabled, skipping orchestrator remote registration");
-    } else {
-        tracing::warn!("Swarm not initialized, skipping orchestrator remote registration");
-    }
-
-    // Subscribe orchestrator to cluster topology updates to maintain global routing awareness
+    // The ring the last run left, before anything can be asked of this node, by a peer or over HTTP:
+    // on a ring of its own shards alone, a restarted member kept writes that belong to the others.
     let (topology_tx, mut topology_rx) =
         tokio::sync::watch::channel(crate::cluster_coordinator::Topology::default());
-    if let Err(e) = coordinator_actor
-        .tell(SubscribeTopology {
+    coordinator_actor
+        .ask(SubscribeTopology {
             subscriber: topology_tx,
         })
         .await
-    {
-        tracing::warn!(error = %e, "Failed to subscribe orchestrator to topology updates");
-    }
+        .context("the cluster coordinator stopped as the node started")?;
+    let topology = topology_rx.borrow_and_update().clone();
+    orchestrator_ref
+        .ask(UpdateTopology { topology })
+        .await
+        .context("the orchestrator stopped as the node started")?;
 
     // Spawn task to forward topology updates from coordinator to orchestrator. Rings that
     // change while a `tell` waits on a busy mailbox collapse into the newest one.
@@ -852,6 +787,44 @@ async fn run(args: Vec<String>) -> Result<()> {
             }
         }
     });
+
+    // The swarm, once this node's shards are registered. A node that is to be a member of a cluster
+    // and cannot be reached as one does not start: alone it would report a healthy cluster of one,
+    // and take writes that the others never see.
+    let started = coordinator_actor.ask(InitSwarm).await;
+    if cameodb_config.network.cluster.enabled {
+        let peer_id = started.map_err(|err| match err {
+            kameo::error::SendError::HandlerError(err) => err,
+            stopped => anyhow::anyhow!("the cluster coordinator: {stopped}"),
+        });
+        let peer_id = peer_id.context("Cannot take part in the cluster")?;
+        println!("🌐 Distributed swarm initialized:");
+        println!(
+            "  📡 Cluster: {}",
+            cameodb_config.network.cluster.cluster_name
+        );
+        println!("  🆔 Peer ID: {peer_id}");
+        if let Ok(status) = coordinator_actor.ask(GetStatus).await {
+            println!("  🔗 Total nodes: {}", status.total_nodes);
+            println!("  ✅ Connected: {}", status.connected_nodes);
+        }
+        // Where peers find both. Together, since each waits for the peers this node has met.
+        let name = format!("coordinator-{node_id}");
+        let (coordinator, orchestrator) = tokio::join!(
+            coordinator_actor.register(name.clone()),
+            orchestrator_ref.register(remote_name.clone())
+        );
+        for (name, registered) in [(name, coordinator), (remote_name, orchestrator)] {
+            match registered {
+                Ok(()) => tracing::info!(%name, "Registered for remote access"),
+                Err(e) => {
+                    tracing::warn!(%name, error = %e, "Failed to register for remote access")
+                }
+            }
+        }
+    } else {
+        println!("🏠 Running in single-node mode (cluster disabled)");
+    }
 
     // Create RouterActor with ActorRefs and messaging config
     let router_actor = RouterActor::with_config(

@@ -152,26 +152,6 @@ impl DistributedCluster {
         Ok((peer_id.to_string(), events))
     }
 
-    /// Discover and connect to peer nodes in the cluster
-    pub async fn discover_peers(&mut self) -> Result<Vec<NodeInfo>> {
-        info!(
-            "🔍 Discovering peer nodes in cluster '{}'",
-            self.cluster_config.cluster_name
-        );
-
-        // Discovery is now event-driven via Kademlia DHT.
-        // The swarm runtime automatically handles:
-        // 1. Bootstrapping via Identify protocol (adds peers to DHT)
-        // 2. DHT RoutingUpdated events (triggers dialing)
-        // 3. PeerDiscovered events (updates peer_nodes map)
-
-        // Return currently known connected peers
-        let known_peers: Vec<NodeInfo> = self.peer_nodes.values().cloned().collect();
-
-        info!("✅ Known connected peer nodes: {}", known_peers.len());
-        Ok(known_peers)
-    }
-
     /// Record a routing table update event from the swarm.
     pub fn routing_updated(&mut self) {
         self.routing_updates = self.routing_updates.saturating_add(1);

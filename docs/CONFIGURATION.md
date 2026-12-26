@@ -893,6 +893,9 @@ Fewer needed:
 | `cluster_nodes` | none | The members the cluster is meant to have. Health and index creation wait for them all; members met on the network count as well |
 | `listen_addrs` | none | More addresses to listen on, as libp2p multiaddresses, besides `bind_address` and `cluster_port` |
 
+A clustered node that cannot listen on `cluster_port` does not start: alone it would take writes that
+the other nodes never see.
+
 How long nodes wait for each other is under `[network.cluster.messaging]`:
 
 | Key | Default | What it does |

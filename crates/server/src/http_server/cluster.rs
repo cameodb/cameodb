@@ -2,8 +2,8 @@
 
 use tracing::Instrument;
 
-use crate::ClusterStatus;
 use crate::cluster_coordinator::{DeleteTargets, GetDeleteTargets, GetStatus};
+use crate::distributed::ClusterStatus;
 use crate::http_server::error::AppError;
 use crate::state::AppState;
 

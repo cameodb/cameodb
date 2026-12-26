@@ -1042,30 +1042,6 @@ impl Message<ShutdownSwarm> for ClusterCoordinator {
     }
 }
 
-impl Message<DiscoverPeers> for ClusterCoordinator {
-    type Reply = Result<Vec<NodeInfo>>;
-
-    async fn handle(
-        &mut self,
-        _msg: DiscoverPeers,
-        _ctx: &mut Context<Self, Self::Reply>,
-    ) -> Self::Reply {
-        match self.cluster.discover_peers().await {
-            Ok(peers) => {
-                info!(
-                    peer_count = peers.len(),
-                    "ClusterCoordinator: peers discovered"
-                );
-                Ok(peers)
-            }
-            Err(err) => {
-                warn!(error = %err, "ClusterCoordinator: discover_peers failed");
-                Err(err)
-            }
-        }
-    }
-}
-
 impl Message<GetStatus> for ClusterCoordinator {
     type Reply = ClusterStatus;
 

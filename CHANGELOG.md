@@ -333,6 +333,13 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
 
 ### Fixed
 
+- **A member routes by the cluster's ring from its first request after a restart.** For a moment it
+  had only its own shards on the ring, and a write it took then was stored on one of them, whoever
+  the document belonged to.
+- **A clustered node that cannot take part in its cluster does not start.** With its cluster port in
+  use, or no name server set on the system, it went on alone: with no `cluster_nodes` it reported a
+  healthy cluster of one and took writes the others never saw. A system without a name server is no
+  reason any more: peers given by address, or by a name in the hosts file, are found.
 - **Declaring an index while a first write creates it gives one index.** On a cluster the two could
   overlap: the nodes the write had reached built the index from its document, and the rest from
   the declaration. A first write now waits for a declaration that has begun, and takes its schema;
