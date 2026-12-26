@@ -44,7 +44,7 @@ impl std::fmt::Display for Refusal {
             ),
             Self::OtherCluster(id) => write!(
                 f,
-                "it belongs to another cluster, {id}, with this one's name and key"
+                "it belongs to another cluster, {id}, with this one's key"
             ),
         }
     }
@@ -215,7 +215,7 @@ impl ClusterCoordinator {
             by: self.cluster.local_node_id,
             reason: format!(
                 "node {node} belongs to cluster {theirs}, and this node to cluster{ours}: they \
-                 have the same name and key, and stay apart. Give one of them another name or key."
+                 have the same key, and stay apart. Give one of them another key."
             ),
             cluster_id,
         }

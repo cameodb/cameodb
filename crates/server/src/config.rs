@@ -646,7 +646,8 @@ pub struct ClusterConfig {
     pub cluster_nodes: Vec<String>,
 
     // Peer discovery handled by Kademlia DHT
-    /// Cluster name for isolation (default: "cameodb-cluster")
+    /// Shown in health and the log (default: "cameodb-cluster"). Not compared between nodes: what
+    /// keeps two clusters apart is the key.
     #[serde(default = "default_cluster_name")]
     pub cluster_name: String,
 

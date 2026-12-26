@@ -1900,7 +1900,7 @@ when there are none. It names only indexes the caller's key reaches, while the s
 all. See DEPLOYMENT, "When an index's `store.redb` is damaged".
 
 `cluster_id` is made with the cluster's first index, is the same on every member, and is absent until then. It tells
-the cluster from another one with the same name and key.
+the cluster from another one with the same key.
 
 `nodes_not_ready` lists the nodes this one is connected to, or waits for, and cannot work with, as
 `[{"node_id": "…", "node_name": "7G2", "reason": "…"}]`, and turns the node `yellow`; it is absent
@@ -1914,10 +1914,10 @@ when there are none. `reason` says which of three it is:
   at least every 5 s, and the node is off the list as soon as one try succeeds.
 - *it holds shards this node has never known, while this node holds an index*, or, on a member that holds no
   part of any index, *it holds shards that node … refused, which holds an index*, or *it belongs to another
-  cluster, …*: a new node was started beside a cluster that holds data, or two clusters with the same name and
-  key have met. They leave each other's shards out, so each answers from its own alone. A new node stops by
+  cluster, …*: a new node was started beside a cluster that holds data, or two clusters with the same key
+  have met. They leave each other's shards out, so each answers from its own alone. A new node stops by
   itself, and is then off the list; a node of another cluster stays on it until one of the two clusters is given
-  another name or key. See [Deployment](DEPLOYMENT.md#2-multi-node-cluster-deployment).
+  another key (`psk`). See [Deployment](DEPLOYMENT.md#2-multi-node-cluster-deployment).
 
 A member that is not connected is listed only if it never said which shards it holds; otherwise it is the
 difference between `connected_nodes` and `total_nodes`.

@@ -868,7 +868,8 @@ bind_address = "0.0.0.0"
 # Note the name: `port` under [network.cluster] is not a recognised key and is ignored.
 cluster_port = 9580
 
-# Cluster name for isolation (default: "cameodb-cluster")
+# Shown in health and the log (default: "cameodb-cluster"). It keeps no node out: nodes that reach
+# each other and have the same key form one cluster, whatever their names. See psk_file.
 cluster_name = "cameodb-cluster"
 
 # Seed nodes for initial discovery
