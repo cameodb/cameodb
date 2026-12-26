@@ -39,10 +39,14 @@ fn body(index: &str, n: u32) -> JsonValue {
     })
 }
 
-/// `docs` documents into `index`, committed.
+/// `docs` documents into `index`, made above any drop of its name, committed.
 fn fill(store: &HybridStore, index: &str, docs: u32) {
+    let schema = IndexSchema {
+        version: store.dropped_at(index).expect("read") + 1,
+        ..IndexSchema::default()
+    };
     store
-        .store_schema_and_cache(index, &IndexSchema::default())
+        .store_schema_and_cache(index, &schema)
         .expect("store schema");
     for n in 0..docs {
         store
@@ -246,7 +250,7 @@ fn a_shard_of_several_indexes_is_split_and_keeps_everything() {
         fill(&store, "alpha", docs);
         fill(&store, "beta", docs);
         fill(&store, "gamma", 5);
-        store.delete_index_data("gamma", true).expect("drop gamma");
+        store.drop_index("gamma", 0).expect("drop gamma");
         let before = snapshot(&store, &["alpha", "beta"], docs);
         store.shutdown().expect("shutdown");
         before
@@ -286,7 +290,7 @@ fn a_shard_of_one_index_is_split_by_renaming_its_file() {
         let store = open(shard);
         fill(&store, "solo", 50);
         fill(&store, "gone", 5);
-        store.delete_index_data("gone", true).expect("drop gone");
+        store.drop_index("gone", 0).expect("drop gone");
         let before = snapshot(&store, &["solo"], 50);
         store.shutdown().expect("shutdown");
         before
@@ -363,7 +367,7 @@ fn of_several_indexes_the_largest_keeps_the_shards_file_and_the_others_are_copie
         fill(&store, "beta", 400);
         fill(&store, "gamma", 20);
         fill(&store, "gone", 5);
-        store.delete_index_data("gone", true).expect("drop gone");
+        store.drop_index("gone", 0).expect("drop gone");
         let before = snapshot(&store, &indexes, 20);
         store.shutdown().expect("shutdown");
         before
@@ -621,7 +625,7 @@ fn a_name_created_over_the_leftovers_of_its_drop_starts_empty() {
         }
 
         let store = open(&shard);
-        store.delete_index_data("doomed", true).unwrap();
+        store.drop_index("doomed", 0).unwrap();
         // The files the delete could not remove.
         copy_dir(&aside, &shard.join("doomed"));
 
@@ -644,7 +648,7 @@ fn a_dropped_index_is_its_directory_deleted() {
     let store = open(shard);
     fill(&store, "short", 10);
     assert!(shard.join("short/store.redb").is_file());
-    store.delete_index_data("short", true).unwrap();
+    store.drop_index("short", 0).unwrap();
     assert!(!shard.join("short").exists());
     assert_eq!(
         store
@@ -687,9 +691,9 @@ fn a_system_index_has_its_directory_in_system_and_is_kept_and_dropped_as_any() {
     assert_eq!(hits(&store, "_notes", "*"), 12);
     assert_eq!(stored(&store, "_notes", 3), Some(body("_notes", 3)));
 
-    store.delete_index_data("notes", true).unwrap();
+    store.drop_index("notes", 0).unwrap();
     assert_eq!(hits(&store, "_notes", "*"), 12);
-    store.delete_index_data("_notes", true).unwrap();
+    store.drop_index("_notes", 0).unwrap();
     assert!(!shard.join("_system/notes").exists());
     drop(store);
 
@@ -760,8 +764,8 @@ fn a_name_that_differs_only_in_case_never_touches_the_index_that_has_it() {
         for refused in [
             store.store_schema_and_cache("logs", &IndexSchema::default()),
             store.apply_write("logs", put).map(drop),
-            store.delete_index_data("logs", false),
-            store.delete_index_data("logs", true),
+            store.clear_index("logs"),
+            store.drop_index("logs", 0).map(drop),
         ] {
             let Err(StoreError::InvalidIndexName(why)) = &refused else {
                 panic!("{refused:?}");
@@ -772,13 +776,13 @@ fn a_name_that_differs_only_in_case_never_touches_the_index_that_has_it() {
     } else {
         fill(&store, "logs", 3);
         assert_eq!(hits(&store, "logs", "*"), 3);
-        store.delete_index_data("logs", true).unwrap();
+        store.drop_index("logs", 0).unwrap();
     }
     assert_eq!(hits(&store, "Logs", "*"), 10);
     assert_eq!(stored(&store, "Logs", 4), Some(body("Logs", 4)));
 
     // Dropped, the name is free in either case.
-    store.delete_index_data("Logs", true).unwrap();
+    store.drop_index("Logs", 0).unwrap();
     fill(&store, "logs", 2);
     assert_eq!(hits(&store, "logs", "*"), 2);
     store.shutdown().expect("shutdown");
@@ -905,7 +909,7 @@ fn a_clear_stopped_half_way_is_finished_before_the_index_is_used() {
         std::fs::remove_file(aside.join("store.redb")).unwrap();
         {
             let store = open(&shard);
-            store.delete_index_data("docs", false).unwrap();
+            store.clear_index("docs").unwrap();
             assert!(!shard.join("docs/_clearing").exists());
             store.shutdown().expect("shutdown");
         }
@@ -944,7 +948,7 @@ fn a_clear_that_failed_serves_none_of_the_deleted_documents() {
     let mode = |mode| std::fs::set_permissions(&stuck, PermissionsExt::from_mode(mode)).unwrap();
     mode(0o555);
 
-    let cleared = store.delete_index_data("docs", false);
+    let cleared = store.clear_index("docs");
     let searched = store.search_documents("docs", "*", 10, None);
     mode(0o755);
     cleared.expect_err("a file could not be deleted");
@@ -1171,7 +1175,7 @@ fn an_index_dropped_before_an_interrupted_upgrade_stays_dropped() {
         store.close_index("gone");
         copy_dir(&shard.join("gone"), &left_behind);
         std::fs::remove_file(left_behind.join("store.redb")).unwrap();
-        store.delete_index_data("gone", true).expect("drop");
+        store.drop_index("gone", 0).expect("drop");
         store.shutdown().expect("shutdown");
     }
     fold_into_old_layout(shard);

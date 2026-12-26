@@ -3069,78 +3069,93 @@ impl HybridStore {
         Ok(count.unwrap_or(0))
     }
 
-    /// Delete an index's data: with `delete_schema`, the index itself; without, its documents.
+    /// The version `index`'s drop is recorded at on this shard, `0` when none is.
+    pub fn dropped_at(&self, index: &str) -> Result<u64, StoreError> {
+        Ok(self.registry.dropped_version(index)?.unwrap_or(0))
+    }
+
+    /// Drop an index: its documents, its schema and its name. Answers the version the drop is
+    /// recorded at, `0` when there is nothing to record.
     ///
-    /// **A drop** (`delete_schema`) takes two steps. The registry records it durably — the index
-    /// no longer listed, and a drop marker kept at a version above its schema's — and then the
-    /// index's directory is deleted, its file and its segments with it. A start that finds the
-    /// directory of an index the registry does not list finishes the delete.
+    /// Two steps. The registry records the drop durably — the index no longer listed, and a drop
+    /// marker kept — and then the index's directory is deleted, its file and its segments with it.
+    /// A start that finds the directory of an index the registry does not list finishes the
+    /// delete.
     ///
-    /// **Without** `delete_schema`, the index stays, with its schema: its file loses the
-    /// documents, the WAL, the dictionary and the recovery checkpoint in one transaction, and
-    /// the Tantivy files go, so the next write builds the index afresh. One that fails or is
-    /// stopped once the documents are gone is finished before the index is next used.
-    pub fn delete_index_data(&self, index: &str, delete_schema: bool) -> Result<(), StoreError> {
+    /// The marker goes above the dropped schema's version, and nothing at or below it is stored
+    /// again (see [`Self::store_schema`]), so a write still carrying that schema cannot bring the
+    /// index back. Such a write may reach a shard that never held the index too, which is what
+    /// `at_least` is for: the version another node records the same drop at, `0` when there is
+    /// none.
+    pub fn drop_index(&self, index: &str, at_least: u64) -> Result<u64, StoreError> {
         // Resolve (and validate) the directory before mutating any state, so an
         // invalid name cannot drop caches or redb tables on its way to failing.
         let index_path = self.index_dir(index)?;
 
         // Held until the directory is gone, so a reader's open either finished first, and is
         // dropped with the rest, or finds no index to open; and so is the file lock, so that no
-        // read opens the file meanwhile.
+        // read opens the file meanwhile, and no schema is stored between the marker and the end.
         let reload = self.indexes.lock(index, IndexLock::Reload);
         let file = self.indexes.lock(index, IndexLock::File);
 
-        if delete_schema {
-            // The schema as stored, read before the file closes: the marker goes above it. A
-            // file that cannot be read does not stop its own drop; the cached schema stands in.
-            let cached = self.indexes.schema(index);
-            let stored = match self
-                .read_index_locked(index, &file, |txn| read_schema_row(txn, index))
-            {
-                Ok(stored) => stored.flatten(),
-                Err(e) => {
-                    tracing::warn!(
-                        index = %index,
-                        error = %e,
-                        "Could not read the schema of the index being dropped; dropping it anyway"
-                    );
-                    None
-                }
-            };
-            let previous = stored.or_else(|| {
-                cached
-                    .filter(|schema| schema.state == SchemaState::Active)
-                    .map(|schema| (*schema).clone())
-            });
-
-            // Remove from caches first — everything an eviction drops, and deliberately without
-            // the commit that precedes one: this data is about to stop existing.
-            self.drop_index_caches(index, &reload, &file);
-
-            // Above the dropped schema's version, so a write still carrying it cannot install
-            // it over the marker.
-            let tombstone = previous
-                .map(|previous| IndexSchema::drop_marker(previous.version.saturating_add(1)));
-            self.registry
-                .record_drop(index, tombstone.as_ref().map(|marker| marker.version))?;
-            self.forget_doc_dict(index);
-            if let Some(tombstone) = tombstone {
-                tracing::debug!(
+        // The schema as stored, read before the file closes: the marker goes above it. A
+        // file that cannot be read does not stop its own drop; the cached schema stands in.
+        let cached = self.indexes.schema(index);
+        let stored = match self.read_index_locked(index, &file, |txn| read_schema_row(txn, index)) {
+            Ok(stored) => stored.flatten(),
+            Err(e) => {
+                tracing::warn!(
                     index = %index,
-                    version = tombstone.version,
-                    "Index dropped; its marker is in the registry"
+                    error = %e,
+                    "Could not read the schema of the index being dropped; dropping it anyway"
                 );
-                // What lets `index_was_dropped` answer from memory.
-                self.indexes.set_schema(index, Arc::new(tombstone));
+                None
             }
+        };
+        let held = stored.map(|schema| schema.version).or_else(|| {
+            cached
+                .filter(|schema| schema.state == SchemaState::Active)
+                .map(|schema| schema.version)
+        });
 
-            if index_path.exists() {
-                fs::remove_dir_all(&index_path)?;
-            }
-            self.forget_damage(index);
-            return Ok(());
+        // Remove from caches first — everything an eviction drops, and deliberately without
+        // the commit that precedes one: this data is about to stop existing.
+        self.drop_index_caches(index, &reload, &file);
+
+        let dropped_at = held
+            .map_or(0, |version| version.saturating_add(1))
+            .max(at_least)
+            .max(self.dropped_at(index)?);
+        self.registry
+            .record_drop(index, (dropped_at > 0).then_some(dropped_at))?;
+        self.forget_doc_dict(index);
+        if dropped_at > 0 {
+            tracing::debug!(
+                index = %index,
+                version = dropped_at,
+                "Index dropped; its marker is in the registry"
+            );
+            // What lets `index_was_dropped` answer from memory.
+            self.indexes
+                .set_schema(index, Arc::new(IndexSchema::drop_marker(dropped_at)));
         }
+
+        if index_path.exists() {
+            fs::remove_dir_all(&index_path)?;
+        }
+        self.forget_damage(index);
+        Ok(dropped_at)
+    }
+
+    /// Delete an index's documents and keep the index, with its schema: its file loses the
+    /// documents, the WAL, the dictionary and the recovery checkpoint in one transaction, and
+    /// the Tantivy files go, so the next write builds the index afresh. One that fails or is
+    /// stopped once the documents are gone is finished before the index is next used.
+    pub fn clear_index(&self, index: &str) -> Result<(), StoreError> {
+        // The name checked and the locks taken as a drop does, and for its reasons.
+        let index_path = self.index_dir(index)?;
+        let reload = self.indexes.lock(index, IndexLock::Reload);
+        let file = self.indexes.lock(index, IndexLock::File);
 
         if !index_path.exists() {
             self.drop_index_caches(index, &reload, &file);
@@ -3250,10 +3265,35 @@ impl HybridStore {
 
     /// Store schema for an index, creating the index's file if it has none.
     pub fn store_schema(&self, index_name: &str, schema: &IndexSchema) -> Result<(), StoreError> {
+        let file = self.indexes.lock(index_name, IndexLock::File);
+        self.store_schema_locked(index_name, schema, &file)
+    }
+
+    /// [`Self::store_schema`] for a caller that holds the index's file lock.
+    ///
+    /// Over the marker of a drop, only a schema above it is stored: [`StoreError::IndexDropped`]
+    /// is what one read before the drop gets. Every way a schema reaches a shard ends here, so
+    /// this is where a dropped index is kept from coming back. The lock is the one a drop holds:
+    /// the drop is seen here, or it runs after and takes this schema with it.
+    fn store_schema_locked(
+        &self,
+        index_name: &str,
+        schema: &IndexSchema,
+        file: &IndexLockGuard<'_>,
+    ) -> Result<(), StoreError> {
         let schema_bytes =
             serde_json::to_vec(schema).map_err(|e| StoreError::Serialization(e.to_string()))?;
 
-        self.with_index_db(index_name, true, |db| {
+        if let Some(dropped_at) = self.registry.dropped_version(index_name)?
+            && schema.version <= dropped_at
+        {
+            return Err(StoreError::IndexDropped {
+                index: index_name.to_string(),
+                version: schema.version,
+                dropped_at,
+            });
+        }
+        self.with_index_db_locked(index_name, true, file, |db| {
             let mut write_txn = self.begin_write(db)?;
             // Schema changes always use Immediate durability for critical metadata
             write_txn.set_durability(Durability::Immediate)?;
@@ -3393,10 +3433,11 @@ impl HybridStore {
             }
         }
 
-        // Persist to redb first
-        self.store_schema(index, schema)?;
-
-        // Update the cache, and drop the field handles so they rebuild on next access.
+        // To redb first, then the cache, the field handles dropped so that they rebuild on next
+        // access. One lock over both: cached after a drop had run, the schema would let the next
+        // write bring the index back.
+        let file = self.indexes.lock(index, IndexLock::File);
+        self.store_schema_locked(index, schema, &file)?;
         self.indexes
             .set_schema_forget_fields(index, Arc::new(schema.clone()));
 

@@ -252,10 +252,12 @@ fn a_deleted_index_takes_its_dictionary_with_it() {
     }
     assert_eq!(stored_body(&store, INDEX, 299), Some(body(299)));
 
-    store.delete_index_data(INDEX, true).unwrap();
-    store
-        .store_schema_and_cache(INDEX, &IndexSchema::default())
-        .unwrap();
+    let dropped_at = store.drop_index(INDEX, 0).unwrap();
+    let schema = IndexSchema {
+        version: dropped_at + 1,
+        ..IndexSchema::default()
+    };
+    store.store_schema_and_cache(INDEX, &schema).unwrap();
     // Different documents under the same name: read against the old dictionary they would
     // come back as something else, or not at all.
     let other = |n: u32| json!({ "note": format!("entry {n} of the second collection, unlike the first"), "n": n });

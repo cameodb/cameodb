@@ -1525,7 +1525,7 @@ impl Default for IndexSchema {
 impl IndexSchema {
     /// What a dropped index's schema reads as: the drop and its version, with no fields. Kept in
     /// the shard's registry as the version alone.
-    pub(crate) fn drop_marker(version: u64) -> Self {
+    pub fn drop_marker(version: u64) -> Self {
         let mut marker = IndexSchema {
             state: SchemaState::Dropped,
             version,

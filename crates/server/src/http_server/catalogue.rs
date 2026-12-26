@@ -305,8 +305,8 @@ pub(super) async fn delete_index_handler(
     // a document routed to it or it adopted one from a peer, so "in the cluster, not on this
     // node" is the normal state of an index whose data landed elsewhere.
     //
-    // Absent on *some* nodes is not absent: `DeleteIndexCluster` deletes where the index is and
-    // no-ops where it is not, which is success. Only a name no node has is a `404`.
+    // Absent on *some* nodes is not absent: the delete runs on every node, and one that holds
+    // nothing of the index has nothing to fail at. Only a name no node has is a `404`.
     //
     // `FindSchemaInCluster` asks that and nothing else: this node's store, then its peers only
     // if this node holds nothing, and no peers at all when clustering is off. The first version
@@ -319,7 +319,7 @@ pub(super) async fn delete_index_handler(
     //
     // An index damaged on every shard has no schema to find, and is there: deleting it is how an
     // administrator gets rid of it.
-    let found = match state
+    let lookup = state
         .router
         .route_and_handle(
             ClientOp::FindSchemaInCluster {
@@ -328,41 +328,41 @@ pub(super) async fn delete_index_handler(
             None,
             OperationType::Read,
         )
-        .await
-    {
-        Err(e) if is_damaged_index(&e) => true,
+        .await;
+    let found = match lookup {
+        Err(e) if is_damaged_index(&e) => Some(0),
         // Classified by the error's verdict rather than by reading its text for "not found",
         // which could not tell a missing index from a shard that failed to answer — and would
         // have told the caller their index was gone when the lookup itself broke.
-        found => !found.map_err(AppError::from_route)?.is_null(),
+        found => found.map_err(AppError::from_route)?["version"].as_u64(),
     };
 
     // Worded for either mode. "not found on any node in the cluster" was accurate on a
     // clustered node and a puzzle on a standalone one, which has no cluster to have looked in;
     // and the reassurance it was carrying — that the whole cluster was canvassed, not just this
     // node — is already given by this not being a 503.
-    if !found {
+    let Some(version) = found else {
         return Err(AppError::index_not_found(format!(
             "index '{}' does not exist",
             index
         )));
-    }
-
-    // Use cluster coordinator for proper cluster-wide index deletion
-    let delete_msg = crate::cluster_coordinator::DeleteIndexCluster {
-        index: index.clone(),
-        delete_schema: params.delete_schema.unwrap_or(false),
     };
 
     // The coordinator says who to reach and this task reaches them: the delete does not run
-    // inside the coordinator's mailbox (see `delete_index_cluster`). A coordinator that does not
+    // inside the coordinator's mailbox (see `delete_index.rs`). A coordinator that does not
     // answer is a fault of this node.
     let targets = cluster_targets(&state).await?;
 
     // Its own error when it produced one, classified by its verdict — so a delete that could
     // not reach every node answers `503` and invites the retry that will finish it, rather
     // than the `500` that says the request was hopeless.
-    let delete = crate::cluster_coordinator::delete_index_cluster(targets, delete_msg);
+    let delete = crate::cluster_coordinator::delete_index_cluster(
+        targets,
+        index,
+        params.delete_schema.unwrap_or(false),
+        // Above the schema found, on every node: one that holds nothing of the index as well.
+        version.saturating_add(1),
+    );
     let result = to_the_end(delete).await?.map_err(AppError::from_route)?;
 
     Ok(Json(result))

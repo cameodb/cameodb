@@ -36,8 +36,12 @@ fn open_store(shard_path: &std::path::Path) -> HybridStore {
 
 /// Populate `index` with `count` documents and commit them.
 fn seed_index(store: &HybridStore, index: &str, count: u32) {
+    let schema = IndexSchema {
+        version: store.dropped_at(index).expect("read") + 1,
+        ..IndexSchema::default()
+    };
     store
-        .store_schema_and_cache(index, &IndexSchema::default())
+        .store_schema_and_cache(index, &schema)
         .expect("store schema");
 
     let ops: Vec<WalOp> = (1..=count)
@@ -323,9 +327,11 @@ fn an_index_recreated_after_deletion_is_warmed_again() {
         let first = store.warm_index(index).expect("warm_index").expect("stats");
         assert!(first.segments_warmed > 0, "first warm must do work");
 
-        store
-            .delete_index_data(index, delete_schema)
-            .expect("delete_index_data");
+        if delete_schema {
+            store.drop_index(index, 0).expect("drop");
+        } else {
+            store.clear_index(index).expect("clear");
+        }
 
         seed_index(&store, index, 20);
 
@@ -355,9 +361,11 @@ fn deleting_an_index_takes_its_warmup_state_with_it() {
         store.warm_index(index).expect("warm_index");
         assert!(store.is_index_warm(index));
 
-        store
-            .delete_index_data(index, delete_schema)
-            .expect("delete_index_data");
+        if delete_schema {
+            store.drop_index(index, 0).expect("drop");
+        } else {
+            store.clear_index(index).expect("clear");
+        }
 
         assert!(
             !store.is_index_warm(index),

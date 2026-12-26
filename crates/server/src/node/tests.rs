@@ -4471,7 +4471,7 @@ async fn a_delete_a_shard_could_not_finish_is_not_a_success() {
     std::fs::write(shard.join("docs"), b"not a directory").expect("write");
 
     let err = node
-        .orch_delete_index("docs", true)
+        .orch_delete_index("docs", true, 0)
         .await
         .expect_err("the shard could not delete it")
         .to_string();
@@ -4481,7 +4481,7 @@ async fn a_delete_a_shard_could_not_finish_is_not_a_success() {
     );
 
     let done = node
-        .orch_delete_index("other", true)
+        .orch_delete_index("other", true, 0)
         .await
         .expect("nothing to delete");
     assert_eq!(done["success"], true);
@@ -4772,6 +4772,135 @@ async fn a_schema_being_minted_is_not_reported_absent() {
         matches!(&other, Ok(JsonValue::Null)),
         "only the index being minted is affected, got {other:?}"
     );
+}
+
+/// A peer that wins the race to mint an index is answered with this node's record of its last
+/// drop, which its schema has to go above. Told only that this node was minting too, it created
+/// the index below the record, and the next node to compare the two dropped it again (AA30).
+#[tokio::test]
+async fn the_winner_of_a_mint_race_learns_of_the_drop_it_goes_above() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let mut node = clustered_orchestrator(dir.path()).await;
+    assert_eq!(node.create_initial_shards(2).await, 2);
+    // It never held the index, and records the drop.
+    let dropped = node.orch_finish_drop("books", 5).await.expect("recorded");
+    assert_eq!(dropped, json!(false));
+
+    node.minting.insert("books".to_string(), 1);
+    let (winner, loser) = (Uuid::nil(), Uuid::max());
+    let mut answers = Vec::new();
+    for rival in [winner, loser] {
+        let ask = ClientOp::GetRawSchema {
+            index: "books".to_string(),
+            minting_by: Some(rival),
+        };
+        answers.push(node.handle_client_op(ask).await.resolve().await);
+    }
+    let record = answers[0].as_ref().expect("the record");
+    assert_eq!(
+        (&record["state"], &record["version"]),
+        (&json!("dropped"), &json!(5))
+    );
+    assert!(
+        matches!(answers[1], Err(OrchestratorError::SchemaBeingMinted { .. })),
+        "{answers:?}"
+    );
+    let rivals = node.mint_rivals["books"].clone();
+    assert!(rivals.contains(&winner) && rivals.contains(&loser));
+}
+
+/// A drop told to a node is recorded there whether or not it held the index, and one made again
+/// above it is left alone.
+#[tokio::test]
+async fn a_drop_is_recorded_where_the_index_was_never_held() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let mut node = node_on(dir.path()).await.expect("a first start");
+    assert_eq!(node.create_initial_shards(2).await, 2);
+    let schema = |version| {
+        let mut schema = IndexSchema {
+            version,
+            ..Default::default()
+        };
+        let title = FieldDef::new("title".to_string(), TantivyFieldType::Text);
+        schema.fields.insert("title".to_string(), title);
+        schema
+    };
+    let share = |body| ClientOp::Write {
+        spent_ms: None,
+        index: "books".to_string(),
+        id: "d1".to_string(),
+        routing_key: None,
+        doc: json!({"title": "Dune"}),
+        forwarded: true,
+        schema_body: Some(Box::new(body)),
+        tenant: None,
+    };
+
+    let delete = ClientOp::DeleteIndex {
+        index: "books".to_string(),
+        delete_schema: true,
+        dropped_at: 5,
+    };
+    let answer = node.handle_client_op(delete).await.resolve().await;
+    assert_eq!(answer.expect("nothing to fail at")["dropped_at"], 5);
+    // A write from before the drop, sent on by a node that had not heard of it yet.
+    let late = node
+        .handle_client_op(share(schema(5)))
+        .await
+        .resolve()
+        .await;
+    let late = late.expect_err("it would bring the index back");
+    assert_eq!(late.verdict(), RemoteVerdict::Unavailable, "{late}");
+    assert!(late.caller_message().contains("was dropped"), "{late}");
+    assert_eq!(node.dropped_here("books").await, 5);
+
+    let again = node
+        .handle_client_op(share(schema(6)))
+        .await
+        .resolve()
+        .await;
+    again.expect("made again above the drop");
+    let finished = node.orch_finish_drop("books", 5).await.expect("answered");
+    assert_eq!(finished, json!(false));
+    let held = node.durable_schema("books").await.expect("read");
+    assert_eq!(held.expect("still there").version, 6);
+    let finished = node.orch_finish_drop("books", 6).await.expect("answered");
+    assert_eq!(finished, json!(true), "a drop it had missed");
+    node.shutdown_all_shards().await.expect("shutdown");
+}
+
+/// An index is made again above the highest record of its drop on any shard, whichever shard is
+/// read first: one made since the drop has none, and each refuses a schema at or below its own.
+#[tokio::test]
+async fn an_index_is_made_again_above_every_shards_record() {
+    for recorded_on in 0..2 {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut node = node_on(dir.path()).await.expect("a first start");
+        assert_eq!(node.create_initial_shards(2).await, 2);
+        let store = node.shards.values().nth(recorded_on).expect("a shard");
+        let store = store.store.clone().expect("a store");
+        for index in ["books", "films"] {
+            store.drop_index(index, 5).expect("recorded");
+        }
+
+        let written = node.handle_client_op(first_write("books")).await;
+        written.resolve().await.expect("minted");
+        let held = node.durable_schema("books").await.expect("read");
+        assert_eq!(held.expect("made").version, 6);
+
+        let declared = NodeOrchestrator::checked_declaration({
+            let mut schema = IndexSchema::default();
+            let title = FieldDef::new("title".to_string(), TantivyFieldType::Text);
+            schema.fields.insert("title".to_string(), title);
+            schema
+        });
+        let declared = declared.expect("valid");
+        let ready = node.orch_prepare_schema("films", declared, false).await;
+        let ready: SchemaReadiness =
+            serde_json::from_value(ready.expect("prepare")).expect("a readiness");
+        assert_eq!(ready.current.expect("the drop's record").version, 5);
+        node.shutdown_all_shards().await.expect("shutdown");
+    }
 }
 
 /// A race to mint one index is won by the lowest node id, and every contender agrees on it.
@@ -5134,6 +5263,7 @@ fn only_what_a_worker_can_serve_leaves_the_mailbox() {
         ClientOp::DeleteIndex {
             index: index(),
             delete_schema: false,
+            dropped_at: 0,
         },
         ClientOp::GetRawSchema {
             index: index(),

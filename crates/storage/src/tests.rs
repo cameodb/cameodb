@@ -1220,7 +1220,7 @@ mod tests {
         schema.version = 3;
         store.store_schema("gone", &schema).unwrap();
         store.store_schema("kept", &schema).unwrap();
-        store.delete_index_data("gone", true).unwrap();
+        store.drop_index("gone", 0).unwrap();
 
         let mut records = store.schema_records().unwrap();
         records.sort_by(|a, b| a.index.cmp(&b.index));
@@ -1230,6 +1230,60 @@ mod tests {
             .collect();
         assert_eq!(summary, vec![("gone", 4, true), ("kept", 3, false)]);
         assert_eq!(records[1].thumbprint, schema.calculate_fingerprint());
+    }
+
+    /// A drop is recorded above the schema it removes and at the version it is asked for or above,
+    /// where nothing was held as well, and is never lowered. A schema it overtook is not stored
+    /// again and leaves nothing behind; one above it makes the index anew.
+    #[test]
+    fn a_schema_a_drop_overtook_is_not_stored_again() {
+        let dir = TempDir::new().unwrap();
+        let store = single_shard_store(&dir);
+        let schema = |version| {
+            let mut schema = IndexSchema::default();
+            let title = FieldDef::new("title".to_string(), TantivyFieldType::Text);
+            schema.fields.insert("title".to_string(), title);
+            schema.version = version;
+            schema
+        };
+        store.store_schema_and_cache("held", &schema(3)).unwrap();
+        assert_eq!(store.drop_index("held", 0).unwrap(), 4);
+        assert_eq!(store.drop_index("held", 9).unwrap(), 9);
+        assert_eq!(store.drop_index("held", 5).unwrap(), 9);
+        assert_eq!(store.drop_index("elsewhere", 0).unwrap(), 0);
+        assert_eq!(store.drop_index("elsewhere", 4).unwrap(), 4);
+
+        for (index, at) in [("held", 9), ("elsewhere", 4)] {
+            assert_eq!(store.dropped_at(index).unwrap(), at);
+            let refused = store.store_schema_and_cache(index, &schema(at));
+            let Err(StoreError::IndexDropped {
+                version,
+                dropped_at,
+                ..
+            }) = &refused
+            else {
+                panic!("{index}: {refused:?}");
+            };
+            assert_eq!((*version, *dropped_at), (at, at));
+            assert!(!store.index_exists(index).unwrap(), "{index}");
+            assert!(!dir.path().join(index).exists(), "{index}");
+            let put = || WalOp::Put {
+                id: "d1".to_string(),
+                json_blob: Some(serde_json::json!({"id": "d1", "title": "late"})),
+            };
+            let late = store.apply_write(index, put());
+            assert!(
+                matches!(late, Err(StoreError::IndexNotFound(_))),
+                "{late:?}"
+            );
+
+            store
+                .store_schema_and_cache(index, &schema(at + 1))
+                .unwrap();
+            assert_eq!(store.dropped_at(index).unwrap(), 0, "{index}");
+            store.apply_write(index, put()).unwrap();
+            assert_eq!(store.document_count(index).unwrap(), 1, "{index}");
+        }
     }
 
     /// A drop's record overtakes every live schema at or below it — the nodes holding one missed
@@ -1513,8 +1567,8 @@ mod tests {
 
             // The delete path removes a directory, so it must refuse too.
             assert!(
-                store.delete_index_data(name, true).is_err(),
-                "delete_index_data must reject '{}'",
+                store.drop_index(name, 0).is_err(),
+                "drop_index must reject '{}'",
                 name
             );
         }
@@ -1585,7 +1639,7 @@ mod tests {
         assert!(index2_path.exists());
 
         // Delete index1 (with schema deletion)
-        store.delete_index_data("index1", true).unwrap();
+        store.drop_index("index1", 0).unwrap();
 
         // Verify index1 is gone but index2 remains
         assert!(!index1_path.exists());
@@ -3251,7 +3305,7 @@ mod index_state_tests {
 
         let dropping = {
             let store = Arc::clone(&store);
-            std::thread::spawn(move || store.delete_index_data("a", true))
+            std::thread::spawn(move || store.drop_index("a", 0))
         };
         std::thread::sleep(Duration::from_millis(100));
         assert!(!dropping.is_finished(), "the drop waits for the open");

@@ -68,11 +68,10 @@ fn test_storage_engine_basics() {
 
     // Test index deletion
     store
-        .delete_index_data("test_index", false)
+        .clear_index("test_index")
         .expect("Failed to delete index");
 
-    // Note: delete_index_data removes the index data but not the schema
-    // This is by design - schemas persist for potential recovery
+    // The documents are gone and the index stays, with its schema.
     // Let's verify the index data is gone by checking statistics
     let snapshot = store
         .gather_index_stats(false)

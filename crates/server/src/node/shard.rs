@@ -61,11 +61,13 @@ pub(super) fn merged_reply_ranges(
     (offset == seq_id_count).then_some(ranges)
 }
 
-/// Type alias for index deletions enqueued in the writer thread: (index, delete_schema, reply)
+/// Type alias for index deletions enqueued in the writer thread: (index, delete_schema,
+/// dropped_at, reply)
 pub(super) type DeleteCommand = (
     String,
     bool,
-    tokio::sync::oneshot::Sender<Result<(), StoreError>>,
+    u64,
+    tokio::sync::oneshot::Sender<Result<u64, StoreError>>,
 );
 
 /// Type alias for rebuilds enqueued in the writer thread: (index, schema, reply)
@@ -865,8 +867,13 @@ pub(super) fn spawn_writer_thread(
                             StorageCommand::Merge { index, reply } => {
                                 merges.push((index, reply));
                             }
-                            StorageCommand::DeleteIndex { index, delete_schema, reply } => {
-                                deletions.push((index, delete_schema, reply));
+                            StorageCommand::DeleteIndex {
+                                index,
+                                delete_schema,
+                                dropped_at,
+                                reply,
+                            } => {
+                                deletions.push((index, delete_schema, dropped_at, reply));
                             }
                             StorageCommand::RebuildIfEmpty { index, schema, reply } => {
                                 rebuilds.push((index, schema, reply));
@@ -1241,12 +1248,16 @@ pub(super) fn spawn_writer_thread(
 
                     // Phase 5c: Process index deletions last, so any writes that were
                     // batched alongside the delete are applied before their tables go away.
-                    for (index, delete_schema, reply) in deletions.drain(..) {
+                    for (index, delete_schema, dropped_at, reply) in deletions.drain(..) {
                         let res = guard_writer_op(&writer_store, &index, || {
-                            writer_store.delete_index_data(&index, delete_schema)
+                            if delete_schema {
+                                writer_store.drop_index(&index, dropped_at)
+                            } else {
+                                writer_store.clear_index(&index).map(|()| 0)
+                            }
                         });
                         match &res {
-                            Ok(()) => info!(index = %index, delete_schema, "Index data deleted"),
+                            Ok(_) => info!(index = %index, delete_schema, "Index data deleted"),
                             Err(e) => warn!(index = %index, error = %e, "Index deletion failed"),
                         }
                         let _ = reply.send(res);
@@ -1260,7 +1271,7 @@ pub(super) fn spawn_writer_thread(
                             if documents > 0 {
                                 return Ok(documents);
                             }
-                            writer_store.delete_index_data(&index, false)?;
+                            writer_store.clear_index(&index)?;
                             writer_store.store_schema_and_cache(&index, &schema)?;
                             writer_store.open_index(&index)?;
                             Ok(0)
@@ -2365,7 +2376,8 @@ impl MicroshardActor {
         Ok(seq_ids)
     }
 
-    /// Deletes all data for an index from this shard's storage.
+    /// Deletes all data for an index from this shard's storage. Answers the version a drop is
+    /// recorded at: see [`StorageCommand::DeleteIndex`].
     ///
     /// Dispatched to the shard's writer thread so it is serialized against writes to the
     /// same index — deletion tears down the writer, sequence counter and redb tables that
@@ -2374,11 +2386,13 @@ impl MicroshardActor {
         &self,
         index: &str,
         delete_schema: bool,
-    ) -> Result<(), OrchestratorError> {
+        dropped_at: u64,
+    ) -> Result<u64, OrchestratorError> {
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
         self.send_write_command(StorageCommand::DeleteIndex {
             index: index.to_string(),
             delete_schema,
+            dropped_at,
             reply: reply_tx,
         })
         .await?;

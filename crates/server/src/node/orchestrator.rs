@@ -1344,11 +1344,12 @@ pub(super) enum PeerSchemaLookup {
     /// The cluster could not be asked, so nothing can be concluded from the silence.
     Unreachable { reason: String },
     /// No peer holds a schema, and these peers are minting one for the same index right now.
+    /// `dropped_at` is as in `NoneHeld`, over the peers that are not.
     ///
     /// A race, and one that must end with a single schema: the node that asked and each of
     /// these know of one another, so every one of them settles it the same way — the lowest
     /// node id mints and the rest adopt its schema. See `MintAfterCanvass`.
-    Contested { rivals: Vec<Uuid> },
+    Contested { rivals: Vec<Uuid>, dropped_at: u64 },
 }
 
 /// Everything a canvass of the peers for a schema needs, and nothing that ties it to the actor.
@@ -1526,7 +1527,7 @@ impl SchemaCanvass {
             };
         }
         if !rivals.is_empty() {
-            return PeerSchemaLookup::Contested { rivals };
+            return PeerSchemaLookup::Contested { rivals, dropped_at };
         }
         PeerSchemaLookup::NoneHeld { dropped_at }
     }
@@ -1622,7 +1623,7 @@ pub(super) async fn find_schema_in_cluster(
         PeerSchemaLookup::Found(schema) => to_json(&schema),
         PeerSchemaLookup::NoneHeld { .. } => Ok(JsonValue::Null),
         // Being created, so not absent — and not yet there to report either.
-        PeerSchemaLookup::Contested { rivals } => Err(OrchestratorError::SchemaUnconfirmed {
+        PeerSchemaLookup::Contested { rivals, .. } => Err(OrchestratorError::SchemaUnconfirmed {
             index,
             reason: format!("node(s) {rivals:?} are creating this index right now"),
         }),
@@ -1650,7 +1651,7 @@ pub(super) async fn peer_config_response(
         PeerSchemaLookup::NoneHeld { .. } => {
             return Err(OrchestratorError::Storage(StoreError::IndexNotFound(index)));
         }
-        PeerSchemaLookup::Contested { rivals } => {
+        PeerSchemaLookup::Contested { rivals, .. } => {
             return Err(OrchestratorError::SchemaUnconfirmed {
                 index,
                 reason: format!("node(s) {rivals:?} are creating this index right now"),
@@ -3638,9 +3639,32 @@ impl NodeOrchestrator {
             .await
     }
 
-    /// The version of this node's record of a drop of `index`, `0` when it holds none.
+    /// The version of this node's record of a drop of `index`, `0` when it holds none: the
+    /// highest of its shards', since each refuses a schema at or below its own. A shard made after
+    /// the drop has none.
     pub(super) async fn dropped_here(&self, index: &str) -> u64 {
-        drop_record_version(self.load_schema(index).await.ok().as_deref())
+        let stores: Vec<Arc<HybridStore>> = self
+            .shards
+            .values()
+            .filter_map(|shard| shard.store.as_ref().map(Arc::clone))
+            .collect();
+        let name = index.to_string();
+        let highest = blocking(move || {
+            stores.iter().try_fold(0, |highest, store| {
+                store.dropped_at(&name).map(|at| at.max(highest))
+            })
+        });
+        highest.await.unwrap_or_else(|err| {
+            // Whatever is made on the strength of this, the store that cannot say refuses.
+            tracing::warn!(index = %index, error = %err, "Could not read whether an index was dropped");
+            0
+        })
+    }
+
+    /// This node's record of a drop of `index`, as the schema a peer reads it as.
+    async fn drop_record(&self, index: &str) -> Option<IndexSchema> {
+        let dropped_at = self.dropped_here(index).await;
+        (dropped_at > 0).then(|| IndexSchema::drop_marker(dropped_at))
     }
 
     /// What a canvass of the peers needs from this actor, detached from it, so the canvass can
@@ -3800,7 +3824,7 @@ impl NodeOrchestrator {
                 // `MintAfterCanvass` settles a race before it gets here and hands on `NoneHeld` to
                 // the winner, so this is a canvass that ran in place — no way to wait for the
                 // winner from inside the mailbox, so refuse and let the retry adopt its schema.
-                PeerSchemaLookup::Contested { rivals } => {
+                PeerSchemaLookup::Contested { rivals, .. } => {
                     return Err(OrchestratorError::SchemaUnconfirmed {
                         index: index.to_string(),
                         reason: format!("node(s) {rivals:?} are creating this index right now"),
@@ -3854,13 +3878,8 @@ impl NodeOrchestrator {
             // this is a new index, not the old one resumed: it takes a version above the
             // record's — so neither a write still carrying the dropped schema nor the record
             // itself can be installed over it — and it starts its own clock.
+            let dropped_at = self.dropped_here(index).await.max(peer_dropped_at);
             let minted = Arc::make_mut(schema_cache);
-            let local_dropped_at = if minted.state == storage::SchemaState::Dropped {
-                minted.version
-            } else {
-                0
-            };
-            let dropped_at = local_dropped_at.max(peer_dropped_at);
             if dropped_at > 0 {
                 minted.version = dropped_at.saturating_add(1);
             }
@@ -5694,28 +5713,38 @@ impl NodeOrchestrator {
             ClientOp::DeleteIndex {
                 index,
                 delete_schema,
-            } => self.orch_delete_index(&index, delete_schema).await,
+                dropped_at,
+            } => {
+                self.orch_delete_index(&index, delete_schema, dropped_at)
+                    .await
+            }
         })
     }
 
     /// See [`ClientOp::FinishDrop`]. Checked here, against what this node holds now, so an index
     /// created again since the asker looked — minted above the drop — is left alone.
-    async fn orch_finish_drop(
+    pub(super) async fn orch_finish_drop(
         &self,
         index: &str,
         dropped_at: u64,
     ) -> Result<JsonValue, OrchestratorError> {
-        let missed = self
+        let held = self
             .durable_schema(index)
             .await?
-            .is_some_and(|held| held.dropped_by(dropped_at));
+            .filter(|held| !held.records_drop());
+        let missed = held.is_some();
+        if held.is_some_and(|held| !held.dropped_by(dropped_at)) {
+            return Ok(JsonValue::Bool(false));
+        }
         if missed {
             tracing::info!(
                 index = %index,
                 dropped_at,
                 "Finishing a drop this node missed: another node recorded it above the schema held here"
             );
-            self.orch_delete_index(index, true).await?;
+        }
+        self.orch_delete_index(index, true, dropped_at).await?;
+        if missed {
             pass_on(self.coordinator.as_ref(), Debt::Schemas).await;
             // A node refused on this index may be a member by now: the others' maps name it.
             pass_on(self.coordinator.as_ref(), Debt::ShardMap).await;
@@ -5744,7 +5773,8 @@ impl NodeOrchestrator {
         serde_json::to_value(records).map_err(|e| OrchestratorError::Io(std::io::Error::other(e)))
     }
 
-    /// Delete an index and all its data from all local shards (parallel).
+    /// Delete an index and all its data from all local shards: see [`ClientOp::DeleteIndex`]. The
+    /// answer says at which version a drop is recorded.
     ///
     /// A shard that could not finish is an error, never a note beside a success: a shard without
     /// the index has nothing to fail at, so each failure is data still on disk.
@@ -5752,6 +5782,7 @@ impl NodeOrchestrator {
         &self,
         index: &str,
         delete_schema: bool,
+        dropped_at: u64,
     ) -> Result<JsonValue, OrchestratorError> {
         if self.shards.is_empty() {
             return Err(OrchestratorError::NotReady(
@@ -5759,21 +5790,28 @@ impl NodeOrchestrator {
             ));
         }
 
-        // Delete index data from all local shards in parallel
-        let delete_futures: Vec<_> = self
-            .shards
+        let on_every_shard = async |dropped_at: u64| {
+            let deletes = self.shards.iter().map(async |(shard_id, shard)| {
+                let result = shard.delete_index(index, delete_schema, dropped_at).await;
+                (*shard_id, result)
+            });
+            futures::future::join_all(deletes).await
+        };
+        let mut results = on_every_shard(dropped_at).await;
+        // A shard that held a newer schema records the drop higher. The others are raised to it,
+        // so that a schema one of them refuses none of them takes.
+        let recorded = |result: &Result<u64, OrchestratorError>| result.as_ref().ok().copied();
+        let dropped_at = results
             .iter()
-            .map(|(shard_id, shard)| {
-                let shard_id = *shard_id;
-                let index = index.to_string();
-                async move {
-                    let result = shard.delete_index(&index, delete_schema).await;
-                    (shard_id, result)
-                }
-            })
-            .collect();
-
-        let results = futures::future::join_all(delete_futures).await;
+            .filter_map(|(_, result)| recorded(result))
+            .max()
+            .unwrap_or(0);
+        if results
+            .iter()
+            .any(|(_, result)| recorded(result).is_some_and(|at| at < dropped_at))
+        {
+            results = on_every_shard(dropped_at).await;
+        }
 
         let mut deleted_from_shards = 0;
         let mut errors = Vec::new();
@@ -5812,17 +5850,9 @@ impl NodeOrchestrator {
         // it again. The record of the deletion carries a version above anything a write in
         // flight holds, which is what makes that comparison refuse.
         self.schema_cache.remove(index);
-        if delete_schema
-            && let Some(shard) = self.shards.values().next()
-            && let Some(store) = &shard.store
-        {
-            let sc = Arc::clone(store);
-            let idx = index.to_string();
-            if let Ok(Ok(Some(dropped))) =
-                tokio::task::spawn_blocking(move || sc.get_schema(&idx)).await
-            {
-                self.schema_cache.put(index, &dropped);
-            }
+        if dropped_at > 0 {
+            self.schema_cache
+                .put(index, &IndexSchema::drop_marker(dropped_at));
         }
 
         // Only a delete that keeps the index can fail on damage, and repeating it cannot help.
@@ -5848,6 +5878,7 @@ impl NodeOrchestrator {
             "index": index,
             "deleted_from_shards": deleted_from_shards,
             "total_shards": self.shards.len(),
+            "dropped_at": dropped_at,
         }))
     }
 
@@ -6429,15 +6460,20 @@ impl NodeOrchestrator {
         busy: bool,
     ) -> Result<JsonValue, OrchestratorError> {
         let schema = Self::checked_declaration(schema)?;
-        // Read from durable state rather than the cache, which is filled lazily: its version is
-        // what the coordinating node counts the next one from.
-        let current = self.durable_schema(index).await?;
-        let held = current
-            .as_deref()
-            .filter(|current| current.state != storage::SchemaState::Dropped);
-        if held.is_none() {
-            self.check_ring_is_whole()?;
-        }
+        // Read from durable state rather than the cache, which is filled lazily.
+        let held = self
+            .durable_schema(index)
+            .await?
+            .filter(|held| !held.records_drop());
+        let held = held.as_deref();
+        // What the coordinating node counts the next version from: a drop's record as well.
+        let current = match held {
+            Some(held) => Some(held.clone()),
+            None => {
+                self.check_ring_is_whole()?;
+                self.drop_record(index).await
+            }
+        };
         let changes = held
             .map(|current| current.rebuild_changes(&schema))
             .unwrap_or_default();
@@ -6475,7 +6511,7 @@ impl NodeOrchestrator {
         let readiness = SchemaReadiness {
             unchanged,
             uneven,
-            current: current.map(|current| (*current).clone()),
+            current,
             documents,
             conflicts: changes
                 .into_iter()
@@ -7212,48 +7248,46 @@ impl NodeOrchestrator {
         index: String,
         minting_by: Option<Uuid>,
     ) -> Result<JsonValue, OrchestratorError> {
-        // A dropped index's record is sent as it is, and the asker reads it as no schema (see
-        // `held_schema`) — but learns its version, which a mint has to go above. Minting here
-        // answers first: a record is not a reason to let a second node mint.
+        let to_json = |schema: &IndexSchema| {
+            serde_json::to_value(schema)
+                .map_err(|e| OrchestratorError::Io(std::io::Error::other(e)))
+        };
         let durable = self.durable_schema(&index).await?;
-        let dropped = durable
-            .as_ref()
-            .filter(|schema| schema.state == storage::SchemaState::Dropped)
-            .cloned();
-        let held = durable.filter(|schema| schema.state != storage::SchemaState::Dropped);
+        if let Some(held) = durable.filter(|schema| !schema.records_drop()) {
+            return to_json(&held);
+        }
         // Ahead of "minting" below: this node's own mint is refused too, so the asker would
         // yield to a rival that creates nothing.
-        if held.is_none() && minting_by.is_some() {
+        if minting_by.is_some() {
             self.check_ring_is_whole()?;
         }
-        match held {
-            Some(schema) => serde_json::to_value(&*schema)
-                .map_err(|e| OrchestratorError::Io(std::io::Error::other(e))),
-            // Minting it now, and not saved yet. "None" would be false in the way that
-            // matters: the asker is canvassing to decide whether it may sample a schema of
-            // its own, and two nodes that each heard "none" mint two schemas for one index.
-            //
-            // An asker minting the same index is recorded before answering, so that this
-            // node's own decision — still to come, in `MintAfterCanvass` — knows of it, just as
-            // the asker learns of this node from the answer. Both then settle it the same way.
-            None if self.minting.contains_key(&index) => {
-                if let Some(rival) = minting_by {
-                    self.mint_rivals
-                        .entry(index.clone())
-                        .or_default()
-                        .insert(rival);
-                }
-                Err(OrchestratorError::SchemaBeingMinted {
+        // Minting it now, and not saved yet. "None" would be false in the way that matters: the
+        // asker is canvassing to decide whether it may sample a schema of its own, and two nodes
+        // that each heard "none" mint two schemas for one index.
+        //
+        // An asker minting the same index is recorded before answering, so that this node's own
+        // decision — still to come, in `MintAfterCanvass` — knows of it, just as the asker learns
+        // of this node from the answer. Both then settle it the same way.
+        if self.minting.contains_key(&index) {
+            if let Some(rival) = minting_by {
+                self.mint_rivals
+                    .entry(index.clone())
+                    .or_default()
+                    .insert(rival);
+            }
+            // One this node yields to has no need to know of it, and is answered as below: it is
+            // about to mint, and has to go above a drop recorded here.
+            if minting_by.is_none_or(|rival| mint_winner(self.identity.uuid, [rival]).is_none()) {
+                return Err(OrchestratorError::SchemaBeingMinted {
                     index,
                     node: self.identity.uuid,
-                })
+                });
             }
-            None => match dropped {
-                Some(record) => serde_json::to_value(&*record)
-                    .map_err(|e| OrchestratorError::Io(std::io::Error::other(e))),
-                None => Ok(JsonValue::Null),
-            },
         }
+        // A drop recorded here is sent as the record it is, and the asker reads it as no schema
+        // (see `held_schema`) — but learns its version, which a mint has to go above.
+        let record = self.drop_record(&index).await;
+        record.map_or(Ok(JsonValue::Null), |record| to_json(&record))
     }
 
     /// The index a write would have to canvass the peers for, if it would.
@@ -7552,13 +7586,7 @@ impl NodeOrchestrator {
             return delegated;
         }
 
-        let answer = match msg {
-            ClientOp::DeleteIndex {
-                index,
-                delete_schema,
-            } => Answer::Now(self.orch_delete_index(&index, delete_schema).await),
-            other => self.handle_client_op(other).await,
-        };
+        let answer = self.handle_client_op(msg).await;
         self.mailbox_lane.record_service(class, started.elapsed());
         match answer {
             Answer::Now(result) => ctx.reply(result),
@@ -7618,13 +7646,15 @@ pub(super) fn mint_winner(me: Uuid, rivals: impl IntoIterator<Item = Uuid>) -> O
 }
 
 /// A write that lost a race to mint its index: wait, off the mailbox, for the winner's schema,
-/// then run the write against it.
+/// then run the write against it. `dropped_at` is the index's last drop, which the schema has to
+/// be above.
 async fn adopt_when_minted(
     canvass: SchemaCanvass,
     orchestrator: kameo::actor::WeakActorRef<NodeOrchestrator>,
     index: String,
     op: ClientOp,
     winner: Uuid,
+    dropped_at: u64,
 ) -> Result<JsonValue, OrchestratorError> {
     let deadline = Instant::now() + MINT_YIELD_WAIT;
     let mut pause = Duration::from_millis(25);
@@ -7633,7 +7663,8 @@ async fn adopt_when_minted(
         pause = (pause * 2).min(Duration::from_millis(400));
         // Asked as a lookup, not a mint: this node no longer competes, and the winner answers
         // "minting" until it has saved and then answers with the schema.
-        if let PeerSchemaLookup::Found(schema) = canvass.peer_schema_for(&index, None, 0).await {
+        let lookup = canvass.peer_schema_for(&index, None, dropped_at).await;
+        if let PeerSchemaLookup::Found(schema) = lookup {
             let orchestrator = orchestrator.upgrade().ok_or_else(|| {
                 OrchestratorError::NotReady(
                     "the orchestrator stopped before the write could run".to_string(),
@@ -7725,15 +7756,12 @@ impl NodeOrchestrator {
         // this one message, so no peer can ask in between and hear anything but "minting" or
         // the saved schema.
         let lookup = match lookup {
-            PeerSchemaLookup::NoneHeld { .. } | PeerSchemaLookup::Contested { .. }
+            PeerSchemaLookup::NoneHeld { dropped_at }
+            | PeerSchemaLookup::Contested { dropped_at, .. }
                 if counted && !held =>
             {
-                let dropped_at = match &lookup {
-                    PeerSchemaLookup::NoneHeld { dropped_at } => *dropped_at,
-                    _ => 0,
-                };
-                let heard = match &lookup {
-                    PeerSchemaLookup::Contested { rivals } => rivals.clone(),
+                let heard = match lookup {
+                    PeerSchemaLookup::Contested { rivals, .. } => rivals,
                     _ => Vec::new(),
                 };
                 let asked = self.mint_rivals.get(&minted).cloned().unwrap_or_default();
@@ -7751,6 +7779,7 @@ impl NodeOrchestrator {
                             minted.clone(),
                             op,
                             winner,
+                            dropped_at,
                         );
                         self.release_mint(&minted, counted);
                         self.mailbox_lane.record_service(class, started.elapsed());

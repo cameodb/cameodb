@@ -9,7 +9,8 @@
 
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use client::CameoClient;
 use serde_json::json;
@@ -26,6 +27,48 @@ impl TestNode {
     /// One shard, so every document in a round lands in the index under test and the race is
     /// between the writer thread and the deletion routed onto it.
     async fn start() -> TestNode {
+        Self::with("[network.cluster]\nenabled = false").await
+    }
+
+    /// Two nodes of one cluster, on which nothing but a declaration makes an index.
+    async fn pair() -> [TestNode; 2] {
+        let ports = [common::reserve_port(), common::reserve_port()];
+        let members = ports.map(|port| format!("\"127.0.0.1:{port}\"")).join(", ");
+        let settings = ports.map(|own| {
+            format!(
+                r#"
+[network.cluster]
+enabled = true
+bind_address = "127.0.0.1"
+cluster_port = {own}
+cluster_name = "race-test"
+seed_nodes = [{members}]
+cluster_nodes = [{members}]
+psk = "6b1f0c3a5d7e9f2b4c6d8e0f1a3b5c7d9e0f2a4b6c8d0e1f3a5b7c9d1e2f4a6b"
+
+[security]
+implicit_index_creation = false
+"#
+            )
+        });
+        let (first, second) = tokio::join!(Self::with(&settings[0]), Self::with(&settings[1]));
+        let nodes = [first, second];
+        for node in &nodes {
+            let client = node.client();
+            let deadline = Instant::now() + Duration::from_secs(60);
+            loop {
+                let health = client.health().await.expect("health");
+                if health.connected_nodes == Some(2) && health.about["cluster_total_shards"] == 2 {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "the cluster never formed");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+        nodes
+    }
+
+    async fn with(settings: &str) -> TestNode {
         let dir = tempfile::tempdir().expect("temp dir");
         let data = dir.path().join("data");
         std::fs::create_dir_all(&data).expect("data dir");
@@ -41,8 +84,7 @@ profile = "local"
 bind_address = "127.0.0.1"
 port = {port}
 
-[network.cluster]
-enabled = false
+{settings}
 
 [storage]
 data_paths = ["{data}"]
@@ -323,4 +365,58 @@ async fn a_dropped_index_is_minted_once_by_the_writes_that_recreate_it() {
         json!(60),
         "every document written after the drop is searchable: {hits}"
     );
+}
+
+/// An index a cluster answered as dropped is on none of its nodes, whatever was still being written
+/// to it. A node that had dropped it, or had never held it, took the schema carried by the writes
+/// of one that had not, and the index was back with their documents (AA30).
+#[tokio::test]
+async fn a_drop_under_load_leaves_the_index_on_no_node() {
+    let nodes = TestNode::pair().await;
+    let clients = nodes.each_ref().map(|node| Arc::new(node.client()));
+    let declaration = json!({"fields": {"title": {"field_type": "text", "indexed": true}}});
+    for round in 0..4 {
+        let declared = clients[0].put_index_config("racy", &declaration).await;
+        declared.expect("declared");
+        let stop = Arc::new(AtomicBool::new(false));
+        let loaders: Vec<_> = (0..6)
+            .map(|loader| {
+                let (client, stop) = (Arc::clone(&clients[loader % 2]), Arc::clone(&stop));
+                tokio::spawn(async move {
+                    for batch in 0.. {
+                        if stop.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        let docs: Vec<_> = (0..40)
+                            .map(|n| json!({"id": format!("{loader}-{batch}-{n}"), "doc": {"title": "racing"}}))
+                            .collect();
+                        let _ = client.bulk_index("racy", &docs).await;
+                    }
+                })
+            })
+            .collect();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let dropped = clients[round % 2].delete_index("racy", true).await;
+        dropped.expect("dropped on every node");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        stop.store(true, Ordering::Relaxed);
+        for loader in loaders {
+            loader.await.expect("a loader");
+        }
+
+        for client in &clients {
+            let listed = client.list_indexes(false).await.expect("a listing");
+            assert!(listed.indexes.is_empty(), "round {round}: {listed:?}");
+            let config = client.find_index_config("racy").await.expect("an answer");
+            assert!(config.is_none(), "round {round}: {config:?}");
+        }
+        let declared = clients[1].put_index_config("racy", &declaration).await;
+        declared.expect("made again");
+        for client in &clients {
+            client.admin_index_commit("racy").await.expect("commit");
+            let found = client.search("racy", "*", Some(1), None, None, None).await;
+            let found = found.expect("a search");
+            assert_eq!(found["total_hits"], json!(0), "round {round}: {found}");
+        }
+    }
 }

@@ -750,6 +750,8 @@ impl OrchestratorError {
             | Self::ReadDeadlineExpired { .. }
             | Self::Overloaded { .. }
             | Self::NotReady(_)
+            // Read before the drop, and applied nowhere: the retry finds the index gone or new.
+            | Self::Storage(StoreError::IndexDropped { .. })
             | Self::Storage(StoreError::WriterPanicked(_))
             | Self::Storage(StoreError::WriterClosed(_)) => RemoteVerdict::Unavailable,
 
@@ -1290,10 +1292,11 @@ pub enum ClientOp {
     /// Ask the cluster to agree on this node's schema for `index` — sent to this node by its
     /// router when a search found the nodes answering it holding different schemas.
     ReconcileSchema { index: String },
-    /// Finish on this node a drop it missed: sent by a node that found this one holding the
-    /// index at or below a drop another node recorded at `dropped_at`. Drops the index here,
-    /// data and schema, only if it still holds it at or below that version; answers whether
-    /// it did.
+    /// Finish on this node a drop another node recorded at `dropped_at`: sent by a node that
+    /// found this one holding the index at or below it, or recording the drop lower. Drops the
+    /// index here, data and schema, only if it still holds it at or below that version, and
+    /// records the drop unless the index was made again above it; answers whether it held the
+    /// index.
     FinishDrop { index: String, dropped_at: u64 },
     /// What this node holds for every index, dropped indexes' records included — see
     /// [`storage::SchemaRecord`]. Nodes compare them when they connect.
@@ -1365,8 +1368,17 @@ pub enum ClientOp {
     GetIdentity,
     /// List all indexes across the cluster (broadcast)
     ListClusterIndexes { include_data_size: bool },
-    /// Delete an index and all its data
-    DeleteIndex { index: String, delete_schema: bool },
+    /// Delete an index and all its data; without `delete_schema`, its documents alone.
+    DeleteIndex {
+        index: String,
+        delete_schema: bool,
+        /// The least version to record the drop at, which this node does whether or not it holds
+        /// the index: a write that still carries the dropped schema may be on its way here, and
+        /// the record is what refuses it. `0` from a peer of 0.3, which left a node that held
+        /// nothing without one.
+        #[serde(default)]
+        dropped_at: u64,
+    },
 }
 
 impl ClientOp {
@@ -1567,7 +1579,9 @@ pub enum StorageCommand {
         index: String,
         reply: tokio::sync::oneshot::Sender<Result<Option<storage::MergeStarted>, StoreError>>,
     },
-    /// Drop an index's tables, caches and Tantivy directory.
+    /// Drop an index, or with `delete_schema` false its documents alone; see
+    /// [`storage::HybridStore::drop_index`] and [`storage::HybridStore::clear_index`]. Answers
+    /// the version a drop is recorded at, which is `dropped_at` or above.
     ///
     /// Routed through the writer thread rather than run on a blocking-pool thread so it is
     /// serialized against writes to the same index: deletion tears down the writer, the
@@ -1577,7 +1591,8 @@ pub enum StorageCommand {
     DeleteIndex {
         index: String,
         delete_schema: bool,
-        reply: tokio::sync::oneshot::Sender<Result<(), StoreError>>,
+        dropped_at: u64,
+        reply: tokio::sync::oneshot::Sender<Result<u64, StoreError>>,
     },
     /// Build an index again from `schema`, if this shard holds none of its documents: drop its
     /// data, store the schema, and open the index under it. Answers the documents found — `0`

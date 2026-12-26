@@ -158,8 +158,12 @@ impl Registry {
 
     /// Record that `index` is dropped: no longer held, and with a marker at `marker` when its
     /// schema is to be remembered. Durable before it returns, and before its directory is
-    /// deleted: a start that finds the directory finishes the delete.
+    /// deleted: a start that finds the directory finishes the delete. A drop recorded already
+    /// writes nothing.
     pub(crate) fn record_drop(&self, index: &str, marker: Option<u64>) -> Result<(), StoreError> {
+        if !self.is_live(index)? && (marker.is_none() || self.dropped_version(index)? == marker) {
+            return Ok(());
+        }
         let txn = self.begin_write()?;
         {
             let mut live_table = txn.open_table(TABLE_LIVE)?;

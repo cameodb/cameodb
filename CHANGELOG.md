@@ -333,6 +333,11 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
 
 ### Fixed
 
+- **A deleted index stays deleted, whatever is still being written to it.** While `DELETE
+  /api/{index}?delete_schema=true` ran across a cluster, a node that had dropped the index already,
+  or had never held it, took it back from the writes of a node that had not. The delete answered
+  that the index was gone, and it was there again, with the documents of those writes. Every node
+  now records the drop, and refuses a schema from before it.
 - **Pages of a search are slices of one order, whichever node of a cluster each is asked of.**
   Among documents that tie, on the sort field or on the score, each node put its own first. So a
   search paged through a load balancer repeated some documents and missed others.

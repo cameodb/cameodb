@@ -7,9 +7,9 @@
 //!
 //! What the promotion means is the subtler half. The Tantivy schema is fixed when the index is
 //! built, so a newly declared field has no column until the index data is rebuilt from the
-//! schema — which `delete_index_data(delete_schema = false)` plus a re-ingest does. The edit is
-//! therefore a *declaration*, applied and flagged rather than refused, and these tests walk that
-//! round trip: declare, observe that the clause matches nothing and says so, rebuild, find it.
+//! schema — which `clear_index` plus a re-ingest does. The edit is therefore a *declaration*,
+//! applied and flagged rather than refused, and these tests walk that round trip: declare, observe
+//! that the clause matches nothing and says so, rebuild, find it.
 
 use std::collections::HashMap;
 
@@ -154,9 +154,8 @@ fn promoting_a_discovered_field_is_applied_and_reported_as_pending() {
 
 /// Declare, rebuild, and the field is searchable. This is the whole reason the edit is allowed.
 ///
-/// `delete_index_data` with `delete_schema = false` drops the documents and keeps the
-/// declaration, so the next write rebuilds the Tantivy index from a schema that now has the
-/// field in it.
+/// `clear_index` drops the documents and keeps the declaration, so the next write rebuilds the
+/// Tantivy index from a schema that now has the field in it.
 #[test]
 fn a_promoted_field_becomes_searchable_once_the_index_is_rebuilt() {
     let temp = TempDir::new().unwrap();
@@ -174,7 +173,7 @@ fn a_promoted_field_becomes_searchable_once_the_index_is_rebuilt() {
         "a clause that cannot match must be reported, not dropped quietly"
     );
 
-    store.delete_index_data("docs", false).unwrap();
+    store.clear_index("docs").unwrap();
     store
         .apply_write(
             "docs",
@@ -291,7 +290,7 @@ fn searchable_fields_reports_the_built_index_not_the_declaration() {
     );
 
     // After the rebuild the two agree again.
-    store.delete_index_data("docs", false).unwrap();
+    store.clear_index("docs").unwrap();
     store
         .apply_write(
             "docs",

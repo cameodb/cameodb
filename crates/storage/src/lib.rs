@@ -695,6 +695,19 @@ pub enum StoreError {
     #[error("index '{0}' does not exist")]
     IndexNotFound(String),
 
+    /// A schema at or below the version its index's drop is recorded at. A write or a schema change
+    /// read it before the drop and arrived after it; stored, it would bring the index back.
+    /// Nothing was applied, and a retry finds the index gone, or made again.
+    #[error(
+        "index '{index}' was dropped while this request was on its way: it carries the schema at \
+         version {version}, and the drop is recorded at {dropped_at}; retry the request"
+    )]
+    IndexDropped {
+        index: String,
+        version: u64,
+        dropped_at: u64,
+    },
+
     /// A write whose index writer panicked and was reset. The document was not applied and the
     /// writer has been dropped so the next write rebuilds it, so the operation is safe to retry.
     /// Its own variant so the writer thread can reply it in place of an unwind that would end the
@@ -744,6 +757,15 @@ impl StoreError {
     pub fn duplicate(&self) -> StoreError {
         match self {
             StoreError::IndexNotFound(index) => StoreError::IndexNotFound(index.clone()),
+            StoreError::IndexDropped {
+                index,
+                version,
+                dropped_at,
+            } => StoreError::IndexDropped {
+                index: index.clone(),
+                version: *version,
+                dropped_at: *dropped_at,
+            },
             StoreError::WriterPanicked(index) => StoreError::WriterPanicked(index.clone()),
             StoreError::WriterClosed(index) => StoreError::WriterClosed(index.clone()),
             StoreError::InvalidIndexName(name) => StoreError::InvalidIndexName(name.clone()),

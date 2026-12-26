@@ -285,16 +285,9 @@ pub struct NodesRefused {
 #[derive(Debug, Clone)]
 pub(crate) struct GetRefusals;
 
-/// An index deletion across all nodes: what [`delete_index_cluster`](super::delete_index_cluster)
-/// is asked to do.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DeleteIndexCluster {
-    pub index: String,
-    pub delete_schema: bool,
-}
-
-/// Ask the coordinator who a cluster-wide delete has to reach. Answered from its own state,
-/// without waiting on anyone — see `delete_index_cluster` for why that matters.
+/// Ask the coordinator who a change of an index — a delete, a schema, an edited text — has to
+/// reach. Answered from its own state, without waiting on anyone — see `delete_index.rs` for why
+/// that matters.
 #[derive(Debug, Clone)]
 pub struct GetDeleteTargets;
 

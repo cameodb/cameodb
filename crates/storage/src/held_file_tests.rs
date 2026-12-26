@@ -35,9 +35,14 @@ fn put(store: &HybridStore, index: &str, id: &str) {
         .expect("write");
 }
 
+/// Create the index, above any drop of its name, and write one document.
 fn make(store: &HybridStore, index: &str) {
+    let schema = IndexSchema {
+        version: store.dropped_at(index).expect("read") + 1,
+        ..IndexSchema::default()
+    };
     store
-        .store_schema_and_cache(index, &IndexSchema::default())
+        .store_schema_and_cache(index, &schema)
         .expect("store the schema");
     put(store, index, "doc-1");
     store.commit_index(index).expect("commit");
@@ -55,7 +60,7 @@ fn a_clear_during_a_long_read_leaves_the_index_usable() {
     // What a long read holds: the index's file.
     let reading = store.indexes.db("docs").expect("the index is open");
 
-    store.delete_index_data("docs", false).expect("clear");
+    store.clear_index("docs").expect("clear");
     assert_eq!(store.document_count("docs").expect("count"), 0);
     put(&store, "docs", "doc-2");
     store.commit_index("docs").expect("commit");
@@ -64,7 +69,7 @@ fn a_clear_during_a_long_read_leaves_the_index_usable() {
     assert_eq!(store.open_index_count(), 1, "open once, counted once");
 
     // A second clear, then the read ends and the index closes as any other does.
-    store.delete_index_data("docs", false).expect("clear again");
+    store.clear_index("docs").expect("clear again");
     drop(reading);
     assert!(store.close_index("docs"));
     assert_eq!(store.open_index_count(), 0);
@@ -105,7 +110,7 @@ fn a_creation_that_fails_keeps_the_drop_marker() {
     let dropped_at = {
         let store = open(&dir, 0);
         make(&store, "docs");
-        store.delete_index_data("docs", true).expect("drop");
+        store.drop_index("docs", 0).expect("drop");
         let marker = store.get_schema("docs").expect("read").expect("a marker");
         assert!(marker.state == SchemaState::Dropped);
 
@@ -183,7 +188,7 @@ fn a_read_from_before_a_clear_decodes_its_rows_with_their_own_dictionary() {
             .into_owned()
     };
 
-    store.delete_index_data("docs", false).expect("clear");
+    store.clear_index("docs").expect("clear");
     assert_eq!(decoded(), before, "after the clear");
     fill("something else entirely, written over it");
     assert_eq!(decoded(), before, "after new documents");

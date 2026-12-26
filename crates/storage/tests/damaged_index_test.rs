@@ -183,7 +183,7 @@ fn a_damaged_index_can_be_deleted_and_made_again() {
         let temp = TempDir::new().unwrap();
         let store = damaged_shard(kind, &temp);
         store.recover_indices().expect(kind);
-        store.delete_index_data("damaged", true).expect(kind);
+        store.drop_index("damaged", 0).expect(kind);
         assert!(store.damaged_indexes().is_empty(), "{kind}");
         fill(&store, "damaged", 3);
         assert_eq!(store.document_count("damaged").unwrap(), 3, "{kind}");

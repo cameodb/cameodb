@@ -892,7 +892,7 @@ mod tests {
             assert!(status.nodes_not_ready.is_empty());
         }
 
-        store.delete_index_data("docs", true).unwrap();
+        store.drop_index("docs", 0).unwrap();
         meet(&coordinator, newcomer).await;
         let ours = coordinator.ask(take(shards.clone())).await.unwrap();
         assert!(shards.keys().all(|shard| ours.shards.contains_key(shard)));
@@ -1122,7 +1122,7 @@ mod tests {
         let told = coordinator.ask(GetRefusals).await.unwrap().unwrap();
         assert_eq!((told.nodes, told.on.index), (vec![newcomer], "docs".into()));
         // With the index gone there is no ground to refuse it, here or there.
-        store.delete_index_data("docs", true).unwrap();
+        store.drop_index("docs", 0).unwrap();
         assert!(coordinator.ask(GetRefusals).await.unwrap().is_none());
     }
 
@@ -1138,7 +1138,7 @@ mod tests {
             (records[0].dropped, records[0].version)
         };
         let (_, before) = held(&store);
-        store.delete_index_data("docs", true).unwrap();
+        store.drop_index("docs", 0).unwrap();
         let (dropped, at) = held(&store);
         assert!(dropped && at > before);
 
@@ -1417,7 +1417,7 @@ mod tests {
             cc.links.set_refused(newcomer, true);
             cc.links.in_sync_with(newcomer);
 
-            store.delete_index_data("docs", true).unwrap();
+            store.drop_index("docs", 0).unwrap();
             let mut said = map();
             if says_so == member {
                 said.shards.extend(members);
@@ -1510,7 +1510,7 @@ mod tests {
         assert!(!links.owes(member, Debt::ShardMap), "it has heard it");
         assert_eq!(id().await, made);
         // The ID outlives the index.
-        store.delete_index_data("docs", true).unwrap();
+        store.drop_index("docs", 0).unwrap();
         assert_eq!(coordinator.ask(map()).await.unwrap().cluster_id, made);
     }
 

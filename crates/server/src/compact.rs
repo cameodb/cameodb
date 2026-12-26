@@ -1701,7 +1701,7 @@ mod tests {
                     .store_schema_and_cache(index, &storage::IndexSchema::default())
                     .unwrap();
             }
-            store.delete_index_data("dropped", true).unwrap();
+            store.drop_index("dropped", 0).unwrap();
             store.shutdown().unwrap();
         }
         let files = shard_redb_files(dir.path());

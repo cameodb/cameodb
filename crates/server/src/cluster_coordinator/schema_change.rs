@@ -19,8 +19,8 @@
 //! The owner an index was created with is kept by every change but one: an adoption or a release
 //! (R7, [`change_owner_cluster`]), made to the schema the cluster holds as a flag edit is.
 //!
-//! Run from the HTTP task, not the coordinator's mailbox, for the reason given on
-//! [`super::delete_index_cluster`]: the coordinator hands over who to reach and this reaches them.
+//! Run from the HTTP task, not the coordinator's mailbox, for the reason given in
+//! `delete_index.rs`: the coordinator hands over who to reach and this reaches them.
 
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
