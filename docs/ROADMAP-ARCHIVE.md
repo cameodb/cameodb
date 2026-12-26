@@ -11035,13 +11035,15 @@ each setting in CONFIGURATION.md with what reads it.
   `[storage] disk_usage_threshold_percent` and `wal_segment_size_mb`, `[search] enable_streaming_search` and
   `enable_early_termination`, `[network.cluster] bootstrap_peers`, and `[network.cluster.messaging]
   max_concurrent_requests` and `connection_pool_size`. An operator who set a disk threshold believed the node
-  watched the disk. They are gone, and a file that sets one does not start the node. One message names every such
-  setting in the file, with those that moved to `[limits]`, and `check-config` gives the same.
+  watched the disk. They are gone. A file that sets one still starts the node, which runs as it did with it, and each is
+  named with its reason on the console at startup and by `check-config`, which does not fail for it.
 - **`cameodb keys`, `tenants` and `groups` answered `Unknown option`.** The server binary held a list of the client's
   commands that had not followed them; it takes the list from the client's grammar.
-- **The price, chosen knowingly:** the config file 0.3's packages installed sets five of the eight, so a node that
-  keeps its edited file has to have it changed at the upgrade. CONFIGURATION.md has a command for it, tried on that
-  file: refused before, accepted after.
+- **Refused at first, ignored since `61a853a`**, the same day. The config file 0.3's packages installed sets five of the
+  eight, so a node that kept its edited file would not have started after the upgrade, for settings that never did
+  anything. The four that moved to `[limits]` are still refused: there a value would be lost.
+- **Checked:** the file 0.3's package installs starts a node unedited; three nodes of 0.3.11 with their own config upgraded
+  one at a time, 65 checks.
 
 ### AA20 — A member without its metadata serves its own shards as if they were all
 
@@ -11121,9 +11123,67 @@ where there were 2 and 6, and a restart did not change it.
 - **Checked:** 150 starts of a new node against two, three and four members, with every member whole again within 0.4 s of its
   end; the test of the server that failed before; and the cluster suite, with a phase for it, with two nodes (71 checks, two skipped),
   three (79) and four (77), none failed; with four without the phase of moved seeds, which fails half the time for
-  [AA25](../ROADMAP.md#aa25--two-members-that-moved-apart-find-each-other-after-five-minutes) whether this is in or not. Beside the 0.3.11 image: a member of 0.3 does as it did, with nothing tried
+  [AA25](#aa25--two-members-that-moved-apart-find-each-other-after-five-minutes) whether this is in or not. Beside the 0.3.11 image: a member of 0.3 does as it did, with nothing tried
   again and again for it, and a cluster of 0.3.11 left with 12 shards of 8 by this was whole once both members were upgraded.
 
 **Not covered.** For the milliseconds between the two words, the member without an index has the node on its ring. And a member
 that took a node in on 0.3 and has come to hold an index since keeps it: it goes by its own map. The refusal of a
-stranger with documents of its own is [AA24](../ROADMAP.md#aa24--a-strangers-refusal-stops-members-that-hold-no-documents).
+stranger with documents of its own is [AA24](#aa24--a-strangers-refusal-stops-members-that-hold-no-documents).
+
+### AA24 — A stranger's refusal stops members that hold no documents
+
+✅ **Done 2026-12-26**, `ae4d2da`. Found the same day with
+[AA23](#aa23--members-do-not-always-agree-on-refusing-a-new-node); the rule was the same in 0.3.11.
+
+A node that was told its shards were refused stopped when it held no documents, for then it was taken for the newcomer
+([V1](#v1--a-node-that-brings-new-shards-cannot-join-a-cluster-that-holds-data)). A stranger refuses too: a node with an
+index of its own, started with the cluster's name and key. With one document in the cluster, the member without it
+stopped; with schemas alone, all of them did.
+
+- **A cluster has an ID.** The node that creates its first index makes it, a random UUID, saved in `metadata.redb`. A
+  member that holds an index tells it, with its shard map, to the nodes it took in. So a node with an ID is no newcomer
+  and goes on, and one without, which holds no documents either, stops as before. The name and the key do not serve:
+  the stranger has both.
+- **A node of another cluster is left out by a member that holds no index too**, which has no ground of its own to refuse
+  it: the refusal it is told names the other cluster. Before, it took the stranger's shards in until another member said otherwise.
+- **Upgrade.** A member that holds an index and has nothing saved of an ID makes one at its first start. Members with
+  different ones end with the smallest. An ID is never a ground to refuse a member that is known by its shards, so one
+  that has not settled yet turns nobody away.
+- **An index costs what it did**, 87 a second on three nodes with the ID and before it. Each peer is told the ID once; told
+  again with every new index, it took a tenth off that rate on four nodes.
+- **Shown** as `cluster_id` in health, which no longer counts a refused node as connected.
+- **What was filed was not enough:** that a newcomer never holds an index. A search or a write through it in its first moments gives
+  it one, so an index held does not tell it from a member. An ID is made only where an index is created.
+- **Checked:** two clusters on real nodes, up to a member started again beside the stranger with no other member there (a
+  test of the server, 18 runs, and it fails without the ID); a cluster of 0.3.11 upgraded one node at a time, which ends with one
+  ID; the cluster suite with two nodes (73 checks), three (81) and four (81), none failed, which compares the ID as well.
+  That comparison failed once with four nodes, on a listing taken before the last drop was through; it looks again now.
+
+**Not covered** (read, not run). A node that joins while the cluster holds no index and another member is away has no ID yet. If the
+one that was away still holds an index that was dropped meanwhile, it refuses the new one until it has taken the drop, and
+the new one stops; started again, it is taken in.
+
+### AA25 — Two members that moved apart find each other after five minutes
+
+✅ **Done 2026-12-26**, `ebfea2b`. Found the same day by the cluster suite with four nodes, run for
+[AA23](#aa23--members-do-not-always-agree-on-refusing-a-new-node), in its phase of moved seeds.
+
+Four nodes, two of them seeds; three come back at other addresses while the fourth stays. It finds the seeds by name, and the
+third, which is no seed, half the time only after 300 s, libp2p's own refresh. Until then no index was created, through any node. Four causes, each
+hidden by the one before:
+
+- **The answer was dropped.** The seeds told it the new address within 3 ms. A lookup begins with the peers in the routing
+  table, so it tried the old address first and had no use for the answer. A missing peer is taken out of the table before the others are asked.
+- **Two nodes that dial each other at the same moment, from their listening ports, make one TCP connection** on which both
+  are the caller, and both fail. Nothing tried again. That also kept new clusters of four from forming, 3 of 38 times on one
+  machine. Every dial leaves from a port of its own.
+- **A dial to a machine that is gone hangs for ten seconds**, on Linux and not on one machine alone, and nothing else is dialed to that
+  peer meanwhile. An address that is news is dialed beside it.
+- **The wait of the seed redial outlived the connection.** A node alone for a while, then connected, then alone again, waited
+  up to 30 s. A connection ends it.
+
+What starts a try is an event: a peer lost, a dial failed, any peer that introduces itself. What ends it is a connection.
+
+- **Checked:** on Linux, four containers, 20 moves, none apart, all connected again within 1.6 s (before the last two causes
+  were fixed 4 of 16 were apart after 12 s); on one machine 72 moves and 104 new clusters, none failed. The suite moves its
+  nodes three times over.
