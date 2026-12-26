@@ -882,10 +882,13 @@ impl SchemaCache {
     /// read "no schema" and minted again from its own documents, each overwriting the stored
     /// types while the Tantivy index kept the first mint's, until a shard's writer died on a
     /// value its column could not hold.
+    ///
+    /// A schema with no fields is no schema: the write created nothing.
     pub(super) fn keep_settled(&self, index: &str, settled: &Arc<IndexSchema>) {
-        if self
-            .get(index)
-            .is_none_or(|cached| !Arc::ptr_eq(&cached, settled))
+        if !settled.fields.is_empty()
+            && self
+                .get(index)
+                .is_none_or(|cached| !Arc::ptr_eq(&cached, settled))
         {
             // `put_arc`, not `put`: the handle is already an `Arc`, and `put` would deep-copy
             // the field map to build one.
@@ -3759,6 +3762,7 @@ impl NodeOrchestrator {
         // to evolve and this write is the one creating the index.
         // The highest dropped record a canvass found on a peer, which a mint goes above.
         let mut peer_dropped_at = 0u64;
+        let before = Arc::clone(schema_cache);
         let mut is_initial_creation =
             schema_cache.fields.is_empty() || schema_cache.state == storage::SchemaState::Dropped;
 
@@ -3937,6 +3941,14 @@ impl NodeOrchestrator {
                     }
                 }
             }
+        }
+
+        // An index is created by the first document it takes. A batch with none creates nothing:
+        // kept, the schema without the fields it was to have would type every later one as an
+        // addition, stored and never searchable.
+        if is_initial_creation && summary.valid_docs == 0 {
+            *schema_cache = before;
+            return Ok((summary, docs));
         }
 
         // Stage 3: Sequential schema evolution (only if needed).
@@ -7629,9 +7641,9 @@ pub(super) struct MintAfterCanvass {
 
 /// How long a node that lost a race to mint an index waits for the winner's schema to appear.
 ///
-/// The winner is mid-canvass or about to save, which takes milliseconds; the bound is for a
-/// winner that fails instead — its canvass could not reach a peer, say — after which the write
-/// is refused with a retryable `503` and its retry mints or adopts afresh.
+/// The winner is mid-canvass or about to save, which takes milliseconds; the bound is for one
+/// that cannot be asked any more, after which the write is refused with a retryable `503` and its
+/// retry mints or adopts afresh.
 const MINT_YIELD_WAIT: Duration = Duration::from_secs(5);
 
 /// The rival this node yields to, if it yields at all: the lowest node id among the rivals,
@@ -7647,7 +7659,8 @@ pub(super) fn mint_winner(me: Uuid, rivals: impl IntoIterator<Item = Uuid>) -> O
 
 /// A write that lost a race to mint its index: wait, off the mailbox, for the winner's schema,
 /// then run the write against it. `dropped_at` is the index's last drop, which the schema has to
-/// be above.
+/// be above. A winner that created nothing — its document was refused — leaves the index to this
+/// write, which starts over.
 async fn adopt_when_minted(
     canvass: SchemaCanvass,
     orchestrator: kameo::actor::WeakActorRef<NodeOrchestrator>,
@@ -7664,6 +7677,9 @@ async fn adopt_when_minted(
         // Asked as a lookup, not a mint: this node no longer competes, and the winner answers
         // "minting" until it has saved and then answers with the schema.
         let lookup = canvass.peer_schema_for(&index, None, dropped_at).await;
+        if let PeerSchemaLookup::NoneHeld { .. } = lookup {
+            return on_actor(&orchestrator, op).await;
+        }
         if let PeerSchemaLookup::Found(schema) = lookup {
             let orchestrator = orchestrator.upgrade().ok_or_else(|| {
                 OrchestratorError::NotReady(

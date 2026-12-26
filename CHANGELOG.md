@@ -333,6 +333,10 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
 
 ### Fixed
 
+- **A first write that is refused creates no index.** A document refused by validation, or a bulk
+  with every document refused, left an index holding only its key. Every field of the corrected
+  write was then an addition to it: stored, listed, and never searchable. On a cluster, a write
+  that had left the creation to that node now creates the index itself.
 - **A deleted index stays deleted, whatever is still being written to it.** While `DELETE
   /api/{index}?delete_schema=true` ran across a cluster, a node that had dropped the index already,
   or had never held it, took it back from the writes of a node that had not. The delete answered

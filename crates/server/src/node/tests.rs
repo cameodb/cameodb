@@ -5000,6 +5000,100 @@ async fn only_a_clustered_first_write_canvasses_outside_the_mailbox() {
     );
 }
 
+/// A first write whose documents are all refused creates nothing. The index it left behind held
+/// its key alone, so every field of the corrected write was an addition to it: stored, listed,
+/// and never searchable.
+#[tokio::test]
+async fn a_first_write_that_is_refused_creates_no_index() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let mut node = node_on(dir.path()).await.expect("a first start");
+    assert_eq!(node.create_initial_shards(2).await, 2);
+    let bulk = |docs: &[JsonValue]| ClientOp::BulkWrite {
+        spent_ms: None,
+        index: "films".to_string(),
+        docs: serde_json::from_value(json!(docs)).expect("a batch"),
+        forwarded: false,
+        schema_body: None,
+        tenant: None,
+    };
+    let write = |doc: JsonValue| {
+        let mut op = first_write("books");
+        if let ClientOp::Write { doc: held, .. } = &mut op {
+            *held = doc;
+        }
+        op
+    };
+    // A document that names another key than it is stored under is refused.
+    let (bad, good) = (json!({"id": 2, "title": "Dune"}), json!({"title": "Dune"}));
+
+    let refused = node.handle_client_op(write(bad.clone())).await;
+    let refused = refused.resolve().await.expect_err("another key");
+    assert_eq!(refused.verdict(), RemoteVerdict::BadRequest, "{refused}");
+    let all_bad = [
+        json!({"id": "1", "doc": bad}),
+        json!({"id": "3", "doc": bad}),
+    ];
+    let answer = node.handle_client_op(bulk(&all_bad)).await.resolve().await;
+    let answer = answer.expect("an answer for each document");
+    assert_eq!(
+        answer["errors"].as_array().map(Vec::len),
+        Some(2),
+        "{answer}"
+    );
+    for index in ["books", "films"] {
+        let held = node.durable_schema(index).await.expect("a lookup");
+        assert!(held.is_none(), "{index}: {held:?}");
+    }
+
+    let written = node.handle_client_op(write(good.clone())).await;
+    written.resolve().await.expect("the corrected write");
+    // One document of a batch is enough to create the index, from the documents it takes.
+    let mixed = [
+        json!({"id": "1", "doc": bad}),
+        json!({"id": "2", "doc": good}),
+    ];
+    let answer = node.handle_client_op(bulk(&mixed)).await.resolve().await;
+    let answer = answer.expect("an answer for each document");
+    assert_eq!(
+        answer["errors"].as_array().map(Vec::len),
+        Some(1),
+        "{answer}"
+    );
+    for index in ["books", "films"] {
+        let held = node.durable_schema(index).await.expect("a lookup");
+        let held = held.expect("created");
+        assert!(held.fields["title"].indexed, "{index}: {held:?}");
+    }
+}
+
+/// A write that yielded to a peer creating the same index creates it after all when that peer
+/// did not: its document was refused, and nobody else is creating the index.
+#[tokio::test]
+async fn a_write_that_yielded_creates_the_index_its_winner_did_not() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let mut orchestrator = clustered_orchestrator(dir.path()).await;
+    assert_eq!(orchestrator.create_initial_shards(1).await, 1);
+    orchestrator.minting.insert("books".to_string(), 1);
+    let rivals = std::collections::BTreeSet::from([Uuid::nil()]);
+    orchestrator.mint_rivals.insert("books".to_string(), rivals);
+    let orchestrator = <NodeOrchestrator as kameo::actor::Spawn>::spawn(orchestrator);
+    let started = Instant::now();
+    orchestrator
+        .ask(MintAfterCanvass {
+            index: "books".to_string(),
+            op: first_write("books"),
+            lookup: PeerSchemaLookup::NoneHeld { dropped_at: 0 },
+            counted: true,
+            started,
+        })
+        .await
+        .expect("the actor answers")
+        .resolve()
+        .await
+        .expect("written");
+    assert!(started.elapsed() < Duration::from_secs(3));
+}
+
 /// A first write to a new index waits on its peers before it runs, and that wait is part of the
 /// request. Run on a clock started afresh, a write whose client had been answered "too late" was
 /// stored all the same, and its forwards told the peers none of the budget was spent.
