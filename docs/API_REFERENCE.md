@@ -1904,11 +1904,12 @@ when there are none. `reason` says which of three it is:
 
 - *it has not said which shards it holds*: from the moment a node connects until it does, which takes
   milliseconds unless it stalls. No index is created meanwhile.
-- *exchanging the shard map* (or *the schema records*, *the edits*) *failed and is tried again*, with the
+- *exchanging the shard map* (or *the schema records*, *the edits*, *the refused nodes*) *failed and is tried again*, with the
   error, or *is not done after* so many seconds: the node is connected, but it cannot be found, does not
   answer, or could not take what it lacks. Requests that need it may answer `503`. It is tried again
   at least every 5 s, and the node is off the list as soon as one try succeeds.
-- *it holds shards this node has never known, while this node holds an index*: a new node was started beside
+- *it holds shards this node has never known, while this node holds an index*, or, on a member that holds no
+  part of any index, *it holds shards that node … refused, which holds an index*: a new node was started beside
   a cluster that holds data, or two clusters that each hold some have met. They leave each other's shards out,
   so each answers from its own alone. A new node that holds no documents stops by itself, and is then off the
   list; one that holds some stays on it until one of the two is stopped. See

@@ -777,7 +777,7 @@ mod tests {
         cc.cluster.peer_discovered(newcomer, String::new(), None);
         cc.evaluate_and_transition_state();
         assert!(cc.ring_gap().is_some());
-        cc.refused_nodes.insert(newcomer);
+        cc.refused_nodes.insert(newcomer, cc.cluster.local_node_id);
         assert_eq!(cc.ring_gap(), None, "sent away");
 
         let mut alone = coordinator_of(3);
@@ -952,6 +952,154 @@ mod tests {
         cc.evaluate_and_transition_state();
         assert_eq!(cc.ring_gap(), None);
         assert!(!cc.expected_nodes.contains_key(&newcomer));
+    }
+
+    fn refused_by(by: Uuid, nodes: &[Uuid]) -> NodesRefused {
+        NodesRefused {
+            by,
+            nodes: nodes.to_vec(),
+            index: "docs".to_string(),
+        }
+    }
+
+    /// A coordinator that knows `member` by its map and has met it, and the shards both hold.
+    fn coordinator_beside(member: Uuid) -> (ClusterCoordinator, HashMap<Uuid, ShardMetadata>) {
+        let mut cc = coordinator_of(2);
+        let _ = cc.links.met(member);
+        cc.cluster.peer_discovered(member, String::new(), None);
+        cc.merge_remote_shards(merge_from(member, HashMap::from([shard_of(member, 10)])));
+        cc.links.in_sync_with(member);
+        let shards = cc.shard_assignments.clone();
+        (cc, shards)
+    }
+
+    fn holds_exactly(cc: &ClusterCoordinator, shards: &HashMap<Uuid, ShardMetadata>) -> bool {
+        cc.shard_assignments.len() == shards.len()
+            && shards
+                .keys()
+                .all(|id| cc.shard_assignments.contains_key(id))
+            && cc.ring.len() == shards.len()
+    }
+
+    /// A member that holds no index has no ground to refuse a node, and goes by the word of one
+    /// that holds one: it drops what it took of the node, and no longer waits for one that never
+    /// gave its map (AA23).
+    #[tokio::test]
+    async fn a_member_without_an_index_leaves_out_what_another_refused() {
+        let (member, taken, silent) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let (mut cc, members) = coordinator_beside(member);
+        for node in [taken, silent] {
+            cc.cluster.peer_discovered(node, String::new(), None);
+        }
+        cc.merge_remote_shards(merge_from(taken, HashMap::from([shard_of(taken, 20)])));
+        cc.evaluate_and_transition_state();
+        assert_eq!(cc.shard_assignments.len(), 3, "taken in");
+        assert_eq!(cc.ring_gap().unwrap().silent, [silent]);
+
+        cc.leave_out(refused_by(Uuid::new_v4(), &[taken, silent]));
+        assert_eq!(cc.shard_assignments.len(), 3, "a stranger's word");
+
+        let generation = cc.generation;
+        let local = cc.cluster.local_node_id;
+        cc.leave_out(refused_by(member, &[taken, silent, local]));
+        assert!(holds_exactly(&cc, &members));
+        assert_eq!(cc.ring_gap(), None);
+        assert_eq!(cc.expected_nodes.len(), 2);
+        assert!(cc.generation > generation, "a changed map is saved");
+        let generation = cc.generation;
+        cc.leave_out(refused_by(member, &[taken, silent]));
+        assert_eq!(cc.generation, generation, "told again, nothing changes");
+
+        // Named while they stay connected, as nodes this one has no part of, and then no more.
+        let coordinator = <ClusterCoordinator as kameo::actor::Spawn>::spawn(cc);
+        let status = coordinator.ask(GetStatus).await.unwrap();
+        assert_eq!((status.health.as_str(), status.total_nodes), ("yellow", 2));
+        assert_eq!(status.nodes_not_ready.len(), 2);
+        let reason = &status.nodes_not_ready[0].reason;
+        let named = format!("shards that node {member} refused");
+        assert!(reason.contains(&named), "{reason}");
+        for node in [taken, silent] {
+            let lost = PeerLost { node_id: node };
+            coordinator.ask(lost).await.unwrap();
+        }
+        let status = coordinator.ask(GetStatus).await.unwrap();
+        assert_eq!((status.health.as_str(), status.total_nodes), ("green", 2));
+    }
+
+    /// A node taken in is shown to the other members: the one that would refuse it may not have met
+    /// it, or have said so before it came here. One left out on a member's word is taken in on its
+    /// own or on that member's, since the index may be gone, and not on another's: two that were
+    /// both told could go on giving it back to each other.
+    #[tokio::test]
+    async fn a_node_taken_in_is_shown_to_the_members() {
+        let (member, newcomer) = (Uuid::new_v4(), Uuid::new_v4());
+        let (mut cc, _) = coordinator_beside(member);
+        let shards = HashMap::from([shard_of(newcomer, 20)]);
+        cc.merge_remote_shards(merge_from(newcomer, shards.clone()));
+        assert!(cc.links.owes(member, Debt::ShardMap));
+        cc.links.in_sync_with(member);
+        cc.merge_remote_shards(merge_from(newcomer, shards.clone()));
+        assert!(!cc.links.owes(member, Debt::ShardMap), "known by now");
+
+        cc.leave_out(refused_by(member, &[newcomer]));
+        assert_eq!(cc.ring_gap(), None, "not waited for");
+
+        let other = Uuid::new_v4();
+        cc.merge_remote_shards(merge_from(other, HashMap::from([shard_of(other, 30)])));
+        cc.links.in_sync_with(member);
+        let members = cc.shard_assignments.clone();
+        let mut whole = members.clone();
+        whole.extend(shards.clone());
+        cc.merge_remote_shards(merge_from(other, whole.clone()));
+        assert!(holds_exactly(&cc, &members));
+        assert!(!cc.links.owes(member, Debt::ShardMap));
+
+        for (word_of, map) in [(newcomer, shards), (member, whole)] {
+            assert!(cc.merge_remote_shards(merge_from(word_of, map)).is_none());
+            assert_eq!(cc.shard_assignments.len(), 4);
+            assert!(cc.refused_nodes.is_empty());
+            // Shown to the others: to the one that would refuse it, unless that is who named it.
+            assert_eq!(cc.links.owes(member, Debt::ShardMap), word_of == newcomer);
+            cc.links.in_sync_with(member);
+            cc.leave_out(refused_by(member, &[newcomer]));
+            assert!(holds_exactly(&cc, &members));
+        }
+    }
+
+    /// A member that holds an index goes by its own map: a node it knows may hold documents, and
+    /// the one that refused it may have lost its map. And it is the one to tell the others, each
+    /// time a map names a node it refuses, theirs too.
+    #[tokio::test]
+    async fn a_member_with_an_index_goes_by_its_own_map_and_tells_the_others() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = store_with_index(dir.path(), 1);
+        let (member, other, newcomer) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let (mut cc, _) = coordinator_beside(member);
+        cc.merge_remote_shards(merge_from(other, HashMap::from([shard_of(other, 30)])));
+        let members = cc.shard_assignments.clone();
+        cc.local_stores = vec![std::sync::Arc::downgrade(&store)];
+
+        cc.leave_out(refused_by(member, &[other]));
+        assert!(holds_exactly(&cc, &members));
+        assert!(!cc.links.owes(member, Debt::Refusals), "nothing refused");
+
+        let shards = HashMap::from([shard_of(newcomer, 20)]);
+        for named_by in [newcomer, member] {
+            cc.links.in_sync_with(member);
+            let mut map = shards.clone();
+            map.extend(members.clone());
+            let refusal = cc.merge_remote_shards(merge_from(named_by, map));
+            assert_eq!(refusal.is_some(), named_by == newcomer);
+            assert!(holds_exactly(&cc, &members));
+            assert!(cc.links.owes(member, Debt::Refusals));
+        }
+
+        let coordinator = <ClusterCoordinator as kameo::actor::Spawn>::spawn(cc);
+        let told = coordinator.ask(GetRefusals).await.unwrap().unwrap();
+        assert_eq!((told.nodes, told.index), (vec![newcomer], "docs".into()));
+        // With the index gone there is no ground to refuse it, here or there.
+        store.delete_index_data("docs", true).unwrap();
+        assert!(coordinator.ask(GetRefusals).await.unwrap().is_none());
     }
 
     /// Whether a peer is connected is its connection's to say. A map still on its way when the

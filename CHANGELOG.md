@@ -507,6 +507,12 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
   shard, and no index could be created (`503`, "has no reachable orchestrator") until each member was
   restarted, with health `green` throughout. They no longer ask it for anything. One that stopped before it had told
   a member which shards it holds is no longer waited for by that member either.
+- **A cluster agrees on refusing a new node.** An index made by a few writes is only on the members that
+  store its documents, and only those refused a new node. The others took it in: once it had stopped they
+  counted a node too many, were `yellow` or `red`, a restart included, and writes through them to its
+  keys answered `503`. The member that refuses now tells the others, which leave the node out as well.
+  Clusters with a declared index, or with more than a few documents, were not exposed.
+  Members still on 0.3 do as before until they are upgraded.
 - **A delete by query judges its limit on a whole count.** A shard or a node that could not count was
   left out of the sum compared with `max_docs`, and the delete still went ahead, to a node only slow to count
   as well. It is refused now with `503` and `"code": "delete_count_incomplete"`, naming what is missing, and

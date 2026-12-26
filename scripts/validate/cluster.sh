@@ -8,6 +8,8 @@
 #   newcomer    node1 and node2 configured and holding documents, node3 started empty is
 #               refused: it stops with the reason, started again too, and the two keep their
 #               ring and every document, and work on as if it had never been (V1, AA17, AA22)
+#               and the same with one document in the cluster, on one member: the others, which
+#               hold no index and so no ground to refuse, leave it out as well (AA23)
 #   formation   nodes started together find each other and agree on one ring, one of them held
 #               up for seconds in the middle of it too (AA16, AA17); a node started before its
 #               seeds joins once they are up
@@ -289,6 +291,30 @@ else
     skip "with one of two nodes down there is nobody to exchange with"
 fi
 
+# refused_twice <log tag> — the last node, started, stops with the refusal. Started again on the
+# directory it now has, as a service that restarts a failed node does, it is refused again: told
+# once per member, it used to join on its second start.
+refused_twice() {
+    local tag="$1" start state stopped refusals
+    compose up -d "$LAST" > /dev/null 2>&1
+    for start in 1 2; do
+        [ "$start" -eq 1 ] || run_bounded 30 docker start "$PROJECT-$LAST" > /dev/null 2>&1
+        stopped=""
+        for _ in $(seq 1 30); do
+            state="$(run_bounded 10 docker inspect -f '{{.State.Running}} {{.State.ExitCode}}' "$PROJECT-$LAST" 2>/dev/null)"
+            if [ "${state%% *}" = "false" ]; then stopped="$state"; break; fi
+            sleep 1
+        done
+        refusals="$(run_bounded 10 docker logs "$PROJECT-$LAST" 2>&1 | grep -c "refused by the cluster")"
+        if [ -n "$stopped" ] && [ "${stopped##* }" != "0" ] && [ "$refusals" -ge "$start" ]; then
+            pass "$LAST stopped with the refusal, start $start (exit ${stopped##* })"
+        else
+            fail "$LAST stopped with the refusal, start $start" "state '${stopped:-running}' after 30s"
+            collect_logs "$tag"
+        fi
+    done
+}
+
 section "a newcomer while the cluster holds data ($LAST started empty after writes)"
 # The other nodes are the configured members; the last, not in their list, is started empty once
 # they hold documents. It brings shards they never knew. Taken in, their tokens would own key
@@ -303,25 +329,7 @@ wait_nodes "${OTHER_PORTS[@]}"
 CLUSTER_NODES="$MEMBERS" check_cmd "the $((SIZE - 1)) configured member(s) form" probe converge "$FORM_SECS"
 CLUSTER_NODES="$MEMBERS" check_cmd "documents written to the cluster without $LAST" \
     probe seed newcomer "$SURVIVORS"
-compose up -d "$LAST" > /dev/null 2>&1
-# Started again on the directory it now has, as a service that restarts a failed node does, it is
-# refused again: told once per member, it used to join on its second start.
-for start in 1 2; do
-    [ "$start" -eq 1 ] || run_bounded 30 docker start "$PROJECT-$LAST" > /dev/null 2>&1
-    stopped=""
-    for _ in $(seq 1 30); do
-        state="$(run_bounded 10 docker inspect -f '{{.State.Running}} {{.State.ExitCode}}' "$PROJECT-$LAST" 2>/dev/null)"
-        if [ "${state%% *}" = "false" ]; then stopped="$state"; break; fi
-        sleep 1
-    done
-    refusals="$(run_bounded 10 docker logs "$PROJECT-$LAST" 2>&1 | grep -c "refused by the cluster")"
-    if [ -n "$stopped" ] && [ "${stopped##* }" != "0" ] && [ "$refusals" -ge "$start" ]; then
-        pass "$LAST stopped with the refusal, start $start (exit ${stopped##* })"
-    else
-        fail "$LAST stopped with the refusal, start $start" "state '${stopped:-running}' after 30s"
-        collect_logs newcomer
-    fi
-done
+refused_twice newcomer
 CLUSTER_NODES="$MEMBERS" check_cmd "the members' ring is their own shards alone" probe converge 10
 CLUSTER_NODES="$MEMBERS" check_cmd "every document still found through every member" \
     probe count newcomer "$SURVIVORS"
@@ -333,6 +341,26 @@ CLUSTER_NODES="$MEMBERS" check_cmd "every document rewritten: the new version fo
 # created again until every member was restarted (AA22).
 CLUSTER_NODES="$MEMBERS" check_cmd "every member creates and deletes an index after it" probe probe 30
 compose down -t 5 > /dev/null 2>&1
+
+section "a newcomer while the cluster holds one document ($LAST started empty)"
+# An index made by one write is on the member that stored the document alone. The others had no
+# ground to refuse a node, and one that they took in where that member refused it stayed on their
+# ring, red in the end and after a restart too. The one that refuses tells the others (AA23).
+if [ "$SIZE" -gt 2 ]; then
+    CLUSTER_MEMBERS="$(members "${OTHERS[@]}")" write_compose "$WORK/data-one-document"
+    compose up -d "${OTHERS[@]}" > /dev/null 2>&1
+    wait_nodes "${OTHER_PORTS[@]}"
+    CLUSTER_NODES="$MEMBERS" check_cmd "the $((SIZE - 1)) configured members form" probe converge "$FORM_SECS"
+    CLUSTER_NODES="$MEMBERS" check_cmd "one document written to the cluster without $LAST" probe seed single 1
+    refused_twice one-document
+    CLUSTER_NODES="$MEMBERS" check_cmd "every member's ring is the members' shards alone" probe converge 10 \
+        || collect_logs one-document
+    CLUSTER_NODES="$MEMBERS" check_cmd "the document still found through every member" probe count single 1
+    CLUSTER_NODES="$MEMBERS" check_cmd "every member creates and deletes an index after it" probe probe 30
+    compose down -t 5 > /dev/null 2>&1
+else
+    skip "one member beside the newcomer has nobody to disagree with"
+fi
 
 section "formation ($FORM_ROUNDS rounds, all $SIZE nodes started together)"
 # Several rounds, because what goes wrong here is a race: on a fresh start the nodes exchange

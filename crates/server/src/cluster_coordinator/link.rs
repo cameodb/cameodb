@@ -1,19 +1,20 @@
 //! What this node owes each peer, and the work of settling it (ROADMAP AA17).
 //!
 //! Three things each node keeps for itself have to end the same on all of them: the shard map,
-//! the schema records, and the edits of MCP texts and answer shapes. A [`PeerLink`] is one
-//! peer's state: connected or not, and which of the three are owed. An event only marks a debt
-//! — a peer connecting owes all three, this node's shards registered or an edit that did not
-//! reach a connected peer owes one — and one parked task per debt settles it by an exchange that
-//! leaves both ends the same. An exchange that fails is run again, backing off, until the peer
-//! answers or is lost; a peer in sync costs nothing.
+//! the schema records, and the edits of MCP texts and answer shapes. A fourth is said and not
+//! exchanged: which nodes this one refused, for the peer to leave them out as well (AA23). A
+//! [`PeerLink`] is one peer's state: connected or not, and which of the four are owed. An event
+//! only marks a debt — a peer connecting owes all four, this node's shards registered or an edit
+//! that did not reach a connected peer owes one — and one parked task per debt settles it by an
+//! exchange that leaves both ends the same. An exchange that fails is run again, backing off, until
+//! the peer answers or is lost; a peer in sync costs nothing.
 //!
 //! Nothing compares two nodes in sync on a clock (AA18), so whatever can leave them different has
-//! to mark the debt. The events are: a peer met; this node's shards registered; a change that a
-//! peer did not confirm, noted here and, for a drop, on the peers that did
-//! ([`PeersMissed`](super::messages::PeersMissed)); an edit that was news to this node; a peer
-//! lost, which may have told some of the others of a change and not the rest; and a connected peer
-//! that a request could not find ([`PeerLinks::not_found`]).
+//! to mark the debt. The events are: a peer met; this node's shards registered; a node this one did
+//! not know, taken in or refused; a change that a peer did not confirm, noted here and, for a drop,
+//! on the peers that did ([`PeersMissed`](super::messages::PeersMissed)); an edit that was news to
+//! this node; a peer lost, which may have told some of the others of a change and not the rest; and
+//! a connected peer that a request could not find ([`PeerLinks::not_found`]).
 //!
 //! A peer that is owed something and does not take it is what health names (AA15,
 //! [`PeerLinks::out_of_sync`]).
@@ -24,14 +25,14 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use kameo::actor::{ActorRef, WeakActorRef};
-use kameo::error::SendError;
+use kameo::error::{RemoteSendError, SendError};
 use tokio::sync::watch;
 use tokio::time::Instant;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use super::coordinator::{ClusterCoordinator, converse_with_coordinator};
-use super::messages::{GetShardAssignments, PeerShardMap};
+use super::messages::{GetRefusals, GetShardAssignments, PeerShardMap};
 use crate::remote_peer_pool::RemotePeerPool;
 
 /// The wait after the first exchange that failed. Short: a peer that has only just connected
@@ -44,26 +45,29 @@ const RETRY_MAX: Duration = Duration::from_secs(5);
 /// peer.
 const SAID_AFTER: Duration = Duration::from_secs(5);
 
-/// Something two nodes have to hold the same, exchanged as one.
+/// Something two nodes have to hold the same, exchanged as one; or, of the refusals, be told.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Debt {
-    /// Which node owns which shard. Exchanged before the other two: it is what decides whether
-    /// the peer is a member at all.
+    /// Which node owns which shard. Exchanged before the others: it is what decides whether the
+    /// peer is a member at all.
     ShardMap,
     /// Each index's live schema, or the record of its drop.
     Schemas,
     /// The edited MCP texts, answer shapes and Studio files.
     Edits,
+    /// The nodes this one refused (V1).
+    Refusals,
 }
 
 impl Debt {
-    const ALL: [Debt; 3] = [Debt::ShardMap, Debt::Schemas, Debt::Edits];
+    const ALL: [Debt; 4] = [Debt::ShardMap, Debt::Schemas, Debt::Edits, Debt::Refusals];
 
     fn what(self) -> &'static str {
         match self {
             Debt::ShardMap => "the shard map",
             Debt::Schemas => "the schema records",
             Debt::Edits => "the edits",
+            Debt::Refusals => "the refused nodes",
         }
     }
 }
@@ -131,8 +135,8 @@ struct LinkState {
     /// Counts the times the peer was met, so that work begun on one connection is not taken for
     /// work on the next.
     met: u64,
-    /// This node refused the peer's shards (V1): it is not a member, and nothing is owed to it
-    /// until it is met again.
+    /// The peer's shards were refused (V1), by this node or by a member that said so: it is not a
+    /// member, and nothing is owed to it until it is met again.
     refused: bool,
     debts: [Account; Debt::ALL.len()],
 }
@@ -159,7 +163,7 @@ impl LinkState {
     fn settle(&mut self, debt: Debt, asked: u64) {
         self.debts[debt as usize].settle(asked);
         if debt == Debt::ShardMap {
-            // The other two waited for it, and could first run now.
+            // The others waited for it, and could first run now.
             for waited in &mut self.debts {
                 waited.since = Some(Instant::now());
             }
@@ -167,8 +171,8 @@ impl LinkState {
     }
 
     /// Why a connected peer is not known to hold what this node holds, `None` when it is: one
-    /// reason, since what fails one exchange mostly fails the next. The other two debts wait for
-    /// the shard map, so there is nothing to say of them while that is owed.
+    /// reason, since what fails one exchange mostly fails the next. The other debts wait for the
+    /// shard map, so there is nothing to say of them while that is owed.
     fn trouble(&self, now: Instant) -> Option<String> {
         if !self.connected || self.refused {
             return None;
@@ -177,7 +181,9 @@ impl LinkState {
         if self.owes(Debt::ShardMap) {
             return of(Debt::ShardMap);
         }
-        of(Debt::Schemas).or_else(|| of(Debt::Edits))
+        of(Debt::Schemas)
+            .or_else(|| of(Debt::Edits))
+            .or_else(|| of(Debt::Refusals))
     }
 }
 
@@ -367,6 +373,23 @@ impl PeerLinks {
         self.with(|links| links.values().for_each(|link| link.owe(debt)));
     }
 
+    /// As [`owe`](Self::owe), for every peer but `one`.
+    pub(super) fn owe_others(&self, one: Uuid, debt: Debt) {
+        self.with(|links| {
+            let others = links.values().filter(|link| link.peer != one);
+            others.for_each(|link| link.owe(debt));
+        });
+    }
+
+    /// Whether the peer is `refused`, where that was not decided by an exchange with it.
+    pub(super) fn set_refused(&self, peer: Uuid, refused: bool) {
+        self.with(|links| {
+            if let Some(link) = links.get(&peer) {
+                link.state.send_modify(|state| state.refused = refused);
+            }
+        });
+    }
+
     /// A request for `peer` found no orchestrator of it. While it is connected that is news, and
     /// comparing the schema records begins with the same lookup: it is tried until the peer is
     /// found, with no request needed to find out, and health names the peer meanwhile.
@@ -391,6 +414,10 @@ impl PeerLinks {
 
 #[cfg(test)]
 impl PeerLinks {
+    pub(super) fn owes(&self, peer: Uuid, debt: Debt) -> bool {
+        self.with(|links| links[&peer].state.borrow().owes(debt))
+    }
+
     /// As if `peer` had answered every exchange, for a test whose peers are not there to.
     pub(super) fn in_sync_with(&self, peer: Uuid) {
         self.with(|links| {
@@ -418,6 +445,7 @@ async fn exchange(
         Debt::ShardMap => exchange_shard_maps(&coordinator, pool, link).await,
         Debt::Schemas => super::schema_change::exchange_schemas(&coordinator, link.peer).await,
         Debt::Edits => super::edits::exchange_edits(&coordinator, link.peer).await,
+        Debt::Refusals => tell_refusals(&coordinator, pool, link.peer).await,
     }
 }
 
@@ -452,6 +480,27 @@ async fn exchange_shard_maps(
         link.state.send_modify(|state| state.refused = true);
     }
     Ok(())
+}
+
+/// Tell the peer which nodes this one refused, when there are any.
+async fn tell_refusals(
+    coordinator: &ActorRef<ClusterCoordinator>,
+    pool: Option<&Arc<RemotePeerPool>>,
+    peer: Uuid,
+) -> Result<(), String> {
+    let refusals = coordinator.ask(GetRefusals).await;
+    let Some(refusals) = refusals.map_err(|err| err.to_string())? else {
+        return Ok(());
+    };
+    converse_with_coordinator(pool, peer, |remote| async move {
+        match remote.ask(&refusals).await {
+            // A build from before this message goes by its own map alone.
+            Ok(()) | Err(RemoteSendError::UnknownMessage { .. }) => Ok(()),
+            Err(err) => Err(err.to_string()),
+        }
+    })
+    .await?
+    .ok_or_else(|| "its coordinator is not registered yet".to_string())
 }
 
 #[cfg(test)]
@@ -586,8 +635,8 @@ mod tests {
         }
         links.lost(lost);
         let owed = |peer| Debt::ALL.map(|debt| links.state(peer).borrow().owes(debt));
-        assert_eq!(owed(left), [false, true, true]);
-        assert_eq!(owed(lost), [false; 3], "met again, it is owed everything");
+        assert_eq!(owed(left), [false, true, true, false]);
+        assert_eq!(owed(lost), [false; 4], "met again, it is owed everything");
     }
 
     /// What health names: a connected peer whose exchange failed, until one succeeds, or has been
@@ -669,8 +718,8 @@ mod tests {
         assert_eq!(links.out_of_sync_at(Instant::now() + SAID_AFTER).len(), 1);
     }
 
-    /// The other two wait for the shard map, which is what says whether the peer is a member; a
-    /// refused one is owed nothing until it is met again.
+    /// The others wait for the shard map, which is what says whether the peer is a member; a
+    /// refused one is owed nothing until it is met again, or a member after all.
     #[tokio::test]
     async fn only_a_member_is_owed_schemas_and_edits() {
         let links = PeerLinks::default();
@@ -680,16 +729,19 @@ mod tests {
             let state = link.state.borrow();
             Debt::ALL.map(|debt| state.is_due(debt))
         };
-        assert_eq!(due(), [true, false, false]);
+        assert_eq!(due(), [true, false, false, false]);
         link.state
             .send_modify(|state| state.settle(Debt::ShardMap, state.debts[0].asked));
-        assert_eq!(due(), [false, true, true]);
-        link.state.send_modify(|state| state.refused = true);
-        assert_eq!(due(), [false; 3]);
+        assert_eq!(due(), [false, true, true, true]);
+        links.set_refused(peer, true);
+        assert_eq!(due(), [false; 4]);
         links.owe_everyone(Debt::Schemas);
-        assert_eq!(due(), [false; 3]);
+        assert_eq!(due(), [false; 4]);
+        links.set_refused(peer, false);
+        assert_eq!(due(), [false, true, true, true]);
+        links.set_refused(peer, true);
         links.lost(peer);
         assert!(links.met(peer).is_none());
-        assert_eq!(due(), [true, false, false]);
+        assert_eq!(due(), [true, false, false, false]);
     }
 }

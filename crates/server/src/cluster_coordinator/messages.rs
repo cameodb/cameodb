@@ -213,7 +213,8 @@ pub struct SetLocalOrchestrator {
 /// and a node that brings shards the cluster has never known would take key ranges from it
 /// while no document moves — a later write of an existing id would land on the new shard and
 /// leave the old copy where it was (ROADMAP V1). Sent on every connection, until it is answered:
-/// told once, a refused node that was started again joined.
+/// told once, a refused node that was started again joined. A member that leaves the receiver out
+/// on another's word ([`NodesRefused`]) passes the refusal on.
 ///
 /// The receiver stops only if it holds no documents of its own: a node that does is not a
 /// newcomer but another cluster's member, and refuses the sender's shards in turn.
@@ -223,11 +224,44 @@ pub struct JoinRefused {
     pub reason: String,
 }
 
+impl JoinRefused {
+    pub(crate) fn new(by: Uuid, node: Uuid, index: &str) -> Self {
+        Self {
+            by,
+            reason: format!(
+                "node {by} did not take the shards of node {node} into its ring: the cluster \
+                 holds index '{index}', and a node that brings shards the cluster has never known \
+                 would take key ranges from it while no document moves, so a later write of an \
+                 existing id would leave the old copy behind. Start the node on the data directory \
+                 it had in this cluster, or start a new cluster for it."
+            ),
+        }
+    }
+}
+
 impl std::fmt::Display for JoinRefused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.reason)
     }
 }
+
+/// The nodes the sender refused (V1), for a member that holds no index to leave out as well.
+///
+/// A refusal rests on an index being held, and not every member holds each one: an index made by
+/// a write is on the members its documents went to. One that held none took the refused node in
+/// (AA23).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NodesRefused {
+    pub by: Uuid,
+    pub nodes: Vec<Uuid>,
+    /// The index the sender holds, for the log.
+    pub index: String,
+}
+
+/// What this node has to tell its peers of the nodes it refused; `None` when there is nothing, or
+/// when it holds no index itself and so refuses nobody. Local only.
+#[derive(Debug, Clone)]
+pub(crate) struct GetRefusals;
 
 /// An index deletion across all nodes: what [`delete_index_cluster`](super::delete_index_cluster)
 /// is asked to do.

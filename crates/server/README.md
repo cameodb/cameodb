@@ -250,6 +250,11 @@ logged against the saved assignments: shards that are new, changed or missing.
 the cluster holds any index: they would take key ranges whose documents do not move. The node is told why
 (`JoinRefused`) and, holding no documents, shuts down. With no index, it is taken in like any other.
 
+Only a member that holds an index can refuse on it, and an index made by a write is on the members its
+documents went to. So the one that refuses tells the others whom (`NodesRefused`). One that holds no index
+drops the shards it took of that node, and says so to the node as well. One that holds an index goes by its
+own map.
+
 ### 6.3 Cluster state
 
 The nodes expected are those in `cluster_nodes` or those known, whichever is more.

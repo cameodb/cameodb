@@ -70,9 +70,10 @@ pub struct ClusterCoordinator {
     pub(crate) local_stores: Vec<std::sync::Weak<storage::HybridStore>>,
     /// What this node holds of the edited texts and answer shapes.
     pub(crate) system_store: Option<Arc<crate::system_store::SystemStore>>,
-    /// Nodes whose shards this node refused to take into its ring (V1). Kept out of the node
-    /// registry, and told on every connection — see [`PeerShardMap`].
-    pub(crate) refused_nodes: std::collections::HashSet<Uuid>,
+    /// Nodes whose shards are refused (V1), each with who refused it: this node, or the member
+    /// that said so ([`NodesRefused`]). Kept out of the ring and the node registry, and told on
+    /// every connection — see [`PeerShardMap`]. None of them has a shard in `shard_assignments`.
+    pub(crate) refused_nodes: HashMap<Uuid, Uuid>,
 
     /// Shared pool of cached RemoteActorRef handles for avoiding repeated lookups
     pub(crate) remote_peer_pool: Option<Arc<RemotePeerPool>>,
@@ -137,7 +138,7 @@ impl ClusterCoordinator {
             remote_peer_pool: None,
             local_stores: Vec::new(),
             system_store: None,
-            refused_nodes: std::collections::HashSet::new(),
+            refused_nodes: HashMap::new(),
         }
     }
 
@@ -277,7 +278,7 @@ impl ClusterCoordinator {
             remote_peer_pool: None,
             local_stores: Vec::new(),
             system_store: None,
-            refused_nodes: std::collections::HashSet::new(),
+            refused_nodes: HashMap::new(),
         }
     }
 
@@ -461,7 +462,7 @@ impl ClusterCoordinator {
             *shards.entry(meta.node_id).or_default() += 1;
         }
         nodes
-            .filter(|info| !self.refused_nodes.contains(&info.node_id))
+            .filter(|info| !self.refused_nodes.contains_key(&info.node_id))
             .map(|info| KnownPeer {
                 node_id: info.node_id,
                 node_name: info.node_name.clone(),
@@ -524,7 +525,7 @@ impl ClusterCoordinator {
         // 4. Sync from peer_nodes (active connections), less the nodes this one refused (V1):
         // counted, one would keep the cluster degraded once it has gone.
         for (node_id, peer_info) in &self.cluster.peer_nodes {
-            if self.refused_nodes.contains(node_id) {
+            if self.refused_nodes.contains_key(node_id) {
                 continue;
             }
             self.expected_nodes
@@ -768,7 +769,7 @@ impl ClusterCoordinator {
                 node.node_id != self.cluster.local_node_id
                     && !owners.contains(&node.node_id)
                     && !self.mapped_nodes.contains(&node.node_id)
-                    && !self.refused_nodes.contains(&node.node_id)
+                    && !self.refused_nodes.contains_key(&node.node_id)
             })
             .collect();
         silent.sort_by_key(|node| node.node_id);
@@ -804,8 +805,67 @@ impl ClusterCoordinator {
         for node in lost {
             info!(%node, "ClusterCoordinator: a node this one never knew left before it said which shards it holds; no longer waited for");
             self.expected_nodes.remove(&node);
-            self.refused_nodes.insert(node);
+            self.refused_nodes.insert(node, self.cluster.local_node_id);
         }
+        self.links.owe_everyone(Debt::Refusals);
+    }
+
+    /// Leave out the nodes a member refused, and drop what this node took of them (AA23).
+    ///
+    /// Only where this node holds no index, and so had no ground to refuse them itself: one that
+    /// holds an index goes by its own map, in which a node that the sender does not know may be a
+    /// member with documents.
+    pub(crate) fn leave_out(&mut self, refused: NodesRefused) {
+        let NodesRefused { by, nodes, index } = refused;
+        if !self.shard_assignments.values().any(|m| m.node_id == by) {
+            warn!(%by, "ClusterCoordinator: a node that is no member named nodes to leave out; ignored");
+            return;
+        }
+        if self.live_index().is_some() {
+            debug!(%by, ?nodes, "ClusterCoordinator: a member refused nodes; this one holds an index and goes by its own map");
+            return;
+        }
+        let mut dropped = false;
+        for node in nodes {
+            if node == self.cluster.local_node_id || self.refused_nodes.contains_key(&node) {
+                continue;
+            }
+            self.refused_nodes.insert(node, by);
+            let before = self.shard_assignments.len();
+            self.shard_assignments
+                .retain(|_, meta| meta.node_id != node);
+            self.expected_shards.retain(|_, meta| meta.node_id != node);
+            self.mapped_nodes.remove(&node);
+            self.links.set_refused(node, true);
+            let shards = before - self.shard_assignments.len();
+            dropped |= self.expected_nodes.remove(&node).is_some() || shards > 0;
+            info!(%node, %by, index, shards, "ClusterCoordinator: left out a node that a member refused (V1)");
+            // The one that refused it may not be connected to it.
+            if self.is_connected(&node) {
+                self.pass_on(node, JoinRefused::new(by, node, &index));
+            }
+        }
+        if dropped {
+            self.generation += 1;
+            self.rebuild_ring();
+            self.evaluate_and_transition_state();
+            self.persist_snapshot();
+        }
+    }
+
+    /// Tell `node` that a member refused it. Tried once: should it not hear of it, it is named by
+    /// health for as long as it stays.
+    fn pass_on(&self, node: Uuid, refusal: JoinRefused) {
+        let pool = self.remote_peer_pool.clone();
+        self.spawn_peer_task(async move {
+            let told = converse_with_coordinator(pool.as_ref(), node, |remote| async move {
+                remote.ask(&refusal).await.map_err(|err| err.to_string())
+            })
+            .await;
+            if let Err(reason) = told {
+                debug!(%node, reason, "Not told that a member refused it");
+            }
+        });
     }
 
     /// The nodes health names, each with the reason: a member that has not said which shards it
@@ -819,7 +879,7 @@ impl ClusterCoordinator {
             .links
             .out_of_sync()
             .into_iter()
-            .filter(|(node, _)| !self.refused_nodes.contains(node))
+            .filter(|(node, _)| !self.refused_nodes.contains_key(node))
             .collect();
         for node in self.silent_members() {
             let mut reason =
@@ -830,16 +890,20 @@ impl ClusterCoordinator {
             }
             reasons.insert(node.node_id, reason);
         }
-        for node in &self.refused_nodes {
-            if self.is_connected(node) {
-                reasons.insert(
-                    *node,
-                    "it holds shards this node has never known, while this node holds an index: \
-                     they are left out, so searches here miss what they hold and writes here do \
-                     not reach them"
-                        .to_string(),
-                );
-            }
+        let refused = self.refused_nodes.iter();
+        for (node, by) in refused.filter(|(node, _)| self.is_connected(node)) {
+            let why = if *by == self.cluster.local_node_id {
+                "it holds shards this node has never known, while this node holds an index".into()
+            } else {
+                format!("it holds shards that node {by} refused, which holds an index")
+            };
+            reasons.insert(
+                *node,
+                format!(
+                    "{why}: they are left out, so searches here miss what they hold and writes \
+                     here do not reach them"
+                ),
+            );
         }
         reasons
             .into_iter()
@@ -908,9 +972,10 @@ impl ClusterCoordinator {
             .is_some_and(|peer| peer.status == NodeStatus::Disconnected)
     }
 
-    /// The first live index this node holds a schema for. Schemas are the same on every member,
-    /// so every member gives the same answer, which keeps their rings alike when they refuse a
-    /// node — where a document count would differ from node to node.
+    /// The first live index this node holds a schema for. A schema rather than a document,
+    /// because a declared index has its schema on every member and its documents on some. One made
+    /// by a write is on the members its documents went to, so the answer can differ from node to
+    /// node: a member that refuses a node on it tells the others (AA23).
     fn live_index(&self) -> Option<String> {
         live_index_of(&self.local_stores.first()?.upgrade()?)
     }
@@ -939,6 +1004,12 @@ impl ClusterCoordinator {
     /// its own snapshot's — is never refused, and nothing is refused while no index exists, so a
     /// fresh cluster forms as before.
     ///
+    /// A member that holds no index has no ground to refuse, and one that does tells it whom to
+    /// leave out (AA23). That word can come before the node does, or the node may never reach the
+    /// member that would refuse it, so a node taken in is shown to the others, and any that refuses
+    /// it says so. One left out on a member's word comes back on its own or on that member's, and on
+    /// no other: two members told to leave it out could go on giving it back to each other.
+    ///
     /// Answers what to tell `sender` when it is one of the refused. Any other one is told when
     /// this node takes its map from itself.
     pub(crate) fn refuse_unknown_owners(
@@ -947,7 +1018,7 @@ impl ClusterCoordinator {
         shards: &mut HashMap<Uuid, ShardMetadata>,
     ) -> Option<JoinRefused> {
         let local = self.cluster.local_node_id;
-        let unknown: std::collections::HashSet<Uuid> = shards
+        let mut unknown: std::collections::HashSet<Uuid> = shards
             .values()
             .map(|meta| meta.node_id)
             .filter(|owner| {
@@ -964,28 +1035,35 @@ impl ClusterCoordinator {
             self.live_index()
         };
         let Some(index) = index else {
-            self.refused_nodes.remove(&sender);
+            let stays_out = |node: &Uuid| {
+                let refused_by = self.refused_nodes.get(node);
+                *node != sender && refused_by.is_some_and(|by| ![local, sender].contains(by))
+            };
+            shards.retain(|_, meta| !stays_out(&meta.node_id));
+            unknown.retain(|node| !stays_out(node));
+            for node in unknown.iter().chain([&sender]) {
+                if self.refused_nodes.remove(node).is_some() {
+                    self.links.set_refused(*node, false);
+                }
+            }
+            if !unknown.is_empty() {
+                self.links.owe_others(sender, Debt::ShardMap);
+            }
             return None;
         };
+        self.links.owe_everyone(Debt::Refusals);
         shards.retain(|_, meta| !unknown.contains(&meta.node_id));
         for owner in &unknown {
             self.expected_nodes.remove(owner);
-            if self.refused_nodes.insert(*owner) {
+            if self.refused_nodes.insert(*owner, local).is_none() {
                 error!(node = %owner, index = %index, "ClusterCoordinator: refused a node that brings new shards (V1)");
             } else {
                 debug!(node = %owner, "ClusterCoordinator: shards of a refused node left out again");
             }
         }
-        unknown.contains(&sender).then(|| JoinRefused {
-            by: local,
-            reason: format!(
-                "node {local} did not take the shards of node {sender} into its ring: the \
-                 cluster holds index '{index}', and a node that brings shards the cluster has \
-                 never known would take key ranges from it while no document moves, so a later \
-                 write of an existing id would leave the old copy behind. Start the node on the \
-                 data directory it had in this cluster, or start a new cluster for it."
-            ),
-        })
+        unknown
+            .contains(&sender)
+            .then(|| JoinRefused::new(local, sender, &index))
     }
 
     fn node_address(&self, node_id: &Uuid) -> Option<String> {
@@ -1665,6 +1743,44 @@ impl Message<PeerShardMap> for ClusterCoordinator {
             shards: self.shard_assignments.clone(),
             generation,
             shard_checksum,
+        })
+    }
+}
+
+#[remote_message("cameo.coordinator.nodes_refused")]
+impl Message<NodesRefused> for ClusterCoordinator {
+    type Reply = ();
+
+    async fn handle(
+        &mut self,
+        msg: NodesRefused,
+        _ctx: &mut Context<Self, Self::Reply>,
+    ) -> Self::Reply {
+        self.leave_out(msg);
+    }
+}
+
+impl Message<GetRefusals> for ClusterCoordinator {
+    type Reply = Option<NodesRefused>;
+
+    async fn handle(
+        &mut self,
+        _msg: GetRefusals,
+        _ctx: &mut Context<Self, Self::Reply>,
+    ) -> Self::Reply {
+        let local = self.cluster.local_node_id;
+        let refused = self.refused_nodes.iter();
+        let nodes: Vec<Uuid> = refused
+            .filter(|(_, by)| **by == local)
+            .map(|(node, _)| *node)
+            .collect();
+        if nodes.is_empty() {
+            return None;
+        }
+        Some(NodesRefused {
+            by: local,
+            nodes,
+            index: self.live_index()?,
         })
     }
 }
