@@ -30,12 +30,12 @@ pub struct DistributedCluster {
     /// Handle to the running swarm runtime (if started)
     swarm_handle: Option<SwarmRuntimeHandle>,
     /// Count of successful bootstrap peer connections
-    bootstrap_successes: u64,
+    pub(crate) bootstrap_successes: u64,
     /// Count of dial/connect failures
-    dial_failures: u64,
-    ping_failures: u64,
+    pub(crate) dial_failures: u64,
+    pub(crate) ping_failures: u64,
     /// Count of routing table update events
-    routing_updates: u64,
+    pub(crate) routing_updates: u64,
     /// Kameo remote messaging max size in bytes (derived from max_record_size_mb)
     remote_message_size_bytes: usize,
     /// Kameo remote messaging timeout in seconds
@@ -193,45 +193,6 @@ impl DistributedCluster {
     pub fn ping_failed(&mut self) {
         self.ping_failures = self.ping_failures.saturating_add(1);
     }
-
-    /// Get cluster status and health information
-    pub fn get_cluster_status(&self) -> ClusterStatus {
-        let connected_nodes = self
-            .peer_nodes
-            .values()
-            .filter(|node| node.status == NodeStatus::Connected)
-            .count();
-
-        let total_nodes = self.peer_nodes.len() + 1; // +1 for local node
-        let active_nodes = connected_nodes + 1; // +1 for local node
-        let missing_nodes = total_nodes.saturating_sub(active_nodes);
-
-        let health = if missing_nodes == 0 {
-            "green".to_string()
-        } else if missing_nodes == 1 {
-            "yellow".to_string()
-        } else {
-            "red".to_string()
-        };
-
-        let total_shards = self.peer_nodes.values().map(|node| node.shard_count).sum();
-
-        ClusterStatus {
-            cluster_name: self.cluster_config.cluster_name.clone(),
-            health,
-            total_nodes,
-            connected_nodes: active_nodes,
-            total_shards,
-            active_shards: 0, // Will be overridden by coordinator
-            cluster_enabled: self.cluster_config.enabled,
-            dial_failures: self.dial_failures,
-            ping_failures: self.ping_failures,
-            bootstrap_successes: self.bootstrap_successes,
-            routing_updates: self.routing_updates,
-            cluster_id: None, // the coordinator knows it, and the shard maps
-            nodes_not_ready: Vec::new(),
-        }
-    }
 }
 
 impl Drop for DistributedCluster {
@@ -255,7 +216,6 @@ pub struct ClusterStatus {
     pub total_nodes: usize,
     pub connected_nodes: usize,
     pub total_shards: usize,
-    pub active_shards: usize,
     pub cluster_enabled: bool,
     pub dial_failures: u64,
     /// Peer connections closed because the peer stopped answering liveness pings.

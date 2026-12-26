@@ -845,7 +845,7 @@ upgraded, is one of the four limits still under the name it had before 0.3.3: `c
 ### When `metadata.redb` is damaged or missing
 
 `metadata.redb`, in the first directory of `storage.data_paths`, holds the node's cluster
-bookkeeping: cluster configuration and ID, shard assignments, the node registry and the ring snapshot.
+bookkeeping: cluster configuration and ID, shard assignments and the node registry.
 It holds no documents — each index's are in its own `store.redb` in each shard. The node checks it with redb's
 integrity check every time it starts, before reading it.
 

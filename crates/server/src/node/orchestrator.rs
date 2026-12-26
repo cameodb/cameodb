@@ -36,7 +36,7 @@ use crate::cluster_coordinator::{
     ShardMetadata,
 };
 use crate::query::parse_query_keywords;
-use crate::remote_peer_pool::{ConnectionChannel, RemotePeerPool};
+use crate::remote_peer_pool::RemotePeerPool;
 
 // Re-export SortSpec and SortOrder from storage crate
 use cluster::{ConsistentRing, NodeIdentity, generate_tokens};
@@ -1257,7 +1257,7 @@ pub(crate) async fn lookup_peer_orchestrator(
     pool: &RemotePeerPool,
     node_id: Uuid,
 ) -> Result<kameo::actor::RemoteActorRef<NodeOrchestrator>, OrchestratorError> {
-    pool.get_orchestrator(node_id, ConnectionChannel::Operations)
+    pool.get_orchestrator(node_id)
         .await
         .map_err(|e| OrchestratorError::Io(std::io::Error::other(e.to_string())))?
         .ok_or_else(|| OrchestratorError::PeerUnreachable {
@@ -1465,7 +1465,7 @@ impl SchemaCanvass {
                 let node = peer.node_id;
                 let ask = async {
                     let remote = pool
-                        .get_orchestrator(node, ConnectionChannel::Operations)
+                        .get_orchestrator(node)
                         .await
                         .map_err(|e| PeerAnswer::Failed(format!("node {node} lookup failed: {e}")))?
                         .ok_or_else(|| {

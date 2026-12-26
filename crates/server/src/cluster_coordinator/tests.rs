@@ -13,7 +13,7 @@ mod tests {
     use crate::cluster_state::ClusterId;
     use crate::config::ClusterConfig;
     use crate::distributed::NodeStatus;
-    use crate::remote_peer_pool::{ConnectionChannel, RemotePeerPool};
+    use crate::remote_peer_pool::RemotePeerPool;
     use std::collections::{HashMap, HashSet};
     use std::sync::Arc;
 
@@ -646,6 +646,19 @@ mod tests {
         cc
     }
 
+    /// The nodes that `cluster_nodes` lists are missing until they are met, and none is with
+    /// clustering off, whatever the list says.
+    #[test]
+    fn listed_nodes_are_missing_only_from_a_cluster() {
+        for (listed, health) in [(1, "green"), (2, "yellow"), (3, "red")] {
+            let mut cc = coordinator_of(listed);
+            assert_eq!(cc.state.health(), health, "{listed}");
+            cc.cluster.cluster_config.enabled = false;
+            cc.evaluate_and_transition_state();
+            assert_eq!(cc.state.health(), "green", "{listed}, clustering off");
+        }
+    }
+
     async fn meet(coordinator: &kameo::actor::ActorRef<ClusterCoordinator>, node_id: Uuid) {
         let address = "/ip4/127.0.0.1/tcp/9580".to_string();
         coordinator
@@ -742,9 +755,7 @@ mod tests {
         );
 
         // Nothing is registered in a test, so the lookup of a request finds nothing.
-        let found = pool
-            .get_orchestrator(peer, ConnectionChannel::Operations)
-            .await;
+        let found = pool.get_orchestrator(peer).await;
         assert!(!matches!(found, Ok(Some(_))));
         let named = async {
             loop {

@@ -22,7 +22,7 @@ use crate::cluster_coordinator::{
     ClusterCoordinator, OperationType, RequestBootstrapRedial, RouteOperation, RoutingDecision,
 };
 use crate::config::{MessagingConfig, SearchConfig};
-use crate::remote_peer_pool::{ConnectionChannel, RemotePeerPool};
+use crate::remote_peer_pool::RemotePeerPool;
 
 // Re-export SortSpec and SortOrder from storage crate
 use cluster::ConsistentRing;
@@ -1528,7 +1528,7 @@ impl RouterActor {
 
         let remote = self
             .remote_peer_pool
-            .get_orchestrator(node_id, ConnectionChannel::Operations)
+            .get_orchestrator(node_id)
             .await
             .map_err(|e| {
                 warn!("❌ Remote actor lookup error: {}", e);

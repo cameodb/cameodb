@@ -333,6 +333,8 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
 
 ### Fixed
 
+- **A node with clustering off is not red for `cluster_nodes` it still lists.** Health counted the
+  listed nodes as missing. `connected_nodes` no longer counts a node that was refused, either.
 - **A first step between two nodes that failed is tried again.** A node that could not register
   its two addresses with its peers, with several of them not answering, was asked by no other until
   it was started again. A peer whose introduction failed was unknown for up to five minutes, and one

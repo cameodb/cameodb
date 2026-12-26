@@ -7,18 +7,13 @@
 //!
 //! ## Invalidation
 //!
-//! Cached refs are evicted when a peer disconnects (`invalidate_peer`), when a
-//! conversation with it fails to reach it ([`RemotePeerPool::converse`]), or on
-//! full topology changes (`invalidate_all`). On cache miss the pool falls back
-//! to a fresh `RemoteActorRef::lookup()`.
-//!
-//! ## Replication Readiness
-//!
-//! The pool separates refs by `ConnectionChannel` so that future replication
-//! traffic can use dedicated actor refs with different timeout/priority
-//! semantics without restructuring the pool.
+//! Cached refs are evicted when a peer disconnects (`invalidate_peer`), and when a
+//! conversation with it fails to reach it ([`RemotePeerPool::converse`]). On cache
+//! miss the pool falls back to a fresh `RemoteActorRef::lookup()`.
 
+use kameo::Actor;
 use kameo::actor::RemoteActorRef;
+use kameo::remote::RemoteActor;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::{OnceLock, RwLock};
@@ -29,35 +24,45 @@ use uuid::Uuid;
 use crate::cluster_coordinator::{ClusterCoordinator, PeerLinks};
 use crate::node::{NodeOrchestrator, OrchestratorError, orchestrator_remote_name};
 
-// ============================================================================
-// Connection Channel (replication-ready)
-// ============================================================================
+/// The refs found so far of one kind of actor, by the node it is on.
+struct FoundRefs<A: Actor>(RwLock<HashMap<Uuid, RemoteActorRef<A>>>);
 
-/// Logical channel separation for future replication support.
-/// Currently only `Operations` is used. When replication is introduced,
-/// dedicated refs with different timeout/retry semantics can be cached
-/// under the `Replication` channel without changing the pool API.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ConnectionChannel {
-    /// Standard operations: reads, writes, searches, broadcasts.
-    Operations,
-    /// Future: dedicated replication stream with different priorities.
-    #[allow(dead_code)]
-    Replication,
-}
+impl<A: Actor + RemoteActor> FoundRefs<A> {
+    fn new() -> Self {
+        Self(RwLock::new(HashMap::new()))
+    }
 
-// ============================================================================
-// Cached Entry
-// ============================================================================
+    /// The ref of `node`'s actor, looked up by `name` when it is not here; `None` when the actor is
+    /// not registered.
+    async fn get(
+        &self,
+        node: Uuid,
+        name: String,
+    ) -> Result<Option<RemoteActorRef<A>>, RemotePeerPoolError> {
+        let held = self.0.read().ok();
+        if let Some(found) = held.and_then(|refs| refs.get(&node).cloned()) {
+            return Ok(Some(found));
+        }
+        debug!(%node, name, "RemotePeerPool: cache miss, performing lookup");
+        let found = RemoteActorRef::<A>::lookup(name)
+            .await
+            .map_err(|e| RemotePeerPoolError::LookupFailed(e.to_string()))?;
+        if let (Some(found), Ok(mut refs)) = (&found, self.0.write()) {
+            refs.insert(node, found.clone());
+        }
+        Ok(found)
+    }
 
-#[derive(Clone)]
-struct CachedOrchestratorRef {
-    remote_ref: RemoteActorRef<NodeOrchestrator>,
-}
+    /// Whether there was one to forget.
+    fn forget(&self, node: Uuid) -> bool {
+        self.0
+            .write()
+            .is_ok_and(|mut refs| refs.remove(&node).is_some())
+    }
 
-#[derive(Clone)]
-struct CachedCoordinatorRef {
-    remote_ref: RemoteActorRef<ClusterCoordinator>,
+    fn len(&self) -> usize {
+        self.0.read().map_or(0, |refs| refs.len())
+    }
 }
 
 // ============================================================================
@@ -70,8 +75,8 @@ struct CachedCoordinatorRef {
 /// disconnect) are rare; reads (cache hits on every remote operation) are the
 /// common case.
 pub struct RemotePeerPool {
-    orchestrator_refs: RwLock<HashMap<(Uuid, ConnectionChannel), CachedOrchestratorRef>>,
-    coordinator_refs: RwLock<HashMap<Uuid, CachedCoordinatorRef>>,
+    orchestrators: FoundRefs<NodeOrchestrator>,
+    coordinators: FoundRefs<ClusterCoordinator>,
     /// The longest one [`converse`](Self::converse) waits on a peer: the node's remote timeout.
     peer_timeout: Duration,
     /// Peers the coordinator has marked lost; [`converse`](Self::converse) answers them at once.
@@ -93,8 +98,8 @@ impl RemotePeerPool {
     /// Create an empty pool whose conversations with a peer give up after `peer_timeout`.
     pub fn with_peer_timeout(peer_timeout: Duration) -> Self {
         Self {
-            orchestrator_refs: RwLock::new(HashMap::new()),
-            coordinator_refs: RwLock::new(HashMap::new()),
+            orchestrators: FoundRefs::new(),
+            coordinators: FoundRefs::new(),
             peer_timeout,
             lost_peers: RwLock::new(HashSet::new()),
             links: OnceLock::new(),
@@ -180,191 +185,44 @@ impl RemotePeerPool {
         }
     }
 
-    // ========================================================================
-    // NodeOrchestrator refs
-    // ========================================================================
-
-    /// Get a cached `RemoteActorRef<NodeOrchestrator>` or perform a fresh lookup.
-    ///
-    /// Returns `None` if the remote actor is not found (peer not registered).
+    /// The orchestrator of `node_id`: `None` when it is not registered.
     pub async fn get_orchestrator(
         &self,
         node_id: Uuid,
-        channel: ConnectionChannel,
     ) -> Result<Option<RemoteActorRef<NodeOrchestrator>>, RemotePeerPoolError> {
-        // Fast path: check cache under read lock
-        if let Some(cached) = self.get_cached_orchestrator(node_id, channel) {
-            return Ok(Some(cached));
-        }
-
-        // Slow path: lookup and cache
         let name = orchestrator_remote_name(&node_id);
-        debug!(node_id = %node_id, name = %name, "RemotePeerPool: cache miss, performing lookup");
-
-        let found = RemoteActorRef::<NodeOrchestrator>::lookup(name)
-            .await
-            .map_err(|e| RemotePeerPoolError::LookupFailed(e.to_string()));
-
-        match &found {
-            Ok(Some(remote_ref)) => self.cache_orchestrator(node_id, channel, remote_ref.clone()),
-            // Every request for a peer comes this way, so this is where one that is connected
-            // and cannot be found is noticed.
-            _ => {
-                if let Some(links) = self.links.get() {
-                    links.not_found(node_id);
-                }
-            }
+        let found = self.orchestrators.get(node_id, name).await;
+        // Every request for a peer comes this way, so this is where one that is connected and
+        // cannot be found is noticed.
+        if !matches!(found, Ok(Some(_)))
+            && let Some(links) = self.links.get()
+        {
+            links.not_found(node_id);
         }
         found
     }
 
-    /// Get a cached `RemoteActorRef<NodeOrchestrator>`, performing a fresh
-    /// lookup on miss. Returns an error if the actor is not found.
-    #[allow(dead_code)] // Public API for callers that require a ref
-    pub async fn get_orchestrator_required(
-        &self,
-        node_id: Uuid,
-        channel: ConnectionChannel,
-    ) -> Result<RemoteActorRef<NodeOrchestrator>, RemotePeerPoolError> {
-        self.get_orchestrator(node_id, channel)
-            .await?
-            .ok_or_else(|| {
-                RemotePeerPoolError::NotFound(format!(
-                    "remote orchestrator for node {} not found",
-                    node_id
-                ))
-            })
-    }
-
-    fn get_cached_orchestrator(
-        &self,
-        node_id: Uuid,
-        channel: ConnectionChannel,
-    ) -> Option<RemoteActorRef<NodeOrchestrator>> {
-        let map = self.orchestrator_refs.read().ok()?;
-        map.get(&(node_id, channel))
-            .map(|entry| entry.remote_ref.clone())
-    }
-
-    fn cache_orchestrator(
-        &self,
-        node_id: Uuid,
-        channel: ConnectionChannel,
-        remote_ref: RemoteActorRef<NodeOrchestrator>,
-    ) {
-        if let Ok(mut map) = self.orchestrator_refs.write() {
-            map.insert((node_id, channel), CachedOrchestratorRef { remote_ref });
-        }
-    }
-
-    // ========================================================================
-    // ClusterCoordinator refs
-    // ========================================================================
-
-    /// Get a cached `RemoteActorRef<ClusterCoordinator>` or perform a fresh lookup.
+    /// The cluster coordinator of `node_id`: `None` when it is not registered.
     pub async fn get_coordinator(
         &self,
         node_id: Uuid,
     ) -> Result<Option<RemoteActorRef<ClusterCoordinator>>, RemotePeerPoolError> {
-        // Fast path: check cache under read lock
-        if let Some(cached) = self.get_cached_coordinator(node_id) {
-            return Ok(Some(cached));
-        }
-
-        // Slow path: lookup and cache
-        let name = format!("coordinator-{}", node_id);
-        debug!(node_id = %node_id, name = %name, "RemotePeerPool: coordinator cache miss, performing lookup");
-
-        let remote_ref = RemoteActorRef::<ClusterCoordinator>::lookup(name)
-            .await
-            .map_err(|e| RemotePeerPoolError::LookupFailed(e.to_string()))?;
-
-        if let Some(ref r) = remote_ref {
-            self.cache_coordinator(node_id, r.clone());
-        }
-
-        Ok(remote_ref)
+        let name = format!("coordinator-{node_id}");
+        self.coordinators.get(node_id, name).await
     }
 
-    /// Get a cached `RemoteActorRef<ClusterCoordinator>`, performing a fresh
-    /// lookup on miss. Returns an error if the actor is not found.
-    #[allow(dead_code)] // Public API for callers that require a ref
-    pub async fn get_coordinator_required(
-        &self,
-        node_id: Uuid,
-    ) -> Result<RemoteActorRef<ClusterCoordinator>, RemotePeerPoolError> {
-        self.get_coordinator(node_id).await?.ok_or_else(|| {
-            RemotePeerPoolError::NotFound(format!(
-                "remote coordinator for node {} not found",
-                node_id
-            ))
-        })
-    }
-
-    fn get_cached_coordinator(&self, node_id: Uuid) -> Option<RemoteActorRef<ClusterCoordinator>> {
-        let map = self.coordinator_refs.read().ok()?;
-        map.get(&node_id).map(|entry| entry.remote_ref.clone())
-    }
-
-    fn cache_coordinator(&self, node_id: Uuid, remote_ref: RemoteActorRef<ClusterCoordinator>) {
-        if let Ok(mut map) = self.coordinator_refs.write() {
-            map.insert(node_id, CachedCoordinatorRef { remote_ref });
-        }
-    }
-
-    // ========================================================================
-    // Invalidation
-    // ========================================================================
-
-    /// Evict all cached refs for a specific peer (called on peer disconnect).
+    /// Forget the refs of a peer: it is gone, or did not answer to them.
     pub fn invalidate_peer(&self, node_id: Uuid) {
-        let mut orch_evicted = 0;
-        if let Ok(mut map) = self.orchestrator_refs.write() {
-            let before = map.len();
-            map.retain(|&(nid, _), _| nid != node_id);
-            orch_evicted = before - map.len();
-        }
-        let mut coord_evicted = 0;
-        if let Ok(mut map) = self.coordinator_refs.write()
-            && map.remove(&node_id).is_some()
-        {
-            coord_evicted = 1;
-        }
-        if orch_evicted > 0 || coord_evicted > 0 {
-            debug!(
-                node_id = %node_id,
-                orchestrator_evicted = orch_evicted,
-                coordinator_evicted = coord_evicted,
-                "RemotePeerPool: invalidated peer"
-            );
-        }
-    }
-
-    /// Evict all cached refs (called on major topology changes).
-    #[allow(dead_code)] // Public API for full topology resets
-    pub fn invalidate_all(&self) {
-        let mut total = 0;
-        if let Ok(mut map) = self.orchestrator_refs.write() {
-            total += map.len();
-            map.clear();
-        }
-        if let Ok(mut map) = self.coordinator_refs.write() {
-            total += map.len();
-            map.clear();
-        }
-        if total > 0 {
-            debug!(
-                evicted = total,
-                "RemotePeerPool: invalidated all cached refs"
-            );
+        let orchestrator = self.orchestrators.forget(node_id);
+        let coordinator = self.coordinators.forget(node_id);
+        if orchestrator || coordinator {
+            debug!(%node_id, orchestrator, coordinator, "RemotePeerPool: invalidated peer");
         }
     }
 
     /// Return the number of currently cached refs (for diagnostics).
     pub fn cached_count(&self) -> usize {
-        let orch = self.orchestrator_refs.read().map(|m| m.len()).unwrap_or(0);
-        let coord = self.coordinator_refs.read().map(|m| m.len()).unwrap_or(0);
-        orch + coord
+        self.orchestrators.len() + self.coordinators.len()
     }
 }
 
@@ -384,9 +242,6 @@ impl std::fmt::Debug for RemotePeerPool {
 pub enum RemotePeerPoolError {
     #[error("remote actor lookup failed: {0}")]
     LookupFailed(String),
-    #[error("remote actor not found: {0}")]
-    #[allow(dead_code)] // Used by get_*_required methods
-    NotFound(String),
 }
 
 #[cfg(test)]

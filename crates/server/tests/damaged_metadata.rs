@@ -1,7 +1,7 @@
 //! What a node does at startup with a damaged `metadata.redb`.
 //!
-//! The file holds cluster bookkeeping — configuration, shard assignments, the node registry and
-//! the ring snapshot — not documents. A single node sets a damaged one aside and rebuilds it from
+//! The file holds cluster bookkeeping — configuration, shard assignments and the node registry —
+//! not documents. A single node sets a damaged one aside and rebuilds it from
 //! its shards; a cluster member refuses to start and says why. Neither panics.
 //!
 //! Unix only: the damage is laid over a file a clean shutdown wrote, and the node is stopped

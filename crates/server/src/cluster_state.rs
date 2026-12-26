@@ -1,7 +1,7 @@
 //! Persistent Cluster State Management
 //!
 //! This module provides persistent storage for cluster topology, node registry,
-//! and consistent hash ring snapshots using a dedicated redb database.
+//! using a dedicated redb database. The ring is not kept: it is worked out from the assignments.
 //!
 //! ## Database Location
 //! `{storage_path}/metadata.redb`
@@ -10,7 +10,6 @@
 //! - `cluster_config`: Cluster-wide configuration and generation tracking
 //! - `shard_assignments`: Shard-to-node mappings with state tracking
 //! - `node_registry`: Known nodes with connectivity state
-//! - `ring_snapshot`: Serialized ConsistentRing for fast recovery
 
 use anyhow::{Context as AnyhowContext, Result};
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
@@ -25,7 +24,6 @@ use uuid::Uuid;
 
 use crate::cluster_coordinator::ShardMetadata;
 use crate::distributed::{NodeInfo, NodeStatus};
-use cluster::ConsistentRing;
 
 // ============================================================================
 // Table Definitions
@@ -41,7 +39,7 @@ const TABLE_SHARD_ASSIGNMENTS: TableDefinition<&[u8], &[u8]> =
 /// Node registry: node_id (Uuid bytes) -> PersistedNodeInfo
 const TABLE_NODE_REGISTRY: TableDefinition<&[u8], &[u8]> = TableDefinition::new("node_registry");
 
-/// Ring snapshot: key="latest" -> RingSnapshot
+/// The ring as versions before 0.4 kept it, beside the assignments it follows from; nothing read it.
 const TABLE_RING_SNAPSHOT: TableDefinition<&str, &[u8]> = TableDefinition::new("ring_snapshot");
 
 // ============================================================================
@@ -154,29 +152,12 @@ pub enum NodeState {
     Removed,
 }
 
-/// Snapshot of the consistent hash ring
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RingSnapshot {
-    /// Generation number matching cluster config
-    pub generation: u64,
-    /// Number of nodes in the ring
-    pub node_count: usize,
-    /// Number of shards in the ring
-    pub shard_count: usize,
-    /// Serialized ConsistentRing data (JSON)
-    pub ring_data: Vec<u8>,
-    /// When this snapshot was created
-    pub created_at: u64,
-}
-
 /// Complete cluster topology from persisted state
 #[derive(Debug, Clone)]
 pub struct PersistedClusterTopology {
     pub config: PersistedClusterConfig,
     pub shards: HashMap<Uuid, PersistedShardAssignment>,
     pub nodes: HashMap<Uuid, PersistedNodeInfo>,
-    #[allow(dead_code)] // Reserved for future ring persistence optimization
-    pub ring: Option<RingSnapshot>,
 }
 
 // ============================================================================
@@ -193,7 +174,7 @@ pub struct ClusterStateStore {
 fn member_remedy(how: &str, db_path: &Path) -> String {
     format!(
         "The file holds this node's cluster bookkeeping — cluster configuration, shard \
-         assignments, the node registry and the ring snapshot — not documents; the \
+         assignments and the node registry — not documents; the \
          shards' data is in their own store.redb files and is not affected by this.\n\
          A cluster member does not rebuild it on its own. To proceed, {how}\n  \
          - this node's own {name}, from a backup taken while the node was stopped, or\n  \
@@ -371,17 +352,10 @@ impl ClusterStateStore {
         let nodes = self.load_node_registry(&txn)?;
         info!("Loaded {} nodes from registry", nodes.len());
 
-        // Load ring snapshot
-        let ring = self.load_ring_snapshot(&txn)?;
-        if ring.is_some() {
-            info!("Loaded ring snapshot from persistence");
-        }
-
         Ok(Some(PersistedClusterTopology {
             config,
             shards,
             nodes,
-            ring,
         }))
     }
 
@@ -391,7 +365,6 @@ impl ClusterStateStore {
         config: &PersistedClusterConfig,
         shards: &HashMap<Uuid, ShardMetadata>,
         nodes: &HashMap<Uuid, NodeInfo>,
-        ring: &ConsistentRing,
     ) -> Result<()> {
         let txn = self.db.begin_write()?;
 
@@ -483,20 +456,7 @@ impl ClusterStateStore {
             }
         }
 
-        // Write ring snapshot
-        {
-            let mut table = txn.open_table(TABLE_RING_SNAPSHOT)?;
-            let ring_snapshot = RingSnapshot {
-                generation: config.generation,
-                node_count: nodes.len(),
-                shard_count: shards.len(),
-                ring_data: serde_json::to_vec(ring)?,
-                created_at: current_timestamp(),
-            };
-            let snapshot_bytes = serde_json::to_vec(&ring_snapshot)?;
-            table.insert("latest", snapshot_bytes.as_slice())?;
-        }
-
+        txn.delete_table(TABLE_RING_SNAPSHOT)?;
         txn.commit()?;
 
         info!(
@@ -572,21 +532,6 @@ impl ClusterStateStore {
         }
 
         Ok(nodes)
-    }
-
-    fn load_ring_snapshot(&self, txn: &redb::ReadTransaction) -> Result<Option<RingSnapshot>> {
-        match txn.open_table(TABLE_RING_SNAPSHOT) {
-            Ok(table) => {
-                if let Some(value) = table.get("latest")? {
-                    let snapshot: RingSnapshot = serde_json::from_slice(value.value())?;
-                    Ok(Some(snapshot))
-                } else {
-                    Ok(None)
-                }
-            }
-            Err(redb::TableError::TableDoesNotExist(_)) => Ok(None),
-            Err(e) => Err(e.into()),
-        }
     }
 }
 

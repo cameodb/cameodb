@@ -1953,6 +1953,9 @@ The load fields are what an operator reads when a node starts answering `503`:
 | `predicted_wait_ms` | What the node predicts a request arriving now would wait before starting. Refusals are made on this number against the request's remaining budget |
 | `mailbox_depth` / `mailbox_predicted_wait_ms` / `mailbox_service_p90_ms` | The same for the queue in front of the node's own coordinator of requests: how many wait, for how long, and how long one takes at the 90th percentile |
 
+`dial_failures`, `ping_failures` (connections closed because the peer stopped answering), `bootstrap_successes`
+(seeds dialed at the start, reached or not) and `routing_updates` count since the node started.
+
 `queue_depth` and `predicted_wait_ms` are omitted on a node with no worker pool, the `mailbox` fields on one with
 no request timeout. Under load
 the same body reads, for example, `"read_pool_abandoned": 28, "queue_depth": 449,

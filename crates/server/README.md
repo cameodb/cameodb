@@ -224,7 +224,8 @@ This ensures clean state for fast startup (zero WAL replay) on next boot.
 
 `metadata.redb`, in the node's first data directory, holds what the coordinator knew last: the generation
 and the number of nodes expected (`cluster_config`), each shard's owner and tokens (`shard_assignments`),
-each node's address and shard count (`node_registry`), and the ring (`ring_snapshot`). Values are JSON.
+and each node's address and shard count (`node_registry`). Values are JSON. The ring is worked out from
+the owners and tokens.
 
 It is written by one task that always takes the latest state, when a shard changed its owner or tokens, or
 a node came or went. A change in document counts alone is not written.

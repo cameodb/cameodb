@@ -25,6 +25,35 @@ pub enum ClusterState {
     Failed { reason: String },
 }
 
+impl ClusterState {
+    /// The state of a cluster of `total` nodes, of which `active` are there.
+    pub fn of(generation: u64, active: usize, total: usize) -> Self {
+        match total.saturating_sub(active) {
+            0 => Self::Active {
+                generation,
+                active_nodes: active,
+                total_expected: total,
+            },
+            1 => Self::Degraded {
+                active_nodes: active,
+                inactive_nodes: 1,
+            },
+            missing => Self::Failed {
+                reason: format!("{active} of {total} nodes active, {missing} missing"),
+            },
+        }
+    }
+
+    /// As health reports it.
+    pub fn health(&self) -> &'static str {
+        match self {
+            Self::Active { .. } => "green",
+            Self::Degraded { .. } => "yellow",
+            Self::Failed { .. } => "red",
+        }
+    }
+}
+
 impl Default for ClusterState {
     fn default() -> Self {
         Self::Failed {

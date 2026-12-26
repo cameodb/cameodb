@@ -99,34 +99,11 @@ impl ClusterCoordinator {
             },
         );
 
-        let configured_nodes = cluster.cluster_config.cluster_nodes.len();
-        let total_expected = configured_nodes.max(1); // At least the local node
-
-        info!(
-            generation = 1,
-            expected_nodes = total_expected,
-            configured_in_config = configured_nodes,
-            "ClusterCoordinator: initialized"
-        );
-
-        let state = if total_expected == 1 {
-            ClusterState::Active {
-                generation: 1,
-                active_nodes: 1,
-                total_expected: 1,
-            }
-        } else {
-            ClusterState::Degraded {
-                active_nodes: 1,
-                inactive_nodes: total_expected.saturating_sub(1),
-            }
-        };
-
-        Self {
+        let mut coordinator = Self {
             cluster,
             shard_assignments: HashMap::new(),
             ring: ConsistentRing::new(),
-            state,
+            state: ClusterState::default(),
             expected_nodes,
             generation: 1,
             state_store: None,
@@ -145,149 +122,54 @@ impl ClusterCoordinator {
             refused_nodes: HashMap::new(),
             cluster_id: ClusterId::default(),
             taken_in_by: std::collections::HashSet::new(),
-        }
+        };
+        coordinator.state = coordinator.current_state();
+        coordinator
     }
 
-    /// Create ClusterCoordinator with persisted state for recovery
-    /// Expected nodes from metadata are marked as Inactive until they send PeerDiscovered
+    /// As [`new`](Self::new), for a node that has a saved topology: every other node in it is
+    /// expected, and disconnected until it is met, and the ring is there from the start.
     pub fn new_with_persisted_state(
         cluster: DistributedCluster,
         persisted: PersistedClusterTopology,
         state_store: Arc<ClusterStateStore>,
     ) -> Self {
-        // Convert persisted nodes to expected_nodes map
-        let mut expected_nodes: HashMap<Uuid, NodeInfo> = persisted
-            .nodes
-            .values()
-            .map(|pn| {
-                (
-                    pn.node_id,
-                    NodeInfo {
-                        node_id: pn.node_id,
-                        node_name: None, // Will be populated from peer discovery
-                        address: pn.address.clone(),
-                        status: crate::distributed::NodeStatus::Disconnected, // Start as Disconnected, wait for discovery
-                        shard_count: pn.shard_count,
-                    },
-                )
-            })
-            .collect();
-
-        // Ensure local node is always expected and Connected
-        expected_nodes.insert(
-            cluster.local_node_id,
-            NodeInfo {
-                node_id: cluster.local_node_id,
-                node_name: None, // Local node name will be set separately
-                address: format!("0.0.0.0:{}", cluster.cluster_config.cluster_port),
-                status: crate::distributed::NodeStatus::Connected,
-                shard_count: 0,
-            },
-        );
-
-        let generation = persisted.config.generation;
-
-        // Convert persisted shards to expected shard metadata for reconciliation
-        let expected_shards: HashMap<Uuid, ShardMetadata> = persisted
-            .shards
-            .into_iter()
-            .map(|(shard_id, ps)| {
-                (
-                    shard_id,
-                    ShardMetadata {
-                        shard_id: ps.shard_id,
-                        node_id: ps.node_id,
-                        vnode_tokens: ps.vnode_tokens,
-                        storage_bytes: ps.storage_bytes,
-                        document_count: ps.document_count,
-                    },
-                )
-            })
-            .collect();
-
-        let configured_nodes = cluster.cluster_config.cluster_nodes.len();
-        let discovered_nodes = expected_nodes.len();
-        let total_expected = configured_nodes.max(discovered_nodes);
-        let active_nodes = 1; // Only local node is initially connected
-        let inactive_nodes = total_expected.saturating_sub(active_nodes);
-
-        info!(
-            generation,
-            expected_nodes = total_expected,
-            discovered_from_snapshot = discovered_nodes,
-            configured_in_config = configured_nodes,
-            expected_shards = expected_shards.len(),
-            "ClusterCoordinator: restoring from persisted state"
-        );
-
-        // Start in state matching health rules
-        let state = if inactive_nodes == 0 {
-            ClusterState::Active {
-                generation,
-                active_nodes,
-                total_expected,
-            }
-        } else if inactive_nodes == 1 {
-            ClusterState::Degraded {
-                active_nodes,
-                inactive_nodes,
-            }
-        } else {
-            ClusterState::Failed {
-                reason: format!(
-                    "Cluster restored with {}/{} nodes active ({} missing)",
-                    active_nodes, total_expected, inactive_nodes
-                ),
-            }
-        };
-
-        // Rebuild ring from expected shards immediately
-        let mut ring = ConsistentRing::new();
-        for (shard_id, meta) in &expected_shards {
-            let name: String = shard_id
-                .simple()
-                .to_string()
-                .chars()
-                .take(3)
-                .collect::<String>();
-            let identity = NodeIdentity {
-                uuid: *shard_id,
-                name,
-                vnode_tokens: meta.vnode_tokens.clone(),
-                keypair: None,
+        let mut coordinator = Self::new(cluster);
+        for node in persisted.nodes.into_values() {
+            let known = coordinator.expected_nodes.entry(node.node_id);
+            known.or_insert(NodeInfo {
+                node_id: node.node_id,
+                node_name: None, // comes with its shard map
+                address: node.address,
+                status: NodeStatus::Disconnected,
+                shard_count: node.shard_count,
+            });
+        }
+        let shards = persisted.shards.into_iter().map(|(shard_id, shard)| {
+            let shard = ShardMetadata {
+                shard_id: shard.shard_id,
+                node_id: shard.node_id,
+                vnode_tokens: shard.vnode_tokens,
+                storage_bytes: shard.storage_bytes,
+                document_count: shard.document_count,
             };
-            ring.add_node(&identity);
-        }
-
+            (shard_id, shard)
+        });
+        coordinator.expected_shards = shards.collect();
+        coordinator.shard_assignments = coordinator.expected_shards.clone();
+        coordinator.generation = persisted.config.generation;
+        coordinator.last_queued_generation = coordinator.generation;
+        coordinator.cluster_id = persisted.config.cluster_id;
+        coordinator.state_store = Some(state_store);
+        coordinator.state = coordinator.current_state();
+        coordinator.rebuild_ring();
         info!(
-            ring_nodes = ring.len(), // This is actually vnode count, but Close enough for log
-            "ClusterCoordinator: rebuilt ring from persisted state"
+            generation = coordinator.generation,
+            nodes = coordinator.expected_nodes.len(),
+            shards = coordinator.expected_shards.len(),
+            "ClusterCoordinator: restored the saved topology"
         );
-
-        Self {
-            cluster,
-            shard_assignments: expected_shards.clone(), // Restore assignments
-            ring,
-            state,
-            expected_nodes,
-            generation,
-            state_store: Some(state_store),
-            local_orchestrator: None,
-            expected_shards,
-            topology_subscribers: Vec::new(),
-            told_gap: None,
-            links: PeerLinks::default(),
-            mapped_nodes: std::collections::HashSet::new(),
-            peer_tasks: tokio_util::sync::CancellationToken::new(),
-            last_queued_generation: generation,
-            snapshot_writer: None,
-            remote_peer_pool: None,
-            local_stores: Vec::new(),
-            system_store: None,
-            refused_nodes: HashMap::new(),
-            cluster_id: persisted.config.cluster_id,
-            taken_in_by: std::collections::HashSet::new(),
-        }
+        coordinator
     }
 
     /// Set the shared remote peer pool for cached actor ref lookups.
@@ -388,7 +270,6 @@ impl ClusterCoordinator {
             },
             shards: self.shard_assignments.clone(),
             nodes: self.expected_nodes.clone(),
-            ring: self.ring.clone(),
         });
         let writer = self.snapshot_writer.get_or_insert_with(|| {
             let (tx, rx) = tokio::sync::watch::channel(None);
@@ -414,6 +295,30 @@ impl ClusterCoordinator {
         }
     }
 
+    /// How many nodes the cluster has: those known, or those listed in `cluster_nodes` when that
+    /// is more. With clustering off the list says nothing.
+    fn total_nodes(&self) -> usize {
+        let config = &self.cluster.cluster_config;
+        let listed = if config.enabled {
+            config.cluster_nodes.len()
+        } else {
+            0
+        };
+        listed.max(self.expected_nodes.len())
+    }
+
+    /// How many of them are there, this one included.
+    fn connected_nodes(&self) -> usize {
+        let nodes = self.expected_nodes.values();
+        nodes
+            .filter(|node| node.status == NodeStatus::Connected)
+            .count()
+    }
+
+    fn current_state(&self) -> ClusterState {
+        ClusterState::of(self.generation, self.connected_nodes(), self.total_nodes())
+    }
+
     /// Evaluate cluster state and transition if needed (reactive, message-driven).
     /// Called after PeerDiscovered/PeerLost to update cluster state.
     pub(crate) fn evaluate_and_transition_state(&mut self) {
@@ -421,40 +326,7 @@ impl ClusterCoordinator {
         self.sync_expected_nodes();
         self.publish_lost_peers();
 
-        // Count currently connected peers + local node
-        let active_nodes = self
-            .expected_nodes
-            .values()
-            .filter(|n| n.status == crate::distributed::NodeStatus::Connected)
-            .count();
-
-        let configured_nodes = self.cluster.cluster_config.cluster_nodes.len();
-        let discovered_nodes = self.expected_nodes.len();
-        let total_expected = configured_nodes.max(discovered_nodes);
-
-        let inactive_nodes = total_expected.saturating_sub(active_nodes);
-
-        // Determine the target state based on health rules
-        let target_state = if inactive_nodes == 0 {
-            ClusterState::Active {
-                generation: self.generation,
-                active_nodes,
-                total_expected,
-            }
-        } else if inactive_nodes == 1 {
-            ClusterState::Degraded {
-                active_nodes,
-                inactive_nodes,
-            }
-        } else {
-            ClusterState::Failed {
-                reason: format!(
-                    "Cluster failed: {}/{} nodes active ({} missing)",
-                    active_nodes, total_expected, inactive_nodes
-                ),
-            }
-        };
-
+        let target_state = self.current_state();
         // Only transition if the state variant OR internal counts have changed
         if self.state != target_state {
             self.set_state(target_state);
@@ -1050,57 +922,28 @@ impl Message<GetStatus> for ClusterCoordinator {
         _msg: GetStatus,
         _ctx: &mut Context<Self, Self::Reply>,
     ) -> Self::Reply {
-        // Ensure authoritative state is synced before reporting
         self.sync_expected_nodes();
-
-        let mut status = self.cluster.get_cluster_status();
-
-        // Use authoritative state from coordinator for health and node counts
-        let (health, _total, active) = match &self.state {
-            ClusterState::Active {
-                active_nodes,
-                total_expected,
-                ..
-            } => ("green", *total_expected, *active_nodes),
-            ClusterState::Degraded {
-                active_nodes,
-                inactive_nodes,
-            } => ("yellow", active_nodes + inactive_nodes, *active_nodes),
-            ClusterState::Failed { .. } => {
-                let connected_peers = self
-                    .cluster
-                    .peer_nodes
-                    .values()
-                    .filter(|n| n.status == NodeStatus::Connected)
-                    .count();
-                let active = connected_peers + 1;
-                let configured_nodes = self.cluster.cluster_config.cluster_nodes.len();
-                let discovered_nodes = self.expected_nodes.len();
-                let _total = configured_nodes.max(discovered_nodes);
-                ("red", _total, active)
+        let nodes_not_ready = self.nodes_not_ready();
+        let status = ClusterStatus {
+            cluster_name: self.cluster.cluster_config.cluster_name.clone(),
+            cluster_id: self.cluster_id.known(),
+            health: match self.current_state().health() {
+                "green" if !nodes_not_ready.is_empty() => "yellow",
+                health => health,
             }
+            .to_string(),
+            total_nodes: self.total_nodes(),
+            connected_nodes: self.connected_nodes(),
+            total_shards: self.shard_assignments.len(),
+            cluster_enabled: self.cluster.cluster_config.enabled,
+            dial_failures: self.cluster.dial_failures,
+            ping_failures: self.cluster.ping_failures,
+            bootstrap_successes: self.cluster.bootstrap_successes,
+            routing_updates: self.cluster.routing_updates,
+            nodes_not_ready,
         };
 
-        status.health = health.to_string();
-        let configured_nodes = self.cluster.cluster_config.cluster_nodes.len();
-        let discovered_nodes = self.expected_nodes.len();
-        status.total_nodes = configured_nodes.max(discovered_nodes);
-        status.connected_nodes = active;
-
-        // Calculate total_shards from shard assignments which is our authoritative global map
-        status.total_shards = self.shard_assignments.len();
-        status.active_shards = self
-            .shard_assignments
-            .values()
-            .filter(|s| s.node_id == self.cluster.local_node_id)
-            .count();
-        status.cluster_id = self.cluster_id.known();
-        status.nodes_not_ready = self.nodes_not_ready();
-        if !status.nodes_not_ready.is_empty() && status.health == "green" {
-            status.health = "yellow".to_string();
-        }
-
-        info!(
+        debug!(
             cluster = %status.cluster_name,
             health = %status.health,
             total = status.total_nodes,
@@ -1675,7 +1518,6 @@ pub(crate) struct PendingSnapshot {
     config: PersistedClusterConfig,
     shards: HashMap<Uuid, ShardMetadata>,
     nodes: HashMap<Uuid, NodeInfo>,
-    ring: ConsistentRing,
 }
 
 /// The snapshot writer: one write at a time, always of the latest snapshot queued. Ends when
@@ -1691,12 +1533,7 @@ async fn write_snapshots(
         let store = Arc::clone(&store);
         let written = task::spawn_blocking(move || {
             store
-                .persist_cluster_snapshot(
-                    &snapshot.config,
-                    &snapshot.shards,
-                    &snapshot.nodes,
-                    &snapshot.ring,
-                )
+                .persist_cluster_snapshot(&snapshot.config, &snapshot.shards, &snapshot.nodes)
                 .map(|()| snapshot)
         })
         .await;
