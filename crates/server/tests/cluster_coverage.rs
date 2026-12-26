@@ -189,7 +189,10 @@ async fn a_cluster_search_accounts_for_every_shard() {
     tokio::join!(first.joined(), second.joined());
 
     let docs: Vec<Value> = (0..DOCS)
-        .map(|n| json!({"id": format!("d{n}"), "doc": {"title": format!("sea {n}"), "rank": n}}))
+        .map(|n| {
+            json!({"id": format!("d{n}"),
+                   "doc": {"title": format!("sea {n}"), "rank": n, "tide": n % 3}})
+        })
         .collect();
     let (status, stored) = first
         .call(Method::POST, "/api/tides/_bulk", json!(docs))
@@ -229,6 +232,22 @@ async fn a_cluster_search_accounts_for_every_shard() {
         assert_eq!(refused["isError"], true, "{refused}");
         let found = node.mcp_search("title:sea").await;
         assert_ne!(found["isError"], true, "{found}");
+    }
+
+    // Pages are slices of one order whichever node each is fetched through, as behind a load
+    // balancer. A hundred documents tie on each `tide`, and all of them on the score of `*`.
+    for sort in [Value::Null, json!({"field": "tide", "order": "desc"})] {
+        let mut paged = Vec::new();
+        for (page, node) in (0..DOCS.div_ceil(40)).zip([&first, &second].into_iter().cycle()) {
+            let query = json!({"query": "*", "sort": sort, "limit": 40, "offset": page * 40});
+            let answer = node.search_for(query).await;
+            let hits = answer["hits"].as_array().expect("hits").clone();
+            paged.extend(hits.into_iter().map(|hit| hit["id"].to_string()));
+        }
+        assert_eq!(paged.len() as u64, DOCS);
+        paged.sort();
+        paged.dedup();
+        assert_eq!(paged.len() as u64, DOCS, "sorted by {sort}");
     }
 
     // A node lists what it holds, under its own id, and the cluster's listing what they all do.

@@ -328,8 +328,9 @@ curl -s -X POST http://localhost:9480/api/books/search \
 >
 > A page needs an order to be a page of. With a `sort` on a `sortable` field the order is total and
 > pages are consecutive slices of it; without one the order is by relevance, which is stable for one
-> query against unchanged data but not across writes. Paging is not a cursor and does not snapshot
-> the index. Do not page through an approximate sort — see below.
+> query against unchanged data but not across writes. Either order is the same through every node of
+> a cluster, so pages may be fetched through a load balancer. Paging is not a cursor and does not
+> snapshot the index. Do not page through an approximate sort — see below.
 >
 > Paging past the end returns an empty `hits` with `total_hits` intact, rather than an error.
 >

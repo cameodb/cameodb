@@ -36,6 +36,8 @@ pub(crate) const STREAM_STALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// Uses actor messaging instead of Arc<RwLock> - no locks needed.
 #[derive(Clone, Actor)]
 pub(crate) struct RouterActor {
+    /// This node, by the id its peers know it by.
+    pub(super) node_id: Uuid,
     pub(super) orchestrator: ActorRef<NodeOrchestrator>,
     pub(super) coordinator: ActorRef<ClusterCoordinator>,
     pub(super) remote_timeout: Duration,
@@ -293,17 +295,20 @@ pub(super) struct BroadcastFanout {
     pub(super) started: Instant,
 }
 
-/// One block per source, taken whole. Ordering across blocks is `order_hit_blocks`'s
-/// business, and it needs to know which source each hit came from to settle a tie the same
-/// way twice. The rest of what a broadcast response carries is folded into `stats` here so
-/// the merge loop is one call per source.
+/// One node's hits, in the order it gave them.
+pub(super) type NodeHits = (Uuid, Vec<JsonValue>);
+
+/// One block per node, taken whole: [`merge_nodes`] orders across them. The rest of what a
+/// broadcast response carries is folded into `stats` here so the merge loop is one call per
+/// source.
 pub(super) fn push_hits(
+    node_id: Uuid,
     value: &mut JsonValue,
-    blocks: &mut Vec<Vec<JsonValue>>,
+    blocks: &mut Vec<NodeHits>,
     stats: &mut BroadcastStats,
 ) {
     if let Some(hits) = value.get_mut("hits").and_then(|h| h.as_array_mut()) {
-        blocks.push(std::mem::take(hits));
+        blocks.push((node_id, std::mem::take(hits)));
     }
     if let Some(total) = value.get("total_hits").and_then(|t| t.as_u64()) {
         stats.total_hits_sum += total as usize;
@@ -361,9 +366,26 @@ pub(super) fn is_answered_here(op: &ClientOp) -> bool {
     )
 }
 
+/// The page of every node's hits. A tie goes to the lower node id, so the order is one and the
+/// same whichever node was asked.
+///
+/// The node asked used to put its own hits first. Each node then had an order of its own, and
+/// pages fetched through different ones, as behind a load balancer, repeated some documents and
+/// missed others.
+pub(super) fn merge_nodes(
+    mut blocks: Vec<NodeHits>,
+    sort: Option<&SortSpec>,
+    window: SearchWindow,
+) -> Vec<JsonValue> {
+    blocks.sort_by_key(|(node_id, _)| *node_id);
+    let blocks = blocks.into_iter().map(|(_, hits)| hits).collect();
+    order_hit_blocks(blocks, sort, window)
+}
+
 impl RouterActor {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn with_config(
+        node_id: Uuid,
         orchestrator: ActorRef<NodeOrchestrator>,
         coordinator: ActorRef<ClusterCoordinator>,
         messaging: &MessagingConfig,
@@ -397,6 +419,7 @@ impl RouterActor {
                 )
             });
         Self {
+            node_id,
             orchestrator,
             coordinator,
             remote_timeout: Duration::from_secs(remote_timeout_secs),
@@ -1125,8 +1148,8 @@ impl RouterActor {
             mut remote,
             started,
         } = self.broadcast_fanout(widen_broadcast_op(op, window)).await;
-        // This node's hits first, then each peer's by id: a tie between two hits is settled the
-        // same way on every run, whatever order the coordinator listed the peers in.
+        // Notes and errors come in one order on every run, whatever order the coordinator listed
+        // the peers in.
         remote.sort_by_key(|share| share.node_id);
 
         let sources = 1 + remote.len();
@@ -1134,13 +1157,13 @@ impl RouterActor {
         let mut error_count = 0u64;
         let mut searched = std::collections::BTreeSet::new();
         let mut stats = BroadcastStats::default();
-        let mut blocks: Vec<Vec<JsonValue>> = Vec::new();
+        let mut blocks: Vec<NodeHits> = Vec::new();
 
         match local {
             Ok(mut val) => {
                 searched.extend(searched_schema(&val));
                 stats.coverage.answered(None, &val);
-                push_hits(&mut val, &mut blocks, &mut stats)
+                push_hits(self.node_id, &mut val, &mut blocks, &mut stats)
             }
             Err(e) if holds_no_such_index(&e) => {
                 absent += 1;
@@ -1168,7 +1191,7 @@ impl RouterActor {
                 Ok(Ok(mut val)) => {
                     searched.extend(searched_schema(&val));
                     stats.coverage.answered(Some(node_id), &val);
-                    push_hits(&mut val, &mut blocks, &mut stats)
+                    push_hits(node_id, &mut val, &mut blocks, &mut stats)
                 }
                 Ok(Err(e)) if holds_no_such_index(&e) => {
                     absent += 1;
@@ -1200,7 +1223,7 @@ impl RouterActor {
         }
 
         let discarded = stats.discarded_clauses();
-        let hits = order_hit_blocks(blocks, sort, window);
+        let hits = merge_nodes(blocks, sort, window);
         let hits_returned = hits.len();
         let mut response = serde_json::json!({
             "hits": hits,

@@ -3083,6 +3083,44 @@ fn a_tie_falls_back_to_source_rank_and_then_to_position() {
     assert_eq!(titles(&hits), vec!["b1", "b2", "a1", "a2"]);
 }
 
+/// Hits that tie come in one order whichever node merges them: a client's pages arrive through
+/// whichever node the load balancer picks, and each node used to put its own hits first.
+#[test]
+fn every_node_merges_ties_into_one_order() {
+    use super::router::merge_nodes;
+    let spec = SortSpec {
+        field: "year".to_string(),
+        order: SortOrder::Asc,
+    };
+    let blocks: Vec<(Uuid, Vec<JsonValue>)> = (1..=3u128)
+        .map(|node| {
+            let hits = (0..4)
+                .map(
+                    |n| json!({"title": format!("n{node}-{n}"), "_sort_key": n / 2, "_score": 1.0}),
+                )
+                .collect();
+            (Uuid::from_u128(node), hits)
+        })
+        .collect();
+    for sort in [Some(&spec), None] {
+        let whole = titles(&merge_nodes(blocks.clone(), sort, SearchWindow::first(12)));
+        assert_eq!(whole.len(), 12);
+        for asked in 0..3 {
+            // What the node asked holds is there first, and the others in the order they answer.
+            let mut seen = blocks.clone();
+            seen.rotate_left(asked);
+            for offset in (0..12).step_by(5) {
+                let window = SearchWindow { offset, limit: 5 };
+                assert_eq!(
+                    titles(&merge_nodes(seen.clone(), sort, window)),
+                    whole[offset..(offset + 5).min(12)],
+                    "page at {offset} through node {asked}"
+                );
+            }
+        }
+    }
+}
+
 /// A truncated page is the prefix of an untruncated one.
 ///
 /// The property paging will rest on, and the one a running top-K could not provide: it had
@@ -5479,7 +5517,7 @@ fn a_broadcast_reports_a_returned_field_only_when_no_node_has_it() {
         let mut notes = super::search::unknown_projection_fields(schema, Some(&asked));
         notes.extend(clause.map(String::from));
         let mut answer = json!({"hits": [], "total_hits": 1, "_discarded_clauses": notes});
-        super::router::push_hits(&mut answer, &mut blocks, &mut stats);
+        super::router::push_hits(Uuid::nil(), &mut answer, &mut blocks, &mut stats);
     }
     let reported = stats.discarded_clauses();
     let fields: Vec<_> = reported
@@ -5505,7 +5543,7 @@ fn a_broadcast_merges_each_nodes_metrics_into_one() {
         // A node on a build without metrics answers without the key.
         json!({"hits": [], "total_hits": 1}),
     ] {
-        super::router::push_hits(&mut answer, &mut blocks, &mut stats);
+        super::router::push_hits(Uuid::nil(), &mut answer, &mut blocks, &mut stats);
     }
     assert_eq!(stats.total_hits_sum, 6);
     assert_eq!(
@@ -5591,7 +5629,7 @@ fn a_broadcast_sums_each_nodes_grep_report() {
         // A node on a build without grep answers without the key.
         json!({"hits": [], "total_hits": 1}),
     ] {
-        super::router::push_hits(&mut answer, &mut blocks, &mut stats);
+        super::router::push_hits(Uuid::nil(), &mut answer, &mut blocks, &mut stats);
     }
     assert_eq!(
         stats.grep,

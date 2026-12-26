@@ -855,6 +855,7 @@ async fn run(args: Vec<String>) -> Result<()> {
 
     // Create RouterActor with ActorRefs and messaging config
     let router_actor = RouterActor::with_config(
+        node_id,
         orchestrator_ref.clone(),
         coordinator_actor.clone(),
         &cameodb_config.network.cluster.messaging,
