@@ -30,7 +30,7 @@ pub struct SearchPayload {
     /// How many ordered hits to skip before the first one returned (paging offset).
     ///
     /// Accepted by `_search` and refused by `_search/stream`, which has no page to take — see
-    /// [`search_stream_handler`].
+    /// [`asked_search`].
     pub offset: Option<usize>,
     /// Optional list of fields to return (field projection)
     pub fields: Option<Vec<String>>,
@@ -89,13 +89,31 @@ fn asked_grep<'de, D: Deserializer<'de>>(body: D) -> Result<Option<GrepSpec>, D:
     Ok(Option::<Asked>::deserialize(body)?.map(|asked| asked.0))
 }
 
-/// Handler for standard search operations
-pub(super) async fn search_handler(
-    Path(index): Path<String>,
-    State(state): State<AppState>,
+/// A search as one request asks for it.
+struct AskedSearch {
+    op: ClientOp,
+    /// Most characters kept of each string: the answer is cut to it once it is whole.
+    chars: Option<usize>,
+    /// The query's text for the audit record, when the node keeps it.
+    audited: Option<crate::authz::AuditedQuery>,
+}
+
+/// Charge the caller for one search, and settle what it asks: each option from the payload, else
+/// from the query's own keywords (`limit 5`, `sort seq desc`), else the node's default, within the
+/// node's bounds.
+///
+/// `streamed` refuses what a stream cannot honour rather than ignoring it. A stream delivers the
+/// whole result as it is produced, so there is no page to take: a caller that paged over it would
+/// receive the first page every time, with nothing in the response saying so. And it writes each
+/// hit as the shard built it, so a cap on strings asked for and silently not applied is a larger
+/// answer than the caller planned for.
+fn asked_search(
+    state: &AppState,
+    index: String,
     caller: Option<Extension<Caller>>,
-    ApiJson(payload): ApiJson<SearchPayload>,
-) -> Result<Response, AppError> {
+    payload: SearchPayload,
+    streamed: bool,
+) -> Result<AskedSearch, AppError> {
     // The same token bucket the MCP surface has, charged to the same subject the gate decided
     // on, off by the same default (`tool_calls_per_minute: 0` means `Verdict::Allow`). A search
     // is one unit of work, so the cost is one — matching what the MCP `search` tool charges.
@@ -107,69 +125,80 @@ pub(super) async fn search_handler(
         ));
     }
 
-    // Parse query string for embedded limit/offset/return/sort/min()/max() clauses
     let inline = parse_query_keywords(&payload.query);
-    let cleaned_query = inline.query;
-
-    // Explicit payload fields override parsed values
-    let final_limit = payload.limit.or(inline.limit);
-    let final_offset = payload.offset.or(inline.offset);
-    let final_fields = payload.fields.or(inline.fields);
-    let final_sort = payload.sort.or(inline.sort);
-    let final_metrics = payload.metrics.or(inline.metrics);
-    let final_grep = payload.grep.or(inline.grep);
+    let query = inline.query;
+    let chars = payload.chars.or(inline.chars);
+    let offset = payload.offset.or(inline.offset);
     let array_limit = state
         .checked_array_limit(payload.array.or(inline.array))
         .map_err(AppError::bad_request)?;
-    let chars = payload.chars.or(inline.chars);
-    let match_elements = state.match_elements(payload.matches.or(inline.matches));
+    if streamed && chars.is_some() {
+        return Err(AppError::bad_request(format!(
+            "chars cannot be used with a streaming search: the stream writes each hit as it is \
+             built. Use POST /api/{index}/search, or project the fields you need with `fields`."
+        )));
+    }
+    if let Some(offset) = offset.filter(|offset| streamed && *offset > 0) {
+        return Err(AppError::bad_request(format!(
+            "offset {offset} cannot be used with a streaming search: the stream carries every \
+             hit as it is produced, so there is no page to skip to. Use POST \
+             /api/{index}/search for a page, or read the stream and skip what you do not want."
+        )));
+    }
 
     // The ceiling is enforced here, not only on the MCP tools. `max_search_limit` is the node's
     // bound on how much one search may fetch, and the HTTP surface can ask for exactly the same
     // work — a deep `offset` more cheaply than a large `limit`, since it looks like a request
     // for ten documents. An unbounded window is an allocation the caller chooses the size of.
     let window = SearchWindow::checked(
-        final_limit,
-        final_offset,
+        payload.limit.or(inline.limit),
+        offset,
         state.router.default_search_limit(),
         state.max_search_limit,
     )
     .map_err(AppError::bad_request)?;
 
-    // `debug`, not `info`: one formatted line per search at the level operators run, and it
-    // puts the caller's query text in the log — the request span already carries the route.
-    debug!(
-        "Search request - index: {}, query: {}, limit: {}, offset: {}, fields: {:?}, array: {}",
-        index, cleaned_query, window.limit, window.offset, final_fields, array_limit
-    );
-
-    // Only the audit layer wants this, and only when configured to keep it — a clone of
-    // every query string on every search would otherwise be pure cost.
-    let audited_query = state
-        .audit
-        .records_query_text()
-        .then(|| cleaned_query.clone());
-
-    // The resolved window travels, rather than the caller's two `Option`s: the default and the
-    // bound have been applied once, here, and every layer below reads the same numbers back.
-    let client_op = ClientOp::Search {
+    let op = ClientOp::Search {
         spent_ms: None,
         wait_ms: None,
         index,
-        query: cleaned_query,
+        query,
+        // The resolved window travels, rather than the caller's two `Option`s: the default and the
+        // bound have been applied once, here, and every layer below reads the same numbers back.
         limit: Some(window.limit),
         offset: Some(window.offset),
-        fields: final_fields,
-        sort: final_sort,
+        fields: payload.fields.or(inline.fields),
+        sort: payload.sort.or(inline.sort),
         array_limit: Some(array_limit),
-        match_elements,
-        metrics: final_metrics,
-        grep: final_grep,
+        match_elements: state.match_elements(payload.matches.or(inline.matches)),
+        metrics: payload.metrics.or(inline.metrics),
+        grep: payload.grep.or(inline.grep),
     };
+    // `debug`, not `info`: one formatted line per search at the level operators run, and it
+    // puts the caller's query text in the log — the request span already carries the route.
+    debug!(streamed, ?op, "Search request");
+    // Only the audit layer wants the text, and only when configured to keep it — a clone of
+    // every query string on every search would otherwise be pure cost.
+    let audited = match &op {
+        ClientOp::Search { query, .. } if state.audit.records_query_text() => {
+            Some(crate::authz::AuditedQuery(query.clone()))
+        }
+        _ => None,
+    };
+    Ok(AskedSearch { op, chars, audited })
+}
 
+/// Handler for standard search operations
+pub(super) async fn search_handler(
+    Path(index): Path<String>,
+    State(state): State<AppState>,
+    caller: Option<Extension<Caller>>,
+    ApiJson(payload): ApiJson<SearchPayload>,
+) -> Result<Response, AppError> {
+    let AskedSearch { op, chars, audited } = asked_search(&state, index, caller, payload, false)?;
     let mut result = state
         .router
-        .route_and_handle(client_op, None, OperationType::Read)
+        .route_and_handle(op, None, OperationType::Read)
         .await
         .map_err(AppError::from_route)?;
     if let Some(max) = chars {
@@ -180,10 +209,8 @@ pub(super) async fn search_handler(
     // record and cannot read a body — by the time it runs again this handler has consumed
     // it — so the one thing it cannot discover for itself travels on the response.
     let mut response = Json(result).into_response();
-    if let Some(query) = audited_query {
-        response
-            .extensions_mut()
-            .insert(crate::authz::AuditedQuery(query));
+    if let Some(query) = audited {
+        response.extensions_mut().insert(query);
     }
     Ok(response)
 }
@@ -195,117 +222,31 @@ pub(super) async fn search_handler(
 /// The search runs before the response starts, so a refusal — an index that does not exist
 /// among them — answers with its own status rather than a `200` that carries it. The answer
 /// is then written one line at a time, each flushed as the client reads.
-///
-/// An `offset` is refused rather than ignored. A stream delivers the whole result as it is
-/// produced, so there is no page to take — and a caller that paged over this route would
-/// receive the first page every time, with nothing in the response saying so. Refusing costs
-/// that caller one error; ignoring costs them a silently wrong answer per request.
 pub(super) async fn search_stream_handler(
     Path(index): Path<String>,
     State(state): State<AppState>,
     caller: Option<Extension<Caller>>,
     ApiJson(payload): ApiJson<SearchPayload>,
 ) -> Result<Response, AppError> {
-    // Same rate limit as the non-streaming search, for the same reason.
-    let caller = caller_of(caller);
-    if let Verdict::Deny { retry_after_secs } = state.rate_limiter.check(&caller, 1) {
-        return Err(AppError::too_many_requests_in(
-            "Search rate limit exceeded.",
-            retry_after_secs,
-        ));
-    }
-
-    // Parse query string for embedded limit/return/sort/min()/max() clauses
-    let inline = parse_query_keywords(&payload.query);
-    let cleaned_query = inline.query;
-
-    // Explicit payload fields override parsed values
-    let final_limit = payload.limit.or(inline.limit);
-    let final_fields = payload.fields.or(inline.fields);
-    let final_sort = payload.sort.or(inline.sort);
-    let final_metrics = payload.metrics.or(inline.metrics);
-    let final_grep = payload.grep.or(inline.grep);
-    let array_limit = state
-        .checked_array_limit(payload.array.or(inline.array))
-        .map_err(AppError::bad_request)?;
-    let match_elements = state.match_elements(payload.matches.or(inline.matches));
-
-    // Refused rather than ignored, as an offset is: the stream writes each hit as the shard
-    // built it, and a cap asked for and silently not applied is a larger answer than the
-    // caller planned for.
-    if payload.chars.or(inline.chars).is_some() {
-        return Err(AppError::bad_request(format!(
-            "chars cannot be used with a streaming search: the stream writes each hit as it is \
-             built. Use POST /api/{index}/search, or project the fields you need with `fields`."
-        )));
-    }
-
-    if let Some(offset) = payload.offset.or(inline.offset).filter(|off| *off > 0) {
-        return Err(AppError::bad_request(format!(
-            "offset {offset} cannot be used with a streaming search: the stream carries every \
-             hit as it is produced, so there is no page to skip to. Use POST \
-             /api/{index}/search for a page, or read the stream and skip what you do not want."
-        )));
-    }
-
-    // The limit still applies, and the same ceiling bounds it.
-    let window = SearchWindow::checked(
-        final_limit,
-        None,
-        state.router.default_search_limit(),
-        state.max_search_limit,
-    )
-    .map_err(AppError::bad_request)?;
-
-    // `debug`, as the plain search logs it: the caller's query text has no place in the log at
-    // the level operators run, and the audit record below is where it is kept when asked for.
-    debug!(
-        "Stream request - index: {}, query: {}, limit: {}, fields: {:?}",
-        index, cleaned_query, window.limit, final_fields
-    );
-    let audited_query = state
-        .audit
-        .records_query_text()
-        .then(|| cleaned_query.clone());
-
-    // The first `limit` hits: a stream has no page to take, and the route refuses an offset.
-    let client_op = ClientOp::Search {
-        spent_ms: None,
-        wait_ms: None,
-        index,
-        query: cleaned_query,
-        limit: Some(window.limit),
-        offset: None,
-        fields: final_fields,
-        sort: final_sort,
-        array_limit: Some(array_limit),
-        match_elements,
-        metrics: final_metrics,
-        grep: final_grep,
-    };
-
-    // The search runs here, so a refusal answers with its own status; only the answer streams.
+    let AskedSearch { op, audited, .. } = asked_search(&state, index, caller, payload, true)?;
     let rx = state
         .router
-        .route_and_handle_stream(client_op, None, OperationType::Read)
+        .route_and_handle_stream(op, None, OperationType::Read)
         .await
         .map_err(AppError::from_route)?;
 
-    // Wrap the receiver into a Stream that axum can serve as a response body
-    let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
-    let body = Body::from_stream(stream);
-
-    let mut resp = Response::new(body);
-    resp.headers_mut().insert(
+    let body = Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx));
+    let mut response = Response::new(body);
+    response.headers_mut().insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/x-ndjson"),
     );
     // The hits are written after this returns, so the request's concurrency permit has to
     // outlive the handler: see `hold_permit_for_streamed_body`.
-    resp.extensions_mut().insert(super::routes::StreamedBody);
-    if let Some(query) = audited_query {
-        resp.extensions_mut()
-            .insert(crate::authz::AuditedQuery(query));
+    let extensions = response.extensions_mut();
+    extensions.insert(super::routes::StreamedBody);
+    if let Some(query) = audited {
+        extensions.insert(query);
     }
-    Ok(resp)
+    Ok(response)
 }
