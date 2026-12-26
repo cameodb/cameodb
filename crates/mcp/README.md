@@ -631,7 +631,7 @@ schema, and the table below, which is generated and checked against the tables b
 - Values apply to string and boolean fields, to text fields whose tokenizer keeps the whole value (`raw`, `raw_fold`, as ghosts are declared — a `dirname` ghost counted is a count by directory), and to i64, u64, f64 and date fields with a fast column. A text field that splits words holds words, not values, and is refused with `cannot count the values of 'FIELD'`, as is `id`. `exact: false` on a field means a source held more distinct values among its matches than it sends, so a listed count may be low.
 - `search_across_indexes` does not take it, as an argument or as a clause: its rows come from different indexes.
 
-Reserved characters, which must be escaped with a backslash to be matched literally: + ^ ` : { } " ' [ ] ( ) ! \ * and space
+In a value outside quotes these are escaped with a backslash to be matched literally: ^ ` : { } " ' [ ] ( ) \ and space. A value holding `*`, or starting with `+` or `-`, is written in double quotes, where only `"` and `\` are escaped.
 
 <!-- END GENERATED SYNTAX -->
 

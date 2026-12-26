@@ -212,11 +212,22 @@ fn cross(left: &BTreeSet<String>, right: &BTreeSet<String>) -> Option<BTreeSet<S
     )
 }
 
+/// `ch` in lower case, so that `[Kk]` is one alternative and not two; as it is where its lower case
+/// is more than one character. The windows of a text are cut before they are lowercased, and one cut
+/// from the longer text would be none of them: `İst` is a window, `i̇s` is not.
+fn lowered(ch: char) -> char {
+    let mut lower = ch.to_lowercase();
+    match (lower.next(), lower.next()) {
+        (Some(one), None) => one,
+        _ => ch,
+    }
+}
+
 fn info(hir: &Hir) -> Info {
     match hir.kind() {
         HirKind::Empty | HirKind::Look(_) => Info::empty(),
         HirKind::Literal(literal) => match std::str::from_utf8(&literal.0) {
-            Ok(text) => Info::exactly(BTreeSet::from([text.to_lowercase()])),
+            Ok(text) => Info::exactly(BTreeSet::from([text.chars().map(lowered).collect()])),
             Err(_) => Info::anything(),
         },
         HirKind::Class(Class::Unicode(class)) => {
@@ -228,7 +239,7 @@ fn info(hir: &Hir) -> Info {
                 }
                 for code in start..=end {
                     if let Some(ch) = char::from_u32(code) {
-                        chars.insert(ch.to_lowercase().collect::<String>());
+                        chars.insert(lowered(ch).to_string());
                     }
                 }
                 if chars.len() > MAX_ALTERNATIVES {

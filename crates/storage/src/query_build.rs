@@ -20,8 +20,6 @@ use tantivy::query_grammar::{
 };
 use tantivy::schema::{Field, Schema};
 
-use crate::query::push_note;
-
 pub(crate) type Members = Vec<(Option<Occur>, UserInputAst)>;
 
 /// Whether `ast` is a group that says only what to leave out.
@@ -240,13 +238,10 @@ impl Builder<'_> {
         match crate::json_range::range_at_path(self.schema, field, path, lower, upper) {
             Some(query) => Part::Runs(query),
             None => {
-                push_note(
-                    self.notes,
-                    format!(
-                        "the range on `{name}` is bounded by a boolean, which has no order, so the \
+                self.notes.push(format!(
+                    "the range on `{name}` is bounded by a boolean, which has no order, so the \
                          clause was dropped; match it, `{name}:true`"
-                    ),
-                );
+                ));
                 Part::Dropped
             }
         }
@@ -285,33 +280,24 @@ impl Builder<'_> {
         let foreign: Vec<String> = foreign.iter().map(|value| format!("`{value}`")).collect();
         let foreign = foreign.join(", ");
         if held.is_empty() {
-            push_note(
-                self.notes,
-                format!(
-                    "`{field}` can hold none of the values in its set — {foreign} — so the clause \
+            self.notes.push(format!(
+                "`{field}` can hold none of the values in its set — {foreign} — so the clause \
                      was dropped"
-                ),
-            );
+            ));
             return Part::Dropped;
         }
-        push_note(
-            self.notes,
-            format!(
-                "the set on `{field}` ran without {foreign}, which the field cannot hold: a set \
+        self.notes.push(format!(
+            "the set on `{field}` ran without {foreign}, which the field cannot hold: a set \
                  takes single values of the field's type, and on a text field single words"
-            ),
-        );
+        ));
         Part::Runs(self.leaf_query(set(held)).0)
     }
 
     fn no_words(&mut self, value: &str) {
-        push_note(
-            self.notes,
-            format!(
-                "`{value}` holds nothing the index could match, no letter and no digit, so the \
+        self.notes.push(format!(
+            "`{value}` holds nothing the index could match, no letter and no digit, so the \
                  clause was dropped"
-            ),
-        );
+        ));
     }
 }
 

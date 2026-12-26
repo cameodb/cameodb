@@ -432,6 +432,7 @@ impl PreparedQuery {
         let mut discarded = describe_discarded_all(&errors, &self.named, schema);
         discarded.extend(self.notes.iter().cloned());
         discarded.extend(notes);
+        let discarded = once_each(discarded);
         let lost = !discarded.is_empty() || !syntax_errors.is_empty();
         ReadQuery {
             // Nothing to run is an answer only to a query that asks for nothing.
@@ -481,6 +482,7 @@ impl PreparedQuery {
 
     fn screen(&self, ast: UserInputAst, notes: &mut Vec<String>) -> UserInputAst {
         let fields = ScreenFields {
+            columns: &self.tantivy_schema,
             json: &self.json_fields,
             ip: &self.ip_fields,
             trigram: &self.trigram_fields,
@@ -491,14 +493,16 @@ impl PreparedQuery {
 
     /// The normalized query as it reads, held ranges written back.
     pub(crate) fn shown(&self) -> String {
-        let text = self.held.iter().fold(self.text.clone(), |text, held| {
-            text.replacen(&held.placeholder, &held.written, 1)
-        });
-        self.path_values
+        let held = self
+            .held
             .iter()
-            .fold(text, |text, (placeholder, written)| {
-                text.replacen(placeholder, written, 1)
-            })
+            .enumerate()
+            .map(|(at, range)| (held_name(at), range.written.as_str()));
+        let paths = self
+            .path_values
+            .iter()
+            .map(|(name, written)| (name.clone(), written.as_str()));
+        put_back(&put_back(&self.text, held), paths)
     }
 }
 
@@ -515,11 +519,30 @@ pub(crate) struct ReadQuery {
     pub(crate) emptied: bool,
 }
 
+/// `text` with each stand-in's own text in its place. They stand in `text` in the order given.
+fn put_back<'a>(text: &str, stand_ins: impl Iterator<Item = (String, &'a str)>) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    for (name, written) in stand_ins {
+        if let Some((before, after)) = rest.split_once(&name) {
+            out.push_str(before);
+            out.push_str(written);
+            rest = after;
+        }
+    }
+    out + rest
+}
+
+/// The term standing in the place of the held range `at`, under the clause's own field.
+fn held_name(at: usize) -> String {
+    format!("{HELD_RANGE}{at}")
+}
+
+const HELD_RANGE: &str = "cameoheldrange";
+
 /// A range clause taken out of the query text because a bound of it is quoted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct HeldRange {
-    /// The term standing in its place, under the clause's own field.
-    placeholder: String,
     /// The range as the query wrote it, after the field's colon.
     written: String,
     lower: tantivy::query_grammar::UserInputBound,
@@ -552,12 +575,10 @@ fn hold_quoted_ranges(query: &str) -> (String, Vec<HeldRange>) {
         let Some((lower, upper, _)) = quoted_range_at(&query[value.clone()]) else {
             continue;
         };
-        let placeholder = format!("cameoheldrange{}", held.len());
         out.push_str(&query[copied..value.start]);
-        out.push_str(&placeholder);
+        out.push_str(&held_name(held.len()));
         copied = value.end;
         held.push(HeldRange {
-            placeholder,
             written: query[value].to_string(),
             lower,
             upper,
@@ -677,7 +698,8 @@ fn restore_ranges(
         }
         UserInputAst::Leaf(leaf) => match *leaf {
             UserInputLeaf::Literal(literal) => {
-                match held.iter().find(|h| h.placeholder == literal.phrase) {
+                let at = literal.phrase.strip_prefix(HELD_RANGE);
+                match at.and_then(|at| held.get(at.parse::<usize>().ok()?)) {
                     Some(range) => UserInputAst::Leaf(Box::new(UserInputLeaf::Range {
                         field: literal.field_name,
                         lower: range.lower.clone(),
@@ -719,6 +741,7 @@ fn screen_clauses(
 
 /// The fields [`screen_clauses`] treats apart from the rest.
 struct ScreenFields<'a> {
+    columns: &'a tantivy::schema::Schema,
     json: &'a HashMap<String, JsonMode>,
     ip: &'a [String],
     trigram: &'a [String],
@@ -781,20 +804,14 @@ fn screen_clause(
             }
             if let UserInputLeaf::Regex { field, pattern } = leaf.as_ref() {
                 match field.as_deref() {
-                    None => push_note(
-                        notes,
-                        format!(
-                            "the regex `/{pattern}/` names no field, so the clause was dropped; \
+                    None => notes.push(format!(
+                        "the regex `/{pattern}/` names no field, so the clause was dropped; \
                              a regex runs over one field's terms, `field:/{pattern}/`"
-                        ),
-                    ),
-                    Some(name) if fields.trigram.iter().any(|t| t == name) => push_note(
-                        notes,
-                        format!(
-                            "a trigram field holds windows of three characters, so a regex on \
+                    )),
+                    Some(name) if fields.trigram.iter().any(|t| t == name) => notes.push(format!(
+                        "a trigram field holds windows of three characters, so a regex on \
                              `{name}` could match one window only; the clause was dropped"
-                        ),
-                    ),
+                    )),
                     // A wide Unicode class built as written costs hundreds of milliseconds.
                     Some(_) => {
                         let widened = crate::term_regex::widen_classes(pattern);
@@ -811,25 +828,25 @@ fn screen_clause(
                 }
                 return None;
             }
-            let json = fields.json;
             let note = match leaf.as_ref() {
                 UserInputLeaf::Literal(literal) => literal
                     .field_name
                     .as_deref()
-                    .and_then(|field| json_path_note(field, json)),
+                    .and_then(|field| json_path_note(field, fields)),
                 UserInputLeaf::Set {
                     field: Some(field), ..
-                } => json_path_note(field, json),
+                } => json_path_note(field, fields),
                 UserInputLeaf::Range {
                     field: Some(field),
                     lower,
                     upper,
-                } => json_path_note(field, json).or_else(|| range_note(field, lower, upper, json)),
+                } => json_path_note(field, fields)
+                    .or_else(|| range_note(field, lower, upper, fields)),
                 _ => None,
             };
             match note {
                 Some(note) => {
-                    push_note(notes, note);
+                    notes.push(note);
                     None
                 }
                 None => match screen_trigram_leaf(*leaf, fields.trigram, notes) {
@@ -877,19 +894,16 @@ fn screen_trigram_leaf(
             let field = literal.field_name.as_deref().unwrap_or_default();
             if literal.prefix || literal.phrase.contains('*') {
                 let text = literal.phrase.replace('*', "");
-                push_note(
-                    notes,
-                    format!(
-                        "a trigram field finds a value anywhere in its text, so the wildcard in \
+                notes.push(format!(
+                    "a trigram field finds a value anywhere in its text, so the wildcard in \
                          `{field}:{}{}` was dropped with its clause; write `{field}:\"{text}\"`",
-                        literal.phrase,
-                        if literal.prefix { "*" } else { "" },
-                    ),
-                );
+                    literal.phrase,
+                    if literal.prefix { "*" } else { "" },
+                ));
                 return Ok(None);
             }
             if literal.phrase.chars().count() < TRIGRAM_WIDTH {
-                push_note(notes, short(field, &literal.phrase));
+                notes.push(short(field, &literal.phrase));
                 return Ok(None);
             }
             Ok(Some(UserInputAst::Leaf(Box::new(UserInputLeaf::Literal(
@@ -902,30 +916,31 @@ fn screen_trigram_leaf(
                 .into_iter()
                 .partition(|value| value.chars().count() >= TRIGRAM_WIDTH);
             for value in &too_short {
-                push_note(notes, short(name, value));
+                notes.push(short(name, value));
             }
             Ok((!long.is_empty()).then(|| UserInputAst::Clause(alternatives(field, long))))
         }
         UserInputLeaf::Range { field, .. } if is_trigram(&field) => {
             let field = field.unwrap_or_default();
-            push_note(
-                notes,
-                format!(
-                    "a trigram field holds three-character windows of its text, not values to \
+            notes.push(format!(
+                "a trigram field holds three-character windows of its text, not values to \
                      compare, so the range on `{field}` was dropped; match a piece of the text \
                      instead, `{field}:\"...\"`"
-                ),
-            );
+            ));
             Ok(None)
         }
         other => Err(other),
     }
 }
 
-pub(crate) fn push_note(notes: &mut Vec<String>, note: String) {
-    if !notes.contains(&note) {
-        notes.push(note);
-    }
+/// `notes` with each said once, in order.
+fn once_each(notes: Vec<String>) -> Vec<String> {
+    let mut said = HashSet::new();
+    let first = notes.iter().map(|note| said.insert(note.as_str()));
+    let first: Vec<bool> = first.collect();
+    let kept = notes.into_iter().zip(first);
+    kept.filter_map(|(note, first)| first.then_some(note))
+        .collect()
 }
 
 /// An ip field's clauses, as the caller meant them. `None` when the leaf is dropped.
@@ -956,7 +971,7 @@ fn screen_ip_leaf(
                     // `prefix` only for a quoted one.
                     if literal.prefix || literal.phrase.ends_with('*') {
                         let prefix = literal.phrase.trim_end_matches('*');
-                        push_note(notes, ip_prefix_note(field, prefix));
+                        notes.push(ip_prefix_note(field, prefix));
                         return None;
                     }
                     match cidr_range(&literal.phrase) {
@@ -1019,6 +1034,16 @@ fn screen_ip_leaf(
                     lower,
                     UserInputBound::Inclusive("255.255.255.255".to_string()),
                 ),
+                // Below the first address, and above the last, there is none. Tantivy steps over an
+                // exclusive bound without a look at the end, and came out at the other.
+                (_, UserInputBound::Exclusive(end)) if is_address(&end, "::") => (
+                    UserInputBound::Inclusive("::1".to_string()),
+                    UserInputBound::Inclusive("::".to_string()),
+                ),
+                (UserInputBound::Exclusive(end), _) if is_address(&end, LAST_ADDRESS) => (
+                    UserInputBound::Inclusive("::1".to_string()),
+                    UserInputBound::Inclusive("::".to_string()),
+                ),
                 bounds => bounds,
             };
             leaf_ast(UserInputLeaf::Range {
@@ -1029,6 +1054,13 @@ fn screen_ip_leaf(
         }
         other => leaf_ast(other),
     }
+}
+
+const LAST_ADDRESS: &str = "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff";
+
+fn is_address(text: &str, address: &str) -> bool {
+    let read = |text: &str| text.trim().parse::<std::net::Ipv6Addr>().ok();
+    read(text).is_some_and(|written| Some(written) == read(address))
 }
 
 /// The first and last address of a CIDR block, `10.0.0.0/8` or `2001:db8::/32`, written as
@@ -1076,12 +1108,13 @@ fn ip_prefix_note(field: &str, prefix: &str) -> String {
     )
 }
 
-/// The json field `field` is a path inside, with its mode: `cells.unit` in `cells`.
-fn json_root<'a>(
-    field: &str,
-    json_fields: &'a HashMap<String, JsonMode>,
-) -> Option<(&'a str, JsonMode)> {
-    json_fields.iter().find_map(|(name, mode)| {
+/// The json field `field` is a path inside, with its mode: `cells.unit` in `cells`, unless the
+/// schema declares a `cells.unit` of its own.
+fn json_root<'a>(field: &str, fields: &ScreenFields<'a>) -> Option<(&'a str, JsonMode)> {
+    if fields.columns.get_field(field).is_ok() {
+        return None;
+    }
+    fields.json.iter().find_map(|(name, mode)| {
         field
             .strip_prefix(name.as_str())
             .is_some_and(|path| path.starts_with('.'))
@@ -1091,11 +1124,8 @@ fn json_root<'a>(
 
 /// When `field` is a path inside a json field that indexes no paths, why no clause on it can
 /// match. A json field with paths takes a value at a path.
-fn json_path_note(field: &str, json_fields: &HashMap<String, JsonMode>) -> Option<String> {
-    if json_fields.contains_key(field) {
-        return None;
-    }
-    match json_root(field, json_fields)? {
+fn json_path_note(field: &str, fields: &ScreenFields<'_>) -> Option<String> {
+    match json_root(field, fields)? {
         (name, JsonMode::Text) => Some(format!(
             "`{field}` is a path inside the json field `{name}`, which is indexed as the words \
              of its value, not by path; the clause was dropped. Match a value on the field \
@@ -1110,7 +1140,7 @@ fn range_note(
     field: &str,
     lower: &tantivy::query_grammar::UserInputBound,
     upper: &tantivy::query_grammar::UserInputBound,
-    json_fields: &HashMap<String, JsonMode>,
+    fields: &ScreenFields<'_>,
 ) -> Option<String> {
     use tantivy::query_grammar::UserInputBound;
     let open = |bound: &UserInputBound| matches!(bound, UserInputBound::Unbounded);
@@ -1129,7 +1159,7 @@ fn range_note(
              `year:[0 TO *]`, `tag:[\"\" TO *]` — or match an explicit value"
         ));
     }
-    if let Some(mode) = json_fields.get(field) {
+    if let Some(mode) = fields.json.get(field) {
         // The root holds the words of the whole value: nothing to compare.
         return Some(match mode {
             JsonMode::Text => format!(
@@ -1142,7 +1172,7 @@ fn range_note(
             ),
         });
     }
-    match json_root(field, json_fields)? {
+    match json_root(field, fields)? {
         (name, JsonMode::Paths) => Some(format!(
             "`{field}` is a path inside the json field `{name}`, which has no fast column, and a \
              range at a path runs only from one; the clause was dropped. Match a value at the \
@@ -1267,10 +1297,8 @@ pub(crate) fn describe_discarded_all(
     schema: &IndexSchema,
 ) -> Vec<String> {
     let from_schema = unresolvable_fields(query, schema);
-    let claimed = |field: &str| {
-        let field = field.replace('\\', "");
-        from_schema.iter().any(|(name, _)| *name == field)
-    };
+    let named: HashSet<&str> = from_schema.iter().map(|(name, _)| name.as_str()).collect();
+    let claimed = |field: &str| named.contains(field.replace('\\', "").as_str());
 
     // `field IN [a b]` is refused in the words a presence test gets, which sends a caller
     // looking for a `field:*` it never wrote. Said as what it is, with the fix, instead.
@@ -1297,22 +1325,16 @@ pub(crate) fn describe_discarded_all(
         {
             continue;
         }
-        let described = describe_discarded(err);
-        if !out.contains(&described) {
-            out.push(described);
-        }
+        out.push(describe_discarded(err));
     }
     for (field, issue) in from_schema {
-        let note = match issue {
+        out.push(match issue {
             FieldIssue::Unknown => unknown_field_note(&field),
             FieldIssue::NotIndexed => match schema.ghosts_of(&field).as_slice() {
                 [] => non_indexed_field_note(&field),
                 ghosts => ghost_source_note(&field, ghosts),
             },
-        };
-        if !out.contains(&note) {
-            out.push(note);
-        }
+        });
     }
     out
 }
@@ -1467,6 +1489,7 @@ pub(crate) fn unresolvable_fields(query: &str, schema: &IndexSchema) -> Vec<(Str
     }
 
     let mut found: Vec<(String, FieldIssue)> = Vec::new();
+    let mut seen = HashSet::new();
 
     for reference in field_references(query) {
         let name = reference.name;
@@ -1491,7 +1514,7 @@ pub(crate) fn unresolvable_fields(query: &str, schema: &IndexSchema) -> Vec<(Str
             None => FieldIssue::Unknown,
         };
 
-        if !found.iter().any(|(seen, _)| *seen == name) {
+        if seen.insert(name.clone()) {
             found.push((name.into_owned(), issue));
         }
     }
@@ -1534,10 +1557,12 @@ pub(crate) fn parse_exact_id_query(query: &str, schema: &IndexSchema) -> Option<
     let field_part = query[..colon].trim();
     let value_part = query[colon + 1..].trim();
 
-    // A range is the parser's, `id:>9000` naming no key, and so is a phrase in single quotes.
+    // A range is the parser's, `id:>9000` naming no key, and so are a set and a phrase in single
+    // quotes.
     if value_part.contains(QUERY_SYNTAX_IN_VALUE)
         || value_part.contains(char::is_whitespace)
         || value_part.starts_with(['>', '<', '[', '{', '\''])
+        || value_part.starts_with("IN[")
     {
         return None;
     }
@@ -1635,7 +1660,7 @@ pub(crate) fn single_token(
 /// analyzer discards cannot appear in an indexed term either, so stepping over it admits nothing.
 ///
 /// None when no candidate qualifies, leaving the clause for the caller to report.
-pub(crate) fn prefix_upper_bound(
+fn prefix_upper_bound(
     term: &str,
     analyzer: &mut tantivy::tokenizer::TextAnalyzer,
 ) -> Option<String> {
@@ -1660,6 +1685,23 @@ pub(crate) fn prefix_upper_bound(
         }
     }
     None
+}
+
+/// The terms starting with `prefix` as the range clause that finds them. A bound the grammar would
+/// not read as one word is quoted, for [`hold_quoted_ranges`] to take out: `app/[locale]/`.
+pub(crate) fn prefix_range(
+    prefix: &str,
+    analyzer: &mut tantivy::tokenizer::TextAnalyzer,
+) -> Option<String> {
+    let bound = |text: &str| {
+        let bare = !text.contains(|c: char| c.is_whitespace() || "\"'[]{}()\\".contains(c));
+        match bare {
+            true => text.to_string(),
+            false => format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\"")),
+        }
+    };
+    let upper = prefix_upper_bound(prefix, analyzer)?;
+    Some(format!("[{} TO {}}}", bound(prefix), bound(&upper)))
 }
 
 /// The term of a value that is a single-term prefix, `pre*`.
@@ -1875,7 +1917,7 @@ pub(crate) fn normalize_prefix_query(
 
         let term = single_term_prefix(value)?;
         noted.insert((Some(name.to_string()), format!("{term}*")));
-        match single_token(&mut analyzer, term) {
+        match single_token(&mut analyzer, &unescape_query_value(term)) {
             // Counted after analysis, in characters: what the range walks is terms.
             Some(lower) if min_prefix_length > 0 && lower.chars().count() < min_prefix_length => {
                 notes.push(short_prefix_note(
@@ -1885,13 +1927,13 @@ pub(crate) fn normalize_prefix_query(
                 ));
                 None
             }
-            Some(lower) => match prefix_upper_bound(&lower, &mut analyzer) {
-                Some(upper) => Some(format!("[{lower} TO {upper}}}")),
-                None => {
+            Some(lower) => {
+                let range = prefix_range(&lower, &mut analyzer);
+                if range.is_none() {
                     notes.push(unrewritable_prefix_note(name, value));
-                    None
                 }
-            },
+                range
+            }
             None => {
                 notes.push(unrewritable_prefix_note(name, value));
                 None
@@ -2072,8 +2114,8 @@ fn expand_unqualified_prefixes(
                 too_short = true;
                 continue;
             }
-            if let Some(upper) = prefix_upper_bound(&lower, analyzer) {
-                clauses.push(format!("{name}:[{lower} TO {upper}}}"));
+            if let Some(range) = prefix_range(&lower, analyzer) {
+                clauses.push(format!("{name}:{range}"));
             }
         }
 
@@ -2177,10 +2219,9 @@ mod held_range_tests {
             (held[1].lower.clone(), held[1].upper.clone()),
             (Bound::Inclusive(r#"a "b""#.to_string()), Bound::Unbounded)
         );
-        let prepared_text = held
-            .iter()
-            .fold(text, |text, h| text.replacen(&h.placeholder, &h.written, 1));
-        assert_eq!(prepared_text, query);
+        let held = held.iter().enumerate();
+        let held = held.map(|(at, range)| (held_name(at), range.written.as_str()));
+        assert_eq!(put_back(&text, held), query);
     }
 
     /// What is not a whole range is left to the parser as it was.
@@ -2201,7 +2242,14 @@ mod held_range_tests {
     #[test]
     fn a_range_on_the_id_is_not_a_key_lookup() {
         let schema = IndexSchema::default();
-        for query in ["id:>9000", "id:<=9000", "id:[1 TO 2]", "id:{9000 TO *}"] {
+        for query in [
+            "id:>9000",
+            "id:<=9000",
+            "id:[1 TO 2]",
+            "id:{9000 TO *}",
+            "id:IN[a b]",
+            "id:IN[a]",
+        ] {
             assert_eq!(parse_exact_id_query(query, &schema), None, "{query}");
         }
         assert!(parse_exact_id_query("id:9000", &schema).is_some());

@@ -26,7 +26,7 @@
 //! fields, and a clause on `id`.
 
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::{IpAddr, Ipv6Addr};
 use std::ops::Bound;
 
@@ -59,7 +59,8 @@ enum Test {
     /// A term, a phrase — with its slop — or a phrase whose last word is a prefix.
     Tokens {
         analyzer: TextAnalyzer,
-        terms: Vec<String>,
+        /// Each with its position in the phrase.
+        terms: Vec<(usize, String)>,
         slop: u32,
         prefix: bool,
         string_only: bool,
@@ -220,35 +221,47 @@ fn element_text(value: &JsonValue, string_only: bool) -> Option<std::borrow::Cow
     }
 }
 
-/// Whether `found` holds `terms` as a phrase: in order, each within `slop` positions of the one
-/// before, the last a prefix when `prefix` is set.
-fn holds_phrase(found: &[(usize, String)], terms: &[String], slop: u32, prefix: bool) -> bool {
-    let last = terms.len() - 1;
-    let is = |at: usize, text: &str| {
-        if prefix && at == last {
-            text.starts_with(terms[at].as_str())
-        } else {
-            text == terms[at]
-        }
-    };
-    found.iter().enumerate().any(|(start, (position, text))| {
-        if !is(0, text) {
+/// Whether `found` holds `terms` as a phrase of the index's: each at its place behind the first, the
+/// last a prefix when `prefix` is set, with `slop` positions in all to spend on being off it.
+///
+/// By place, since an analyzer may put several terms at one position, as `cjk` does a character and
+/// the pair it opens.
+fn holds_phrase(
+    found: &[(usize, String)],
+    terms: &[(usize, String)],
+    slop: u32,
+    prefix: bool,
+) -> bool {
+    // Where the phrase would start, going by the terms so far, and the least slop spent on it.
+    let mut starts: Option<BTreeMap<i64, u32>> = None;
+    for (at, (offset, term)) in terms.iter().enumerate() {
+        let prefix = prefix && at + 1 == terms.len();
+        let here: BTreeSet<i64> = found
+            .iter()
+            .filter(|(_, text)| text == term || prefix && text.starts_with(term.as_str()))
+            .map(|(position, _)| *position as i64 - *offset as i64)
+            .collect();
+        let next = match starts {
+            None => here.into_iter().map(|start| (start, 0)).collect(),
+            Some(before) => {
+                let mut next: BTreeMap<i64, u32> = BTreeMap::new();
+                for (start, spent) in before {
+                    let left = i64::from(slop - spent);
+                    for &other in here.range(start - left..=start + left) {
+                        let spent = spent + (other - start).unsigned_abs() as u32;
+                        let least = next.entry(other).or_insert(spent);
+                        *least = spent.min(*least);
+                    }
+                }
+                next
+            }
+        };
+        if next.is_empty() {
             return false;
         }
-        let mut previous = *position;
-        let mut next = start + 1;
-        for at in 1..terms.len() {
-            let reach = previous + 1 + slop as usize;
-            let Some(offset) = found[next..].iter().position(|(position, text)| {
-                *position > previous && *position <= reach && is(at, text)
-            }) else {
-                return false;
-            };
-            previous = found[next + offset].0;
-            next += offset + 1;
-        }
-        true
-    })
+        starts = Some(next);
+    }
+    true
 }
 
 impl Test {
@@ -264,7 +277,7 @@ impl Test {
                 let Some(text) = element_text(element, *string_only) else {
                     return false;
                 };
-                if let [term] = terms.as_slice() {
+                if let [(_, term)] = terms.as_slice() {
                     return any_token(analyzer, &text, |token| {
                         if *prefix {
                             token.starts_with(term.as_str())
@@ -273,11 +286,16 @@ impl Test {
                         }
                     });
                 }
-                // Most elements lack the first word, and finding that out allocates nothing.
-                if !any_token(analyzer, &text, |token| token == terms[0]) {
-                    return false;
-                }
-                let found = tokens(analyzer, &text);
+                // Only the phrase's own terms are kept, of which most elements hold none.
+                let mut found = Vec::new();
+                let last = &terms[terms.len() - 1].1;
+                analyzer.token_stream(&text).process(&mut |token| {
+                    if terms.iter().any(|(_, term)| *term == token.text)
+                        || *prefix && token.text.starts_with(last.as_str())
+                    {
+                        found.push((token.position, token.text.clone()));
+                    }
+                });
                 holds_phrase(&found, terms, *slop, *prefix)
             }
             Test::TokenRange {
@@ -478,14 +496,12 @@ fn token_bound(analyzer: &mut TextAnalyzer, bound: &UserInputBound) -> Option<Bo
 fn token_test(mut analyzer: TextAnalyzer, leaf: &UserInputLeaf, string_only: bool) -> Option<Test> {
     match leaf {
         UserInputLeaf::Literal(literal) => {
-            let terms: Vec<String> = tokens(&mut analyzer, &literal.phrase)
-                .into_iter()
-                .map(|(_, text)| text)
-                .collect();
+            let terms = tokens(&mut analyzer, &literal.phrase);
             (!terms.is_empty()).then_some(Test::Tokens {
                 analyzer,
                 terms,
-                slop: literal.slop,
+                // As many as the index counts to.
+                slop: literal.slop.min(u32::from(u8::MAX)),
                 prefix: literal.prefix,
                 string_only,
             })
@@ -564,19 +580,20 @@ mod tests {
             .collect()
     }
 
-    fn terms(words: &[&str]) -> Vec<String> {
-        words.iter().map(|word| word.to_string()).collect()
+    fn terms(words: &[&str]) -> Vec<(usize, String)> {
+        let words: Vec<_> = words.iter().copied().enumerate().collect();
+        found(&words)
     }
 
     #[test]
-    fn a_phrase_is_its_words_in_order_within_the_slop() {
+    fn a_phrase_is_its_words_in_their_places_within_the_slop() {
         let text = found(&[(0, "the"), (1, "quick"), (2, "brown"), (3, "fox")]);
         assert!(holds_phrase(&text, &terms(&["quick", "brown"]), 0, false));
         assert!(!holds_phrase(&text, &terms(&["quick", "fox"]), 0, false));
         assert!(holds_phrase(&text, &terms(&["quick", "fox"]), 1, false));
         assert!(
-            !holds_phrase(&text, &terms(&["fox", "quick"]), 3, false),
-            "in order"
+            !holds_phrase(&text, &terms(&["fox", "quick"]), 2, false),
+            "turned round, three places off"
         );
         assert!(
             holds_phrase(&text, &terms(&["brown", "fo"]), 0, true),
@@ -595,5 +612,64 @@ mod tests {
         let text = found(&[(0, "state"), (2, "art")]);
         assert!(!holds_phrase(&text, &terms(&["state", "art"]), 0, false));
         assert!(holds_phrase(&text, &terms(&["state", "art"]), 1, false));
+    }
+
+    /// An element is taken for a match when the index takes a document holding it for one, whatever
+    /// the analyzer makes of the text. `cjk` puts a character and the pair it opens in one place.
+    #[test]
+    fn a_phrase_is_found_where_the_index_finds_it() {
+        use tantivy::collector::Count;
+        use tantivy::query::QueryParser;
+        use tantivy::schema::{IndexRecordOption, Schema, TextFieldIndexing, TextOptions};
+
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut below = |n: usize| {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            (state.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 33) as usize % n
+        };
+        for (tokenizer, pieces) in [
+            ("default", ["a ", "b ", "c ", "a "]),
+            ("cjk", ["孔", "子", "孔", "a "]),
+        ] {
+            let text = |below: &mut dyn FnMut(usize) -> usize, least: usize| -> String {
+                let length = least + below(5);
+                (0..length).map(|_| pieces[below(4)]).collect()
+            };
+            for _ in 0..40 {
+                let indexing = TextFieldIndexing::default()
+                    .set_tokenizer(tokenizer)
+                    .set_index_option(IndexRecordOption::WithFreqsAndPositions);
+                let mut schema = Schema::builder();
+                let options = TextOptions::default().set_indexing_options(indexing);
+                let field = schema.add_text_field("w", options);
+                let index = tantivy::Index::create_in_ram(schema.build());
+                crate::analysis::register_tokenizers(&index);
+                let held = text(&mut below, 1);
+                let mut writer = index.writer_with_num_threads(1, 15_000_000).unwrap();
+                writer
+                    .add_document(tantivy::doc!(field => held.as_str()))
+                    .unwrap();
+                writer.commit().unwrap();
+                let searcher = index.reader().unwrap().searcher();
+                let parser = QueryParser::for_index(&index, vec![field]);
+                let mut analyzer = index.tokenizer_for_field(field).unwrap();
+                let words = super::tokens(&mut analyzer, &held);
+                for _ in 0..40 {
+                    let phrase = text(&mut below, 2);
+                    let terms = super::tokens(&mut analyzer, &phrase);
+                    // A slop shared by more than two terms is counted by the index only roughly.
+                    let slop = if terms.len() == 2 { below(4) as u32 } else { 0 };
+                    let query = parser.parse_query(&format!("\"{phrase}\"~{slop}")).unwrap();
+                    let wanted = searcher.search(&query, &Count).unwrap() == 1;
+                    assert_eq!(
+                        holds_phrase(&words, &terms, slop, false),
+                        wanted,
+                        "{tokenizer}: {phrase:?}~{slop} in {held:?}"
+                    );
+                }
+            }
+        }
     }
 }

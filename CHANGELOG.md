@@ -379,6 +379,20 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
 - **An exclusion in a group is an exclusion.** `rust AND (-tag:draft)`, `lang:en AND title:(NOT alpha)`
   and `title:(go OR NOT rust)` matched nothing for the group. `-tag:draft` alone no longer reports a
   dropped clause beside its right answer.
+- **Clauses at the edge of what they take find what they name:**
+  - A prefix holding a bracket, a quote or a `|` at its end: `path:app/[locale]/*`.
+  - `src:<::` and a range above the last ip address find nothing, where they found every address.
+  - A field declared with a dot in its name, beside a json field named like its first half, or answered
+    by a ghost with a dot in its name.
+  - `id:IN[a b]`, with no space, is a set, not the key `IN[a`.
+  - `grep` finds a text holding `İ`, or `Σ` at the end of a word.
+- **Sorted on text without a fast column, descending, a document without the field comes last.** It
+  came first, and took the place of documents that have it.
+- **A cut array leads with the element that matched on a `cjk` field too.** A phrase there was never
+  recognised in the element.
+- **MCP: a search narrowed to some default fields still says so when its answer was cut to size.** One
+  warning took the place of the other. The syntax reference no longer tells an agent to put a
+  backslash before `+`, `!` and `*`, which the grammar does not take: a value holding them is quoted.
 - **A query that cannot run is refused on a small index too.** A shard that holds nothing of an index
   answered no hits, and that counted as an answer beside the other shards' refusals: an index of a
   few documents gave `200`, no hits and the reason in `errors`, where a larger one gave `400`. The

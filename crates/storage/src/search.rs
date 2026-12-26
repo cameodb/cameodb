@@ -1501,15 +1501,16 @@ impl HybridStore {
                 })
                 .collect();
             ranked.sort_by(|(left_position, av, _), (right_position, bv, _)| {
+                // A document without the field comes last whichever way the sort goes, as it does
+                // where a column is sorted on.
                 let base = match (av, bv) {
-                    (Some(ax), Some(bx)) => ax.cmp(bx),
+                    (Some(ax), Some(bx)) => match order {
+                        SortOrder::Asc => ax.cmp(bx),
+                        SortOrder::Desc => bx.cmp(ax),
+                    },
                     (Some(_), None) => std::cmp::Ordering::Less,
                     (None, Some(_)) => std::cmp::Ordering::Greater,
                     (None, None) => std::cmp::Ordering::Equal,
-                };
-                let base = match order {
-                    SortOrder::Asc => base,
-                    SortOrder::Desc => base.reverse(),
                 };
                 base.then_with(|| left_position.cmp(right_position))
             });

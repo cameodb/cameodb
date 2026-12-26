@@ -474,8 +474,15 @@ pub const NOT_SUPPORTED: &[NotSupported] = &[
     },
 ];
 
-/// Characters the query grammar reserves. A literal one must be escaped with a backslash.
-pub const RESERVED_CHARACTERS: &str = "+ ^ ` : { } \" ' [ ] ( ) ! \\ * and space";
+/// Characters the query grammar reads in a bare value. A literal one is escaped with a backslash, or
+/// the value put in quotes; `*`, and a `+` or `-` a value starts with, only in quotes.
+pub const RESERVED_CHARACTERS: &str = "^ ` : { } \" ' [ ] ( ) \\ and space";
+
+/// What to do about [`RESERVED_CHARACTERS`], and about the ones a backslash does not help.
+const RESERVED_RULE: &str = "In a value outside quotes these are escaped with a backslash to be \
+     matched literally";
+const QUOTED_RULE: &str = "A value holding `*`, or starting with `+` or `-`, is written in double \
+     quotes, where only `\"` and `\\` are escaped";
 
 /// What a field marked `shadow` is, how it is queried, and how it comes back.
 ///
@@ -1143,7 +1150,7 @@ pub fn compact_reference() -> String {
          commas and a sort an `asc` or `desc`.\n",
     );
     out.push_str(&format!(
-        "\nEscape these to match them literally: {RESERVED_CHARACTERS}\n"
+        "\n{RESERVED_RULE}: {RESERVED_CHARACTERS}. {QUOTED_RULE}.\n"
     ));
     out.push_str(
         "\nCall `validate_query` with no arguments for the full reference including examples, \
@@ -1198,8 +1205,7 @@ pub fn markdown_reference() -> String {
         out.push_str(&format!("- {rule}\n"));
     }
     out.push_str(&format!(
-        "\nReserved characters, which must be escaped with a backslash to be matched \
-         literally: {RESERVED_CHARACTERS}\n"
+        "\n{RESERVED_RULE}: {RESERVED_CHARACTERS}. {QUOTED_RULE}.\n"
     ));
     out
 }

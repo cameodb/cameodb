@@ -24,7 +24,7 @@ use tantivy::schema::FieldType;
 
 use crate::QueryPolicy;
 use crate::ghost_fn::GhostFn;
-use crate::query::{TRIGRAM, TRIGRAM_WIDTH, prefix_upper_bound, rewrite_clauses, single_token};
+use crate::query::{TRIGRAM, TRIGRAM_WIDTH, prefix_range, rewrite_clauses, single_token};
 use crate::schema::{FieldDef, IndexSchema, TantivyFieldType};
 
 /// What the pass made of a query.
@@ -144,11 +144,12 @@ fn answering_ghost<'s>(
     }
 }
 
-/// `name` as a clause writes it: the characters the grammar reads in a field name escaped.
+/// `name` as a clause writes it: the characters the grammar reads in a field name escaped. Not a dot,
+/// which behind a `\` is part of a json field's key.
 fn written_field(name: &str) -> String {
     let mut out = String::with_capacity(name.len());
     for ch in name.chars() {
-        if ch.is_whitespace() || "\\.:()[]{}\"'^~*".contains(ch) {
+        if "\\:()[]{}\"'^*+!` ".contains(ch) {
             out.push('\\');
         }
         out.push(ch);
@@ -315,14 +316,9 @@ fn answer(
                     "this node expands a suffix of at least {min} {unit}; lengthen it"
                 ));
             }
-            let usable = |bound: &str| {
-                !bound.contains(|ch: char| ch.is_whitespace() || "\"[]{}()\\".contains(ch))
-            };
-            match prefix_upper_bound(&lower, &mut analyzer) {
-                Some(upper) if usable(&lower) && usable(&upper) => {
-                    Ok((written_field(target), format!("[{lower} TO {upper}}}")))
-                }
-                _ => dropped(format!(
+            match prefix_range(&lower, &mut analyzer) {
+                Some(range) => Ok((written_field(target), range)),
+                None => dropped(format!(
                     "'{suffix}' could not be written as a range on '{target}'"
                 )),
             }
@@ -352,6 +348,6 @@ mod tests {
     #[test]
     fn a_field_name_is_written_with_its_escapes() {
         assert_eq!(written_field("name_rev"), "name_rev");
-        assert_eq!(written_field("k8s.node rev"), "k8s\\.node\\ rev");
+        assert_eq!(written_field("k8s.node rev"), "k8s.node\\ rev");
     }
 }

@@ -97,12 +97,13 @@ fn cap_response_bytes(response: &mut JsonValue, max_bytes: usize) {
     if omitted > 0 {
         object.insert("_truncated".to_string(), JsonValue::Bool(true));
         object.insert("_omitted_hits".to_string(), JsonValue::from(omitted));
-        // The same key the zero-results advice uses, and they cannot both apply: a response
-        // with no hits has nothing to trim.
+        // Beside what the key says already, such as the default fields a search was narrowed to.
+        let said = object.get("_warning").and_then(JsonValue::as_str);
+        let said = said.map(|said| format!("{said} ")).unwrap_or_default();
         object.insert(
             "_warning".to_string(),
             JsonValue::String(format!(
-                "{omitted} of the hits for this query were left out: the full response would \
+                "{said}{omitted} of the hits for this query were left out: the full response would \
                  have exceeded the largest single message this node sends ({max_bytes} bytes). \
                  The ones returned are the highest ranked, in order. Narrow the query — add a \
                  field, a phrase or an `AND` clause — or ask for fewer fields with `return`, \
