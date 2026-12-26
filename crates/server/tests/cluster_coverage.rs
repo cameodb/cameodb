@@ -267,8 +267,7 @@ async fn a_cluster_search_accounts_for_every_shard() {
         assert_eq!(all["indexes"][0]["document_count"], DOCS, "{all}");
     }
 
-    // Over MCP an index is what a search of it reaches, whichever node is asked: one document of
-    // `buoys` is on one node alone, which the other said it could not find.
+    // One document of `buoys` is on one node alone.
     let (status, stored) = first
         .call(
             Method::PUT,
@@ -284,6 +283,23 @@ async fn a_cluster_search_accounts_for_every_shard() {
             .await;
         assert_eq!(status, 200, "{done}");
     }
+    // A search no node can run is refused through either. The node holding nothing of the index
+    // has nothing to refuse it with, and answered `200` with no hits (ROADMAP AA32).
+    let refused = [
+        json!({"query": "title:("}),
+        json!({"query": "*", "metrics": {"min": ["title"]}}),
+        json!({"query": "*", "grep": {"field": "title", "pattern": "("}}),
+    ];
+    for search in refused {
+        for node in [&first, &second] {
+            let (status, answer) = node
+                .call(Method::POST, "/api/buoys/search", search.clone())
+                .await;
+            assert_eq!(status, 400, "{search}: {answer}");
+        }
+    }
+    // Over MCP an index is what a search of it reaches, whichever node is asked: the one without
+    // the document said it could not find the index.
     for node in [&first, &second] {
         let tides = node
             .mcp_said("describe_index", json!({"index": "tides"}))

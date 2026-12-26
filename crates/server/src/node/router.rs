@@ -1158,6 +1158,7 @@ impl RouterActor {
         let mut searched = std::collections::BTreeSet::new();
         let mut stats = BroadcastStats::default();
         let mut blocks: Vec<NodeHits> = Vec::new();
+        let mut refusal = None;
 
         match local {
             Ok(mut val) => {
@@ -1201,6 +1202,9 @@ impl RouterActor {
                     error_count += 1;
                     warn!(error = %e, "Broadcast: remote search failed");
                     stats.coverage.peer_failed(node_id, shards, &e);
+                    if is_caller_error(&e) {
+                        refusal.get_or_insert(e);
+                    }
                 }
                 Err(elapsed) => {
                     error_count += 1;
@@ -1216,6 +1220,13 @@ impl RouterActor {
             return Err(OrchestratorError::Storage(StoreError::IndexNotFound(
                 index.to_string(),
             )));
+        }
+        // Nobody answered, and this node holds nothing of the index to refuse the search itself:
+        // the refusal of a node that holds it is the answer, as this node's own is above.
+        if blocks.is_empty()
+            && let Some(refusal) = refusal
+        {
+            return Err(refusal);
         }
         if error_count > 0 {
             self.broadcast_failures

@@ -333,6 +333,9 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
 
 ### Fixed
 
+- **On a cluster, a search that cannot run is refused through every node.** Asked through a node
+  that holds nothing of the index, a query that does not parse, a sort or a metric with no column
+  or a bad `grep` pattern was answered `200` with no hits. It is a `400`, as through the others.
 - **A first write that is refused creates no index.** A document refused by validation, or a bulk
   with every document refused, left an index holding only its key. Every field of the corrected
   write was then an addition to it: stored, listed, and never searchable. On a cluster, a write
