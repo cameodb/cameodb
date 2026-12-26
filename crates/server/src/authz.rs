@@ -17,6 +17,7 @@
 //!   rather than reusing it. The alternative is buffering the body of requests that were
 //!   never going to be served, which is the thing an unauthenticated flood wants.
 
+use std::net::IpAddr;
 use std::sync::Arc;
 
 use axum::{
@@ -668,6 +669,56 @@ fn note_unauthenticated_refusal() -> Option<u64> {
     should_log_refusal(count).then_some(count)
 }
 
+/// A request as the gate sees it: what it asks, and the rule of the route table it falls under.
+struct Asked<'a> {
+    method: &'a str,
+    path: &'a str,
+    /// `None` when no route claims it.
+    route: Option<Classified<'a>>,
+}
+
+impl<'a> Asked<'a> {
+    fn new(method: &'a str, path: &'a str) -> Self {
+        Self {
+            method,
+            path,
+            route: classify(method, path),
+        }
+    }
+
+    fn access(&self) -> Option<Access> {
+        self.route.as_ref().map(|route| route.access)
+    }
+
+    fn index(&self) -> Option<&'a str> {
+        self.route.as_ref().and_then(|route| route.index)
+    }
+
+    /// Write the request's one audit record, as `outcome` completes it: on its own, or counted
+    /// with the others of its kind (see [`rollup_name`]). `admitted` is whether the gate let the
+    /// request through.
+    fn audit(
+        &self,
+        sink: &AuditSink,
+        identity: Identity,
+        peer: Option<IpAddr>,
+        admitted: bool,
+        outcome: impl FnOnce(AuditRecord) -> AuditRecord,
+    ) {
+        let event = rollup_name(self.access(), admitted, identity.key_id.is_some());
+        let record = outcome(
+            AuditRecord::http(self.method, self.path)
+                .with_identity(identity.key_id, identity.label, identity.role)
+                .with_peer(peer.map(|ip| ip.to_string()))
+                .with_index(self.index().map(str::to_string)),
+        );
+        match event {
+            Some(event) => sink.record_rolled(record.with_event(event)),
+            None => sink.record(record),
+        }
+    }
+}
+
 /// What the gate admitted: the caller, and the OAuth client acting for them, if one is.
 struct Admitted {
     authz: Authz,
@@ -684,17 +735,17 @@ fn decide(
     path: &str,
     headers: &HeaderMap,
 ) -> Result<Authz, Refusal> {
-    decide_with(keyring, None, method, path, headers).map(|admitted| admitted.authz)
+    decide_with(keyring, None, &Asked::new(method, path), headers).map(|admitted| admitted.authz)
 }
 
 /// Decide a single request. Split out from the layer so it is testable without a server.
 fn decide_with(
     keyring: &KeyRing,
     oauth: Option<&crate::oauth::OAuth>,
-    method: &str,
-    path: &str,
+    asked: &Asked<'_>,
     headers: &HeaderMap,
 ) -> Result<Admitted, Refusal> {
+    let Asked { method, path, .. } = *asked;
     let admit = |authz: Authz| Admitted {
         authz,
         oauth_client: None,
@@ -703,12 +754,10 @@ fn decide_with(
         return Ok(admit(Authz::Disabled));
     }
 
-    let classified = classify(method, path);
-
     let Some(token) = bearer_token(headers) else {
         // Nothing presented. Public routes are answerable; everything else — including
         // paths that do not exist — is refused without revealing which is which.
-        return match classified.as_ref().map(|c| c.access) {
+        return match asked.access() {
             Some(Access::Public) => Ok(admit(Authz::Anonymous)),
             _ => {
                 if let Some(total) = note_unauthenticated_refusal() {
@@ -729,7 +778,7 @@ fn decide_with(
     let (entry, oauth_client) = if let Some(oauth) = oauth
         && token.starts_with(crate::oauth::ACCESS_PREFIX)
     {
-        if !matches!(classified.as_ref().map(|c| c.access), Some(Access::Mcp)) {
+        if asked.access() != Some(Access::Mcp) {
             return Err(Refusal::invalid_token(
                 "an OAuth token is accepted on /mcp only; this endpoint takes an API key",
             ));
@@ -782,14 +831,10 @@ fn decide_with(
 
     // Authenticated. An unclassified path now falls through to the router, which answers
     // 404 — the caller has earned an honest answer about what exists.
-    let Some(classified) = classified else {
-        return Ok(admit(entry));
-    };
-
-    let required = match classified.access {
-        Access::Public => return Ok(admit(entry)),
-        Access::Needs(capability) => capability,
-        Access::Mcp => Capability::Read,
+    let required = match asked.access() {
+        None | Some(Access::Public) => return Ok(admit(entry)),
+        Some(Access::Needs(capability)) => capability,
+        Some(Access::Mcp) => Capability::Read,
     };
 
     if !entry.has(required) {
@@ -806,7 +851,7 @@ fn decide_with(
         .by(&entry));
     }
 
-    if let Some(index) = classified.index
+    if let Some(index) = asked.index()
         && !entry.allows_index(index)
     {
         // Named access gets an honest answer. Enumeration does not — `/_indexes` filters
@@ -828,7 +873,7 @@ fn decide_with(
     // debugging a key needs to know which one they got. Folding them into one check would
     // also mean a key with no overrides — nearly all of them — paying for a lookup it never
     // needs.
-    if let Some(index) = classified.index
+    if let Some(index) = asked.index()
         && !entry.has_on(required, index)
     {
         if entry.shared_only(index) {
@@ -872,169 +917,125 @@ fn decide_with(
 /// headers; outside the rest so a flood of unauthenticated requests takes no concurrency
 /// permit and has no body buffered on its behalf.
 pub async fn authorize(State(gate): State<GateState>, mut req: Request, next: Next) -> Response {
-    let method = req.method().as_str().to_string();
-    let path = req.uri().path().to_string();
+    let (method, uri) = (req.method().clone(), req.uri().clone());
+    let asked = Asked::new(method.as_str(), uri.path());
     // Read off the socket, not off a header. `X-Forwarded-For` is written by the client, so
     // a caller who could set what the audit log says about them could also set it to
     // somebody else — behind a proxy this records the proxy, which is at least true. The same
     // reasoning decides the rate limiter's bucket for a caller with no key: a header-derived
     // address would let one client mint as many buckets as it liked.
-    //
-    // Read unconditionally now. It used to be gathered only when the audit trail was on, and
-    // the limiter needs it whether or not anything is being recorded — it is one extension
-    // lookup either way.
-    let peer_ip = req
+    let peer = req
         .extensions()
         .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
         .map(|info| info.0.ip());
-    let peer = gate
-        .audit
-        .is_enabled()
-        .then(|| peer_ip.map(|ip| ip.to_string()));
-    match decide_with(
+    let decided = decide_with(
         &gate.keyring.current(),
         gate.oauth.as_deref(),
-        &method,
-        &path,
+        &asked,
         req.headers(),
-    ) {
-        Ok(Admitted {
-            authz,
-            oauth_client,
-        }) => {
-            // Off at the default level, and the first thing worth turning on when an
-            // operator asks who called what. The `key_id` is the whole point of minting one:
-            // it ties a request to a key without the key appearing anywhere.
-            debug!(
-                key_id = ?authz.key_id(), oauth_client = ?oauth_client, %method, %path,
-                "auth: authorized"
-            );
-            let classified = classify(&method, &path);
-            // Every request that reaches a handler carries its identity, including the
-            // anonymous and auth-disabled cases. A handler asking "who is this?" always gets
-            // an answer, so none of them has to guess what a missing extension means.
-            //
-            // MCP needs the same identity behind a trait the mcp crate owns, since it cannot
-            // see this one. Allocated only for the routes that can use it.
-            if matches!(classified.as_ref().map(|c| c.access), Some(Access::Mcp)) {
-                let handle: McpAuthzRef = Arc::new(McpCaller {
-                    authz: authz.clone(),
-                    peer: peer_ip,
-                    read_only: oauth_client.is_some(),
-                });
-                req.extensions_mut().insert(handle);
-            }
-            let identity = authz.identity();
-            let index = classified
-                .as_ref()
-                .and_then(|c| c.index)
-                .map(str::to_string);
-            let access = classified.map(|c| c.access);
+    );
+    let Admitted {
+        authz,
+        oauth_client,
+    } = match decided {
+        Ok(admitted) => admitted,
+        Err(refusal) => return refuse(&gate, &asked, peer, refusal),
+    };
+    // Off at the default level, and the first thing worth turning on when an operator asks who
+    // called what. The `key_id` is the whole point of minting one: it ties a request to a key
+    // without the key appearing anywhere.
+    debug!(
+        key_id = ?authz.key_id(), oauth_client = ?oauth_client, method = asked.method,
+        path = asked.path, "auth: authorized"
+    );
+    let identity = authz.identity();
 
-            // One shared validator on every path that carries an `{index}` segment.
-            // `PUT /_config` always had this check; now so does every write, search, and
-            // admin route — a name with a space or a semicolon used to pass the auth layer
-            // and reach the engine, which only blocked traversal.
-            if let Some(ref name) = index
-                && let Err(err) = validate_index_name(name)
-            {
-                let response = err.into_response();
-                if gate.audit.is_enabled() {
-                    let identified = identity.key_id.is_some();
-                    let record = AuditRecord::http(&method, &path)
-                        .with_identity(identity.key_id, identity.label, identity.role)
-                        .with_peer(peer.flatten())
-                        .with_index(index.clone())
-                        .allowed(response.status().as_u16());
-                    match rollup_name(access, true, identified) {
-                        Some(event) => gate.audit.record_rolled(record.with_event(event)),
-                        None => gate.audit.record(record),
-                    }
-                }
-                return response;
-            }
-
-            // Who the rate limiter charges, settled in the one place that can see both the
-            // key and the socket. A handler asking for it gets a decision rather than two
-            // half-answers it would have to combine identically on every route.
-            req.extensions_mut()
-                .insert(Caller::of(authz.key_id(), peer_ip));
-            req.extensions_mut().insert(authz);
-
-            let response = next.run(req).await;
-
-            // *After* the handler, so the record carries what actually happened rather than
-            // only what was permitted. A 200 and a 500 on the same authorized route are
-            // different facts, and only one of them means the caller got the data.
-            if gate.audit.is_enabled() {
-                let status = response.status().as_u16();
-                let record = AuditRecord::http(&method, &path)
-                    .with_identity(identity.key_id, identity.label, identity.role)
-                    .with_peer(peer.flatten())
-                    .with_index(index)
-                    // A handler that knows more than the route does — the query text of a
-                    // search — leaves it on the response for exactly this.
-                    .with_query(
-                        response
-                            .extensions()
-                            .get::<AuditedQuery>()
-                            .map(|q| q.0.clone()),
-                    );
-                // Still rolled up as its route is: a key spending its write allowance is a
-                // flood of 429s, and a rolled bucket is keyed by outcome, so the refusals are
-                // counted apart from the writes that landed.
-                let record = match response.extensions().get::<AuditedRefusal>() {
-                    Some(refusal) => record.denied(status, refusal.0.clone()),
-                    None => record.allowed(status),
-                };
-                match rollup_name(access, true, true) {
-                    Some(event) => gate.audit.record_rolled(record.with_event(event)),
-                    None => gate.audit.record(record),
-                }
-            }
-            response
+    // One shared validator on every path that carries an `{index}` segment. `PUT /_config`
+    // always had this check; now so does every write, search, and admin route — a name with a
+    // space or a semicolon used to pass the auth layer and reach the engine, which only blocked
+    // traversal.
+    if let Some(name) = asked.index()
+        && let Err(err) = validate_index_name(name)
+    {
+        let response = err.into_response();
+        if gate.audit.is_enabled() {
+            let status = response.status().as_u16();
+            asked.audit(&gate.audit, identity, peer, true, |record| {
+                record.allowed(status)
+            });
         }
-        Err(refusal) => {
-            // On `/mcp` of a node that issues tokens, the challenge says where to get one. Not
-            // elsewhere: a REST caller sent to the OAuth flow would get a token REST refuses.
-            let resource_metadata = gate
-                .oauth
-                .as_ref()
-                .filter(|_| {
-                    refusal.status == StatusCode::UNAUTHORIZED
-                        && matches!(
-                            classify(&method, &path).map(|c| c.access),
-                            Some(Access::Mcp)
-                        )
-                })
-                .map(|oauth| oauth.resource_metadata_url());
-            let invalid_token = refusal.invalid_token;
-            if gate.audit.is_enabled() {
-                let identity = refusal.identity.clone().unwrap_or_default();
-                let identified = identity.key_id.is_some();
-                let index = classify(&method, &path)
-                    .and_then(|c| c.index)
-                    .map(str::to_string);
-                let record = AuditRecord::http(&method, &path)
-                    .with_identity(identity.key_id, identity.label, identity.role)
-                    .with_peer(peer.flatten())
-                    .with_index(index)
-                    .denied(refusal.status.as_u16(), refusal.message.clone());
-                match rollup_name(None, false, identified) {
-                    Some(event) => gate.audit.record_rolled(record.with_event(event)),
-                    None => gate.audit.record(record),
-                }
-            }
-            let mut response = refusal.into_response();
-            if let Some(url) = resource_metadata {
-                response.headers_mut().insert(
-                    header::WWW_AUTHENTICATE,
-                    challenge(invalid_token, Some(&url)),
-                );
-            }
-            response
-        }
+        return response;
     }
+
+    // Every request that reaches a handler carries its identity, including the anonymous and
+    // auth-disabled cases. A handler asking "who is this?" always gets an answer, so none of
+    // them has to guess what a missing extension means.
+    //
+    // MCP needs the same identity behind a trait the mcp crate owns, since it cannot see this
+    // one. Allocated only for the routes that can use it.
+    if asked.access() == Some(Access::Mcp) {
+        let handle: McpAuthzRef = Arc::new(McpCaller {
+            authz: authz.clone(),
+            peer,
+            read_only: oauth_client.is_some(),
+        });
+        req.extensions_mut().insert(handle);
+    }
+    // Who the rate limiter charges, settled in the one place that can see both the key and the
+    // socket. A handler asking for it gets a decision rather than two half-answers it would have
+    // to combine identically on every route.
+    req.extensions_mut()
+        .insert(Caller::of(authz.key_id(), peer));
+    req.extensions_mut().insert(authz);
+
+    let response = next.run(req).await;
+
+    // *After* the handler, so the record carries what actually happened rather than only what
+    // was permitted. A 200 and a 500 on the same authorized route are different facts, and only
+    // one of them means the caller got the data.
+    if gate.audit.is_enabled() {
+        let status = response.status().as_u16();
+        asked.audit(&gate.audit, identity, peer, true, |record| {
+            // A handler that knows more than the route does — the query text of a search —
+            // leaves it on the response for exactly this.
+            let query = response.extensions().get::<AuditedQuery>();
+            let record = record.with_query(query.map(|query| query.0.clone()));
+            // Still rolled up as its route is: a key spending its write allowance is a flood of
+            // 429s, and a rolled bucket is keyed by outcome, so the refusals are counted apart
+            // from the writes that landed.
+            match response.extensions().get::<AuditedRefusal>() {
+                Some(refusal) => record.denied(status, refusal.0.clone()),
+                None => record.allowed(status),
+            }
+        });
+    }
+    response
+}
+
+/// Answer a request the gate turned away, and leave its audit record.
+fn refuse(gate: &GateState, asked: &Asked<'_>, peer: Option<IpAddr>, refusal: Refusal) -> Response {
+    if gate.audit.is_enabled() {
+        let identity = refusal.identity.clone().unwrap_or_default();
+        asked.audit(&gate.audit, identity, peer, false, |record| {
+            record.denied(refusal.status.as_u16(), refusal.message.clone())
+        });
+    }
+    // On `/mcp` of a node that issues tokens, the challenge says where to get one. Not
+    // elsewhere: a REST caller sent to the OAuth flow would get a token REST refuses.
+    let metadata = gate
+        .oauth
+        .as_ref()
+        .filter(|_| {
+            refusal.status == StatusCode::UNAUTHORIZED && asked.access() == Some(Access::Mcp)
+        })
+        .map(|oauth| challenge(refusal.invalid_token, Some(&oauth.resource_metadata_url())));
+    let mut response = refusal.into_response();
+    if let Some(challenge) = metadata {
+        response
+            .headers_mut()
+            .insert(header::WWW_AUTHENTICATE, challenge);
+    }
+    response
 }
 
 /// A search's query text, left on the response by the handler that parsed it.
@@ -2552,28 +2553,37 @@ mod tests {
         let entry = ring.authenticate(key.expose()).unwrap();
         let token = oauth.access_token_for_test(&entry);
 
-        let admitted = decide_with(&ring, Some(&oauth), "POST", "/mcp", &bearer(&token))
-            .unwrap_or_else(|r| panic!("refused: {}", r.message));
+        let admitted = decide_with(
+            &ring,
+            Some(&oauth),
+            &Asked::new("POST", "/mcp"),
+            &bearer(&token),
+        )
+        .unwrap_or_else(|r| panic!("refused: {}", r.message));
         assert!(admitted.oauth_client.is_some());
         assert_eq!(admitted.authz.key_id(), Some(key.digest().key_id()));
 
         // REST takes keys: the token's audience is /mcp.
-        let refused = decide_with(&ring, Some(&oauth), "GET", "/_indexes", &bearer(&token))
-            .err()
-            .unwrap();
+        let refused = decide_with(
+            &ring,
+            Some(&oauth),
+            &Asked::new("GET", "/_indexes"),
+            &bearer(&token),
+        )
+        .err()
+        .unwrap();
         assert_eq!(refused.status, StatusCode::UNAUTHORIZED);
         assert!(refused.invalid_token);
 
         // A node that issues no tokens does not recognise one.
-        assert!(decide_with(&ring, None, "POST", "/mcp", &bearer(&token)).is_err());
+        assert!(decide_with(&ring, None, &Asked::new("POST", "/mcp"), &bearer(&token)).is_err());
 
         // The key gone from the ring takes the token with it.
         let (_, other) = key_for(Role::Reader, None);
         let refused = decide_with(
             &self::ring(vec![other]),
             Some(&oauth),
-            "POST",
-            "/mcp",
+            &Asked::new("POST", "/mcp"),
             &bearer(&token),
         )
         .err()
@@ -2657,7 +2667,12 @@ mod tests {
         let oauth = crate::oauth::OAuth::for_test("https://db.example.com");
         let via_token = |key: &ApiKey| {
             let token = oauth.access_token_for_test(&ring.authenticate(key.expose()).unwrap());
-            decide_with(&ring, Some(&oauth), "POST", "/mcp", &bearer(&token))
+            decide_with(
+                &ring,
+                Some(&oauth),
+                &Asked::new("POST", "/mcp"),
+                &bearer(&token),
+            )
         };
         assert!(via_token(&live).is_ok());
         assert_eq!(
