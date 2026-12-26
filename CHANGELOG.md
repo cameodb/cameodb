@@ -358,6 +358,15 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
   - **A date is read with a space after its colon, in single quotes and with a boost**:
     `created: 2024-06-15` and `created:2024-06-15^2` were dropped as invalid.
   - `path:/a OR path:/b`, two paths that need quotes, is reported as two dropped clauses, not one.
+  - **What stands in quotes is looked for as it is written.** A line break, a tab, a wide space or a
+    space of any other kind became a plain space inside a quoted value, so `tag:"山田　太郎"` found
+    `山田 太郎`, and a delete by query deleted it. Two spaces became one when `limit 5` or another
+    inline modifier followed the value. A set takes a value holding a space first in its list, and
+    a date set a quoted time: `created: IN ["2024-06-15 12:00:00"]`.
+  - **A value means the same inside `field:( … )` as after `field:`.** `label:(>"S")`,
+    `title:(pre* OR other)`, `created:(2024-06-15)`, `path:(/usr/lib)` and a leading wildcard were
+    read by other rules there, and found nothing or the wrong documents.
+  - **A quoted `"*"` as the bound of a range is refused, not read as no bound.**
 - **A query that cannot run is refused on a small index too.** A shard that holds nothing of an index
   answered no hits, and that counted as an answer beside the other shards' refusals: an index of a
   few documents gave `200`, no hits and the reason in `errors`, where a larger one gave `400`. The

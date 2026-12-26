@@ -61,6 +61,7 @@ fn store_with_policy(temp: &TempDir, index: &str, policy: storage::QueryPolicy) 
     let mut fields = HashMap::new();
     fields.insert("title".into(), field(TantivyFieldType::Text));
     fields.insert("tag".into(), field(TantivyFieldType::String));
+    fields.insert("meta".into(), field(TantivyFieldType::Json));
 
     let schema = IndexSchema {
         fields,
@@ -344,8 +345,8 @@ fn a_wildcard_the_grammar_would_ignore_is_reported() {
         ("qui*", "enable expand_unqualified_prefix"),
         // An inner wildcard has no rewrite at all.
         ("title:q*ck", "only a trailing '*'"),
-        // Inside a field group the rewrite does not reach.
-        ("title:(qui*)", "outside any group"),
+        // A path inside a json field has no prefix rewrite.
+        ("meta.unit:qui*", "not inside a json one"),
     ] {
         let found = notes(&store, "ignored", query);
         assert_eq!(found.len(), 1, "{query:?}: {found:?}");
@@ -433,9 +434,8 @@ fn the_unqualified_expansion_leaves_qualified_and_quoted_forms_alone() {
     let temp = TempDir::new().unwrap();
     let store = store_with_policy(&temp, "barealone", expanding(0));
 
-    // Inside `tag:( … )` the prefix is tag's. `tag` is raw, so it keeps the `*` and looks for
-    // the literal term `quid*`, which no document has; sent to the default fields instead it
-    // would find `quid` in title. Nothing back is the proof it stayed tag's.
+    // Inside `tag:( … )` the prefix is tag's, and no tag starts with it; sent to the default
+    // fields instead it would find `quid` in title. Nothing back is the proof it stayed tag's.
     let outcome = store
         .search_documents("barealone", "tag:(quid*)", 10, None)
         .unwrap();
@@ -444,10 +444,13 @@ fn the_unqualified_expansion_leaves_qualified_and_quoted_forms_alone() {
         "a group's prefix must not reach the default fields"
     );
 
-    // On a text field the group's prefix is still reported rather than expanded.
-    let found = notes(&store, "barealone", "title:(qui*)");
-    assert_eq!(found.len(), 1, "{found:?}");
-    assert!(found[0].contains("outside any group"), "{}", found[0]);
+    // It means there what it means outside the group.
+    assert_eq!(matched(&store, "barealone", "title:(qui*)"), ["d1", "d2"]);
+    assert_eq!(
+        matched(&store, "barealone", "title:(zeb* OR quic*)"),
+        ["d1", "d3"]
+    );
+    assert_eq!(matched(&store, "barealone", "tag:(zz* OR none)"), ["d3"]);
 
     assert_eq!(
         matched(&store, "barealone", "title:\"quick brown\"*"),

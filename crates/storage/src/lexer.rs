@@ -32,6 +32,9 @@ pub(crate) struct Operand {
     pub(crate) leaf: Leaf,
     /// The field name in front of the leaf's `:`, as written.
     pub(crate) name: Option<Range<usize>>,
+    /// The name of the field the leaf is asked of: its own, or that of the `field:( ... )` it stands
+    /// in.
+    pub(crate) field: Option<Range<usize>>,
     /// The leaf with its field name and its boost; of a group, only up to its `(`.
     pub(crate) span: Range<usize>,
     /// The leaf's value alone. Empty for a group.
@@ -48,7 +51,7 @@ pub(crate) enum Join {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Leaf {
     /// A `(`, or a `field:(`, now open.
-    Group { field: bool },
+    Group,
     /// The word `NOT` with something other than a space after it, which is a term.
     Not,
     /// A term, a prefix or a comparison; or nothing, where the grammar reads nothing.
@@ -70,12 +73,16 @@ pub(crate) struct Lexer<'a> {
     at: usize,
     /// Whether a value is read as the passes before the grammar take it: see [`Lexer::new`].
     as_meant: bool,
+    /// Per open group, the field asked of what stands in it.
+    groups: Vec<Option<Range<usize>>>,
+    /// Where the text stepped over is the caller's own: see [`Lexer::verbatim`].
+    verbatim: Vec<Range<usize>>,
 }
 
 impl<'a> Lexer<'a> {
     /// The pieces of a query as written, before the passes that prepare it for the grammar.
     ///
-    /// Three things are read here as those passes take them, not as the grammar would:
+    /// Four things are read here as those passes take them, not as the grammar would:
     ///
     /// - A tab or a line break parts words as a space does. The grammar has it in a field's name, and
     ///   sees no operator in front of it ([`crate::query::fold_line_breaks`]).
@@ -83,6 +90,8 @@ impl<'a> Lexer<'a> {
     ///   `/` ([`crate::term_regex::separate_path_values`]).
     /// - A range keeps its quoted bounds, which the grammar cannot read
     ///   ([`crate::query::quoted_range_at`]).
+    /// - A set's first element may stand apart from the `[`, where the grammar would read a phrase as
+    ///   words ([`crate::query::lay_out`]).
     pub(crate) fn new(query: &'a str) -> Self {
         Self {
             as_meant: true,
@@ -97,7 +106,18 @@ impl<'a> Lexer<'a> {
             text: query.as_bytes(),
             at: 0,
             as_meant: false,
+            groups: Vec::new(),
+            verbatim: Vec::new(),
         }
+    }
+
+    /// Where the query's text stands for itself, in order: each name, word, phrase and pattern. What
+    /// lies between is operators, brackets and space. A range or a set gives its bounds or elements,
+    /// but a bare bound only of a range the grammar reads.
+    pub(crate) fn verbatim(query: &'a str) -> Vec<Range<usize>> {
+        let mut lexer = Self::new(query);
+        lexer.by_ref().for_each(drop);
+        lexer.verbatim
     }
 
     fn peek(&self) -> Option<u8> {
@@ -154,11 +174,16 @@ impl<'a> Lexer<'a> {
             self.skip_space();
         }
         let leaf_start = self.at;
-        let name = self.after_field_name();
-        let (leaf, value) = self.leaf(name.as_ref().map(|&(_, value)| value));
+        let named = self.after_field_name();
+        let name = named.map(|(end, _)| leaf_start..end);
+        self.verbatim.extend(name.clone());
+        let group = self.groups.last().cloned().flatten();
+        let field = name.clone().or(group);
+        let (leaf, value) = self.leaf(named.map(|(_, value)| value), field.is_some());
         let value = value..self.at;
-        if !matches!(leaf, Leaf::Group { .. }) {
-            self.boost();
+        match leaf {
+            Leaf::Group => self.groups.push(field.clone()),
+            _ => self.boost(),
         }
         Operand {
             join,
@@ -166,21 +191,21 @@ impl<'a> Lexer<'a> {
             start,
             nots,
             leaf,
-            name: name.map(|(end, _)| leaf_start..end),
+            name,
+            field,
             span: leaf_start..self.at,
             value,
         }
     }
 
     /// The leaf that stands here and where its value starts, `named` being where that is when a
-    /// field name stands in front of it.
-    fn leaf(&mut self, named: Option<usize>) -> (Leaf, usize) {
+    /// field name stands in front of it, and `fielded` whether it is asked of a field.
+    fn leaf(&mut self, named: Option<usize>, fielded: bool) -> (Leaf, usize) {
         if let Some(value) = named {
             self.at = value;
         }
         if self.take(b"(") {
-            let field = named.is_some();
-            return (Leaf::Group { field }, self.at);
+            return (Leaf::Group, self.at);
         }
         let ends_star = |c: &u8| {
             c.is_ascii_whitespace()
@@ -196,7 +221,7 @@ impl<'a> Lexer<'a> {
         // A sign may stand apart from its value, and the value then names no field.
         self.skip_space();
         let start = self.at;
-        let leaf = self.value(named.is_some());
+        let leaf = self.value(fielded);
         if named.is_none() && &self.text[start..self.at] == b"NOT" {
             return (Leaf::Not, start);
         }
@@ -228,7 +253,7 @@ impl<'a> Lexer<'a> {
 
     /// A set, a range, a regex, a phrase or a word: told apart by how it starts, and by nothing
     /// that comes later.
-    fn value(&mut self, named: bool) -> Leaf {
+    fn value(&mut self, fielded: bool) -> Leaf {
         if self.text[self.at..].starts_with(b"IN") {
             let bracket = self.after_space(self.at + 2);
             if self.text.get(bracket) == Some(&b'[') {
@@ -237,7 +262,7 @@ impl<'a> Lexer<'a> {
                 return Leaf::Text;
             }
         }
-        if named && self.as_meant && self.value_as_meant() {
+        if fielded && self.as_meant && self.value_as_meant() {
             return Leaf::Text;
         }
         match self.peek() {
@@ -267,31 +292,48 @@ impl<'a> Lexer<'a> {
         let Some(rest) = self.query.get(self.at..) else {
             return false;
         };
-        let len = match self.peek() {
-            Some(b'/') => crate::term_regex::path_len(rest),
-            Some(b'[' | b'{' | b'<' | b'>') => {
-                crate::query::quoted_range_at(rest).map(|(_, _, len)| len)
+        match self.peek() {
+            Some(b'/') => {
+                let Some(len) = crate::term_regex::path_len(rest) else {
+                    return false;
+                };
+                self.verbatim.push(self.at..self.at + len);
+                self.at += len;
             }
-            _ => None,
-        };
-        self.at += len.unwrap_or(0);
-        len.is_some()
+            Some(b'[' | b'{' | b'<' | b'>') => {
+                let Some((_, _, len)) = crate::query::quoted_range_at(rest) else {
+                    return false;
+                };
+                let end = self.at + len;
+                while self.at < end {
+                    match self.peek() {
+                        Some(b'"') => self.quoted(b'"'),
+                        _ => self.at += 1,
+                    }
+                }
+            }
+            _ => return false,
+        }
+        true
     }
 
     /// Up to a space or one of `ends`, a `\` taking the character after it along.
     fn word(&mut self, ends: &[u8]) {
         self.skip_space();
+        let start = self.at;
         while let Some(c) = self.peek() {
             match c {
                 b'\\' => self.escaped(),
-                c if c.is_ascii_whitespace() || ends.contains(&c) => return,
+                c if c.is_ascii_whitespace() || ends.contains(&c) => break,
                 _ => self.at += 1,
             }
         }
+        self.verbatim.push(start..self.at);
     }
 
     /// To the quote that closes it, or to the end of the query.
     fn quoted(&mut self, quote: u8) {
+        let start = self.at;
         self.at += 1;
         while let Some(c) = self.peek() {
             match c {
@@ -299,11 +341,12 @@ impl<'a> Lexer<'a> {
                 c => {
                     self.at += 1;
                     if c == quote {
-                        return;
+                        break;
                     }
                 }
             }
         }
+        self.verbatim.push(start..self.at);
     }
 
     /// A `\` and the character after it, which may be the end.
@@ -360,8 +403,12 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    /// The elements of `IN [`, to its `]`. The first is a phrase only right after the bracket.
+    /// The elements of `IN [`, to its `]`. The grammar reads the first as a phrase only right after the
+    /// bracket.
     fn set(&mut self) {
+        if self.as_meant {
+            self.skip_space();
+        }
         loop {
             match self.peek() {
                 None => return,
@@ -378,15 +425,14 @@ impl<'a> Lexer<'a> {
 
     /// To the `/` that closes it, or to the end of the query. Only a `/` can be escaped.
     fn regex(&mut self) {
+        let start = self.at;
         self.at += 1;
-        while !self.take(b"/") {
-            if self.peek().is_none() {
-                return;
-            }
+        while self.peek().is_some() && !self.take(b"/") {
             if !self.take(b"\\/") {
                 self.at += 1;
             }
         }
+        self.verbatim.push(start..self.at);
     }
 }
 
@@ -398,6 +444,7 @@ impl Iterator for Lexer<'_> {
         let start = self.at;
         if self.peek()? == b')' {
             self.at += 1;
+            self.groups.pop();
             self.boost();
             return Some(Piece::Close { end: self.at });
         }
@@ -415,7 +462,8 @@ impl Iterator for Lexer<'_> {
 mod tests {
     use super::*;
 
-    /// Each operand as `join sign nots|name|value|leaf`, and a `)` for a group's end.
+    /// Each operand as `join sign nots|name|value|leaf`, the name in `( )` when it is its group's, and a
+    /// `)` for a group's end.
     fn pieces(lexer: Lexer<'_>) -> Vec<String> {
         let query = lexer.query;
         lexer
@@ -426,7 +474,11 @@ mod tests {
                     o.join.map_or(String::new(), |join| format!("{join:?} ")),
                     if o.signed { "±" } else { "" },
                     o.nots,
-                    o.name.map_or("", |name| &query[name]),
+                    match (o.name, o.field) {
+                        (Some(name), _) => query[name].to_string(),
+                        (None, Some(group)) => format!("({})", &query[group]),
+                        (None, None) => String::new(),
+                    },
                     &query[o.value],
                     o.leaf
                 ),
@@ -441,7 +493,7 @@ mod tests {
             [
                 "0||a|Word",
                 "And ±0|title|\"b c\"~2|Text",
-                "Or 1|||Group { field: false }",
+                "Or 1|||Group",
                 "0||d|Word",
                 ")"
             ]
@@ -450,9 +502,9 @@ mod tests {
             pieces(Lexer::new("k8s\\.node : x f:(don't 5\") f:*")),
             [
                 "0|k8s\\.node|x|Word",
-                "0|f||Group { field: true }",
-                "0||don't|Word",
-                "0||5\"|Word",
+                "0|f||Group",
+                "0|(f)|don't|Word",
+                "0|(f)|5\"|Word",
                 ")",
                 "0|f|*|Word"
             ]
@@ -487,9 +539,56 @@ mod tests {
                 &["0|f|>\"a b\"|Text"],
                 &["0|f|>\"a|Word", "0||b\"|Word"],
             ),
+            (
+                "f:(\"x\" g:(>\"a b\") /a)",
+                &[
+                    "0|f||Group",
+                    "0|(f)|\"x\"|Text",
+                    "0|g||Group",
+                    "0|(g)|>\"a b\"|Text",
+                    ")",
+                    "0|(f)|/a|Text",
+                    ")",
+                ],
+                &[
+                    "0|f||Group",
+                    "0|(f)|\"x\"|Text",
+                    "0|g||Group",
+                    "0|(g)|>\"a|Word",
+                    "0|(g)|b\"|Word",
+                    ")",
+                    "0|(f)|/a)|Text",
+                ],
+            ),
+            (
+                "f: IN [ \"a ] b\" ]",
+                &["0|f|IN [ \"a ] b\" ]|Text"],
+                &["0|f|IN [ \"a ]|Text", "0||b\"|Word", "0||]|Word"],
+            ),
         ] {
             assert_eq!(pieces(Lexer::new(query)), meant, "{query:?}");
             assert_eq!(pieces(Lexer::as_the_grammar(query)), grammar, "{query:?}");
+        }
+    }
+
+    /// What is the caller's own text: all but operators, brackets and the space between.
+    #[test]
+    fn names_words_phrases_and_patterns_are_verbatim() {
+        for (query, own) in [
+            ("a AND NOT f:b^2", &["a", "f", "b"][..]),
+            ("f:(\"a b\"~2 g:/x y/)", &["f", "\"a b\"", "g", "/x y/"]),
+            ("f: IN [ 'a b' c\\ d ]", &["f", "'a b'", "c\\ d"]),
+            ("f:[a TO b] g:/a/b", &["f", "a", "b", "g", "/a/b"]),
+            (
+                "f:[a TO \"b c\"] g:>=\"d e\"",
+                &["f", "\"b c\"", "g", "\"d e\""],
+            ),
+        ] {
+            let found: Vec<&str> = Lexer::verbatim(query)
+                .into_iter()
+                .map(|own| &query[own])
+                .collect();
+            assert_eq!(found, own, "{query:?}");
         }
     }
 }

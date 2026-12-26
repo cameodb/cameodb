@@ -581,11 +581,19 @@ curl -s -X POST http://localhost:9480/api/books/search \
 > Wildcards are reported too, since tantivy drops a `*` it cannot use without an error and
 > matches what is left: a prefix shorter than `[security.limits] min_prefix_length` (default 2),
 > a prefix that names no field (`pre*`, but only when `expand_unqualified_prefix` is turned off —
-> by default it searches the default fields), an inner wildcard (`pre*fix`), and a prefix inside a
-> field group (`title:(pre*)`). Each is matched as the literal term, and the note names the form
-> that works — `title:pre*`. A leading wildcard with no ghost to answer it (see *Leading
-> wildcards* below) is dropped, and its note names the ghost to declare. A quoted phrase prefix (`"big bad wo"*`) is tantivy's
-> own and is not reported.
+> by default it searches the default fields), an inner wildcard (`pre*fix`), and a prefix at a path
+> inside a json field (`cells.unit:pre*`). Each is matched as the literal term, and the note names
+> the form that works. A leading wildcard with no ghost to answer it (see *Leading wildcards*
+> below) is dropped, and its note names the ghost to declare. A quoted phrase prefix
+> (`"big bad wo"*`) is tantivy's own and is not reported.
+>
+> **Groups on a field:** inside `field:( … )` a value means what it means after `field:` — a
+> prefix, a leading wildcard, a date, a range, a facet or a path — so `title:(pre* OR other)` is
+> `title:pre* OR title:other`.
+>
+> **Quotes keep a value as it is written:** a space, a line break or any other whitespace inside
+> quotes is part of the value, in a phrase, a range bound (`label:>"S"`, `label:["a b" TO "a c"]`)
+> and a set element (`label: IN ["a  b" c]`). Outside quotes whitespace only separates clauses.
 >
 > **Keyword case:** `AND`, `OR`, `NOT`, `TO` and `IN` are keywords in uppercase only, and lowercase
 > is query text. `to` and `in` break the clause around them, so they surface as dropped clauses

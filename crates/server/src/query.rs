@@ -105,30 +105,32 @@ fn parse_field_list(tokens: &[&str]) -> Option<Vec<String>> {
 /// `min()` fail to a query term rather than silently measuring another field.
 fn parse_metric_clause(tokens: &[&str]) -> Option<(MetricSide, Vec<String>, usize)> {
     let first = tokens.first()?;
-    let (side, mut inner) = METRIC_CLAUSES.iter().find_map(|(opening, side)| {
-        first
-            .strip_prefix(opening)
-            .map(|rest| (*side, rest.to_string()))
-    })?;
+    let (side, mut part) = METRIC_CLAUSES
+        .iter()
+        .find_map(|(opening, side)| first.strip_prefix(opening).map(|rest| (*side, rest)))?;
     let mut taken = 1;
-    while !inner.ends_with(')') {
+    let mut names = Vec::new();
+    loop {
+        let (list, closes) = match part.strip_suffix(')') {
+            Some(list) => (list, true),
+            None => (part, false),
+        };
+        for name in list.split(',').filter(|name| !name.is_empty()) {
+            if !is_field_name(name) {
+                return None;
+            }
+            names.push(name.to_string());
+        }
+        if closes {
+            return (!names.is_empty()).then_some((side, names, taken));
+        }
         // The list continues only across a comma, never across a bare space.
-        if !inner.ends_with(',') {
+        if !part.ends_with(',') {
             return None;
         }
-        inner.push_str(tokens.get(taken)?);
+        part = tokens.get(taken)?;
         taken += 1;
     }
-    inner.pop();
-
-    let names: Vec<String> = inner
-        .split(',')
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-        .map(str::to_string)
-        .collect();
-    (names.iter().all(|name| is_field_name(name)) && !names.is_empty())
-        .then_some((side, names, taken))
 }
 
 /// What a run of inline modifiers set, and the query left in front of them.
@@ -158,10 +160,6 @@ pub(crate) struct QueryModifiers {
     /// the pattern holds no space — `\s` or `\x20` stand for one — and case is ignored unless
     /// the pattern opens with `(?-i)`.
     pub grep: Option<storage::grep::GrepSpec>,
-    /// `top N`: how many values each `values(field)` lists. Folded into `metrics` by
-    /// [`parse_query_keywords`], so a caller reads it there; kept apart while the run parses
-    /// because it may come before the clause it applies to.
-    pub top: Option<usize>,
 }
 
 /// `field:/pattern/` as the inline grep writes it.
@@ -175,111 +173,147 @@ fn parse_grep_clause(token: &str) -> Option<storage::grep::GrepSpec> {
     })
 }
 
-/// Parse `tokens` as an unbroken run of modifier clauses, in any order and at most one of each.
-///
-/// None unless every token belongs to a clause, which is what confines a keyword to a run that
-/// reaches the end of the query. The answer's `query` is left empty for the caller to fill.
-fn parse_modifier_run(tokens: &[&str]) -> Option<QueryModifiers> {
-    let mut run = QueryModifiers::default();
-    let mut idx = 0;
+/// One modifier clause of a run.
+enum Clause {
+    Limit(usize),
+    Offset(usize),
+    Sort(SortSpec),
+    Return(Vec<String>),
+    Array(usize),
+    Chars(usize),
+    Matches(bool),
+    Grep(storage::grep::GrepSpec),
+    Top(usize),
+    Metric(MetricSide, Vec<String>),
+}
 
-    while idx < tokens.len() {
-        match tokens[idx] {
-            "limit" if run.limit.is_none() => {
-                run.limit = Some(tokens.get(idx + 1)?.parse().ok()?);
-                idx += 2;
-            }
-            // Parsed as `usize`, so `offset -1` fails to parse and stays query text, the same
-            // way `limit -5` does.
-            "offset" if run.offset.is_none() => {
-                run.offset = Some(tokens.get(idx + 1)?.parse().ok()?);
-                idx += 2;
-            }
-            "grep" if run.grep.is_none() => {
-                run.grep = Some(parse_grep_clause(tokens.get(idx + 1)?)?);
-                idx += 2;
-            }
-            "array" if run.array.is_none() => {
-                run.array = Some(tokens.get(idx + 1)?.parse().ok()?);
-                idx += 2;
-            }
-            "chars" if run.chars.is_none() => {
-                run.chars = Some(tokens.get(idx + 1)?.parse().ok()?);
-                idx += 2;
-            }
-            // `on`/`off` or `true`/`false`; anything else leaves the run, and the words stay
-            // query text, as `limit many` does.
-            "matches" if run.matches.is_none() => {
-                run.matches = Some(match *tokens.get(idx + 1)? {
-                    "on" | "true" => true,
-                    "off" | "false" => false,
-                    _ => return None,
-                });
-                idx += 2;
-            }
-            "sort" if run.sort.is_none() => {
-                let spec_token = tokens.get(idx + 1)?;
-                let mut spec = parse_sort_spec(spec_token)?;
-                idx += 2;
-                // `sort seq asc` as well as `sort seq:asc`: the spaced order is how the recipes
-                // in schema descriptions are written and how a reader writes it back, and read
-                // as words it turned a sorted read of a record into an OR of three terms over the
-                // whole index. Only after a field with no order of its own, and only `asc` or
-                // `desc`, so `sort by date` stays query text.
-                if !spec_token.contains(':')
-                    && let Some(order) = tokens.get(idx).and_then(|token| {
-                        match token.to_ascii_lowercase().as_str() {
-                            "asc" => Some(SortOrder::Asc),
-                            "desc" => Some(SortOrder::Desc),
-                            _ => None,
-                        }
-                    })
-                {
-                    spec.order = order;
-                    idx += 1;
-                }
-                run.sort = Some(spec);
-            }
-            "return" if run.fields.is_none() => {
-                // The field list runs to the next clause, since only a clause can end it.
-                let end = tokens[idx + 1..]
-                    .iter()
-                    .position(|token| opens_modifier(token))
-                    .map_or(tokens.len(), |rel| idx + 1 + rel);
-                run.fields = Some(parse_field_list(&tokens[idx + 1..end])?);
-                idx = end;
-            }
-            "top" if run.top.is_none() => {
-                run.top = Some(tokens.get(idx + 1)?.parse().ok()?);
-                idx += 2;
-            }
-            token
-                if METRIC_CLAUSES
-                    .iter()
-                    .any(|(opening, _)| token.starts_with(opening)) =>
-            {
-                let (side, fields, taken) = parse_metric_clause(&tokens[idx..])?;
-                let spec = run.metrics.get_or_insert_with(MetricsSpec::default);
+/// The clauses that only a run holding both means something by: `top` cuts what `values` lists.
+const TOP: u16 = 1 << 8;
+const VALUES: u16 = 1 << 9;
+/// The clauses a run may hold more than once.
+const REPEATABLE: u16 = VALUES | 1 << 10;
+
+impl Clause {
+    /// A bit for its kind.
+    fn kind(&self) -> u16 {
+        match self {
+            Self::Limit(_) => 1,
+            Self::Offset(_) => 1 << 1,
+            Self::Sort(_) => 1 << 2,
+            Self::Return(_) => 1 << 3,
+            Self::Array(_) => 1 << 4,
+            Self::Chars(_) => 1 << 5,
+            Self::Matches(_) => 1 << 6,
+            Self::Grep(_) => 1 << 7,
+            Self::Top(_) => TOP,
+            Self::Metric(MetricSide::Values, _) => VALUES,
+            Self::Metric(..) => 1 << 10,
+        }
+    }
+
+    fn set(self, run: &mut QueryModifiers) {
+        match self {
+            Self::Limit(limit) => run.limit = Some(limit),
+            Self::Offset(offset) => run.offset = Some(offset),
+            Self::Sort(spec) => run.sort = Some(spec),
+            Self::Return(fields) => run.fields = Some(fields),
+            Self::Array(most) => run.array = Some(most),
+            Self::Chars(most) => run.chars = Some(most),
+            Self::Matches(on) => run.matches = Some(on),
+            Self::Grep(spec) => run.grep = Some(spec),
+            Self::Top(most) => run.metrics.get_or_insert_default().top = Some(most),
+            Self::Metric(side, fields) => {
+                let spec = run.metrics.get_or_insert_default();
                 match side {
                     MetricSide::Min => spec.min.extend(fields),
                     MetricSide::Max => spec.max.extend(fields),
                     MetricSide::Values => spec.values.extend(fields),
                 }
-                idx += taken;
             }
-            _ => return None,
         }
     }
+}
 
-    // `top` applies to `values`, and alone is not a clause: the words stay query text.
-    if let Some(top) = run.top {
-        let spec = run
-            .metrics
-            .as_mut()
-            .filter(|spec| !spec.values.is_empty())?;
-        spec.top = Some(top);
+/// The clause `tokens` open with, and how many of them it takes. A value of the wrong shape is no
+/// clause, and its words stay query text: `limit many`, `offset -1`, `sort by date`.
+fn parse_clause(tokens: &[&str]) -> Option<(Clause, usize)> {
+    let next = tokens.get(1).copied();
+    let count = || next?.parse().ok();
+    let clause = match *tokens.first()? {
+        "limit" => Clause::Limit(count()?),
+        "offset" => Clause::Offset(count()?),
+        "array" => Clause::Array(count()?),
+        "chars" => Clause::Chars(count()?),
+        "top" => Clause::Top(count()?),
+        "grep" => Clause::Grep(parse_grep_clause(next?)?),
+        "matches" => Clause::Matches(match next? {
+            "on" | "true" => true,
+            "off" | "false" => false,
+            _ => return None,
+        }),
+        "sort" => {
+            let mut spec = parse_sort_spec(next?)?;
+            // `sort seq asc` as well as `sort seq:asc`: the spaced order is how the recipes in
+            // schema descriptions are written and how a reader writes it back, and read as words it
+            // turned a sorted read of a record into an OR of three terms over the whole index. Only
+            // after a field with no order of its own, and only `asc` or `desc`, so `sort by date`
+            // stays query text.
+            let order = tokens
+                .get(2)
+                .filter(|_| !next.is_some_and(|field| field.contains(':')));
+            let order = order.and_then(|token| match token.to_ascii_lowercase().as_str() {
+                "asc" => Some(SortOrder::Asc),
+                "desc" => Some(SortOrder::Desc),
+                _ => None,
+            });
+            let taken = 2 + usize::from(order.is_some());
+            spec.order = order.unwrap_or(spec.order);
+            return Some((Clause::Sort(spec), taken));
+        }
+        "return" => {
+            // The field list runs to the next clause, since only a clause can end it.
+            let list = &tokens[1..];
+            let end = list.iter().position(|token| opens_modifier(token));
+            let list = &list[..end.unwrap_or(list.len())];
+            return Some((Clause::Return(parse_field_list(list)?), 1 + list.len()));
+        }
+        _ => {
+            let (side, fields, taken) = parse_metric_clause(tokens)?;
+            return Some((Clause::Metric(side, fields), taken));
+        }
+    };
+    Some((clause, 2))
+}
+
+/// Where the run of modifier clauses at the end of `tokens` starts: the earliest token from which
+/// clauses follow one another to the end, in any order and at most one of each but the metrics.
+/// Never the first token, since a run leaves a query in front of it.
+///
+/// Read from the end, so that each clause is read once however long the run.
+fn run_start(tokens: &[&str]) -> Option<usize> {
+    // The kinds of clause in the run from each token to the end, where there is one.
+    let mut runs: Vec<Option<u16>> = vec![None; tokens.len() + 1];
+    runs[tokens.len()] = Some(0);
+    let mut first = None;
+    for start in (1..tokens.len()).rev() {
+        if !opens_modifier(tokens[start]) {
+            continue;
+        }
+        let Some((clause, taken)) = parse_clause(&tokens[start..]) else {
+            continue;
+        };
+        let kind = clause.kind();
+        let Some(rest) = runs[start + taken].filter(|rest| rest & kind & !REPEATABLE == 0) else {
+            continue;
+        };
+        let run = rest | kind;
+        runs[start] = Some(run);
+        // `top` alone is no clause: the words stay query text.
+        if run & TOP == 0 || run & VALUES != 0 {
+            first = Some(start);
+        }
     }
-    Some(run)
+    first
 }
 
 /// Split a query from its trailing inline modifiers — `return`, `limit`, `offset`, `sort`,
@@ -288,28 +322,23 @@ fn parse_modifier_run(tokens: &[&str]) -> Option<QueryModifiers> {
 /// A keyword counts only where it opens a run of clauses that reaches the end of the query and
 /// leaves at least one token in front of it. Everything else is query text, so a keyword used as a
 /// word — `find tax return forms`, `sort by date`, `the offset of the margin` — stays in the
-/// query.
-///
+/// query. What stands before the run is the query as it was written.
 pub(crate) fn parse_query_keywords(query: &str) -> QueryModifiers {
     let tokens: Vec<&str> = query.split_whitespace().collect();
-
-    // Earliest start first, so `return a limit 5` is one run rather than a query ending in
-    // `return a`.
-    for start in 1..tokens.len() {
-        if opens_modifier(tokens[start])
-            && let Some(run) = parse_modifier_run(&tokens[start..])
-        {
-            return QueryModifiers {
-                query: tokens[..start].join(" "),
-                ..run
-            };
-        }
+    let mut modifiers = QueryModifiers::default();
+    let Some(start) = run_start(&tokens) else {
+        modifiers.query = query.to_string();
+        return modifiers;
+    };
+    // A token is a slice of the query, so its address says where in it the token stands.
+    let at = tokens[start].as_ptr() as usize - query.as_ptr() as usize;
+    modifiers.query = query[..at].trim().to_string();
+    let mut run = &tokens[start..];
+    while let Some((clause, taken)) = parse_clause(run) {
+        clause.set(&mut modifiers);
+        run = &run[taken..];
     }
-
-    QueryModifiers {
-        query: query.to_string(),
-        ..QueryModifiers::default()
-    }
+    modifiers
 }
 
 /// Cut every string in a search response's hits to `max` characters, in place. See
@@ -740,6 +769,52 @@ mod tests {
         ] {
             assert_no_modifiers(query);
         }
+    }
+
+    /// What stands before the run is not re-spaced: two spaces in a phrase are two.
+    #[test]
+    fn test_parse_query_keywords_leaves_the_query_as_written() {
+        for (query, text) in [
+            ("tag:\"a  b\" limit 5", "tag:\"a  b\""),
+            (
+                "tag:\"a\u{3000}b\"  \n OR x  limit 5",
+                "tag:\"a\u{3000}b\"  \n OR x",
+            ),
+            (" title:rust limit 5 ", "title:rust"),
+        ] {
+            let m = parse_query_keywords(query);
+            assert_eq!((m.query.as_str(), m.limit), (text, Some(5)), "{query:?}");
+        }
+    }
+
+    /// The run starts as early as it can, and a clause that comes twice starts it after the first.
+    #[test]
+    fn test_parse_query_keywords_starts_the_run_where_it_can() {
+        let m = parse_query_keywords("a limit 5 sort b limit 6");
+        assert_eq!((m.query.as_str(), m.limit), ("a limit 5", Some(6)));
+        assert_eq!(m.sort.map(|sort| sort.field), Some("b".to_string()));
+        let m = parse_query_keywords("a sort limit 5");
+        assert_eq!((m.query.as_str(), m.limit), ("a sort", Some(5)));
+        // `top` is a clause only beside a `values`.
+        assert_eq!(parse_query_keywords("a top 5 min(b)").query, "a top 5");
+        assert_no_modifiers("a top 5");
+    }
+
+    /// A long run costs one reading of it, whether or not it reaches the end. Read again from each
+    /// clause in turn, half a megabyte held a worker for a minute and more.
+    #[test]
+    fn test_parse_query_keywords_reads_a_long_run_once() {
+        let started = std::time::Instant::now();
+        for (clause, last) in [
+            ("min(a) ", "z"),
+            ("min(a, ", "z"),
+            ("min(a) ", "limit 1 limit 2"),
+            ("return a ", "z"),
+        ] {
+            parse_query_keywords(&format!("x {}{last}", clause.repeat(80_000)));
+        }
+        let elapsed = started.elapsed();
+        assert!(elapsed < std::time::Duration::from_secs(5), "{elapsed:?}");
     }
 
     #[test]

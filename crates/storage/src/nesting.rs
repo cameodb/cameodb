@@ -7,7 +7,9 @@
 //! What makes the count hard is where text stops being structure: see [`crate::lexer`]. The tests
 //! here hold the lexer to the grammar.
 
-use tantivy::query_grammar::{LenientError, UserInputAst, parse_query_lenient};
+use tantivy::query_grammar::{
+    LenientError, UserInputAst, UserInputBound, UserInputLeaf, parse_query_lenient,
+};
 
 use crate::StoreError;
 use crate::lexer::{Leaf, Lexer, Piece};
@@ -49,11 +51,84 @@ fn refuse_past(query: &str, limit: usize) -> Result<(), StoreError> {
 
 /// The one way to the grammar. A text too deep for the stack comes back empty instead of parsed;
 /// [`check_rewritten_depth`] is what tells the caller.
+///
+/// The grammar is not shown whitespace from outside ASCII. Where a set's element would start it can
+/// neither step over such a character nor take it, and tries again for ever, adding an error each
+/// time until the process is out of memory: `IN[\u{a0}` was enough. So a stand-in is parsed in its
+/// place, and what the grammar made of the text gets the character back.
 pub(crate) fn parse_lenient(text: &str) -> (UserInputAst, Vec<LenientError>) {
     if query_depth(text) > MAX_QUERY_DEPTH + REWRITE_LEVELS {
         return (UserInputAst::Clause(Vec::new()), Vec::new());
     }
-    parse_query_lenient(text)
+    if !text.contains(is_foreign_space) {
+        return parse_query_lenient(text);
+    }
+    let hidden: String = text
+        .chars()
+        .map(|c| match is_foreign_space(c) {
+            true => char::from_u32(STAND_INS + c as u32).unwrap_or(' '),
+            false => c,
+        })
+        .collect();
+    let (mut ast, errors) = parse_query_lenient(&hidden);
+    restore_space(&mut ast);
+    (ast, errors)
+}
+
+/// Whitespace the grammar does not step over.
+pub(crate) fn is_foreign_space(c: char) -> bool {
+    c.is_whitespace() && !matches!(c, ' ' | '\t' | '\n' | '\r')
+}
+
+/// Where the stand-ins for whitespace start: a plane left to private use.
+const STAND_INS: u32 = 0xF_0000;
+
+/// Put the whitespace [`parse_lenient`] hid back into everything the grammar read.
+fn restore_space(ast: &mut UserInputAst) {
+    let original = |c: char| {
+        let space = (c as u32)
+            .checked_sub(STAND_INS)
+            .and_then(char::from_u32)
+            .filter(|space| is_foreign_space(*space));
+        space.unwrap_or(c)
+    };
+    let restore = |text: &mut String| *text = text.chars().map(original).collect();
+    match ast {
+        UserInputAst::Clause(clauses) => {
+            clauses
+                .iter_mut()
+                .for_each(|(_, clause)| restore_space(clause));
+        }
+        UserInputAst::Boost(inner, _) => restore_space(inner),
+        UserInputAst::Leaf(leaf) => match leaf.as_mut() {
+            UserInputLeaf::Literal(literal) => {
+                literal.field_name.iter_mut().for_each(restore);
+                restore(&mut literal.phrase);
+            }
+            UserInputLeaf::All => {}
+            UserInputLeaf::Range {
+                field,
+                lower,
+                upper,
+            } => {
+                field.iter_mut().for_each(restore);
+                for bound in [lower, upper] {
+                    if let UserInputBound::Inclusive(text) | UserInputBound::Exclusive(text) = bound
+                    {
+                        restore(text);
+                    }
+                }
+            }
+            UserInputLeaf::Set { field, elements } => {
+                field.iter_mut().chain(elements).for_each(restore);
+            }
+            UserInputLeaf::Exists { field } => restore(field),
+            UserInputLeaf::Regex { field, pattern } => {
+                field.iter_mut().for_each(restore);
+                restore(pattern);
+            }
+        },
+    }
 }
 
 /// The deepest nesting in `query`, counted as [`MAX_QUERY_DEPTH`] describes.
@@ -80,7 +155,7 @@ pub(crate) fn query_depth(query: &str) -> usize {
         pending += operand.nots;
         deepest = deepest.max(depth + pending);
         match operand.leaf {
-            Leaf::Group { .. } => {
+            Leaf::Group => {
                 let added = 1 + pending;
                 groups.push(added);
                 depth += added;
@@ -97,6 +172,25 @@ pub(crate) fn query_depth(query: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Whitespace from outside ASCII comes through the grammar where the caller quoted it, and
+    /// nowhere holds it up.
+    #[test]
+    fn foreign_whitespace_is_read_and_never_loops() {
+        let (ast, _) = parse_lenient("f:\"a\u{3000}b\" g: IN [\"c\u{a0}d\" e] h:/x\u{2028}y/");
+        assert_eq!(
+            format!("{ast:?}"),
+            "(*\"f\":\"a\u{3000}b\" *\"g\": IN [\"c\u{a0}d\" \"e\"] *\"h\":/x\u{2028}y/)"
+        );
+        for query in [
+            "IN[\u{a0}",
+            "f: IN [\u{b}x",
+            "f: IN [a\u{2003}\u{3000}",
+            "\u{85}f:x",
+        ] {
+            parse_lenient(query);
+        }
+    }
 
     /// Groups nest by their parentheses, a `field:( ... )` group like any other.
     #[test]
