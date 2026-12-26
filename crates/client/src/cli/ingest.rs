@@ -2897,7 +2897,8 @@ fn fit_list(items: Vec<JsonValue>, shape: &ColumnShape) -> JsonValue {
 
 /// A JSON value as the value its field can hold: the conversions a CSV cell gets, for a source
 /// that writes `"12"` for a count, `"NA"` or `""` for none, or `"TRUE"` for a flag. A text field
-/// keeps the string it is given; a json, bytes or facet field takes the value as it is.
+/// keeps the string it is given; a json, bytes or facet field takes the value as it is; and a list
+/// that is empty in the source stays the empty list it is.
 pub(crate) fn fit_json(value: JsonValue, shape: &ColumnShape) -> JsonValue {
     use TantivyFieldType as T;
     let Some(field_type) = &shape.field_type else {
@@ -2929,7 +2930,7 @@ pub(crate) fn fit_json(value: JsonValue, shape: &ColumnShape) -> JsonValue {
             boolean_value(&number).map_or(number, JsonValue::Bool)
         }
         JsonValue::Bool(b) if text_field => JsonValue::String(b.to_string()),
-        JsonValue::Array(items) => fit_list(items, shape),
+        JsonValue::Array(items) if !items.is_empty() => fit_list(items, shape),
         other => other,
     }
 }

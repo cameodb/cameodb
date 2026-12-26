@@ -336,6 +336,8 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
 - **Pages of a search are slices of one order, whichever node of a cluster each is asked of.**
   Among documents that tie, on the sort field or on the score, each node put its own first. So a
   search paged through a load balancer repeated some documents and missed others.
+- **`cameodb client data load` keeps an empty list.** A `[]` in a JSON or NDJSON file was stored as
+  `null`.
 - **A query is read one way from end to end.** The passes that prepare a query found its phrases,
   names and values each by rules of their own, which were not the search grammar's. They share one
   reading now, the grammar's:

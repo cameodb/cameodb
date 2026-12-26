@@ -801,6 +801,9 @@ mod csv_cell_tests {
         );
         assert_eq!(fit_json(json!(""), &text), json!(""));
         assert_eq!(fit_json(json!(7), &text), json!("7"));
+        // An empty list is the source's own value; one with nothing the field can hold is none.
+        assert_eq!(fit_json(json!([]), &text), json!([]));
+        assert_eq!(fit_json(json!(["NA", ""]), &count), JsonValue::Null);
         let doc = typed(TantivyFieldType::Json);
         assert_eq!(fit_json(json!({"a": "1"}), &doc), json!({"a": "1"}));
     }
