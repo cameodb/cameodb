@@ -7,7 +7,7 @@
 #               seconds: a node that is down does not hold the exchange up (OB26)
 #   newcomer    node1 and node2 configured and holding documents, node3 started empty is
 #               refused: it stops with the reason, started again too, and the two keep their
-#               ring and every document (V1, AA17)
+#               ring and every document, and work on as if it had never been (V1, AA17, AA22)
 #   formation   nodes started together find each other and agree on one ring, one of them held
 #               up for seconds in the middle of it too (AA16, AA17); a node started before its
 #               seeds joins once they are up
@@ -329,6 +329,9 @@ CLUSTER_NODES="$MEMBERS" check_cmd "every document still found through every mem
 # there, and the old version stays where it was, still found by what it used to say.
 CLUSTER_NODES="$MEMBERS" check_cmd "every document rewritten: the new version found, never the old" \
     probe rewrite newcomer "$SURVIVORS"
+# A new index asks every member first. The refused node, gone, was asked as well, and no index was
+# created again until every member was restarted (AA22).
+CLUSTER_NODES="$MEMBERS" check_cmd "every member creates and deletes an index after it" probe probe 30
 compose down -t 5 > /dev/null 2>&1
 
 section "formation ($FORM_ROUNDS rounds, all $SIZE nodes started together)"

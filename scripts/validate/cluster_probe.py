@@ -11,7 +11,8 @@ show the evidence. Nodes come from CLUSTER_NODES, a comma-separated list of base
   storm <seconds> <writers> <deleters>     the actor-cycle load; prints METRIC lines
   probe <timeout>                          a fresh-index write and an index delete on every node
   seed <index> <count>                     write <count> documents, spread across the nodes
-  count <index> <count>                    every node finds exactly <count> of them
+  count <index> <count>                    every node finds exactly <count> of them, and names no
+                                           node or shard as missing from the answer
   stats                                    the swarm counters from each node's health body
   pings-clean                              no node has failed a liveness ping
   warm <index>                             a bulk batch through every node until each answers fast
@@ -425,23 +426,30 @@ def cmd_seed(index, count):
 
 def cmd_count(index, count):
     """Every document `seed` wrote is found through every node. A write is searchable at the index's
-    next commit, a few seconds away, so wait for it; one that is lost is still missing after that."""
+    next commit, a few seconds away, so wait for it; one that is lost is still missing after that.
+    The answer has to be whole too: a node the cluster refused, asked for its share still, was named
+    as failed in every search, with every document found (AA22)."""
     def found(node):
         status, _, body = call("POST", f"{node}/api/{index}/search",
                                {"query": "title:survivor", "limit": 1})
-        return status, body.get("total_hits") if isinstance(body, dict) else None
+        if not isinstance(body, dict):
+            return status, None, None
+        stats = body.get("stats", {})
+        absent = len(stats.get("nodes", {}).get("failed", [])) + stats.get("shards", {}).get("failed", 0)
+        return status, body.get("total_hits"), absent
 
     deadline = time.time() + 15
     while True:
         views = {node: found(node) for node in NODES}
-        ok = all(view == (200, count) for view in views.values())
+        ok = all(view == (200, count, 0) for view in views.values())
         if ok or time.time() >= deadline:
             break
         time.sleep(0.5)
-    for node, (status, hits) in views.items():
+    for node, (status, hits, absent) in views.items():
         lost = "" if (status, hits) == (200, count) else "   <-- lost"
-        print(f"  {node}: {status}, {hits} of {count} found{lost}")
-    print(f"every node finds all {count}" if ok else "a node is missing documents")
+        partial = f"   <-- {absent} nodes and shards missing from the answer" if absent else ""
+        print(f"  {node}: {status}, {hits} of {count} found{lost}{partial}")
+    print(f"every node finds all {count}" if ok else "a node is missing documents, or says its answer is partial")
     return 0 if ok else 1
 
 

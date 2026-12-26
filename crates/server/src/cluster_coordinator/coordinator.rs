@@ -452,13 +452,16 @@ impl ClusterCoordinator {
         self.tell_changed_gap();
     }
 
-    /// `nodes` as the other actors are told of them, each with the shards the map gives it.
+    /// `nodes` as the other actors are told of them, each with the shards the map gives it. Less
+    /// the nodes this one refused (V1), which are not of its cluster: asked still, one that had
+    /// gone failed every search's count of the nodes and every canvass for a new index (AA22).
     fn known_peers<'a>(&self, nodes: impl Iterator<Item = &'a NodeInfo>) -> Vec<KnownPeer> {
         let mut shards: HashMap<Uuid, usize> = HashMap::new();
         for meta in self.shard_assignments.values() {
             *shards.entry(meta.node_id).or_default() += 1;
         }
         nodes
+            .filter(|info| !self.refused_nodes.contains(&info.node_id))
             .map(|info| KnownPeer {
                 node_id: info.node_id,
                 node_name: info.node_name.clone(),
@@ -772,6 +775,39 @@ impl ClusterCoordinator {
         silent
     }
 
+    /// Whether a connection to `node` is open, as this node knows it.
+    fn is_connected(&self, node: &Uuid) -> bool {
+        self.cluster
+            .peer_nodes
+            .get(node)
+            .is_some_and(|peer| peer.status == NodeStatus::Connected)
+    }
+
+    /// Count as refused each node that is gone and never said which shards it holds, while this
+    /// node holds an index: no index is created before every member's map is known, so its shards
+    /// would be refused (V1). A newcomer stops at the first refusal it is told, which can be before
+    /// it has given its map to the other members. They went on waiting for it: no index could be
+    /// created, and as it is saved with the members, not after a restart either (AA22).
+    ///
+    /// Should it come back, its map decides anew. Without an index it may be a member of a
+    /// cluster being formed, and stays waited for (AA16).
+    pub(crate) fn forget_lost_newcomers(&mut self) {
+        let lost: Vec<Uuid> = self
+            .silent_members()
+            .into_iter()
+            .map(|node| node.node_id)
+            .filter(|node| !self.is_connected(node))
+            .collect();
+        if lost.is_empty() || self.live_index().is_none() {
+            return;
+        }
+        for node in lost {
+            info!(%node, "ClusterCoordinator: a node this one never knew left before it said which shards it holds; no longer waited for");
+            self.expected_nodes.remove(&node);
+            self.refused_nodes.insert(node);
+        }
+    }
+
     /// The nodes health names, each with the reason: a member that has not said which shards it
     /// holds; a connected one that this node cannot find, or is not in sync with; and a node whose
     /// shards this one refused (V1), for as long as it stays connected. An empty newcomer stops
@@ -795,12 +831,7 @@ impl ClusterCoordinator {
             reasons.insert(node.node_id, reason);
         }
         for node in &self.refused_nodes {
-            let connected = self
-                .cluster
-                .peer_nodes
-                .get(node)
-                .is_some_and(|peer| peer.status == NodeStatus::Connected);
-            if connected {
+            if self.is_connected(node) {
                 reasons.insert(
                     *node,
                     "it holds shards this node has never known, while this node holds an index: \
@@ -1292,6 +1323,9 @@ impl Message<SetLocalOrchestrator> for ClusterCoordinator {
         self.local_orchestrator = Some(msg.orchestrator);
         self.local_stores = msg.stores.iter().map(Arc::downgrade).collect();
         self.system_store = Some(msg.system_store);
+        // One saved with the members by a node that stopped before it could forget it.
+        self.forget_lost_newcomers();
+        self.evaluate_and_transition_state();
     }
 }
 
@@ -1575,6 +1609,7 @@ impl Message<PeerLost> for ClusterCoordinator {
         let node_identity = self.format_node_identity(msg.node_id);
         warn!(node = %node_identity, "ClusterCoordinator: peer lost");
         self.links.lost(msg.node_id);
+        self.forget_lost_newcomers();
 
         // Invalidate cached remote actor refs for this peer
         if let Some(pool) = &self.remote_peer_pool {

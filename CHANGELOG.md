@@ -502,6 +502,11 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
   remedy, as with a damaged one. A node connected to another whose
   shards it leaves out, one of a second cluster that holds data for example, is `yellow` and names it
   under `nodes_not_ready`.
+- **A node the cluster refused leaves nothing behind.** After a new node was refused by a cluster that
+  holds an index, and had stopped, the members went on asking it: every search named a failed node and
+  shard, and no index could be created (`503`, "has no reachable orchestrator") until each member was
+  restarted, with health `green` throughout. They no longer ask it for anything. One that stopped before it had told
+  a member which shards it holds is no longer waited for by that member either.
 - **A delete by query judges its limit on a whole count.** A shard or a node that could not count was
   left out of the sum compared with `max_docs`, and the delete still went ahead, to a node only slow to count
   as well. It is refused now with `503` and `"code": "delete_count_incomplete"`, naming what is missing, and

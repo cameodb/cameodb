@@ -881,6 +881,79 @@ mod tests {
         assert_eq!(status.connected_nodes, 2);
     }
 
+    /// A refused node that has gone is nobody's peer. Asked still, it failed every search's
+    /// count of the nodes and every canvass for a new index, until each member was restarted
+    /// (AA22).
+    #[tokio::test]
+    async fn a_refused_node_is_not_asked_for_anything() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut cc = ClusterCoordinator::new(make_cluster());
+        let store = store_with_index(dir.path(), 1);
+        cc.local_stores = vec![std::sync::Arc::downgrade(&store)];
+        let coordinator = <ClusterCoordinator as kameo::actor::Spawn>::spawn(cc);
+        let newcomer = Uuid::new_v4();
+        meet(&coordinator, newcomer).await;
+        let map = PeerShardMap {
+            peer: newcomer,
+            shards: HashMap::from([shard_of(newcomer, 20)]),
+        };
+        assert!(coordinator.ask(map).await.is_err(), "refused");
+
+        for gone in [false, true] {
+            if gone {
+                let lost = PeerLost { node_id: newcomer };
+                coordinator.ask(lost).await.unwrap();
+            }
+            assert!(coordinator.ask(GetKnownPeers).await.unwrap().is_empty());
+            assert!(coordinator.ask(GetBroadcastPeers).await.unwrap().is_empty());
+            let targets = coordinator.ask(GetDeleteTargets).await.unwrap();
+            assert!(targets.peers.is_empty());
+        }
+    }
+
+    /// A newcomer stops at the first refusal, which can be before every member has its map. One
+    /// that had not kept it as a member yet to answer: no index could be created again, and its
+    /// own restart brought it back from the saved registry (AA22). With no index held it may be a
+    /// member of a cluster being formed, and is waited for.
+    #[tokio::test]
+    async fn a_newcomer_lost_before_it_gave_its_map_is_forgotten_while_an_index_is_held() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = store_with_index(dir.path(), 1);
+        for holds_index in [true, false] {
+            let mut cc = coordinator_of(1);
+            if holds_index {
+                cc.local_stores = vec![std::sync::Arc::downgrade(&store)];
+            }
+            let coordinator = <ClusterCoordinator as kameo::actor::Spawn>::spawn(cc);
+            let newcomer = Uuid::new_v4();
+            meet(&coordinator, newcomer).await;
+            let status = coordinator.ask(GetStatus).await.unwrap();
+            assert_eq!(status.nodes_not_ready.len(), 1, "it is waited for");
+
+            let lost = PeerLost { node_id: newcomer };
+            coordinator.ask(lost).await.unwrap();
+            let status = coordinator.ask(GetStatus).await.unwrap();
+            let waited_for = usize::from(!holds_index);
+            assert_eq!(status.nodes_not_ready.len(), waited_for);
+            assert_eq!(status.total_nodes, 1 + waited_for);
+            let peers = coordinator.ask(GetBroadcastPeers).await.unwrap();
+            assert_eq!(peers.len(), waited_for);
+        }
+
+        // One saved by a node that stopped before it could forget it.
+        let mut cc = coordinator_of(1);
+        let newcomer = Uuid::new_v4();
+        cc.cluster.peer_discovered(newcomer, String::new(), None);
+        cc.evaluate_and_transition_state();
+        cc.cluster.peer_nodes.clear();
+        assert!(cc.ring_gap().is_some());
+        cc.local_stores = vec![std::sync::Arc::downgrade(&store)];
+        cc.forget_lost_newcomers();
+        cc.evaluate_and_transition_state();
+        assert_eq!(cc.ring_gap(), None);
+        assert!(!cc.expected_nodes.contains_key(&newcomer));
+    }
+
     /// Whether a peer is connected is its connection's to say. A map still on its way when the
     /// connection closed marked the peer connected again, and nothing was there to end it.
     #[tokio::test]
