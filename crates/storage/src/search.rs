@@ -750,34 +750,12 @@ impl HybridStore {
             Err(e) => return Err(e),
         };
 
-        // The query itself is discarded: what is wanted is the error list, which is the half a
-        // search throws away after deciding it can still run.
-        let (_parsed_query, parse_errors, range_notes) = prepared.parse();
-
-        let syntax_errors: Vec<String> = parse_errors
-            .iter()
-            .filter(|err| !is_recovered_ambiguity(err))
-            .filter_map(|err| match err {
-                tantivy::query::QueryParserError::SyntaxError(detail) => Some(detail.clone()),
-                _ => None,
-            })
-            .collect();
-
-        // Syntax errors are reported above with the parser's own wording and position, so they
-        // are kept out of the discarded list rather than appearing twice in weaker words.
-        let semantic_errors: Vec<tantivy::query::QueryParserError> = parse_errors
-            .into_iter()
-            .filter(|err| !matches!(err, tantivy::query::QueryParserError::SyntaxError(_)))
-            .collect();
-
-        let mut discarded = describe_discarded_all(&semantic_errors, &prepared.named, &schema);
-        discarded.extend(prepared.notes.iter().cloned());
-        discarded.extend(range_notes);
-
+        // The query itself is not run: what is wanted is what reading it found.
+        let read = prepared.read(&schema);
         Ok(Some(QueryValidation {
             normalized_query: prepared.shown(),
-            syntax_errors,
-            discarded,
+            syntax_errors: read.syntax_errors,
+            discarded: read.discarded,
         }))
     }
 
@@ -926,141 +904,23 @@ impl HybridStore {
                 .map(|(m, e)| m.metrics_from(e))
         };
 
-        // Count-only mode: limit=0 means return just total_hits without document data.
-        // Counts without collecting a page, and skips all redb lookups.
-        if limit == 0 {
-            // For exact ID queries, we can short-circuit: total_hits is 0 or 1
-            if let Some(id_value) =
-                parse_exact_id_query(query, &schema).filter(|_| opts.grep.is_none())
-            {
-                let fetch_start = Instant::now();
-                let exists = self.get_batch_by_keys(index, &[id_value])?.len();
-                timings.fetch_ms = fetch_start.elapsed().as_millis() as u64;
-                timings.fetched_docs = exists;
-                let total_hits = if exists > 0 { 1 } else { 0 };
-                // No parse happens on this path, so nothing can be discarded.
-                debug!(index = %index, ?timings, "search stage timings");
-                return Ok(KeyOutcome {
-                    total_hits,
-                    timings,
-                    ..Default::default()
-                });
-            }
-
-            let parse_start = Instant::now();
-            let prepared =
-                prepare_query_parser(tantivy_index, &fields, &schema, query, &self.config.query)?;
-            let (parsed_query, parse_errors, range_notes) = prepared.parse();
-            timings.parse_ms = parse_start.elapsed().as_millis() as u64;
-            let mut discarded = describe_discarded_all(&parse_errors, &prepared.named, &schema);
-            discarded.extend(prepared.notes.iter().cloned());
-            discarded.extend(range_notes);
-            let normalized_query = prepared.shown();
-            let narrowed_default_fields = prepared.narrowed.clone();
-
-            let emptied =
-                !discarded.is_empty() && nothing_survived(parsed_query.as_ref(), &parse_errors);
-
-            if !discarded.is_empty() {
-                if emptied {
-                    warn!(
-                        index = %index,
-                        query = %normalized_query,
-                        discarded = ?discarded,
-                        "Count-only: every clause was discarded; nothing was left to run and the count is zero"
-                    );
-                } else {
-                    warn!(
-                        index = %index,
-                        query = %normalized_query,
-                        discarded = ?discarded,
-                        "Count-only: query parser discarded clauses; the count does not answer the query as written"
-                    );
-                }
-            }
-
-            // Emptied is emptied whatever the parser built: it may have put match-all in place of
-            // the clauses it dropped (`match_all_substituted`), which would count every document.
-            let parsed_query: Box<dyn tantivy::query::Query> = if emptied {
-                Box::new(tantivy::query::EmptyQuery)
-            } else {
-                parsed_query
+        // An exact id (`id:` or a shadow field) is a lookup by key, and never reaches the parser, so
+        // nothing of it can be discarded. An id that names no stored document is no hit at all:
+        // whether it does is all this phase asks, the document being the fetch's to read.
+        if let Some(id) = parse_exact_id_query(query, &schema).filter(|_| opts.grep.is_none()) {
+            let lookup_start = Instant::now();
+            let key = std::slice::from_ref(&id);
+            let held = self.keys_present_with(index, key, opts.deadline.as_ref())? == [true];
+            timings.fetch_ms = lookup_start.elapsed().as_millis() as u64;
+            debug!(index = %index, id = %id, held, ?timings, "search stage timings");
+            let hit = KeyHit {
+                score: 1.0,
+                id,
+                sort_key: None,
             };
-            let (parsed_query, grep) = self.grep_restrict(
-                index,
-                &searcher,
-                &schema,
-                fields.id,
-                parsed_query,
-                emptied,
-                opts,
-                &mut timings,
-            )?;
-            let countable = counted_by_the_index(parsed_query.as_ref());
-            let parsed_query = with_deadline(parsed_query, opts.deadline.as_ref());
-            let walk_start = Instant::now();
-            let (total_hits, extremes) = count_matches(
-                &searcher,
-                parsed_query.as_ref(),
-                countable,
-                metrics.as_ref(),
-                opts.deadline.as_ref(),
-            )?;
-            timings.walk_ms = walk_start.elapsed().as_millis() as u64;
-
-            debug!(
-                index = %index,
-                total_hits = total_hits,
-                "Count-only search completed (limit=0)"
-            );
-
-            debug!(index = %index, ?timings, "search stage timings");
             return Ok(KeyOutcome {
-                total_hits,
-                discarded,
-                narrowed_default_fields,
-                emptied,
-                timings,
-                metrics: measured(extremes),
-                grep,
-                ..Default::default()
-            });
-        }
-
-        // Check if this is an exact ID lookup (id:field or shadow field) that can bypass Tantivy
-        if let Some(id_value) = parse_exact_id_query(query, &schema).filter(|_| opts.grep.is_none())
-        {
-            debug!(
-                index = %index,
-                id_value = %id_value,
-                "Exact ID query detected, bypassing Tantivy search"
-            );
-
-            // The key phase answers keys, not documents — but an id that names no stored
-            // document is no hit at all, so existence is checked here the same way the
-            // count path checks it.
-            let fetch_start = Instant::now();
-            let exists = !self
-                .get_batch_by_keys(index, std::slice::from_ref(&id_value))?
-                .is_empty();
-            timings.fetch_ms = fetch_start.elapsed().as_millis() as u64;
-            timings.fetched_docs = exists as usize;
-
-            let hits = if exists {
-                vec![KeyHit {
-                    score: 1.0,
-                    id: id_value,
-                    sort_key: None,
-                }]
-            } else {
-                Vec::new()
-            };
-            let total_hits = hits.len();
-            // No parse happens on this path, so nothing can be discarded.
-            debug!(index = %index, ?timings, "search stage timings");
-            return Ok(KeyOutcome {
-                hits,
-                total_hits,
+                hits: (held && limit > 0).then_some(hit).into_iter().collect(),
+                total_hits: held as usize,
                 timings,
                 ..Default::default()
             });
@@ -1069,49 +929,14 @@ impl HybridStore {
         let parse_start = Instant::now();
         let prepared =
             prepare_query_parser(tantivy_index, &fields, &schema, query, &self.config.query)?;
-
-        // Lenient, so one bad clause does not fail the whole query; what it drops is reported
-        // through `SearchOutcome::discarded` rather than swallowed.
-        let (parsed_query, parse_errors, range_notes) = prepared.parse();
+        let crate::query::ReadQuery {
+            query: parsed_query,
+            discarded,
+            emptied,
+            ..
+        } = prepared.read_to_run(index, &schema);
+        let narrowed_default_fields = prepared.narrowed;
         timings.parse_ms = parse_start.elapsed().as_millis() as u64;
-        let mut discarded = describe_discarded_all(&parse_errors, &prepared.named, &schema);
-        discarded.extend(prepared.notes.iter().cloned());
-        discarded.extend(range_notes);
-        let normalized_query = prepared.shown();
-        let narrowed_default_fields = prepared.narrowed.clone();
-
-        let emptied =
-            !discarded.is_empty() && nothing_survived(parsed_query.as_ref(), &parse_errors);
-
-        if !discarded.is_empty() {
-            // A dropped clause does not move the result set one way: it widens a conjunction,
-            // narrows a disjunction, and empties a query that had nothing else to run. Only the
-            // last is knowable from here, and it is the one worth separating — the zero an
-            // emptied query reports is not a negative answer, it is no answer at all.
-            if emptied {
-                warn!(
-                    index = %index,
-                    query = %normalized_query,
-                    discarded = ?discarded,
-                    "Every clause was discarded; nothing was left to run and the result set is empty"
-                );
-            } else {
-                warn!(
-                    index = %index,
-                    query = %normalized_query,
-                    discarded = ?discarded,
-                    "Query parser discarded clauses; the results do not answer the query as written"
-                );
-            }
-        }
-
-        // Emptied is emptied whatever the parser built: it may have put match-all in place of the
-        // clauses it dropped (`match_all_substituted`), which would answer every document.
-        let parsed_query: Box<dyn tantivy::query::Query> = if emptied {
-            Box::new(tantivy::query::EmptyQuery)
-        } else {
-            parsed_query
-        };
         let (parsed_query, grep) = self.grep_restrict(
             index,
             &searcher,
@@ -1126,6 +951,30 @@ impl HybridStore {
         // The deadline rides on the query from here on: every collector path below —
         // scored, sorted, count-only — walks segments through it.
         let parsed_query = with_deadline(parsed_query, opts.deadline.as_ref());
+
+        // Count-only: `limit` 0 asks for the count, with no page to collect and no id to resolve.
+        if limit == 0 {
+            let walk_start = Instant::now();
+            let (total_hits, extremes) = count_matches(
+                &searcher,
+                parsed_query.as_ref(),
+                countable,
+                metrics.as_ref(),
+                opts.deadline.as_ref(),
+            )?;
+            timings.walk_ms = walk_start.elapsed().as_millis() as u64;
+            debug!(index = %index, total_hits, ?timings, "search stage timings");
+            return Ok(KeyOutcome {
+                total_hits,
+                discarded,
+                narrowed_default_fields,
+                emptied,
+                timings,
+                metrics: measured(extremes),
+                grep,
+                ..Default::default()
+            });
+        }
 
         // Flag set when sorting by a string field with no fast column (post-resolve
         // alphabetic sort). The field name and order are captured here and used after
@@ -1865,20 +1714,10 @@ impl HybridStore {
             .get_schema_cached(index)?
             .unwrap_or_else(|| Arc::new(IndexSchema::default()));
 
-        let prepared =
-            prepare_query_parser(tantivy_index, &fields, &schema, query, &self.config.query)?;
-        let (parsed_query, parse_errors, range_notes) = prepared.parse();
-        let mut discarded = describe_discarded_all(&parse_errors, &prepared.named, &schema);
-        discarded.extend(prepared.notes.iter().cloned());
-        discarded.extend(range_notes);
-        let emptied =
-            !discarded.is_empty() && nothing_survived(parsed_query.as_ref(), &parse_errors);
-        let parsed_query: Box<dyn tantivy::query::Query> = if emptied {
-            Box::new(tantivy::query::EmptyQuery)
-        } else {
-            parsed_query
-        };
-        let parsed_query = with_deadline(parsed_query, deadline);
+        let read =
+            prepare_query_parser(tantivy_index, &fields, &schema, query, &self.config.query)?
+                .read_to_run(index, &schema);
+        let parsed_query = with_deadline(read.query, deadline);
         let extremes = deadline_or(searcher.search(&parsed_query, &collector), deadline)?;
         Ok(collector.metrics_from(extremes))
     }

@@ -23,7 +23,7 @@ use crate::lexer::{Leaf, Lexer, Piece};
 pub(crate) const MAX_QUERY_DEPTH: usize = 64;
 
 /// What the passes between a query and the grammar may add to its depth: a bare `pre*` becomes a
-/// group of ranges, and a `NOT` a `(* -x)`.
+/// group of ranges.
 const REWRITE_LEVELS: usize = 8;
 
 /// Refuse a query nested past [`MAX_QUERY_DEPTH`].

@@ -85,7 +85,7 @@ impl<'a> Lexer<'a> {
     /// Four things are read here as those passes take them, not as the grammar would:
     ///
     /// - A tab or a line break parts words as a space does. The grammar has it in a field's name, and
-    ///   sees no operator in front of it ([`crate::query::fold_line_breaks`]).
+    ///   sees no operator in front of it ([`crate::query::lay_out`]).
     /// - A path, `path:/usr/lib`, is a word where the grammar would run on as a regex to the next
     ///   `/` ([`crate::term_regex::separate_path_values`]).
     /// - A range keeps its quoted bounds, which the grammar cannot read

@@ -53,6 +53,7 @@ mod metrics;
 mod nesting;
 mod projection;
 mod query;
+mod query_build;
 mod registry;
 mod schema;
 mod search;
@@ -332,10 +333,11 @@ pub struct SearchOutcome {
 /// scale with.
 ///
 /// Stages a path never ran stay `0`: a count-only search has no resolve, fetch or build,
-/// and an exact-id lookup has no parse or walk because it never reaches the query engine.
+/// and an exact-id lookup has no parse or walk because it never reaches the query engine — its
+/// look at the key counts as `fetch`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SearchTimings {
-    /// `prepare_query_parser` plus `parse()`: normalization, rewriting, tree building.
+    /// `prepare_query_parser` and `read`: normalization, rewriting, tree building.
     pub parse_ms: u64,
     /// The `searcher.search` call — the segment walk itself.
     pub walk_ms: u64,

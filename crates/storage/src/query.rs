@@ -7,10 +7,12 @@ use std::collections::HashSet;
 
 use chrono::{SecondsFormat, TimeZone, Utc};
 use tantivy::Index;
+use tantivy::query_grammar::{LenientError, UserInputAst};
 use tantivy::schema::Field;
 
-use crate::lexer::{Join, Leaf, Lexer, Operand, Piece};
+use crate::lexer::{Leaf, Lexer, Piece};
 use crate::nesting::{check_depth, check_rewritten_depth, is_foreign_space, parse_lenient};
+use crate::query_build::{complete_exclusions, excludes_only};
 
 /// Write the space between a query's clauses, names and values as the grammar reads it. Text of the
 /// caller's own, a phrase or a pattern, keeps what it holds.
@@ -203,148 +205,6 @@ fn date_literal_value(value: &str) -> Option<String> {
     normalize_date_literal(value).map(|norm| format!("\"{norm}\""))
 }
 
-/// What a `NOT` follows, which decides its rewrite.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum NotContext {
-    /// Nothing a leaf follows: the start of the query or of a group, or a `+`/`-` sign, which is
-    /// copied through, so `+NOT b` rewrites like a bare `NOT b`.
-    Bare,
-    /// After `AND`.
-    And,
-    /// After `OR`.
-    Or,
-    /// After another leaf — `a NOT b`.
-    AfterLeaf,
-}
-
-/// The query's text on its way through [`normalize_not_clauses`]: what is changed is written, and the
-/// rest copied up to it.
-struct Rewrite<'a> {
-    query: &'a str,
-    out: String,
-    copied: usize,
-}
-
-impl Rewrite<'_> {
-    /// Write `text` in place of `query[from..to]`.
-    fn replace(&mut self, from: usize, to: usize, text: &str) {
-        self.out.push_str(&self.query[self.copied..from]);
-        self.out.push_str(text);
-        self.copied = to;
-    }
-}
-
-/// Rewrite `NOT` clauses into the boolean shapes Tantivy actually evaluates.
-///
-/// Tantivy parses `NOT leaf` as a negated clause, but repairs an all-negative clause only at
-/// the top level: nested under `Must` or `Should` it matches no documents. So `a AND NOT b`
-/// parses cleanly and answers zero documents, `a OR NOT b` silently drops the `NOT` arm, and a
-/// bare `NOT b` runs correctly yet reports a discarded clause. The rewrite puts a positive
-/// clause beside every negation, which is the only shape the evaluator honours:
-///
-/// - `a AND NOT b` → `a AND -b`: the `-` binds the leaf that follows.
-/// - `a OR NOT b` → `a OR (* -b)`: the `*` is the positive the `OR` needs. Writing `-b`
-///   directly would make it an exclusion on the whole disjunction — `a OR -b` drops a document
-///   matching both.
-/// - `NOT b` at the start of the query, after `(`, or after a `+`/`-` sign → `(* -b)`.
-/// - `a NOT b` → `a -b`: the exclusion it already evaluates as.
-///
-/// A run of `NOT`s collapses by parity: `NOT NOT a` is `a`. Inside a `field:( ... )` group the
-/// positive form cannot be written — the `*` would take the field's scope, and `field:*` is
-/// refused — so only the `-` rewrites apply there, and a `NOT` needing `(* -x)` is left for
-/// the parser to report.
-///
-/// The operators are found by [`Lexer`], where the grammar has a leaf start: `notes:x`, `a-NOT b`,
-/// `\(NOT b` and `title:'a NOT b'` are all left alone.
-pub(crate) fn normalize_not_clauses(query: &str) -> Cow<'_, str> {
-    if !query.contains("NOT") {
-        return Cow::Borrowed(query);
-    }
-    let mut text = Rewrite {
-        query,
-        out: String::new(),
-        copied: 0,
-    };
-    // Per open group, whether a `(* -` was written before it, whose `)` goes after its own.
-    let mut groups: Vec<bool> = Vec::new();
-    let mut context = NotContext::Bare;
-
-    for piece in Lexer::new(query) {
-        let operand = match piece {
-            Piece::Operand(operand) => operand,
-            Piece::Close { end } => {
-                if groups.pop() == Some(true) {
-                    text.replace(end, end, ")");
-                }
-                context = NotContext::AfterLeaf;
-                continue;
-            }
-        };
-        let Operand {
-            join,
-            signed,
-            start,
-            nots,
-            leaf,
-            name,
-            field,
-            span,
-            ..
-        } = operand;
-        context = match join {
-            _ if signed => NotContext::Bare,
-            Some(Join::And) => NotContext::And,
-            Some(Join::Or) => NotContext::Or,
-            None => context,
-        };
-        let written = &query[span.clone()];
-
-        let in_field = name.is_none() && field.is_some();
-        let needs_positive = matches!(context, NotContext::Bare | NotContext::Or);
-        let odd = nots % 2 == 1;
-        let mut negated = false;
-        if nots > 0
-            && leaf != Leaf::Not
-            && !matches!(written, "" | "AND" | "OR" | "IN")
-            && !written.starts_with(['+', '-'])
-            && !(in_field && needs_positive && odd)
-        {
-            negated = needs_positive && odd;
-            let instead = match context {
-                _ if negated => "(* -",
-                _ if odd => "-",
-                // `NOT NOT` is the clause alone — after a leaf it needs an operator to keep its
-                // conjunction.
-                NotContext::AfterLeaf => "AND ",
-                _ => "",
-            };
-            text.replace(start, span.start, instead);
-        }
-
-        context = NotContext::AfterLeaf;
-        match leaf {
-            Leaf::Group => {
-                groups.push(negated);
-                context = NotContext::Bare;
-            }
-            _ if negated => text.replace(span.end, span.end, ")"),
-            _ => {}
-        }
-    }
-
-    for _ in groups.iter().filter(|negated| **negated) {
-        text.replace(query.len(), query.len(), ")");
-    }
-    if text.copied == 0 {
-        return Cow::Borrowed(query);
-    }
-    let Rewrite {
-        mut out, copied, ..
-    } = text;
-    out.push_str(&query[copied..]);
-    Cow::Owned(out)
-}
-
 /// Normalize a query the way a search does, and build the parser a search would use.
 ///
 /// Shared by the search path, the count-only path and validation, so that what validation
@@ -367,12 +227,6 @@ pub(crate) fn prepare_query_parser(
     let query = query.as_ref();
 
     check_depth(query)?;
-
-    // `AND NOT`, `OR NOT` and a leading `NOT` all parse and all evaluate wrongly — a negated
-    // clause under `Must` or `Should` matches nothing. Rewrite them into the `-` and `(* -x)`
-    // forms the evaluator honours while the text still says what the caller wrote.
-    let query = normalize_not_clauses(query);
-    let query = query.as_ref();
 
     // Shadow names first, so every later rewriter — and the parser — sees only fields the
     // Tantivy schema actually carries.
@@ -511,6 +365,7 @@ pub(crate) fn prepare_query_parser(
         text,
         notes,
         parser,
+        tantivy_schema,
         narrowed,
         held,
         json_fields,
@@ -533,7 +388,8 @@ pub(crate) struct PreparedQuery {
     text: String,
     /// What the normalization passes noted, reported as discarded clauses.
     pub(crate) notes: Vec<String>,
-    pub(crate) parser: tantivy::query::QueryParser,
+    parser: tantivy::query::QueryParser,
+    tantivy_schema: tantivy::schema::Schema,
     pub(crate) narrowed: Option<NarrowedDefaultFields>,
     held: Vec<HeldRange>,
     /// The json fields, by what a clause can ask of them — see [`screen_clauses`].
@@ -553,55 +409,84 @@ pub(crate) struct PreparedQuery {
 }
 
 impl PreparedQuery {
-    /// Parse leniently, as `QueryParser::parse_query_lenient` does, with each held range put back
-    /// where its placeholder parsed and every leaf screened ([`screen_clauses`]): the parser's
-    /// errors, and a note for each range clause dropped that the parser would not have reported.
-    pub(crate) fn parse(
-        &self,
-    ) -> (
-        Box<dyn tantivy::query::Query>,
-        Vec<tantivy::query::QueryParserError>,
-        Vec<String>,
-    ) {
-        let mut notes = Vec::new();
-        let (ast, grammar_errors) = self.screened(&mut notes);
-        let mut errors: Vec<tantivy::query::QueryParserError> = grammar_errors
-            .into_iter()
-            .map(|error| {
-                tantivy::query::QueryParserError::SyntaxError(format!(
-                    "{} at position {}",
-                    error.message, error.pos
-                ))
-            })
+    /// Read the query leniently, so one bad clause does not fail the whole of it, and note what
+    /// was lost. Each clause runs whole or not at all: see [`crate::query_build`].
+    pub(crate) fn read(&self, schema: &IndexSchema) -> ReadQuery {
+        let (ast, grammar_errors) = self.tree();
+        let syntax_errors: Vec<String> = grammar_errors
+            .iter()
+            .filter(|error| !is_recovered_ambiguity(&error.message))
+            .map(|error| format!("{} at position {}", error.message, error.pos))
             .collect();
-        let (query, mut built_errors) = self.parser.build_query_from_user_input_ast_lenient(ast);
-        errors.append(&mut built_errors);
-        (query, errors, notes)
+        let exclusions = syntax_errors.is_empty() && excludes_only(&ast);
+        let (mut notes, mut errors) = (Vec::new(), Vec::new());
+        let ast = self.screen(ast, &mut notes);
+        let built = crate::query_build::build(
+            &self.parser,
+            &self.tantivy_schema,
+            ast,
+            exclusions,
+            &mut errors,
+            &mut notes,
+        );
+        let mut discarded = describe_discarded_all(&errors, &self.named, schema);
+        discarded.extend(self.notes.iter().cloned());
+        discarded.extend(notes);
+        let lost = !discarded.is_empty() || !syntax_errors.is_empty();
+        ReadQuery {
+            // Nothing to run is an answer only to a query that asks for nothing.
+            emptied: built.is_none() && lost,
+            query: built.unwrap_or_else(|| Box::new(tantivy::query::EmptyQuery)),
+            syntax_errors,
+            discarded,
+        }
     }
 
-    /// The query as the parser builds it: the grammar's tree, held ranges put back and every
-    /// leaf screened. What [`parse`](Self::parse) hands the parser, and what the fetch phase reads
-    /// to find which elements of an array a hit matched — see [`crate::matched`].
-    pub(crate) fn screened_ast(&self) -> tantivy::query_grammar::UserInputAst {
-        self.screened(&mut Vec::new()).0
+    /// [`read`](Self::read) for a query about to run: a syntax error is one more clause lost, and
+    /// what was lost goes to the log.
+    pub(crate) fn read_to_run(&self, index: &str, schema: &IndexSchema) -> ReadQuery {
+        let mut read = self.read(schema);
+        let syntax = read
+            .syntax_errors
+            .drain(..)
+            .map(|error| describe_discarded(&tantivy::query::QueryParserError::SyntaxError(error)));
+        read.discarded.splice(0..0, syntax);
+        // A dropped clause does not move the result set one way: it widens a conjunction, narrows
+        // a disjunction, and empties a query that had nothing else to run. Only the last is
+        // knowable from here, and it is the one worth separating: the zero an emptied query
+        // reports is not a negative answer, it is no answer at all.
+        if !read.discarded.is_empty() {
+            tracing::warn!(
+                index = %index,
+                query = %self.shown(),
+                discarded = ?read.discarded,
+                emptied = read.emptied,
+                "The query lost clauses; what it answers is not the query as written"
+            );
+        }
+        read
     }
 
-    fn screened(
-        &self,
-        notes: &mut Vec<String>,
-    ) -> (
-        tantivy::query_grammar::UserInputAst,
-        Vec<tantivy::query_grammar::LenientError>,
-    ) {
-        let (ast, grammar_errors) = parse_lenient(&self.text);
-        let screen = ScreenFields {
+    /// The query as the parser builds it: the grammar's tree, held ranges put back, exclusions
+    /// complete and every leaf screened. What a delete by query is checked on, and what the fetch
+    /// phase reads to find which elements of an array a hit matched — see [`crate::matched`].
+    pub(crate) fn screened_ast(&self) -> UserInputAst {
+        self.screen(self.tree().0, &mut Vec::new())
+    }
+
+    fn tree(&self) -> (UserInputAst, Vec<LenientError>) {
+        let (ast, errors) = parse_lenient(&self.text);
+        (complete_exclusions(restore_ranges(ast, &self.held)), errors)
+    }
+
+    fn screen(&self, ast: UserInputAst, notes: &mut Vec<String>) -> UserInputAst {
+        let fields = ScreenFields {
             json: &self.json_fields,
             ip: &self.ip_fields,
             trigram: &self.trigram_fields,
             dropped_wildcards: &self.dropped_wildcards,
         };
-        let ast = screen_clauses(restore_ranges(ast, &self.held), &screen, notes);
-        (ast, grammar_errors)
+        screen_clauses(ast, &fields, notes)
     }
 
     /// The normalized query as it reads, held ranges written back.
@@ -615,6 +500,19 @@ impl PreparedQuery {
                 text.replacen(placeholder, written, 1)
             })
     }
+}
+
+/// A query read and ready to run, with what reading it found: where a page, a count, the metrics,
+/// a delete and a validation all start, so none of them answers another query than the others.
+pub(crate) struct ReadQuery {
+    /// Finds nothing when the query is [`emptied`](Self::emptied).
+    pub(crate) query: Box<dyn tantivy::query::Query>,
+    /// What of the text the grammar could not read.
+    pub(crate) syntax_errors: Vec<String>,
+    /// Every clause dropped, and every note on what was made of the rest.
+    pub(crate) discarded: Vec<String>,
+    /// Nothing the query asked to match was left to run.
+    pub(crate) emptied: bool,
 }
 
 /// A range clause taken out of the query text because a bound of it is quoted.
@@ -1041,7 +939,7 @@ fn screen_trigram_leaf(
     }
 }
 
-fn push_note(notes: &mut Vec<String>, note: String) {
+pub(crate) fn push_note(notes: &mut Vec<String>, note: String) {
     if !notes.contains(&note) {
         notes.push(note);
     }
@@ -1296,14 +1194,12 @@ fn has_unqualified_clause(query: &str) -> bool {
     walk(&parse_lenient(query).0)
 }
 
-/// Whether the parser resolved this ambiguity and ran the clause anyway.
+/// Whether the grammar resolved this ambiguity and read the clause anyway.
 ///
-/// The grammar reads `field:value` whose value contains a colon as a field name first, then
-/// re-reads it as a term. It reports that as an error but the clause still executes, so it does
-/// not belong in [`SearchOutcome::discarded`].
-pub(crate) fn is_recovered_ambiguity(err: &tantivy::query::QueryParserError) -> bool {
-    matches!(err, tantivy::query::QueryParserError::SyntaxError(detail)
-        if detail.contains("parsed possible invalid field as term"))
+/// It reads `field:value` whose value contains a colon as a field name first, then re-reads it as
+/// a term. It reports that as an error but the clause still runs, so nothing was lost.
+fn is_recovered_ambiguity(message: &str) -> bool {
+    message.contains("parsed possible invalid field as term")
 }
 
 /// Note for a field the schema does not have.
@@ -1333,36 +1229,6 @@ pub(crate) fn ghost_source_note(field: &str, ghosts: &[&String]) -> String {
          does not match what the query asked for; its text is searched through {}",
         named.join(", ")
     )
-}
-
-/// Whether the lenient parse left nothing to run.
-///
-/// Tantivy trims discarded clauses out of the AST and returns `EmptyQuery` when that removes
-/// every one of them. It matches no documents, which makes this the difference between having
-/// answered a different question and having asked nothing at all.
-pub(crate) fn nothing_survived(
-    parsed: &dyn tantivy::query::Query,
-    errors: &[tantivy::query::QueryParserError],
-) -> bool {
-    parsed.is::<tantivy::query::EmptyQuery>() || match_all_substituted(errors)
-}
-
-/// Whether the parser put "every document" in place of clauses it dropped.
-///
-/// A group whose clauses were all dropped is left empty, and the parser's check for a query of
-/// exclusions alone counts an empty group as one. Finding the query "all negative", it reports
-/// `AllButQueryForbidden` and adds a match-all clause to make it runnable — so `nosuch:x AND
-/// title:*` ran as `*` and answered every document. Beside another dropped clause, that error is
-/// this substitution: nothing the caller asked to match survived. Alone it is a query that really
-/// is exclusions only, `-tag:archived`, which the match-all serves as asked.
-pub(crate) fn match_all_substituted(errors: &[tantivy::query::QueryParserError]) -> bool {
-    use tantivy::query::QueryParserError as E;
-    errors
-        .iter()
-        .any(|err| matches!(err, E::AllButQueryForbidden))
-        && errors
-            .iter()
-            .any(|err| !matches!(err, E::AllButQueryForbidden) && !is_recovered_ambiguity(err))
 }
 
 /// Describe a dropped clause: what was lost from the query, and what to use instead where
@@ -1436,14 +1302,8 @@ pub(crate) fn describe_discarded_all(
         })
         .collect();
 
-    // Beside the clauses the parser dropped, its "only excluding terms" is its own bookkeeping —
-    // see [`match_all_substituted`]; alone, it is the reason, and is kept.
-    let substituted = match_all_substituted(errors);
     for err in errors {
         use tantivy::query::QueryParserError as E;
-        if is_recovered_ambiguity(err) || (substituted && matches!(err, E::AllButQueryForbidden)) {
-            continue;
-        }
         if !colonless.is_empty()
             && matches!(err, E::UnsupportedQuery(detail)
                 if detail.contains("Range query need to target a specific field"))
@@ -1477,24 +1337,34 @@ pub(crate) fn describe_discarded_all(
 /// The fields of `field IN [a b]` clauses written without the colon a set takes: `trait IN
 /// [Query Weight]` where `trait: IN [Query Weight]` was meant.
 ///
-/// The parser reads such a clause as the bare term `trait` and a set naming no field, which it
-/// refuses with the text it gives a presence test. Only a name in the place of a clause's start
-/// counts — the query's start, after a space, `(`, `+` or `-` — so `title:rust IN [...]`, a
-/// fielded value followed by a stray set, is not taken for one, and the boolean keywords are not
-/// names.
+/// The grammar reads such a clause as the bare term `trait` and a set naming no field, which the
+/// parser refuses with the text it gives a presence test. Only a word that could be a name and stands
+/// right before the set counts, so `title:rust IN [...]`, a fielded value followed by a stray set,
+/// is not taken for one.
 fn sets_missing_their_colon(query: &str) -> Vec<String> {
-    static PATTERN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"(?:^|[\s(+\-])([A-Za-z_][A-Za-z0-9_.]*)\s+IN\s*\[")
-            .expect("valid pattern")
-    });
     let mut fields: Vec<String> = Vec::new();
-    for captures in PATTERN.captures_iter(query) {
-        let field = &captures[1];
-        if !matches!(field, "AND" | "OR" | "NOT" | "TO" | "IN")
-            && !fields.iter().any(|f| f == field)
+    let mut before = None;
+    for piece in Lexer::new(query) {
+        let Piece::Operand(operand) = piece else {
+            before = None;
+            continue;
+        };
+        let value = &query[operand.value.clone()];
+        let named = operand.field.is_some();
+        if operand.leaf == Leaf::Text
+            && !named
+            && operand.join.is_none()
+            && value.starts_with("IN")
+            && let Some(name) = before
+            && !fields.iter().any(|field| field == name)
         {
-            fields.push(field.to_string());
+            fields.push(String::from(name));
         }
+        let is_name = value.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+            && value
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.'));
+        before = (operand.leaf == Leaf::Word && !named && is_name).then_some(value);
     }
     fields
 }
@@ -2480,77 +2350,10 @@ mod lay_out_tests {
 }
 
 #[cfg(test)]
-mod not_clause_tests {
+mod random_text_tests {
     use super::*;
 
-    /// A negated group's own `NOT`s rewrite in place, closed or not, each level getting its
-    /// `)` where its group ends.
-    #[test]
-    fn nested_negated_groups_rewrite_in_place() {
-        assert_eq!(
-            normalize_not_clauses("NOT (NOT (NOT (a)))"),
-            "(* -((* -((* -(a))))))"
-        );
-        assert_eq!(normalize_not_clauses("NOT (NOT (a"), "(* -((* -(a))");
-        assert_eq!(
-            normalize_not_clauses("NOT (a OR (b AND NOT c)) d"),
-            "(* -(a OR (b AND -c))) d"
-        );
-    }
-
-    /// A run of `NOT`s whose leaf is refused is left as written, and scanning resumes after the
-    /// run rather than recounting it from each `NOT` in it.
-    #[test]
-    fn a_refused_not_run_is_left_as_written() {
-        for query in ["NOT NOT NOT", "NOT NOT NOT -x", "a AND NOT NOT AND b"] {
-            assert_eq!(normalize_not_clauses(query), query);
-        }
-        assert_eq!(
-            normalize_not_clauses("NOT NOT -x AND NOT b"),
-            "NOT NOT -x AND -b"
-        );
-    }
-
-    /// A trailing `\` escapes past the end of the query, which the leaf scan once indexed
-    /// beyond. The query is malformed whatever the rewrite makes of it; what matters is that it
-    /// reaches the parser to be reported rather than panicking the search.
-    #[test]
-    fn a_trailing_escape_ends_the_leaf_at_the_query_end() {
-        assert!(normalize_not_clauses("NOT a\\").starts_with("(* -a\\"));
-        assert_eq!(normalize_not_clauses("x AND NOT a\\"), "x AND -a\\");
-    }
-
-    /// After an escape a `NOT` is in the middle of a term. Read as the keyword, it opened a leaf
-    /// inside the one before it, and the rewrite cut the query backwards.
-    #[test]
-    fn a_not_behind_an_escape_is_part_of_a_term() {
-        assert_eq!(normalize_not_clauses(r"NOT \(NOT cat:"), r"(* -\(NOT) cat:");
-        assert_eq!(normalize_not_clauses(r"NOT \ NOT x"), r"(* -\ NOT) x");
-        assert_eq!(normalize_not_clauses(r"a\ AND NOT b"), r"a\ AND -b");
-        assert_eq!(normalize_not_clauses(r"\( NOT b"), r"\( -b");
-    }
-
-    /// A quote opens a phrase where a value starts, whichever quote it is, and is a letter inside
-    /// a word.
-    #[test]
-    fn a_not_is_text_in_a_phrase_and_a_keyword_after_a_quote_in_a_word() {
-        for query in [
-            "title:'a NOT b'",
-            "title:\"a NOT b\"",
-            "title: 'a NOT b'",
-            r#"title:"a \" NOT b""#,
-        ] {
-            assert_eq!(normalize_not_clauses(query), query);
-        }
-        assert_eq!(
-            normalize_not_clauses("5\" pipe NOT steel"),
-            "5\" pipe -steel"
-        );
-        assert_eq!(normalize_not_clauses("don't NOT b"), "don't -b");
-    }
-
-    /// Any text comes through every pass that reads one, and what the operators' pass leaves
-    /// is read by the grammar.
+    /// Any text comes through every pass that reads one, and what they leave is read by the grammar.
     #[test]
     fn no_text_breaks_the_passes() {
         const PIECES: &[&str] = &[
@@ -2571,8 +2374,7 @@ mod not_clause_tests {
                 .collect();
             let laid_out = lay_out(&query);
             assert_eq!(lay_out(&laid_out), laid_out, "{query:?}");
-            let rewritten = normalize_not_clauses(&laid_out);
-            for text in [query.as_str(), &rewritten] {
+            for text in [query.as_str(), &laid_out] {
                 bare_prefixes(text);
                 hold_quoted_ranges(text);
                 for reference in field_references(text) {
@@ -2580,22 +2382,8 @@ mod not_clause_tests {
                     assert!(text.get(reference.value).is_some(), "{text:?}");
                 }
             }
-            parse_lenient(&rewritten);
+            complete_exclusions(parse_lenient(&laid_out).0);
         }
-    }
-
-    /// A group negated by a rewrite keeps the scope it sits in: inside `field:( ... )` its own
-    /// `NOT` cannot take the `(* -x)` form, and is left for the parser to report.
-    #[test]
-    fn a_negated_group_keeps_its_field_scope() {
-        assert_eq!(
-            normalize_not_clauses("title:(x AND NOT (a OR NOT b))"),
-            "title:(x AND -(a OR NOT b))"
-        );
-        assert_eq!(
-            normalize_not_clauses("x AND NOT (a OR NOT (c AND NOT d))"),
-            "x AND -(a OR (* -(c AND -d)))"
-        );
     }
 }
 

@@ -569,8 +569,11 @@ curl -s -X POST http://localhost:9480/api/books/search \
 > reading a result page can see it. The one exception is a query with *nothing* left after the
 > drop, which is refused with `400` instead: there are no hits to attach the note to, and the zero
 > it would otherwise report cannot be told apart from a search that ran and matched nothing. The MCP tools make the opposite choice and fail the call, since
-> an agent presents rows as fact. Causes include an unknown or unindexed field name, a value that
-> does not match its field's type, an unsupported form such as `field:*` or `field:[* TO *]` (a
+> an agent presents rows as fact. A clause runs whole or not at all: a range with one bound that
+> cannot be read is dropped, not run open at that end. An `IN` set, which is any of its elements,
+> runs with those its field can hold and names the others. Causes include an unknown or unindexed
+> field name, a value that does not match its field's type, a required value with no letter or digit
+> in it (`title:"=>" AND …`), an unsupported form such as `field:*` or `field:[* TO *]` (a
 > range open at both ends, which reads as the same presence test), a range or comparison on a json
 > field itself (its whole value has nothing to compare), a clause on a path inside a json field
 > declared `paths: false` (`cells.unit:kn` — such a field is the words of its value, not paths),
@@ -601,7 +604,9 @@ curl -s -X POST http://localhost:9480/api/books/search \
 > silently — `a not b` matches everything rather than excluding `b`.
 >
 > `NOT` composes with the other two: `a AND NOT b` keeps what matches `a` and not `b`, `a OR NOT b`
-> adds everything not matching `b`, and `a NOT b` or a leading `NOT b` are the exclusion forms.
+> adds everything not matching `b`, and `a NOT b` or a leading `NOT b` are the exclusion forms. `-b`
+> says the same as `NOT b`, and both mean it at any depth and inside `field:( … )`:
+> `a AND (NOT b)`, `title:(go OR NOT rust)`.
 >
 > **Nesting:** a query may nest 64 levels deep. Each parenthesised group, including
 > `field:( ... )`, is a level until it closes, and each `NOT` a level until the term or group it

@@ -1,10 +1,9 @@
-//! `NOT` combined with `AND`/`OR`, standing alone, or nested — the forms Tantivy parses but
-//! does not evaluate, and the rewrites that make them answer the boolean they read as.
+//! `NOT` combined with `AND`/`OR`, standing alone, or nested — the forms Tantivy parses but does not
+//! evaluate — finds what it reads as.
 //!
-//! Tantivy repairs an all-negative clause only at the top level of a query, so `a AND NOT b`
-//! used to match nothing and `a OR NOT b` dropped the `NOT` arm silently. `prepare_query_parser`
-//! now rewrites each `NOT` before the parser sees it — `a AND NOT b` to `a AND -b`, `a OR NOT b`
-//! to `a OR (* -b)` — and `validate_query` reports the rewritten form.
+//! Tantivy completes an all-negative clause only at the top level of a query, so `a AND NOT b`
+//! used to match nothing and `a OR NOT b` dropped the `NOT` arm silently. The query is built with
+//! every such clause completed (`storage/src/query_build.rs`), and reads back as it was written.
 
 use std::collections::HashMap;
 
@@ -93,8 +92,8 @@ fn normalized(store: &HybridStore, query: &str) -> String {
         .normalized_query
 }
 
-/// `a AND NOT b` is `a` less `b`. Before the rewrite it parsed and answered nothing: the
-/// negated clause under `Must` matched no documents, and the query validated clean.
+/// `a AND NOT b` is `a` less `b`. It used to parse and answer nothing: the negated clause under
+/// `Must` matched no documents, and the query validated clean.
 #[test]
 fn and_not_keeps_the_first_and_excludes_the_second() {
     let temp = TempDir::new().unwrap();
@@ -102,10 +101,6 @@ fn and_not_keeps_the_first_and_excludes_the_second() {
 
     assert_eq!(hits(&store, "title:rust AND NOT tag:draft"), ["d1"]);
     assert_eq!(hits(&store, "title:rust AND NOT tag:nosuch"), ["d1", "d3"]);
-    assert_eq!(
-        normalized(&store, "title:rust AND NOT tag:draft"),
-        "title:rust AND -tag:draft"
-    );
 }
 
 /// `a OR NOT b` is `a` or anything that is not `b`. The `NOT` arm used to contribute nothing —
@@ -121,46 +116,35 @@ fn or_not_adds_everything_but_the_negated() {
         ["d1", "d2", "d3"],
         "every document is rust or not draft"
     );
-    // A document matching both sides of the `OR` still matches: `-b` appended at top level
-    // would exclude it, which is why the rewrite parenthesises.
+    // A document matching both sides of the `OR` still matches.
     assert_eq!(
         hits(&store, "title:rust OR NOT tag:systems OR title:go"),
         ["d1", "d2", "d3"],
     );
-    assert_eq!(
-        normalized(&store, "title:rust OR NOT tag:draft"),
-        "title:rust OR (* -tag:draft)"
-    );
 }
 
 /// A bare `NOT b` already matched everything but `b` — and reported a clause dropped while it
-/// did. The rewrite to `(* -b)` keeps the answer and drops the report.
+/// did. So does `-b`, and neither reports anything now.
 #[test]
 fn a_leading_not_matches_and_reports_cleanly() {
     let temp = TempDir::new().unwrap();
     let store = store_with_docs(&temp, "docs");
 
-    let validated = store
-        .validate_query("docs", "NOT tag:draft")
-        .unwrap()
-        .unwrap();
-    assert_eq!(validated.normalized_query, "(* -tag:draft)");
-    assert!(validated.discarded.is_empty(), "{:?}", validated.discarded);
-
-    assert_eq!(hits(&store, "NOT tag:draft"), ["d1", "d2"]);
+    for query in ["NOT tag:draft", "-tag:draft"] {
+        let validated = store.validate_query("docs", query).unwrap().unwrap();
+        assert_eq!(validated.normalized_query, query);
+        assert!(validated.discarded.is_empty(), "{:?}", validated.discarded);
+        assert_eq!(hits(&store, query), ["d1", "d2"]);
+    }
 }
 
-/// `a NOT b` already meant `a` less `b`, and still does — spelled `a -b` now.
+/// `a NOT b` is `a` less `b`, as `a -b` is.
 #[test]
 fn a_bare_infix_not_is_the_exclusion_it_read_as() {
     let temp = TempDir::new().unwrap();
     let store = store_with_docs(&temp, "docs");
 
     assert_eq!(hits(&store, "title:rust NOT tag:draft"), ["d1"]);
-    assert_eq!(
-        normalized(&store, "title:rust NOT tag:draft"),
-        "title:rust -tag:draft"
-    );
 }
 
 /// A `NOT` opening the query composes with what follows: `NOT a AND b` parsed as a `Must` on a
@@ -174,8 +158,8 @@ fn a_leading_not_combines_with_what_follows() {
     assert_eq!(hits(&store, "NOT title:rust OR tag:draft"), ["d2", "d3"]);
 }
 
-/// `NOT` binds a leaf, and a parenthesised group is one leaf — including one holding another
-/// `NOT`, which rewrites by the same rules.
+/// `NOT` binds a leaf, and a parenthesised group is one leaf — including one that is itself
+/// exclusions alone, which matched nothing in any place but the top.
 #[test]
 fn not_applies_to_a_whole_group() {
     let temp = TempDir::new().unwrap();
@@ -186,14 +170,16 @@ fn not_applies_to_a_whole_group() {
         hits(&store, "title:rust AND NOT (tag:systems OR tag:nosuch)"),
         ["d3"]
     );
-    assert_eq!(
-        normalized(&store, "NOT (title:go OR tag:draft)"),
-        "(* -(title:go OR tag:draft))"
-    );
+    for query in [
+        "title:rust AND (-tag:draft)",
+        "+title:rust +(-tag:draft)",
+        "title:rust AND (NOT tag:draft AND NOT title:go)",
+    ] {
+        assert_eq!(hits(&store, query), ["d1"], "{query}");
+    }
 }
 
-/// `NOT NOT` cancels: after a binary operator the leaf stands alone, after a leaf it needs the
-/// `AND` the run implied.
+/// `NOT NOT` cancels.
 #[test]
 fn a_double_not_is_positive() {
     let temp = TempDir::new().unwrap();
@@ -205,10 +191,9 @@ fn a_double_not_is_positive() {
         hits(&store, "title:rust OR NOT NOT tag:draft"),
         ["d1", "d3"]
     );
-    assert_eq!(normalized(&store, "NOT NOT title:rust"), "title:rust");
 }
 
-/// Inside `field:( ... )` the `-` rewrites still apply — `-b` takes the field's scope.
+/// Inside `field:( ... )` a `NOT` takes the field's scope, and stands anywhere it does outside.
 #[test]
 fn not_inside_a_field_group_negates_in_its_scope() {
     let temp = TempDir::new().unwrap();
@@ -216,10 +201,9 @@ fn not_inside_a_field_group_negates_in_its_scope() {
 
     assert_eq!(hits(&store, "tag:(systems AND NOT draft)"), ["d1", "d2"]);
     assert_eq!(hits(&store, "tag:(systems NOT draft)"), ["d1", "d2"]);
-    assert_eq!(
-        normalized(&store, "tag:(systems AND NOT draft)"),
-        "tag:(systems AND -draft)"
-    );
+    assert_eq!(hits(&store, "tag:(NOT draft)"), ["d1", "d2"]);
+    assert_eq!(hits(&store, "title:(go OR NOT rust)"), ["d2"]);
+    assert_eq!(hits(&store, "title:rust AND tag:(NOT draft)"), ["d1"]);
 }
 
 /// A query laid out over lines is the query it is on one line. The grammar takes a line break for a

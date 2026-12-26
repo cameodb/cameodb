@@ -32,7 +32,7 @@ use tantivy::query_grammar::{Delimiter, Occur, UserInputAst, UserInputLeaf};
 use tantivy::schema::Value as TantivyValue;
 use tantivy::{DocAddress, DocId, Searcher, SegmentOrdinal};
 
-use crate::query::{describe_discarded_all, prepare_query_parser};
+use crate::query::prepare_query_parser;
 use crate::schema::StoredDocOwned;
 use crate::search::{deadline_or, with_deadline};
 use crate::*;
@@ -183,19 +183,16 @@ impl HybridStore {
         let prepared = prepare_query_parser(tantivy_index, &fields, &schema, query, &policy)?;
         let exact = screen(&prepared.screened_ast(), &schema)?;
 
-        let (parsed, errors, range_notes) = prepared.parse();
-        let mut discarded = describe_discarded_all(&errors, &prepared.named, &schema);
-        discarded.extend(prepared.notes.iter().cloned());
-        discarded.extend(range_notes);
-        if !discarded.is_empty() {
+        let read = prepared.read_to_run(index, &schema);
+        if !read.discarded.is_empty() {
             return Err(refused(format!(
                 "a clause was dropped, and a dropped clause can widen what a delete removes — {}",
-                discarded.join("; ")
+                read.discarded.join("; ")
             )));
         }
 
         Ok(Some(DeleteWalk {
-            query: with_deadline(parsed, deadline),
+            query: with_deadline(read.query, deadline),
             searcher,
             fields,
             exact,

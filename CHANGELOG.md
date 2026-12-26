@@ -367,6 +367,14 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
     `title:(pre* OR other)`, `created:(2024-06-15)`, `path:(/usr/lib)` and a leading wildcard were
     read by other rules there, and found nothing or the wrong documents.
   - **A quoted `"*"` as the bound of a range is refused, not read as no bound.**
+- **A clause of a query runs whole, or is dropped and named.** A range with one bad bound,
+  `year:[1990 TO abc]`, ran open at that end. A required value with no word in it, `title:"=>" AND …`,
+  was left out without a note. On an index with a json field, a clause on a field the index does not
+  have was reported as dropped and still counted, so a search with it found nothing. Each is dropped
+  and named now. An `IN` set runs with the values its field can hold and names the others.
+- **An exclusion in a group is an exclusion.** `rust AND (-tag:draft)`, `lang:en AND title:(NOT alpha)`
+  and `title:(go OR NOT rust)` matched nothing for the group. `-tag:draft` alone no longer reports a
+  dropped clause beside its right answer.
 - **A query that cannot run is refused on a small index too.** A shard that holds nothing of an index
   answered no hits, and that counted as an answer beside the other shards' refusals: an index of a
   few documents gave `200`, no hits and the reason in `errors`, where a larger one gave `400`. The
