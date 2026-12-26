@@ -1,10 +1,12 @@
 //! The cluster coordinator: an actor owning the distributed cluster state, and the
 //! messages it answers. `messages.rs` holds the wire types; `coordinator.rs` the actor
-//! and its handlers; `link.rs` what is owed to each peer and the exchanges that settle it.
+//! and its handlers; `membership.rs` whom it takes in and whom it refuses; `link.rs` what is owed
+//! to each peer and the exchanges that settle it.
 
 mod coordinator;
 mod edits;
 mod link;
+mod membership;
 mod messages;
 mod schema_change;
 
@@ -14,6 +16,8 @@ mod tests;
 pub use coordinator::*;
 pub(crate) use edits::{MissedNode, send_edit};
 pub(crate) use link::{Debt, PeerLinks};
+pub(crate) use membership::live_index_of;
+pub use membership::{JOIN_REFUSAL, JOIN_REFUSED};
 pub use messages::*;
 pub(crate) use schema_change::{
     FieldEdit, OwnerChange, SchemaReconciler, change_owner_cluster, change_schema_cluster,
