@@ -11097,4 +11097,33 @@ nodes. Looking into it found two faults in what follows a refusal
   skipped), three (72) and four (72), none failed.
 
 **Not covered:** members that do not agree on the refusal,
-[AA23](../ROADMAP.md#aa23--members-do-not-always-agree-on-refusing-a-new-node).
+[AA23](#aa23--members-do-not-always-agree-on-refusing-a-new-node).
+
+### AA23 — Members do not always agree on refusing a new node
+
+✅ **Done 2026-12-26**, `a4b970a`. Found the same day with
+[AA22](#aa22--a-refused-node-that-had-gone-kept-the-cluster-from-creating-an-index).
+
+A member refuses a node with shards it never knew while it holds an index
+([V1](#v1--a-node-that-brings-new-shards-cannot-join-a-cluster-that-holds-data)), on the ground that schemas are the same on
+every member. They are not: a declared index is on all, one made by a write on those its documents went to. With one
+document in the cluster, the member without it took the refused node in: after one start it counted 3 nodes and 9 shards
+where there were 2 and 6, and a restart did not change it.
+
+- **A refusal binds every member.** The one that refuses owes the others the names (`NodesRefused`), as a fourth thing a
+  link settles ([AA17](#aa17--one-link-per-peer-which-owes-an-exchange-until-it-is-answered)). One that holds no index drops what it took and passes the refusal on to the node. One that
+  holds an index goes by its own map, in which the node may be a member with documents.
+- **A node taken in is shown to the others.** The word can come before the node does: 4 to 10 times in 50 starts, for each member.
+  And a node may never reach the member that would refuse it, which 30 runs of the test did not show and the fifth start of a
+  longer loop did. So who takes a node in owes the others its map, and any that refuses it says so.
+- **Two members told to leave a node out do not give it back to each other:** it comes back on its own word, or on that of
+  the member that refused it, as when the index is gone.
+- **Checked:** 150 starts of a new node against two, three and four members, with every member whole again within 0.4 s of its
+  end; the test of the server that failed before; and the cluster suite, with a phase for it, with two nodes (71 checks, two skipped),
+  three (79) and four (77), none failed; with four without the phase of moved seeds, which fails half the time for
+  [AA25](../ROADMAP.md#aa25--two-members-that-moved-apart-find-each-other-after-five-minutes) whether this is in or not. Beside the 0.3.11 image: a member of 0.3 does as it did, with nothing tried
+  again and again for it, and a cluster of 0.3.11 left with 12 shards of 8 by this was whole once both members were upgraded.
+
+**Not covered.** For the milliseconds between the two words, the member without an index has the node on its ring. And a member
+that took a node in on 0.3 and has come to hold an index since keeps it: it goes by its own map. The refusal of a
+stranger with documents of its own is [AA24](../ROADMAP.md#aa24--a-strangers-refusal-stops-members-that-hold-no-documents).
