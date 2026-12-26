@@ -861,7 +861,8 @@ how the table above was produced.
 # Enable distributed cluster mode (default: false)
 enabled = true
 
-# Bind address for cluster communication (default: "0.0.0.0")
+# Bind address for cluster communication (default: "0.0.0.0"): an IP address or a host name, which
+# stands for its IPv4 address, else its IPv6 one. "::" is every interface, over IPv6 and IPv4.
 bind_address = "0.0.0.0"
 
 # Cluster communication port (default: 9580)
@@ -891,10 +892,10 @@ Fewer needed:
 | Key | Default | What it does |
 |---|---|---|
 | `cluster_nodes` | none | The members the cluster is meant to have. Health and index creation wait for them all; members met on the network count as well |
-| `listen_addrs` | none | More addresses to listen on, as libp2p multiaddresses, besides `bind_address` and `cluster_port` |
+| `listen_addrs` | none | More addresses to listen on besides `bind_address`: each an IP address or a host name, alone (at `cluster_port`) or with a port, or a libp2p multiaddress |
 
-A clustered node that cannot listen on `cluster_port` does not start: alone it would take writes that
-the other nodes never see.
+A clustered node that cannot listen on `cluster_port`, or on an address given here, does not start:
+alone it would take writes that the other nodes never see.
 
 How long nodes wait for each other is under `[network.cluster.messaging]`:
 

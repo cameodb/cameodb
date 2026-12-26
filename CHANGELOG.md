@@ -345,6 +345,13 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
 
 ### Fixed
 
+- **A cluster can be IPv6 only, and `listen_addrs` is listened on.** A seed node's name was looked up
+  for IPv4 addresses alone. A cluster `bind_address` of `::`, or another IPv6 address without
+  brackets, was not understood, and the node listened on every IPv4 interface instead. `::` is every
+  interface now, over IPv6 and IPv4. `[network.cluster] listen_addrs` did nothing beside a
+  `bind_address`, which has a default. **Check before upgrading:** an address there, or a
+  `bind_address`, that cannot be used now stops the start and is named; the node listened on every
+  interface in its place.
 - The write stream (`document/stream`) reported the empty line of a file with Windows line ends as a
   document that does not parse. It is blank, and skipped.
 - **A node with clustering off is not red for `cluster_nodes` it still lists.** Health counted the

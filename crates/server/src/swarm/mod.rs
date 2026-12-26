@@ -42,13 +42,13 @@ use uuid::Uuid;
 const YAMUX_MAX_STREAMS: usize = 4096;
 
 // Re-export key types for convenience
-pub use utils::resolve_listen_address;
+use utils::listen_addresses;
 
 /// Result returned after the swarm runtime has been launched
 #[derive(Debug)]
 pub struct SwarmStartup {
     pub peer_id: PeerId,
-    pub listen_addr: Multiaddr,
+    pub listen_addrs: Vec<Multiaddr>,
     pub bootstrap_peer_count: usize,
     pub runtime: SwarmRuntimeHandle,
     pub events: Option<UnboundedReceiver<CoordinatorEvent>>,
@@ -277,7 +277,7 @@ pub async fn init_distributed_swarm(
         info!("Cluster mode disabled, running in standalone single-node mode");
         return Ok(SwarmStartup {
             peer_id: PeerId::random(),
-            listen_addr: "/ip4/127.0.0.1/tcp/0".parse().unwrap(),
+            listen_addrs: Vec::new(),
             bootstrap_peer_count: 0,
             runtime: SwarmRuntimeHandle::inert(),
             events: None,
@@ -298,7 +298,6 @@ pub async fn init_distributed_swarm(
 
     info!("Production swarm initialized successfully");
     info!("   Peer ID: {}", startup.peer_id);
-    info!("   Listen Address: {}", startup.listen_addr);
     info!("   Cluster Port: {} (from config)", config.cluster_port);
     info!("   Discovery: Kademlia DHT");
     info!("   Bootstrap Peers: {}", startup.bootstrap_peer_count);
@@ -324,6 +323,7 @@ fn name_lookup() -> (dns::ResolverConfig, dns::ResolverOpts) {
                 dns::ResolverOpts::default(),
             )
         });
+    options.ip_strategy = hickory_resolver::config::LookupIpStrategy::Ipv4thenIpv6;
     options.positive_max_ttl = Some(Duration::ZERO);
     options.negative_max_ttl = Some(Duration::ZERO);
     (config, options)
@@ -395,8 +395,7 @@ async fn create_production_swarm(
 
     info!("Node identity: {}", peer_id);
 
-    // Get optimized listen address using configured bind + interfaces (fallback handled inside)
-    let listen_addr = resolve_listen_address(
+    let listen_addrs = listen_addresses(
         &config.bind_address,
         &config.listen_addrs,
         config.cluster_port,
@@ -434,8 +433,9 @@ async fn create_production_swarm(
         warn!("Failed to publish node UUID to DHT: {}", e);
     }
 
-    // Start listening on the optimized address
-    listen(&mut swarm, listen_addr.clone()).await?;
+    for address in &listen_addrs {
+        listen(&mut swarm, address.clone()).await?;
+    }
     // Log all active listeners to show OS-resolved interfaces/ports (after potential port rebinding)
     for addr in swarm.listeners() {
         info!("   Active listener: {}", addr);
@@ -456,7 +456,9 @@ async fn create_production_swarm(
 
     for addr in seed_addrs {
         // This node's own address in the seed list — every node can share one list.
-        if swarm.listeners().any(|l| l == &addr) || is_own_address(&addr, &listen_addr) {
+        if swarm.listeners().any(|l| l == &addr)
+            || listen_addrs.iter().any(|own| is_own_address(&addr, own))
+        {
             info!("Skipping self-dial to local seed node: {}", addr);
             continue;
         }
@@ -492,7 +494,7 @@ async fn create_production_swarm(
 
     Ok(SwarmStartup {
         peer_id,
-        listen_addr,
+        listen_addrs,
         bootstrap_peer_count: connected_peers,
         runtime,
         events: Some(event_rx),
@@ -506,7 +508,7 @@ async fn create_production_swarm(
 /// it had no address. They could not add it to their routing tables, so they did not find its
 /// actors, and refused every write that needed them until identify ran again five minutes later.
 async fn listen(swarm: &mut libp2p::Swarm<DhtBehaviour>, address: Multiaddr) -> Result<()> {
-    swarm.listen_on(address.clone()).map_err(|err| {
+    let listener = swarm.listen_on(address.clone()).map_err(|err| {
         // Each layer of the transport repeats it.
         let cause = anyhow::Error::from(err).root_cause().to_string();
         anyhow::anyhow!("cannot listen for the other nodes on {address}: {cause}")
@@ -514,8 +516,15 @@ async fn listen(swarm: &mut libp2p::Swarm<DhtBehaviour>, address: Multiaddr) -> 
     let ready = async {
         loop {
             match swarm.select_next_some().await {
-                SwarmEvent::NewListenAddr { address, .. } => break Ok(address),
-                SwarmEvent::ListenerClosed { reason, .. } => break Err(reason),
+                SwarmEvent::NewListenAddr {
+                    listener_id,
+                    address,
+                } if listener_id == listener => break Ok(address),
+                SwarmEvent::ListenerClosed {
+                    listener_id,
+                    reason,
+                    ..
+                } if listener_id == listener => break Err(reason),
                 event => debug!("Swarm event before the listener is ready: {:?}", event),
             }
         }
@@ -611,79 +620,35 @@ pub fn load_node_identity(storage_path: &Path) -> Result<(Keypair, NodeIdentity)
     Ok((keypair, identity))
 }
 
-/// Convert seed nodes to prioritized multiaddr list.
-/// Priority order: dns4 -> ip4 -> dns6 -> ip6
-/// For hostnames: try dns4 first, then fallback to dns6
-/// For IP addresses: use ip4/ip6 directly
+/// The addresses of the seed nodes, each an IP address or a host name with a port, or a
+/// multiaddress. What a name stands for is looked up when it is dialed: its IPv4 addresses, else its
+/// IPv6 ones.
 fn convert_seed_nodes_to_multiaddrs(seed_nodes: &[String]) -> Vec<Multiaddr> {
-    use std::net::IpAddr;
-
     let mut multiaddrs = Vec::new();
-
     for node in seed_nodes {
-        // Handle IP:port or Host:port format (e.g., "192.168.1.100:9580" or "cameodb-node2:9580" or "[::1]:9580")
-        // Use rsplit_once to correctly handle IPv6 addresses that contain colons
-        if let Some((host, port)) = node.rsplit_once(':') {
-            if let Ok(port_num) = port.parse::<u16>() {
-                // Strip brackets if present (common for IPv6 literals)
-                let clean_host = if host.starts_with('[') && host.ends_with(']') {
-                    &host[1..host.len() - 1]
-                } else {
-                    host
-                };
-
-                match clean_host.parse::<IpAddr>() {
-                    // For IP addresses, use ip4/ip6 directly (priority 2 and 4)
-                    Ok(IpAddr::V4(_)) => {
-                        let addr = format!("/ip4/{}/tcp/{}", clean_host, port_num);
-                        if let Ok(ma) = addr.parse::<Multiaddr>() {
-                            info!("Converted bootstrap node {} to {}", node, ma);
-                            multiaddrs.push(ma);
-                        }
-                    }
-                    Ok(IpAddr::V6(_)) => {
-                        let addr = format!("/ip6/{}/tcp/{}", clean_host, port_num);
-                        if let Ok(ma) = addr.parse::<Multiaddr>() {
-                            info!("Converted bootstrap node {} to {}", node, ma);
-                            multiaddrs.push(ma);
-                        }
-                    }
-                    // For hostnames, prioritize dns4 first (priority 1), then fallback to dns6 (priority 3)
-                    Err(_) => {
-                        // Try dns4 first (priority 1)
-                        let addr4 = format!("/dns4/{}/tcp/{}", clean_host, port_num);
-                        if let Ok(ma) = addr4.parse::<Multiaddr>() {
-                            info!("Bootstrap node {} as dns4: {}", node, ma);
-                            multiaddrs.push(ma);
-                        } else {
-                            // Fallback to dns6 (priority 3)
-                            let addr6 = format!("/dns6/{}/tcp/{}", clean_host, port_num);
-                            if let Ok(ma) = addr6.parse::<Multiaddr>() {
-                                info!("Bootstrap node {} as dns6: {}", node, ma);
-                                multiaddrs.push(ma);
-                            } else {
-                                warn!("Failed to create multiaddr for bootstrap node '{}'", node);
-                            }
-                        }
-                    }
-                }
-            } else {
-                warn!("Invalid port in bootstrap node '{}': {}", node, port);
-            }
-        } else {
-            // Try to parse as full multiaddr (backward compatibility)
-            match node.parse::<Multiaddr>() {
-                Ok(addr) => {
-                    info!("Using full multiaddr bootstrap node: {}", addr);
-                    multiaddrs.push(addr);
-                }
-                Err(e) => {
-                    warn!("Invalid bootstrap node format '{}': {}", node, e);
-                }
-            }
+        let address = match node.rsplit_once(':') {
+            Some(_) if node.parse::<IpAddr>().is_ok() => Err("it has no port".to_string()),
+            Some((host, port)) if !node.starts_with('/') => port
+                .parse()
+                .map_err(|_| format!("'{port}' is not a port"))
+                .and_then(|port: u16| {
+                    let host = host.trim_start_matches('[').trim_end_matches(']');
+                    let address = match host.parse::<IpAddr>() {
+                        Ok(ip) => format!(
+                            "/{}/{ip}/tcp/{port}",
+                            if ip.is_ipv4() { "ip4" } else { "ip6" }
+                        ),
+                        Err(_) => format!("/dns/{host}/tcp/{port}"),
+                    };
+                    address.parse().map_err(|e| format!("{e}"))
+                }),
+            _ => node.parse::<Multiaddr>().map_err(|e| format!("{e}")),
+        };
+        match address {
+            Ok(address) => multiaddrs.push(address),
+            Err(reason) => warn!("Seed node '{node}' cannot be used: {reason}"),
         }
     }
-
     multiaddrs
 }
 
@@ -1912,16 +1877,18 @@ mod tests {
             "[::1]:9580".to_string(),
             "192.168.1.50:4000".to_string(),
             "/ip4/10.0.0.1/tcp/8000".to_string(), // Direct multiaddr
+            "/ip6/fd00::5/tcp/8000".to_string(),
         ];
 
         let results = convert_seed_nodes_to_multiaddrs(&inputs);
 
-        assert_eq!(results.len(), 5);
+        assert_eq!(results.len(), 6);
         assert_eq!(results[0].to_string(), "/ip4/127.0.0.1/tcp/9580");
-        assert_eq!(results[1].to_string(), "/dns4/cameodb-node2/tcp/9580");
+        assert_eq!(results[1].to_string(), "/dns/cameodb-node2/tcp/9580");
         assert_eq!(results[2].to_string(), "/ip6/::1/tcp/9580");
         assert_eq!(results[3].to_string(), "/ip4/192.168.1.50/tcp/4000");
         assert_eq!(results[4].to_string(), "/ip4/10.0.0.1/tcp/8000");
+        assert_eq!(results[5].to_string(), "/ip6/fd00::5/tcp/8000");
     }
 
     #[test]
@@ -1929,6 +1896,7 @@ mod tests {
         let inputs = vec![
             "invalid:port".to_string(), // Invalid port
             "nodoport".to_string(),     // No port
+            "fd00::5".to_string(),      // No port
         ];
 
         let results = convert_seed_nodes_to_multiaddrs(&inputs);

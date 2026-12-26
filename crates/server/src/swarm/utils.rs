@@ -1,255 +1,144 @@
-//! Network utilities for swarm configuration
-//!
-//! Provides network binding utilities for the distributed swarm infrastructure.
+//! The addresses a node listens on for the other nodes of its cluster.
 
-use anyhow::Result;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
+
+use anyhow::{Context, Result};
 use libp2p::Multiaddr;
-use std::net::{IpAddr, Ipv4Addr, ToSocketAddrs};
-use tracing::{debug, info, warn};
+use libp2p::multiaddr::Protocol;
 
-/// Resolve the preferred listen address from cluster config.
+/// The addresses to listen on: `bind_address`, and every one of `more`, `[network.cluster]
+/// listen_addrs`.
 ///
-/// Preference order:
-/// 1) First valid IPv4 entry
-/// 2) First valid DNS v4 entry
-/// 3) First valid DNS (unspecified) entry
-/// 4) First valid IPv6 entry
-/// 5) First valid DNS v6 entry
+/// Each is an IP address or a host name, alone or with a port of its own, or a multiaddress. A name
+/// stands for the IPv4 address it has here, else for its IPv6 one. `::` is every interface, over
+/// IPv4 as well, as it is for the HTTP port: a cluster socket is for one of the two.
 ///
-/// If none are provided or valid, falls back to 0.0.0.0.
-///
-/// We prepend the explicit bind_address (if set) ahead of listen_addrs to ensure that
-/// env/configured bind address is honored even when listen_addrs is empty.
-pub fn resolve_listen_address(
-    bind_address: &str,
-    listen_addrs: &[String],
-    port: u16,
-) -> Result<Multiaddr> {
-    // Helper to build multiaddr string
-    let mut candidates = Vec::new();
-
-    // Prepend the explicit bind address if provided
-    if !bind_address.trim().is_empty() {
-        candidates.extend(parse_listen_entry(bind_address, port));
-    }
-
-    // Then process any explicit listen_addrs entries
-    for raw in listen_addrs {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
+/// One that cannot be used is an error. Listening on every interface in its place would open the
+/// port to networks it was meant to be closed to.
+pub fn listen_addresses(bind_address: &str, more: &[String], port: u16) -> Result<Vec<Multiaddr>> {
+    let mut addresses = Vec::new();
+    for (setting, entry) in std::iter::once(("bind_address", bind_address))
+        .chain(more.iter().map(|entry| ("listen_addrs", entry.as_str())))
+    {
+        let entry = entry.trim();
+        if entry.is_empty() {
             continue;
         }
-
-        candidates.extend(parse_listen_entry(trimmed, port));
+        let found = addresses_of(entry, port)
+            .with_context(|| format!("[network.cluster] {setting}: cannot listen on '{entry}'"))?;
+        for address in found {
+            if !addresses.contains(&address) {
+                addresses.push(address);
+            }
+        }
     }
-
-    // Preference for listening: bind only to IP addresses (dns is not supported for listen_on in our stack).
-    debug!(
-        "resolve_listen_address: bind_address='{}' port={} candidates={}",
-        bind_address,
-        port,
-        candidates
-            .iter()
-            .map(|c| c.to_string())
-            .collect::<Vec<_>>()
-            .join(", ")
-    );
-    let pick = candidates
-        .iter()
-        .find(|a| a.to_string().starts_with("/ip4/"))
-        .or_else(|| {
-            candidates
-                .iter()
-                .find(|a| a.to_string().starts_with("/ip6/"))
-        })
-        .cloned();
-
-    if let Some(addr) = pick {
-        info!("Using configured cluster listen address: {}", addr);
-        return Ok(addr);
+    if addresses.is_empty() {
+        addresses.push(tcp_address(Ipv4Addr::UNSPECIFIED.into(), port));
     }
-
-    // If no IP candidates, try resolving bind_address as DNS to an IP (prefer IPv4).
-    if !bind_address.trim().is_empty()
-        && let Some(addr) = resolve_hostname_to_ip(bind_address, port)
-    {
-        info!(
-            "Resolved DNS bind address {} -> {} for cluster listen",
-            bind_address, addr
-        );
-        return Ok(addr);
-    }
-
-    // Fallback to 0.0.0.0
-    let addr = get_preferred_listen_address(port)?;
-    warn!("No valid listen address provided; falling back to {}", addr);
-    Ok(addr)
+    Ok(addresses)
 }
 
-fn resolve_hostname_to_ip(host: &str, port: u16) -> Option<Multiaddr> {
-    // Normalize host if caller passed a dns multiaddr form like /dns4/foo/tcp/1234
-    let normalized_host = if host.starts_with("/dns/") || host.starts_with("/dns4/") {
-        host.trim_start_matches("/dns/")
-            .trim_start_matches("/dns4/")
-            .trim_start_matches('/')
-            .split('/')
-            .next()
-            .unwrap_or(host)
-    } else if host.starts_with("/dns6/") {
-        host.trim_start_matches("/dns6/")
-            .trim_start_matches('/')
-            .split('/')
-            .next()
-            .unwrap_or(host)
+fn addresses_of(entry: &str, port: u16) -> Result<Vec<Multiaddr>> {
+    if entry.starts_with('/') {
+        let address: Multiaddr = entry.parse()?;
+        let mut parts = address.iter();
+        return match (parts.next(), parts.next()) {
+            (
+                Some(Protocol::Dns(name) | Protocol::Dns4(name) | Protocol::Dns6(name)),
+                Some(Protocol::Tcp(port)),
+            ) => Ok(vec![tcp_address(ip_of(&name, port)?, port)]),
+            _ => Ok(vec![address]),
+        };
+    }
+    let bare = entry.trim_start_matches('[').trim_end_matches(']');
+    let (ip, port) = if let Ok(ip) = bare.parse() {
+        (ip, port)
+    } else if let Some((host, own_port)) = entry.rsplit_once(':') {
+        let port = own_port
+            .parse()
+            .with_context(|| format!("'{own_port}' is not a port"))?;
+        let host = host.trim_start_matches('[').trim_end_matches(']');
+        (ip_of(host, port)?, port)
     } else {
-        host
+        (ip_of(entry, port)?, port)
     };
-
-    // Only attempt resolution if not already an IP literal or ip multiaddr.
-    if normalized_host.parse::<IpAddr>().is_ok()
-        || normalized_host.starts_with("/ip4/")
-        || normalized_host.starts_with("/ip6/")
-    {
-        return None;
+    let mut addresses = vec![tcp_address(ip, port)];
+    if ip == IpAddr::from(Ipv6Addr::UNSPECIFIED) {
+        addresses.push(tcp_address(Ipv4Addr::UNSPECIFIED.into(), port));
     }
-
-    let mut first_v6 = None;
-    match (normalized_host, port).to_socket_addrs() {
-        Ok(iter) => {
-            for sa in iter {
-                match sa.ip() {
-                    IpAddr::V4(v4) => {
-                        let ma = format!("/ip4/{}/tcp/{}", v4, port).parse().ok()?;
-                        return Some(ma);
-                    }
-                    IpAddr::V6(v6) => {
-                        if first_v6.is_none() {
-                            first_v6 = Some(v6);
-                        }
-                    }
-                }
-            }
-            if let Some(v6) = first_v6 {
-                let ma = format!("/ip6/{}/tcp/{}", v6, port).parse().ok()?;
-                return Some(ma);
-            }
-            None
-        }
-        Err(e) => {
-            warn!("Failed to resolve bind hostname '{}': {}", host, e);
-            None
-        }
-    }
+    Ok(addresses)
 }
 
-fn parse_listen_entry(entry: &str, port: u16) -> Vec<Multiaddr> {
-    let mut out = Vec::new();
-    let trimmed = entry.trim();
-    if trimmed.is_empty() {
-        return out;
-    }
-
-    // If caller already supplied a multiaddr, try to parse directly.
-    if trimmed.starts_with("/ip4/") || trimmed.starts_with("/ip6/") {
-        match trimmed.parse::<Multiaddr>() {
-            Ok(addr) => {
-                out.push(addr);
-                return out;
-            }
-            Err(e) => {
-                warn!("Ignoring invalid listen multiaddr '{}': {}", trimmed, e);
-                return out;
-            }
-        }
-    }
-
-    // Otherwise treat as host or host:port; prefer supplied port if no port present.
-    let (host, port_num) = if let Some((h, p)) = trimmed.rsplit_once(':') {
-        match p.parse::<u16>() {
-            Ok(pn) => (h, pn),
-            Err(e) => {
-                warn!(
-                    "Ignoring listen address '{}': invalid port '{}': {}",
-                    trimmed, p, e
-                );
-                return out;
-            }
-        }
-    } else {
-        (trimmed, port)
-    };
-
-    // Strip brackets for IPv6 literals
-    let clean_host = if host.starts_with('[') && host.ends_with(']') {
-        &host[1..host.len() - 1]
-    } else {
-        host
-    };
-
-    // Resolve host to IP (prefer IPv4) for listening; do not return DNS multiaddrs here.
-    let mut first_v6 = None;
-    match (clean_host, port_num).to_socket_addrs() {
-        Ok(iter) => {
-            for sa in iter {
-                match sa.ip() {
-                    IpAddr::V4(v4) => {
-                        let ma = format!("/ip4/{}/tcp/{}", v4, port_num).parse();
-                        if let Ok(addr) = ma {
-                            out.push(addr);
-                            return out;
-                        }
-                    }
-                    IpAddr::V6(v6) => {
-                        if first_v6.is_none() {
-                            first_v6 = Some(v6);
-                        }
-                    }
-                }
-            }
-            if let Some(v6) = first_v6
-                && let Ok(addr) = format!("/ip6/{}/tcp/{}", v6, port_num).parse()
-            {
-                out.push(addr);
-                return out;
-            }
-            warn!(
-                "Ignoring listen address '{}': DNS resolved to no usable IP",
-                trimmed
-            );
-        }
-        Err(e) => {
-            warn!(
-                "Ignoring listen address '{}': DNS resolution failed: {}",
-                trimmed, e
-            );
-        }
-    }
-
-    out
+fn ip_of(host: &str, port: u16) -> Result<IpAddr> {
+    let found: Vec<IpAddr> = (host, port)
+        .to_socket_addrs()?
+        .map(|address| address.ip())
+        .collect();
+    let preferred = found.iter().find(|ip| ip.is_ipv4()).or(found.first());
+    preferred.copied().context("the name has no address")
 }
 
-/// Get the preferred listen address for the swarm
-///
-/// Returns a multiaddr that binds to all available network interfaces
-/// for maximum connectivity in distributed environments.
-pub fn get_preferred_listen_address(port: u16) -> Result<Multiaddr> {
-    // Bind to all interfaces for maximum peer connectivity
-    let addr = Ipv4Addr::UNSPECIFIED; // 0.0.0.0 - bind to all interfaces
-    let multiaddr = format!("/ip4/{}/tcp/{}", addr, port).parse::<Multiaddr>()?;
-
-    info!("Swarm listening on all interfaces: {}", multiaddr);
-    info!("   Ready for Kademlia DHT peer discovery");
-
-    Ok(multiaddr)
+fn tcp_address(ip: IpAddr, port: u16) -> Multiaddr {
+    Multiaddr::from(ip).with(Protocol::Tcp(port))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn listens_on(bind_address: &str, more: &[&str]) -> Vec<String> {
+        let more: Vec<String> = more.iter().map(|entry| entry.to_string()).collect();
+        let addresses = listen_addresses(bind_address, &more, 9580).expect("usable");
+        addresses.iter().map(Multiaddr::to_string).collect()
+    }
+
     #[test]
-    fn test_get_preferred_listen_address() {
-        let addr = get_preferred_listen_address(9580).unwrap();
-        assert_eq!(addr.to_string(), "/ip4/0.0.0.0/tcp/9580");
+    fn a_node_listens_on_every_address_it_is_given() {
+        assert_eq!(listens_on("", &[]), ["/ip4/0.0.0.0/tcp/9580"]);
+        assert_eq!(listens_on("10.0.0.5", &[]), ["/ip4/10.0.0.5/tcp/9580"]);
+        assert_eq!(listens_on("", &["10.0.0.5"]), ["/ip4/10.0.0.5/tcp/9580"]);
+        assert_eq!(
+            listens_on(
+                "10.0.0.5",
+                &["10.1.0.5:9700", "/ip6/fd00::5/tcp/9580", "10.0.0.5:9580"]
+            ),
+            [
+                "/ip4/10.0.0.5/tcp/9580",
+                "/ip4/10.1.0.5/tcp/9700",
+                "/ip6/fd00::5/tcp/9580"
+            ]
+        );
+        assert_eq!(listens_on("localhost", &[]), ["/ip4/127.0.0.1/tcp/9580"]);
+        assert_eq!(
+            listens_on("/dns4/localhost/tcp/9700", &[]),
+            ["/ip4/127.0.0.1/tcp/9700"]
+        );
+    }
+
+    /// Its colons were taken for the one before a port, and the node listened on every IPv4
+    /// interface instead.
+    #[test]
+    fn an_ipv6_address_is_read_with_and_without_brackets_and_port() {
+        assert_eq!(listens_on("fd00::5", &[]), ["/ip6/fd00::5/tcp/9580"]);
+        assert_eq!(listens_on("[fd00::5]", &[]), ["/ip6/fd00::5/tcp/9580"]);
+        assert_eq!(listens_on("[fd00::5]:9700", &[]), ["/ip6/fd00::5/tcp/9700"]);
+        assert_eq!(
+            listens_on("::", &["0.0.0.0"]),
+            ["/ip6/::/tcp/9580", "/ip4/0.0.0.0/tcp/9580"]
+        );
+    }
+
+    #[test]
+    fn an_address_that_cannot_be_used_is_refused_by_name() {
+        for (bind_address, more, named) in [
+            ("/ip4/10.0.0.5:9580", "", "bind_address"),
+            ("0.0.0.0", "10.0.0.5:port", "listen_addrs"),
+            ("0.0.0.0", "/ip4/10.0.0.5/tcp", "listen_addrs"),
+        ] {
+            let refused = listen_addresses(bind_address, &[more.to_string()], 9580)
+                .expect_err("not usable")
+                .to_string();
+            assert!(refused.contains(named), "{refused}");
+        }
     }
 }

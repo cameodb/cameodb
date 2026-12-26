@@ -651,7 +651,7 @@ pub struct ClusterConfig {
     #[serde(default = "default_cluster_name")]
     pub cluster_name: String,
 
-    /// Listen addresses for swarm (default: auto)
+    /// More addresses to listen on, besides `bind_address` (default: none)
     #[serde(default)]
     pub listen_addrs: Vec<String>,
 

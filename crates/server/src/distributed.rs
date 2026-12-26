@@ -124,7 +124,7 @@ impl DistributedCluster {
         // Initialize distributed swarm for peer communication
         let SwarmStartup {
             peer_id,
-            listen_addr,
+            listen_addrs,
             bootstrap_peer_count,
             runtime,
             events,
@@ -145,7 +145,7 @@ impl DistributedCluster {
             info!("  📡 Cluster Port: {}", self.cluster_config.cluster_port);
             info!("  🔍 Discovery: Kademlia DHT");
             info!("  🏷️  Cluster Name: {}", self.cluster_config.cluster_name);
-            info!("  🎧 Listen Address: {}", listen_addr);
+            info!("  🎧 Listen Addresses: {listen_addrs:?}");
             info!("  🚀 Bootstrap Peers Connected: {}", bootstrap_peer_count);
         }
 
