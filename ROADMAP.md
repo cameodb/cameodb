@@ -92,7 +92,7 @@ on one.
 | V — Cluster HA | ◐ Partial | V1–V13, opened 2026-11-08; V1 (a node bringing new shards refused) and V13 (a node moved to another machine) done 2026-11-09, with OB26, O4 and N17's cluster items, in 0.3.10. A cluster is partitioned (`replication_factor = 1`, today's behaviour, for systems that are not critical or whose HA is in the hardware) or replicated; two nodes are partitioned or a mirror. Phase 1, HA: the mirror — document versions, the change stream, the copy operation (V2–V5), with the schema round working with a peer down (OB26's bootstrap is done); no shard placement needed. Phase 2, a robust partitioned cluster: N11, then cluster metadata on a quorum of voters with a single-key compare-and-set, no Raft log, and shards owned by the cluster (V6–V8). Phase 3: move, drain, rebalance (V10) and replication with fewer copies than nodes (V9). Phase 4: online reindex and splitting (V11, V12) |
 | U — Post-0.3.9 features | ✅ Done, released in 0.3.10 on 2026-11-15 | U3, `raw_fold` — a whole value matched in any case, diacritics folded — done 2026-11-09, in 0.3.10. U1, CJK analyzers — `cjk` (characters and character pairs, so Chinese, Japanese and Korean are searchable by word) and `cjk_fold` (traditional Chinese folded to simplified first, so a query in either script finds both) — done 2026-11-06. U2, Japanese and Korean folds — `cjk_ja_fold` (old-style kanji to new) and `cjk_ko_fold` (Hanja to Hangul, with the initial-sound rule) — done 2026-11-06 |
 | Z — The system store, and what it serves | ◐ Partial | Z1–Z7, opened 2026-12-23. Done the same day: Z1 (a web page kept off a node without keys), Z2 (the system indexes and the node's own settings store), Z3 (MCP texts edited with `cameodb mcp`) and Z4 (answer shapes set for all indexes, and per index where one differs, with `cameodb mcp shape`). Z5 (Studio served by the node, with pages for the MCP texts and answer shapes, its files changed with `cameodb studio`) done 2026-12-24. Z6 (saved queries as MCP tools) is later; Z7 (a notebook) is an experiment in its own repository first |
-| AA — Pre-0.4.0 whole-code review | ◐ Partial | AA1–AA21, opened 2026-12-24. Done 2026-12-25: AA1, nine defects in what 0.4.0 carries — a short query that stopped a node, a cluster's search that lost its marks, a switch set to `on` read as off, and six more — and AA2–AA8, everything else the review found that answered wrongly: queries read by one lexer, lost answers of a peer, MCP describing one node of a cluster, key files checked before they are written, refusals in one form, damage and sizes said wrongly — AA12, the suites, the upgrade and the benchmark run again on that code, and AA14, a node that introduced itself without an address and was not found for five minutes. After 0.4.0: AA10, the large files split in commits that only move code; the shell (AA9) and the copies that are left (AA13). The documents (AA11) done 2026-12-26; what they claimed that the code does not do is AA19, and what checking them led to is AA20 and AA21, all three proposed for 0.4.0. Added for 0.4.0 on 2026-12-25: an index created while a node's ring was partial (AA16, done the same day), one link per peer that owes an exchange until it is answered, with a refused node that joined on its second start (AA17, done the same day), the periodic pull and sweep removed, and what only they repaired made to repair itself (AA18, done the same day), and health of a peer that is not found or not in sync, with the last three local ticks turned into deadlines (AA15, done the same day) |
+| AA — Pre-0.4.0 whole-code review | ◐ Partial | AA1–AA23, opened 2026-12-24. Done 2026-12-25: AA1, nine defects in what 0.4.0 carries — a short query that stopped a node, a cluster's search that lost its marks, a switch set to `on` read as off, and six more — and AA2–AA8, everything else the review found that answered wrongly: queries read by one lexer, lost answers of a peer, MCP describing one node of a cluster, key files checked before they are written, refusals in one form, damage and sizes said wrongly — AA12, the suites, the upgrade and the benchmark run again on that code, and AA14, a node that introduced itself without an address and was not found for five minutes. After 0.4.0: AA10, the large files split in commits that only move code; the shell (AA9) and the copies that are left (AA13). The documents (AA11) done 2026-12-26; what they claimed that the code did not do was AA19, eight settings that nothing read, and what checking them led to was AA20, a member that lost its metadata and reported green, and AA21, a delete by query with its limit judged on part of the count, all three done the same day; the suite run on them found AA22, a refused node that kept the cluster from creating an index, done as well, and AA23, members that do not agree on a refusal, which is open. Added for 0.4.0 on 2026-12-25: an index created while a node's ring was partial (AA16, done the same day), one link per peer that owes an exchange until it is answered, with a refused node that joined on its second start (AA17, done the same day), the periodic pull and sweep removed, and what only they repaired made to repair itself (AA18, done the same day), and health of a peer that is not found or not in sync, with the last three local ticks turned into deadlines (AA15, done the same day) |
 | X — Stored documents, compressed | ✅ Done, released in 0.3.10 on 2026-11-15 | X1 done 2026-11-13: a document row in a shard's `store.redb` is LZ4-compressed against a 64 KB dictionary of the index's first documents, append-only so every row stays readable as it fills. Text rows take 29–61% of their bytes, bulk ingest +20%, search and single writes unchanged; `cameodb compact --rewrite` compresses what a node wrote before. 0.3.9 cannot read what 0.3.10 then writes. X2 done 2026-11-14: `[storage] document_compression = "lz4"` (default) or `"zstd"` (level 1), per node, for writes only — rows of both kinds are always read; prose rows 45% of their bytes against LZ4's 61%; dictionary size, level, frame and trained dictionaries measured |
 | Y — Indexing posture: code, substrings, regex and JSON | ✅ Done, released in 0.3.11 on 2026-11-30 | Y1, the `code`, `code_ident` and `code_stem` analyzers, done 2026-11-28. Y2, the `trigram` and `default_fold` analyzers, done 2026-11-28. Y3, ghost functions — `reverse`, `basename`, `dirname`, `extension`, `host` — done 2026-11-28. Y4, leading wildcards answered from ghosts, done 2026-11-28. Y5, term regex, and Y6, grep over stored text, done 2026-11-29. Y8, a wide json field listed a part at a time, done 2026-11-28. Y7, the code index loader with C and C++, done 2026-11-29. Y9, MCP search answers shaped for the agent, and Y10, several searches per call and `chars`, done 2026-11-29; the group archived 2026-11-30. |
 | W — Mixed-workload review | ✅ Done, released in 0.3.10 on 2026-11-15 | W1–W7 done 2026-11-13: a review of one node taking searches, bulk and single writes and deletes by query together. One bug (an index lost its idle commit when its shard's writer thread was replaced), one cadence regression (the operation backstop committed ahead of the interval under bulk), a delete by query that paid a store lookup per match on any index under ingestion, unserialized reader reloads, admission at the door that let one kind of request take every permit, and a worker that stopped serving reads behind its limit of set-aside writes |
@@ -311,10 +311,12 @@ Checked against `git log 6221e97..00b4e4b` (110 commits) and the tree.
 - **Corrected here:** the 0.3.10 scope still said that 0.4.0 carries the mirror, and V2–V5 and R3 with it, which
   the scope of 2026-12-22 moved out; O3 still described the 10 s pull of shard maps, gone with AA18, and asked
   for a rarer one in its place.
-- **Filed:** [AA19](#aa19--settings-that-nothing-reads-and-three-commands-that-need-client),
-  [AA20](#aa20--a-member-without-its-metadata-serves-its-own-shards-as-if-they-were-all) and
-  [AA21](#aa21--a-delete-by-query-judges-its-limit-on-the-nodes-that-answered).
-- **Left before 0.4.0:** AA19, AA20 and AA21 if they are agreed, and the release itself. Z6 and Z7 are not part of it.
+- **Filed:** [AA19](docs/ROADMAP-ARCHIVE.md#aa19--settings-that-nothing-reads-and-three-commands-that-need-client),
+  [AA20](docs/ROADMAP-ARCHIVE.md#aa20--a-member-without-its-metadata-serves-its-own-shards-as-if-they-were-all) and
+  [AA21](docs/ROADMAP-ARCHIVE.md#aa21--a-delete-by-query-judges-its-limit-on-the-nodes-that-answered).
+- **Added while they were checked:** [AA22](docs/ROADMAP-ARCHIVE.md#aa22--a-refused-node-that-had-gone-kept-the-cluster-from-creating-an-index), done the same day, and
+  [AA23](#aa23--members-do-not-always-agree-on-refusing-a-new-node).
+- **Left before 0.4.0:** AA23 if it is agreed, and the release itself; AA19, AA20 and AA21 were agreed and done the same day. Z6 and Z7 are not part of it.
 - **Nothing else moved:** N11, the rest of N12–N17, O3, O5, OB27's `forget`, CH3, CH13–CH15, A1, A3, A5, A11, B1,
   B2, E2, E3, F3, F10, F12, R3, V2–V12, Z6, Z7, AA9, AA10 and AA13 stand as filed.
 
@@ -687,9 +689,11 @@ first written down here, so the chronology stays visible under the cost ordering
 | [AA16](docs/ROADMAP-ARCHIVE.md#aa16--an-index-created-while-a-nodes-ring-was-partial) | An index created while a node's ring was partial — documents stored twice, a healthy node shut down; done 2026-12-25 | — | 2026-12-25 | ✅ |
 | [AA17](docs/ROADMAP-ARCHIVE.md#aa17--one-link-per-peer-which-owes-an-exchange-until-it-is-answered) | One link per peer, which owes an exchange until it is answered — and a refused node that joined on its second start; done 2026-12-25 | — | 2026-12-25 | ✅ |
 | [AA18](docs/ROADMAP-ARCHIVE.md#aa18--no-periodic-pull-and-no-periodic-sweep) | No periodic pull and no periodic sweep; done 2026-12-25 | AA16, AA17 | 2026-12-25 | ✅ |
-| [AA19](#aa19--settings-that-nothing-reads-and-three-commands-that-need-client) | Settings that nothing reads, and three commands that need `client` | — | 2026-12-26 | 📋 |
-| [AA20](#aa20--a-member-without-its-metadata-serves-its-own-shards-as-if-they-were-all) | A member without its metadata serves its own shards as if they were all — `green`, searches that miss, documents stored twice | — | 2026-12-26 | 📋 |
-| [AA21](#aa21--a-delete-by-query-judges-its-limit-on-the-nodes-that-answered) | A delete by query judges its limit on the nodes that answered — a slow one deletes what was never counted | — | 2026-12-26 | 📋 |
+| [AA19](docs/ROADMAP-ARCHIVE.md#aa19--settings-that-nothing-reads-and-three-commands-that-need-client) | Settings that nothing reads, and three commands that need `client`; done 2026-12-26 | — | 2026-12-26 | ✅ |
+| [AA20](docs/ROADMAP-ARCHIVE.md#aa20--a-member-without-its-metadata-serves-its-own-shards-as-if-they-were-all) | A member without its metadata serves its own shards as if they were all — `green`, searches that miss, documents stored twice; done 2026-12-26 | — | 2026-12-26 | ✅ |
+| [AA21](docs/ROADMAP-ARCHIVE.md#aa21--a-delete-by-query-judges-its-limit-on-the-nodes-that-answered) | A delete by query judges its limit on the nodes that answered — a slow one deletes what was never counted; done 2026-12-26 | — | 2026-12-26 | ✅ |
+| [AA22](docs/ROADMAP-ARCHIVE.md#aa22--a-refused-node-that-had-gone-kept-the-cluster-from-creating-an-index) | A refused node that had gone kept the cluster from creating an index — and every search partial; in 0.3.11 too; done 2026-12-26 | — | 2026-12-26 | ✅ |
+| [AA23](#aa23--members-do-not-always-agree-on-refusing-a-new-node) | Members do not always agree on refusing a new node — one that holds no part of the index takes it in | — | 2026-12-26 | 📋 |
 
 ---
 
@@ -3478,9 +3482,9 @@ owners* have since drifted: with two or more nodes missing, one of the three hea
 **The order.** What answered wrongly in AA2 to AA8 is fixed, one commit each, and archived; what those
 items listed as copies and structure is [AA13](#aa13--the-copies-aa4-to-aa8-left). AA12, the checks
 on the code with those fixes, is done too. AA15 to AA18, filed after it, are done as well, with the cluster suite and the upgrade run again on them. AA11, the
-documents, is done 2026-12-26. It found [AA19](#aa19--settings-that-nothing-reads-and-three-commands-that-need-client),
-[AA20](#aa20--a-member-without-its-metadata-serves-its-own-shards-as-if-they-were-all) and
-[AA21](#aa21--a-delete-by-query-judges-its-limit-on-the-nodes-that-answered), all small and proposed for 0.4.0; nothing else of this group is left before it. AA10's moves come right after the release, while nothing else is open on those files.
+documents, is done 2026-12-26. It found [AA19](docs/ROADMAP-ARCHIVE.md#aa19--settings-that-nothing-reads-and-three-commands-that-need-client),
+[AA20](docs/ROADMAP-ARCHIVE.md#aa20--a-member-without-its-metadata-serves-its-own-shards-as-if-they-were-all) and
+[AA21](docs/ROADMAP-ARCHIVE.md#aa21--a-delete-by-query-judges-its-limit-on-the-nodes-that-answered), all small and done the same day. The cluster suite run on them found [AA22](docs/ROADMAP-ARCHIVE.md#aa22--a-refused-node-that-had-gone-kept-the-cluster-from-creating-an-index), done too, and [AA23](#aa23--members-do-not-always-agree-on-refusing-a-new-node), to be decided for 0.4.0. AA10's moves come right after the release, while nothing else is open on those files.
 AA9 and AA13 follow on the smaller files, and what touches a write path (N11, N15's bulk half) before the
 mirror (V2–V5), which would otherwise be written into both copies. N15's engine as the single owner of
 the node's state is the one step with real risk: it gets the full cluster suite and a write
@@ -3501,6 +3505,10 @@ benchmark of its own.
 - ✅ [**AA16 — An index created while a node's ring was partial**](docs/ROADMAP-ARCHIVE.md#aa16--an-index-created-while-a-nodes-ring-was-partial)
 - ✅ [**AA17 — One link per peer, which owes an exchange until it is answered**](docs/ROADMAP-ARCHIVE.md#aa17--one-link-per-peer-which-owes-an-exchange-until-it-is-answered)
 - ✅ [**AA18 — No periodic pull and no periodic sweep**](docs/ROADMAP-ARCHIVE.md#aa18--no-periodic-pull-and-no-periodic-sweep)
+- ✅ [**AA19 — Settings that nothing reads, and three commands that need `client`**](docs/ROADMAP-ARCHIVE.md#aa19--settings-that-nothing-reads-and-three-commands-that-need-client)
+- ✅ [**AA20 — A member without its metadata serves its own shards as if they were all**](docs/ROADMAP-ARCHIVE.md#aa20--a-member-without-its-metadata-serves-its-own-shards-as-if-they-were-all)
+- ✅ [**AA21 — A delete by query judges its limit on the nodes that answered**](docs/ROADMAP-ARCHIVE.md#aa21--a-delete-by-query-judges-its-limit-on-the-nodes-that-answered)
+- ✅ [**AA22 — A refused node that had gone kept the cluster from creating an index**](docs/ROADMAP-ARCHIVE.md#aa22--a-refused-node-that-had-gone-kept-the-cluster-from-creating-an-index)
 
 ### AA9 — The shell reads the command line's grammar
 
@@ -3536,59 +3544,28 @@ alone: the data directory's lock has to live until it returns, and the coordinat
 their registration, the worker pool, the actor and the swarm have to start in that sequence. A
 `build_node` that consumes what it is given and returns the finished node puts that in the types.
 
-### AA19 — Settings that nothing reads, and three commands that need `client`
+### AA23 — Members do not always agree on refusing a new node
 
-📋 **Planned**, proposed for 0.4.0. Found 2026-12-26 with [AA11](docs/ROADMAP-ARCHIVE.md#aa11--what-the-documents-and-comments-say),
-comparing each setting in `docs/CONFIGURATION.md` with what reads it. CONFIGURATION.md no longer recommends any.
+📋 **Planned.** Found 2026-12-26 with [AA22](docs/ROADMAP-ARCHIVE.md#aa22--a-refused-node-that-had-gone-kept-the-cluster-from-creating-an-index), and reproduced on
+three nodes on one machine.
 
-- **Eight settings are accepted and change nothing.** `[storage] disk_usage_threshold_percent` and
-  `[network.cluster] bootstrap_peers` are checked for their form and then not used. `[storage]
-  wal_segment_size_mb`, `[network.cluster.messaging] connection_pool_size` and
-  `max_concurrent_requests`, `[node] zone` (with `--node-zone` and `CAMEODB_NODE_ZONE`), and `[search]
-  enable_streaming_search` and `enable_early_termination` are read by nothing. An operator who sets a disk
-  threshold believes the node watches the disk. They stand in the example and packaged configs and in what
-  `config-manager.sh` writes. **Change:** remove them, and refuse a file that sets one with a message
-  saying so, as 0.4.0 does for the four settings that moved to `[limits]`. A change an operator meets, so it
-  belongs in the release that already asks for a look at the config.
-- **`cameodb keys`, `tenants` and `groups` answer `Unknown option: keys`**, where `cameodb mcp` and
-  `cameodb studio` work: the list of client commands that run without the word `client`, in `main.rs`,
-  lacks the three. **Change:** take the list from the grammar, so a command added later is in it.
+A member refuses a node with shards it never knew while it holds an index, on the ground that "schemas are the same on
+every member, so every member decides alike" ([V1](docs/ROADMAP-ARCHIVE.md#v1--a-node-that-brings-new-shards-cannot-join-a-cluster-that-holds-data)).
+They are not. A declared index is on every member; one made by a write is on the members its documents went to. After one
+document written to a new index, its schema was on all 4 shards of one member and on none of the other, still so after
+5 s; after 30 documents both had it.
 
-### AA20 — A member without its metadata serves its own shards as if they were all
+So with only such indexes, one member refuses the new node, which stops, and the other takes its shards in: its ring grew
+from 8 shards to 12, and to 16 with a second one. It is `yellow`, then `red`, and a restart does not change it, since the
+map is saved. Keys on the shards that are gone cannot be written through it. A cluster that holds more than a few
+documents, or a declared index, is not exposed.
 
-📋 **Planned.** Found 2026-12-26, checking the advice DEPLOYMENT.md and the node gave for a damaged
-`metadata.redb` ([AA11](docs/ROADMAP-ARCHIVE.md#aa11--what-the-documents-and-comments-say)). Reproduced on three
-nodes on one machine, one index of 30 documents over 12 shards, with node3's `metadata.redb` moved away and
-everything else of it kept.
+**Change, one of two:**
 
-- Node3 starts, keeps its identity and its 4 shards, and finds its peers' shards unknown to it while it holds
-  an index: [V1](docs/ROADMAP-ARCHIVE.md#v1--a-node-that-brings-new-shards-cannot-join-a-cluster-that-holds-data)'s
-  rule, meant for a newcomer, makes it refuse the cluster's 8. The refusal is one error in its log.
-- Its health is `green`, with 3 of 3 nodes connected and `cluster_total_shards` 4. A search through it finds 9 of the
-  30 with no shard named as failed. Rewriting the 30 through it stored 21 of them a second time: every node then
-  counted 51.
-- Its peers know its shards and see nothing wrong.
-
-Only an operator gets there: the node itself refuses to start on a damaged file. But a lost file is not a damaged
-one, and the node takes it for a first start. **Change:** a clustered node whose directory holds shards and an identity
-and no `metadata.redb` does not start, and says what to do, as it does for a damaged one; and a node that has
-refused a peer's shards is never `green`. To look at with it: taking the map from peers that already know this node's
-shards, which would make the file recoverable from the cluster.
-
-### AA21 — A delete by query judges its limit on the nodes that answered
-
-📋 **Planned.** Found 2026-12-26 while API_REFERENCE.md was checked
-([AA11](docs/ROADMAP-ARCHIVE.md#aa11--what-the-documents-and-comments-say)); read in the code, not reproduced.
-
-`POST /api/{index}/delete` counts the matches on every node, compares the sum with `max_docs`, and sends the delete to
-every node. A node, or a shard, that fails the count is put under `nodes.failed` or `shards.failed`, and nothing looks at
-either before the comparison. So a node too slow to count and fast enough to delete removes documents that no one
-counted, past a limit that is there to prevent it, and the answer, made from the second phase alone, does not say the
-count was partial. API_REFERENCE.md describes it as it is.
-
-**Change:** a count that is not whole does not pass a delete without `confirm`: it answers `503`, naming the nodes, with
-nothing deleted. **To decide:** the price is that while a member is down, a delete by query needs `confirm`. Bulk deletes
-by id are not affected, and a `dry_run` keeps answering with what it could count.
+- *A refusal binds every member (proposed).* The member that refuses tells the others, which leave the node out as well and
+  drop what they took of it. A message more, sent only at a refusal; members of 0.3 do not know it and do as they do now.
+- *A new index's schema goes to every member*, as a declared one does. Then the sentence above is true, and listings are the
+  same on every node. It adds a round to every index made by a write, and touches the path AA16 has just settled.
 
 ### AA13 — The copies AA4 to AA8 left
 

@@ -10781,9 +10781,9 @@ In the code, that message and one example of `cameodb --help` changed, and two s
 node on the default port whatever port it was given, and `health-check.sh` expected an answer the search has not given
 for long. The rest are comments: those on the wrong item moved to theirs, those that said a release build aborts on
 a panic corrected, and those of removed parts removed. What the documents claimed and the code does not do is
-[AA19](../ROADMAP.md#aa19--settings-that-nothing-reads-and-three-commands-that-need-client); two faults of the code found
-by checking them are [AA20](../ROADMAP.md#aa20--a-member-without-its-metadata-serves-its-own-shards-as-if-they-were-all)
-and [AA21](../ROADMAP.md#aa21--a-delete-by-query-judges-its-limit-on-the-nodes-that-answered).
+[AA19](#aa19--settings-that-nothing-reads-and-three-commands-that-need-client); two faults of the code found
+by checking them are [AA20](#aa20--a-member-without-its-metadata-serves-its-own-shards-as-if-they-were-all)
+and [AA21](#aa21--a-delete-by-query-judges-its-limit-on-the-nodes-that-answered).
 
 ### AA12 — The checks before 0.4.0 is cut
 
@@ -11025,3 +11025,76 @@ without it, in 660 s.
 
 **Not covered:** a node that dies in the middle of a delete that keeps the schema. No record says that the documents
 were to go, so nothing can finish it; its client got no answer, and has to send the delete again.
+
+### AA19 — Settings that nothing reads, and three commands that need `client`
+
+✅ **Done 2026-12-26**, `9d1b70f`. Found the same day with [AA11](#aa11--what-the-documents-and-comments-say), comparing
+each setting in CONFIGURATION.md with what reads it.
+
+- **Eight settings were accepted and changed nothing:** `[node] zone` with `--node-zone` and `CAMEODB_NODE_ZONE`,
+  `[storage] disk_usage_threshold_percent` and `wal_segment_size_mb`, `[search] enable_streaming_search` and
+  `enable_early_termination`, `[network.cluster] bootstrap_peers`, and `[network.cluster.messaging]
+  max_concurrent_requests` and `connection_pool_size`. An operator who set a disk threshold believed the node
+  watched the disk. They are gone, and a file that sets one does not start the node. One message names every such
+  setting in the file, with those that moved to `[limits]`, and `check-config` gives the same.
+- **`cameodb keys`, `tenants` and `groups` answered `Unknown option`.** The server binary held a list of the client's
+  commands that had not followed them; it takes the list from the client's grammar.
+- **The price, chosen knowingly:** the config file 0.3's packages installed sets five of the eight, so a node that
+  keeps its edited file has to have it changed at the upgrade. CONFIGURATION.md has a command for it, tried on that
+  file: refused before, accepted after.
+
+### AA20 — A member without its metadata serves its own shards as if they were all
+
+✅ **Done 2026-12-26**, `191e9d6`. Found the same day, checking the advice given for a damaged `metadata.redb`
+([AA11](#aa11--what-the-documents-and-comments-say)), and reproduced on three nodes with an index of 30 documents:
+node3 without the file took its peers' 8 shards for a stranger's, by
+[V1](#v1--a-node-that-brings-new-shards-cannot-join-a-cluster-that-holds-data)'s rule for a newcomer, and served its
+own 4. Its health was `green` with 3 of 3 nodes, a search through it found 9 of the 30, and writing the 30 again
+through it stored 21 a second time.
+
+- **It does not start.** A clustered node whose shards hold an index and which has no `metadata.redb` refuses, and
+  names the file, the index and the remedy. The same experiment now ends there, and with its own file put back the
+  node finds all 30 again. Without an index in its shards it starts as before, since a member with nothing to lose is
+  one the cluster can take in.
+- **A refusal is seen.** A connected node whose shards this one leaves out is under `nodes_not_ready`, and the status is
+  `yellow`. It covers what the first rule does not: a file that is there and knows nobody, and two clusters that each
+  hold data and meet.
+- **Not done: taking the map from the peers.** They do list a node's shards, but a new node lists those of everyone it
+  has met just as well, so such a list does not prove that the node belongs.
+
+### AA21 — A delete by query judges its limit on the nodes that answered
+
+✅ **Done 2026-12-26**, `e596fd1`. Found the same day while API_REFERENCE.md was checked
+([AA11](#aa11--what-the-documents-and-comments-say)), then reproduced: with the file of one shard in six damaged, a
+delete by query removed the 80 documents the other five had counted, and nothing compared the missing part with
+the limit.
+
+- **A count that is not whole deletes nothing.** Without `confirm` it answers `503` with `"code":
+  "delete_count_incomplete"`, naming the nodes and the number of shards, also where the rest matched nothing.
+- **`confirm` deletes without the whole count**, and the answer is `"complete": false`. A `dry_run` counts what it can.
+- **The price:** while a member is down, or an index's file is damaged on a shard, a delete by query needs `confirm`.
+  Deletes by id do not.
+
+### AA22 — A refused node that had gone kept the cluster from creating an index
+
+✅ **Done 2026-12-26**, `af2a625`. Found the same day by the cluster suite, run for
+[AA20](#aa20--a-member-without-its-metadata-serves-its-own-shards-as-if-they-were-all): one check of 71 failed with three
+nodes. Looking into it found two faults in what follows a refusal
+([V1](#v1--a-node-that-brings-new-shards-cannot-join-a-cluster-that-holds-data)).
+
+- **The members went on asking the refused node, every time.** It was kept out of the ring and the registry, not out of
+  the peers a broadcast and a canvass ask. After one refusal every search named a failed node and shard, with all
+  documents found, and every new index was a `503`, until each member was restarted, with health `green`. Reproduced on
+  the 0.3.11 image too. The suite rewrote documents after the refusal and never created an index.
+- **A newcomer that stopped before a member had its map was waited for without end.** This is what the suite met,
+  once in three runs; it did not come in 60 newcomers on one machine. It stops at the first refusal, and the member that
+  had not got to its map yet took it for one of a cluster being formed, for which no index is created
+  ([AA16](#aa16--an-index-created-while-a-nodes-ring-was-partial)), and saved it with the members. While an index is held
+  a node like that would be refused, so it is counted as refused when its connection ends.
+- **In the suite now:** an index created and deleted through every member after the refusal, and every count of documents
+  asks for an answer with no node or shard missing. Both fail on the code before.
+- **Checked** with AA19 to AA21 in it: every test of the server, and the cluster suite with two nodes (71 checks, one
+  skipped), three (72) and four (72), none failed.
+
+**Not covered:** members that do not agree on the refusal,
+[AA23](../ROADMAP.md#aa23--members-do-not-always-agree-on-refusing-a-new-node).
