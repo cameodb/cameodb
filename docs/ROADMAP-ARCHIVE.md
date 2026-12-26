@@ -11159,9 +11159,9 @@ stopped; with schemas alone, all of them did.
   ID; the cluster suite with two nodes (73 checks), three (81) and four (81), none failed, which compares the ID as well.
   That comparison failed once with four nodes, on a listing taken before the last drop was through; it looks again now.
 
-**Not covered** (read, not run). A node that joins while the cluster holds no index and another member is away has no ID yet. If the
-one that was away still holds an index that was dropped meanwhile, it refuses the new one until it has taken the drop, and
-the new one stops; started again, it is taken in.
+**Not covered.** A node that joins while the cluster holds no index and another member is away: that one can come back with an
+index dropped meanwhile, and refuse the new one, [AA26](#aa26--a-member-that-comes-back-stops-a-new-node-over-an-index-that-is-gone). A
+cluster that never held an index has no ID: [AA27](../ROADMAP.md#aa27--the-clusters-id-from-the-moment-it-is-formed-and-its-name-compared).
 
 ### AA25 — Two members that moved apart find each other after five minutes
 
@@ -11187,3 +11187,29 @@ What starts a try is an event: a peer lost, a dial failed, any peer that introdu
 - **Checked:** on Linux, four containers, 20 moves, none apart, all connected again within 1.6 s (before the last two causes
   were fixed 4 of 16 were apart after 12 s); on one machine 72 moves and 104 new clusters, none failed. The suite moves its
   nodes three times over.
+
+### AA26 — A member that comes back stops a new node over an index that is gone
+
+✅ **Done 2026-12-26**, `574e3da`. What [AA24](#aa24--a-strangers-refusal-stops-members-that-hold-no-documents) left open, there read
+and not run: "the new one stops" is every time, 11 of 11 on real nodes.
+
+A member is away while the cluster's last index is dropped and a new node joins. It comes back with the index, and judges the new
+node when the shard maps are exchanged, before the records of drops are; so it refused the node on an index that the others knew was
+gone, by itself or through them, and the node stopped. A tenth of a second later the drop was through. The unit of the
+Linux packages has such a node started again (read, not run); a container without a restart policy stays down.
+
+- **A refusal names the index and its version.** A new node that is refused asks the nodes it is connected to whether they have that
+  drop on record (`WasDropped`), and stops only when none does. A member answers for its own cluster alone, told by the cluster ID: an index of
+  that name in another cluster is another index.
+- **A member that has the drop on record does not leave the node out** on the word of one that does not
+  ([AA23](#aa23--members-do-not-always-agree-on-refusing-a-new-node)).
+- **The one that was away takes the node in** as soon as it has finished the drop: it owes every peer its shard map again then.
+- **Checked:** no new node stopped in 32 runs of the case, with two and three members, among them the index on two members of three, and
+  the first member held up so that the refusal comes first; the cluster was whole within about half a second. The test of the server
+  fails on the code before. Nodes that are to be refused still stop. Every test of the server; the cluster suite with two nodes (73 checks, two
+  skipped), three (81) and four (82), none failed in the end; a cluster of 0.3.11 upgraded one node at a time. With four nodes two runs
+  before failed on the suite's side: once an index took 5.2 s to create, with two more suites on the same disk, and once the index that
+  is dropped while a member is frozen was not on the node it was dropped through, which it is now.
+
+**Not covered.** With every member that knows of the drop down when the other returns, nobody can say so: the new node stops, and has to be
+started again once one of them is back (DEPLOYMENT says so). A member still on 0.3 names no index, and its refusal stops a new node as before.
