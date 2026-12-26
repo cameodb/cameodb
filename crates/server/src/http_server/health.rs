@@ -174,8 +174,8 @@ pub struct HealthResponse {
 
     // Cluster-wide status
     pub cluster_name: Option<String>,
-    /// The ID the cluster got with its first index, by which its members tell it from another one
-    /// with the same name and key. Absent until then.
+    /// The ID the cluster got when it was first whole, by which its members tell it from another
+    /// one with the same name and key. Absent until then.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cluster_id: Option<uuid::Uuid>,
     pub cluster_enabled: Option<bool>,

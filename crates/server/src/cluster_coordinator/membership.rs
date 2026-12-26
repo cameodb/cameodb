@@ -1,12 +1,15 @@
 //! Who belongs to the cluster: which node's shards are taken into the ring, and which node is
-//! refused (V1), left out on a member's word (AA23), or no longer waited for (AA22); and the ID
-//! by which the members know their cluster from another one (AA24).
+//! refused (V1), left out on a member's word (AA23), or no longer waited for (AA22); and the name
+//! and the ID by which the members know their cluster from another one (AA24, AA27).
 //!
-//! Two clusters with the same name and key meet as peers. Each keeps its own members, goes on, and
-//! leaves the other's nodes out. A newcomer, which belongs to none, stops when it is refused. What
-//! tells the two apart is the cluster ID: the node that creates the cluster's first index makes it,
-//! and the members that hold an index tell it, with their shard map, to the nodes they take in. A
-//! node that was refused is told none.
+//! Two clusters with the same key meet as peers. Each keeps its own members, goes on, and leaves the
+//! other's nodes out. A newcomer, which belongs to none, stops when it is refused. A node says with
+//! its shard map which cluster it is of: the name it is configured with, and the cluster ID. That is
+//! made once, when every configured node is there and has taken in every other, by one of them. Who
+//! takes in a member joins its cluster, and is a member itself once every one has taken it in.
+//!
+//! A node that is known by its shards stays a member, whatever name or ID it says: neither parts a
+//! cluster that is there.
 //!
 //! A member that was away judges by what it held when it left, and its first refusal can rest on an
 //! index dropped since. A member that has the drop on record goes by that, and a newcomer asks for
@@ -24,16 +27,26 @@ use uuid::Uuid;
 use super::link::Debt;
 use super::*;
 use crate::cluster_state::ClusterId;
+use crate::cluster_state_machine::ClusterState;
 
 /// Why this node leaves a node's shards out.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Refusal {
     /// It brings shards this node has never known, while this node holds an index (V1).
     Unknown,
     /// A member that holds an index refused it, and said so ([`NodesRefused`], AA23).
     Member(Uuid),
-    /// It refused this node, and said that it is of this other cluster (AA24).
+    /// It is of this other cluster (AA24).
     OtherCluster(Uuid),
+    /// It is configured for a cluster of this other name (AA27).
+    OtherName(String),
+}
+
+impl Refusal {
+    /// Whether it rests on what the node said of its cluster.
+    fn is_other(&self) -> bool {
+        matches!(self, Self::OtherCluster(_) | Self::OtherName(_))
+    }
 }
 
 /// As health says it.
@@ -50,6 +63,10 @@ impl std::fmt::Display for Refusal {
             Self::OtherCluster(id) => write!(
                 f,
                 "it belongs to another cluster, {id}, with this one's key"
+            ),
+            Self::OtherName(name) => write!(
+                f,
+                "it is configured for another cluster, with cluster_name '{name}'"
             ),
         }
     }
@@ -72,46 +89,129 @@ impl ClusterCoordinator {
         }
     }
 
+    /// Become a member of the cluster this node is joining, or make the ID of one that has none,
+    /// once the cluster is whole as this node sees it: every node of it is connected, has said
+    /// which shards it holds, and has taken this node in (AA27). Called wherever that can change.
+    ///
+    /// Before that, a member can still refuse this node (AA23, AA26), and it stops then. A member's
+    /// map names every member, so one that was not met yet is waited for.
+    ///
+    /// One node makes the ID, the one with the smallest node ID, and only where `cluster_nodes`
+    /// says how many there are: without it two nodes that met would take that for the cluster. Such
+    /// a cluster has its ID from its first index ([`IndexCreated`]), and so has a node that is
+    /// alone: two that name only each other are each whole at first, and would stay apart.
+    pub(super) fn settle_membership(&mut self) {
+        let local = self.cluster.local_node_id;
+        let mut others = self.expected_nodes.keys().filter(|node| **node != local);
+        if self.cluster_id.settled().is_some()
+            || !matches!(self.state, ClusterState::Active { .. })
+            || self.ring_gap().is_some()
+            || !others.all(|node| self.taken_in_by.contains(node))
+        {
+            return;
+        }
+        if let Some(id) = self.cluster_id.known() {
+            info!(cluster_id = %id, "ClusterCoordinator: every member has taken this node in");
+            self.set_cluster_id(ClusterId::Is(id));
+        } else if self.cluster.cluster_config.enabled
+            && !self.cluster.cluster_config.cluster_nodes.is_empty()
+            && self.expected_nodes.len() > 1
+            && self.expected_nodes.keys().min() == Some(&local)
+        {
+            self.make_cluster_id();
+        }
+    }
+
     fn make_cluster_id(&mut self) {
         let id = Uuid::new_v4();
         info!(cluster_id = %id, "ClusterCoordinator: this node made the cluster's ID");
-        self.set_cluster_id(id);
+        self.set_cluster_id(ClusterId::Is(id));
     }
 
-    fn set_cluster_id(&mut self, id: Uuid) {
-        self.cluster_id = ClusterId::Is(id);
-        self.told_cluster_id.clear();
+    /// A node left out for being of the cluster `id` is of this node's own now. Two members can
+    /// have met with an ID each, before the member that knows both told them of each other.
+    fn set_cluster_id(&mut self, id: ClusterId) {
+        self.cluster_id = id;
         self.generation += 1;
         self.persist_snapshot();
-    }
-
-    /// The ID to send `peer` with this node's shard map; see [`MergeRemoteShards::cluster_id`].
-    pub(super) fn cluster_id_for(&mut self, peer: Uuid) -> Option<Uuid> {
-        let id = self.cluster_id.known()?;
-        self.live_index()?;
-        self.told_cluster_id.insert(peer);
-        Some(id)
+        let own = id.known().map(Refusal::OtherCluster);
+        let refused = self.refused_nodes.iter();
+        let of_own: Vec<Uuid> = refused
+            .filter(|(_, refusal)| Some(*refusal) == own.as_ref())
+            .map(|(node, _)| *node)
+            .collect();
+        for node in of_own {
+            self.no_longer_refused(node);
+        }
+        if id.settled().is_some() {
+            self.links.owe_everyone(Debt::ShardMap);
+        }
     }
 
     /// Take the ID that `member`, which this node took in, told with its shard map.
     ///
-    /// Two members that hold an index can have different ones, each made by itself: at the first
-    /// start of a version with IDs, or with a first index on each at the same time. The smaller
-    /// stays, and the one that has it says so. A member that holds none takes what it is told, as
-    /// its own can only be older.
+    /// Two members can have different ones, each made by itself: at the first start of a version
+    /// with IDs, or with a first index on each at the same time. The smaller stays, and the one
+    /// that has it says so. A node that is no member yet takes what it is told.
     pub(super) fn take_cluster_id(&mut self, member: Uuid, told: Uuid) {
         let own = self.cluster_id.known();
         if own == Some(told) {
             return;
         }
-        let holds_index = self.live_index().is_some();
-        if !holds_index || own.is_none_or(|own| told < own) {
-            info!(node = %member, cluster_id = %told, before = ?own, "ClusterCoordinator: a member told this node the cluster's ID");
-            self.set_cluster_id(told);
+        let id = match self.cluster_id.settled() {
+            Some(own) if own < told => {
+                self.links.owe(member, Debt::ShardMap);
+                return;
+            }
+            Some(_) => ClusterId::Is(told),
+            None => ClusterId::Joining(told),
+        };
+        info!(node = %member, cluster_id = %told, before = ?own, "ClusterCoordinator: a member told this node the cluster's ID");
+        self.set_cluster_id(id);
+    }
+
+    /// Leave the sender of `map` out when it says that it is of another cluster: configured for one
+    /// of another name, or a member of one with another ID (AA27). A node known by its shards is a
+    /// member, and stays one: the names of a running cluster's nodes may differ, since nothing
+    /// compared them before, and so may the IDs of members that have not met since each made one.
+    pub(super) fn leave_out_other_cluster(&mut self, map: &MergeRemoteShards) -> Option<LeftOut> {
+        let sender = map.node_id;
+        let own_name = &self.cluster.cluster_config.cluster_name;
+        let other_name = map.cluster_name.as_ref().filter(|name| *name != own_name);
+        let mut owners = self.shard_assignments.values().map(|meta| meta.node_id);
+        if self.mapped_nodes.contains(&sender) || owners.any(|owner| owner == sender) {
+            if let Some(name) = other_name {
+                warn!(node = %sender, cluster_name = %name, own = %own_name, "ClusterCoordinator: a member is configured with another cluster_name; it stays a member. Give every node the same");
+            }
+            return None;
         }
-        if holds_index {
-            self.links.owe_everyone(Debt::ShardMap);
+        let before = self.refused_nodes.get(&sender);
+        let refusal = match (other_name, map.cluster_id, self.cluster_id.known()) {
+            (Some(name), ..) => Refusal::OtherName(name.clone()),
+            (None, Some(theirs), Some(own)) if theirs != own => Refusal::OtherCluster(theirs),
+            // It said so when it refused this node, and says nothing now.
+            (None, None, _) if let Some(said @ Refusal::OtherCluster(_)) = before => said.clone(),
+            _ => {
+                if before.is_some_and(Refusal::is_other) {
+                    self.no_longer_refused(sender);
+                }
+                return None;
+            }
+        };
+        let left_out = match &refusal {
+            Refusal::OtherCluster(theirs) => LeftOut::Told(self.refusal_across(sender, *theirs)),
+            _ => LeftOut::Untold,
+        };
+        if before != Some(&refusal) {
+            error!(node = %sender, %refusal, "ClusterCoordinator: a node of another cluster is left out");
+            self.refused_nodes.insert(sender, refusal);
         }
+        // Counted as a member from its connection on, until its map was here to judge.
+        if self.expected_nodes.remove(&sender).is_some() {
+            self.evaluate_and_transition_state();
+            self.persist_snapshot();
+        }
+        Some(left_out)
     }
 
     /// Count as refused each node that is gone and never said which shards it holds, while this
@@ -192,10 +292,21 @@ impl ClusterCoordinator {
         }
     }
 
+    /// Nothing speaks against `node` any more. It is given this node's map: that tells it that it
+    /// is taken in ([`Self::settle_membership`]), and it was told a refusal instead.
+    fn no_longer_refused(&mut self, node: Uuid) {
+        if self.refused_nodes.remove(&node).is_some() {
+            self.links.set_refused(node, false);
+            self.links.owe(node, Debt::ShardMap);
+        }
+    }
+
     /// `node` is gone, and what it said of its cluster went with it: it is still no member, and
     /// its map decides when it is met again, unless it says the same once more.
     pub(super) fn forget_other_cluster(&mut self, node: Uuid) {
-        if let Some(refusal @ Refusal::OtherCluster(_)) = self.refused_nodes.get_mut(&node) {
+        if let Some(refusal) = self.refused_nodes.get_mut(&node)
+            && refusal.is_other()
+        {
             *refusal = Refusal::Unknown;
         }
     }
@@ -267,9 +378,10 @@ impl ClusterCoordinator {
         })
     }
 
-    /// Whether this node belongs to no cluster yet, and so stops when one refuses it.
+    /// Whether this node is no member of a cluster yet, and so stops when the one it is joining, or
+    /// one that it knows no better of, refuses it.
     pub(crate) fn is_newcomer(&self) -> bool {
-        self.cluster_id.known().is_none() && !self.holds_documents()
+        self.cluster_id.settled().is_none() && !self.holds_documents()
     }
 
     /// Stop, as a newcomer that a member refused, unless another member of that cluster has the
@@ -342,9 +454,6 @@ impl ClusterCoordinator {
         shards: &mut HashMap<Uuid, ShardMetadata>,
     ) -> Option<JoinRefused> {
         let local = self.cluster.local_node_id;
-        if let Some(Refusal::OtherCluster(theirs)) = self.refused_nodes.get(&sender) {
-            return Some(self.refusal_across(sender, *theirs));
-        }
         let mut unknown: std::collections::HashSet<Uuid> = shards
             .values()
             .map(|meta| meta.node_id)
@@ -365,14 +474,13 @@ impl ClusterCoordinator {
             let stays_out = |node: &Uuid| match self.refused_nodes.get(node) {
                 Some(Refusal::OtherCluster(_)) => true,
                 Some(Refusal::Member(by)) => ![*node, *by].contains(&sender),
-                Some(Refusal::Unknown) | None => false,
+                // A member that names one of another name has it from before names were compared.
+                Some(Refusal::OtherName(_) | Refusal::Unknown) | None => false,
             };
             shards.retain(|_, meta| !stays_out(&meta.node_id));
             unknown.retain(|node| !stays_out(node));
             for node in unknown.iter().chain([&sender]) {
-                if self.refused_nodes.remove(node).is_some() {
-                    self.links.set_refused(*node, false);
-                }
+                self.no_longer_refused(*node);
             }
             if !unknown.is_empty() {
                 self.links.owe_others(sender, Debt::ShardMap);
@@ -428,29 +536,37 @@ impl Message<JoinRefused> for ClusterCoordinator {
 
     /// A newcomer stops, unless the refusal is out of date: it holds no documents, so stopping
     /// costs nothing, and serving would write into key ranges the cluster does not route to it. A
-    /// node that has a cluster's ID or holds documents is no newcomer — two clusters met — so it
-    /// keeps running. It refuses theirs in turn when it holds an index. A member that holds none
-    /// has no such ground, and goes by what the other node says of its cluster.
+    /// node that is a member of a cluster or holds documents is no newcomer — two clusters met — so
+    /// it keeps running, and so does one that is joining another cluster than the one that refuses
+    /// it. It refuses theirs in turn when it holds an index. One that holds none has no such ground,
+    /// and goes by what the other node says of its cluster.
     async fn handle(
         &mut self,
         msg: JoinRefused,
         _ctx: &mut Context<Self, Self::Reply>,
     ) -> Self::Reply {
-        if !self.is_newcomer() {
-            let own = self.cluster_id.known();
+        // It can have taken this node in before it heard of the refusal (AA23).
+        self.taken_in_by.remove(&msg.by);
+        let own = self.cluster_id.known();
+        let of_another = own.is_some() && msg.cluster_id.is_some() && own != msg.cluster_id;
+        if !self.is_newcomer() || of_another {
             error!(
                 by = %msg.by,
                 reason = %msg.reason,
                 cluster_id = ?own,
-                "ClusterCoordinator: a node refused this node's shards; this node belongs to a cluster or holds documents of its own, so it keeps running"
+                "ClusterCoordinator: a node refused this node's shards; this node belongs to another cluster or holds documents of its own, so it keeps running"
             );
-            if let (Some(own), Some(theirs)) = (own, msg.cluster_id)
-                && own != theirs
+            if let Some(theirs) = msg.cluster_id.filter(|_| of_another)
                 && self.live_index().is_none()
             {
                 self.drop_node(msg.by, Refusal::OtherCluster(theirs));
             }
             return;
+        }
+        // Told again by a member that takes it in; kept, it would say in another cluster that this
+        // node is of the one that refused it.
+        if own.is_some() {
+            self.set_cluster_id(ClusterId::None);
         }
         self.stop_unless_outdated(msg);
     }
@@ -510,8 +626,8 @@ impl Message<GetRefusals> for ClusterCoordinator {
 impl Message<IndexCreated> for ClusterCoordinator {
     type Reply = ();
 
-    /// The cluster's first index makes its ID. Any index is a reason to tell it to a peer that was
-    /// not told, as one that joined while the cluster held none.
+    /// A cluster without an ID gets it with its first index: one whose nodes are not configured
+    /// with `cluster_nodes`, or with members of 0.3.
     async fn handle(
         &mut self,
         _msg: IndexCreated,
@@ -519,11 +635,6 @@ impl Message<IndexCreated> for ClusterCoordinator {
     ) -> Self::Reply {
         if self.cluster_id.known().is_none() {
             self.make_cluster_id();
-        }
-        for peer in self.cluster.peer_nodes.keys() {
-            if !self.told_cluster_id.contains(peer) {
-                self.links.owe(*peer, Debt::ShardMap);
-            }
         }
     }
 }

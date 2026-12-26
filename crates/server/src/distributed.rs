@@ -269,7 +269,7 @@ impl Drop for DistributedCluster {
 #[derive(Debug, Clone, Reply)]
 pub struct ClusterStatus {
     pub cluster_name: String,
-    /// Made with the cluster's first index; see [`crate::cluster_state::ClusterId`].
+    /// Made when the cluster is first whole; see [`crate::cluster_state::ClusterId`].
     pub cluster_id: Option<Uuid>,
     pub health: String,
     pub total_nodes: usize,

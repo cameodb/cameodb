@@ -1899,12 +1899,13 @@ or a read pool saturated with no progress, turns the node `red`.
 when there are none. It names only indexes the caller's key reaches, while the status counts them
 all. See DEPLOYMENT, "When an index's `store.redb` is damaged".
 
-`cluster_id` is made with the cluster's first index, is the same on every member, and is absent until then. It tells
-the cluster from another one with the same key.
+`cluster_id` is made when all of `cluster_nodes` are first up and know each other, or with the first index where
+`cluster_nodes` is not set. It is the same on every member, stays the same from then on, and is absent until then. It
+tells the cluster from another one with the same key.
 
 `nodes_not_ready` lists the nodes this one is connected to, or waits for, and cannot work with, as
 `[{"node_id": "…", "node_name": "7G2", "reason": "…"}]`, and turns the node `yellow`; it is absent
-when there are none. `reason` says which of three it is:
+when there are none. `reason` says which of four it is:
 
 - *it has not said which shards it holds*: from the moment a node connects until it does, which takes
   milliseconds unless it stalls. No index is created meanwhile.
@@ -1913,11 +1914,13 @@ when there are none. `reason` says which of three it is:
   answer, or could not take what it lacks. Requests that need it may answer `503`. It is tried again
   at least every 5 s, and the node is off the list as soon as one try succeeds.
 - *it holds shards this node has never known, while this node holds an index*, or, on a member that holds no
-  part of any index, *it holds shards that node … refused, which holds an index*, or *it belongs to another
-  cluster, …*: a new node was started beside a cluster that holds data, or two clusters with the same key
-  have met. They leave each other's shards out, so each answers from its own alone. A new node stops by
-  itself, and is then off the list; a node of another cluster stays on it until one of the two clusters is given
-  another key (`psk`). See [Deployment](DEPLOYMENT.md#2-multi-node-cluster-deployment).
+  part of any index, *it holds shards that node … refused, which holds an index*: a new node was started beside
+  a cluster that holds data. Its shards are left out, and it stops by itself and is then off the list.
+- *it belongs to another cluster, …, with this one's key*, or *it is configured for another cluster, with cluster_name
+  '…'*: two clusters with the same key have met, or a node has the wrong name. They leave each other's shards
+  out, so each answers from its own alone, and neither stops. The node stays on the list until it no longer
+  connects: take out the seed that led here, correct the name, or give one of the clusters another key (`psk`).
+  See [Deployment](DEPLOYMENT.md#2-multi-node-cluster-deployment).
 
 A member that is not connected is listed only if it never said which shards it holds; otherwise it is the
 difference between `connected_nodes` and `total_nodes`.

@@ -124,7 +124,12 @@ pub struct RegisterLocalShards {
     pub shards: Vec<ShardMetadata>,
 }
 
-/// Get the current shard-to-node assignments.
+/// Ask a node for its shard map, and which cluster it is of. One of 0.3 does not know it, and is
+/// asked with [`GetShardAssignments`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GetShardMap;
+
+/// Get the current shard-to-node assignments. Asked by nodes of 0.3 as well.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GetShardAssignments;
 
@@ -319,8 +324,9 @@ pub(crate) struct NewsHere(pub(crate) super::link::Debt);
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PeersMissed(pub Vec<Uuid>);
 
-/// Message to merge remote shard assignments into local coordinator.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// A node's shard map, as the node says it itself: the answer to [`GetShardMap`]; and sent, by a
+/// node that has taken the receiver in, to be merged there.
+#[derive(Debug, Clone, Serialize, Deserialize, Reply)]
 pub struct MergeRemoteShards {
     pub node_id: Uuid,
     pub node_name: String,
@@ -329,10 +335,29 @@ pub struct MergeRemoteShards {
     pub generation: u64,
     /// Checksum of all shard metadata (for quick comparison)
     pub shard_checksum: u64,
-    /// The ID of the sender's cluster, said by a member that holds an index: one that holds none
-    /// can take in a node that the others refuse, and must not make it look like a member.
+    /// The cluster the sender is a member of. Not said by a node that is still joining one, nor
+    /// by 0.3.
     #[serde(default)]
     pub cluster_id: Option<Uuid>,
+    /// The `cluster_name` the sender is configured with; not said by 0.3.
+    #[serde(default)]
+    pub cluster_name: Option<String>,
+}
+
+impl MergeRemoteShards {
+    /// The map of a node of 0.3, which says its shards and nothing else.
+    pub(crate) fn of_shards(node_id: Uuid, shards: HashMap<Uuid, ShardMetadata>) -> Self {
+        Self {
+            node_id,
+            shards,
+            // Its own push carries these.
+            node_name: String::new(),
+            generation: 0,
+            shard_checksum: 0,
+            cluster_id: None,
+            cluster_name: None,
+        }
+    }
 }
 
 /// Asked by a node of 0.3 before it pushes its shard map.
@@ -352,12 +377,28 @@ pub struct ClusterStateResponse {
     pub needs_full_sync: bool,
 }
 
-/// A connected peer's shard map, as it answered [`GetShardAssignments`]. Local only: sent by the
-/// exchange that asked for it, and answered with what to send back.
+/// A connected peer's shard map, as it answered [`GetShardMap`]. Local only: sent by the exchange
+/// that asked for it, and answered with what to send back.
 #[derive(Debug, Clone)]
-pub struct PeerShardMap {
-    pub peer: Uuid,
-    pub shards: HashMap<Uuid, ShardMetadata>,
+pub struct PeerShardMap(pub MergeRemoteShards);
+
+/// Why a peer that gave its shard map is not a member here.
+#[derive(Debug, Clone)]
+pub enum LeftOut {
+    /// It is told so.
+    Told(JoinRefused),
+    /// It is of a cluster with another name, which it sees by itself: told that it was refused, a
+    /// new node would stop.
+    Untold,
+}
+
+impl std::fmt::Display for LeftOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Told(refusal) => refusal.fmt(f),
+            Self::Untold => f.write_str("it is configured for a cluster of another name"),
+        }
+    }
 }
 
 // ============================================================================

@@ -1055,7 +1055,7 @@ def cmd_alike(seconds):
             if len({json.dumps(view[what], sort_keys=True) for view in held.values()}) > 1:
                 unlike.append(f"the edited {what}")
         ids = {node: view["cluster_id"] for node, view in held.items()}
-        if len(set(ids.values())) > 1:
+        if len(set(ids.values())) > 1 or None in ids.values():
             unlike.append(f"the cluster's ID: {ids}")
         names = sorted({name for view in held.values() for name in view["schemas"]})
         for name in names:

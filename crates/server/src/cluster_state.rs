@@ -63,24 +63,37 @@ pub struct PersistedClusterConfig {
     pub cluster_id: ClusterId,
 }
 
-/// The ID of the cluster a node belongs to, as the node knows it. Made once, with the cluster's
-/// first index, and kept: a node that has one is no newcomer, whoever refuses its shards
-/// (ROADMAP AA24). The name and the key do not tell two clusters apart; both can be the same.
+/// The ID of the cluster a node belongs to, as the node knows it. Made once, when the cluster is
+/// first whole, and kept: a member is no newcomer, whoever refuses its shards (ROADMAP AA24, AA27).
+/// The name and the key do not tell two clusters apart; both can be the same.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ClusterId {
     /// Nothing is saved of it: a first start, or a snapshot of 0.3.
     #[default]
     NotSaved,
-    /// The node has not been given one: its cluster has no index yet, or did not take it in.
+    /// The node has not been given one: its cluster was never whole, or did not take it in.
     None,
+    /// The node took in a member of this cluster, and not every member has taken in the node yet:
+    /// one of them can still refuse it.
+    Joining(Uuid),
+    /// The node is a member of this cluster.
     Is(Uuid),
 }
 
 impl ClusterId {
+    /// The cluster the node is a member of, or is joining.
     pub fn known(self) -> Option<Uuid> {
         match self {
-            Self::Is(id) => Some(id),
+            Self::Joining(id) | Self::Is(id) => Some(id),
             Self::NotSaved | Self::None => None,
+        }
+    }
+
+    /// The cluster the node is a member of.
+    pub fn settled(self) -> Option<Uuid> {
+        match self {
+            Self::Is(id) => Some(id),
+            Self::NotSaved | Self::None | Self::Joining(_) => None,
         }
     }
 }

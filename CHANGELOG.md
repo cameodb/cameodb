@@ -516,9 +516,16 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
 - **A node of another cluster no longer stops a member.** When a node with an index of its own was started with
   this cluster's name and key, by a copied configuration for example, every member that held no document took
   itself for a new node that had been refused, and stopped: all of them in a cluster whose indexes were
-  empty. A cluster now has an ID, made with its first index, kept by each member and shown as `cluster_id` in
-  `/_cluster/health`. A member goes on, and the two clusters leave each other's nodes out. To move a node to
-  another cluster, start it on an empty data directory. Clusters from 0.3 get their ID at the first start.
+  empty. A cluster now has an ID, made as soon as all of `cluster_nodes` are up and know each other (or with its
+  first index, where `cluster_nodes` is not set), kept by each member and shown as `cluster_id` in
+  `/_cluster/health`. A member goes on, and the two clusters leave each other's nodes out. **Two clusters formed
+  apart no longer become one when they meet, with no index either:** to move a node to another cluster, start
+  it on an empty data directory. Clusters from 0.3 get their ID at the first start of the new version, those
+  without an index once the last node is upgraded.
+- **`cluster_name` is compared.** Nodes with the same key formed one cluster whatever their names, each showing its
+  own. A new node with another `cluster_name` is now left out, by the members and by itself: neither stops, and
+  `/_cluster/health` says why under `nodes_not_ready`. Members that know each other already stay together, so
+  an upgrade parts no cluster, and log a warning when their names differ: give every node the same.
 - **A member that comes back no longer stops a new node over an index that is gone.** When a cluster's last
   index was dropped while a member was away, and a node joined meanwhile, the member came back with the index,
   refused the new node, and that one stopped; started again, it was taken in. The new node now asks the other

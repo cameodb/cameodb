@@ -77,9 +77,8 @@ pub struct ClusterCoordinator {
     pub(crate) refused_nodes: HashMap<Uuid, Refusal>,
     /// The cluster this node belongs to (AA24).
     pub(crate) cluster_id: ClusterId,
-    /// The peers that ID was sent to with this node's shard map. One that did not take it is sent
-    /// the map again.
-    pub(crate) told_cluster_id: std::collections::HashSet<Uuid>,
+    /// The connected peers that have taken this node in: see [`Self::settle_membership`].
+    pub(crate) taken_in_by: std::collections::HashSet<Uuid>,
 
     /// Shared pool of cached RemoteActorRef handles for avoiding repeated lookups
     pub(crate) remote_peer_pool: Option<Arc<RemotePeerPool>>,
@@ -146,7 +145,7 @@ impl ClusterCoordinator {
             system_store: None,
             refused_nodes: HashMap::new(),
             cluster_id: ClusterId::default(),
-            told_cluster_id: std::collections::HashSet::new(),
+            taken_in_by: std::collections::HashSet::new(),
         }
     }
 
@@ -288,7 +287,7 @@ impl ClusterCoordinator {
             system_store: None,
             refused_nodes: HashMap::new(),
             cluster_id: persisted.config.cluster_id,
-            told_cluster_id: std::collections::HashSet::new(),
+            taken_in_by: std::collections::HashSet::new(),
         }
     }
 
@@ -462,6 +461,7 @@ impl ClusterCoordinator {
             self.set_state(target_state);
         }
         self.tell_changed_gap();
+        self.settle_membership();
     }
 
     /// `nodes` as the other actors are told of them, each with the shards the map gives it. Less
@@ -704,6 +704,19 @@ impl Message<GetShardAssignments> for ClusterCoordinator {
             "ClusterCoordinator: GetShardAssignments (local or remote)"
         );
         self.shard_assignments.clone()
+    }
+}
+
+#[remote_message("cameo.coordinator.get_shard_map")]
+impl Message<GetShardMap> for ClusterCoordinator {
+    type Reply = MergeRemoteShards;
+
+    async fn handle(
+        &mut self,
+        _msg: GetShardMap,
+        _ctx: &mut Context<Self, Self::Reply>,
+    ) -> Self::Reply {
+        self.own_shard_map()
     }
 }
 
@@ -1476,7 +1489,7 @@ impl Message<PeerLost> for ClusterCoordinator {
         warn!(node = %node_identity, "ClusterCoordinator: peer lost");
         self.links.lost(msg.node_id);
         self.forget_other_cluster(msg.node_id);
-        self.told_cluster_id.remove(&msg.node_id);
+        self.taken_in_by.remove(&msg.node_id);
         self.forget_lost_newcomers();
 
         // Invalidate cached remote actor refs for this peer
@@ -1500,7 +1513,12 @@ impl Message<MergeRemoteShards> for ClusterCoordinator {
         msg: MergeRemoteShards,
         _ctx: &mut Context<Self, Self::Reply>,
     ) -> Self::Reply {
-        // A refusal is told by this node's own exchange with the sender, which is confirmed.
+        // Only a node that has taken this one in sends its map: 0.4 does, and says its name. One of
+        // 0.3 sends it to whoever connects.
+        if msg.cluster_name.is_some() {
+            self.taken_in_by.insert(msg.node_id);
+        }
+        // What is left out is told by this node's own exchange with the sender, which is confirmed.
         let _ = self.merge_remote_shards(msg);
     }
 }
@@ -1508,44 +1526,45 @@ impl Message<MergeRemoteShards> for ClusterCoordinator {
 /// A connected peer's own map, taken from it by the exchange of [`super::link`]. Answered with
 /// what to send back: this node's map, or why the peer's shards were refused.
 impl Message<PeerShardMap> for ClusterCoordinator {
-    type Reply = Result<MergeRemoteShards, JoinRefused>;
+    type Reply = Result<MergeRemoteShards, LeftOut>;
 
     async fn handle(
         &mut self,
-        msg: PeerShardMap,
+        PeerShardMap(theirs): PeerShardMap,
         _ctx: &mut Context<Self, Self::Reply>,
     ) -> Self::Reply {
-        let taken = MergeRemoteShards {
-            node_id: msg.peer,
-            // Neither is part of the answer a peer gives; its own push carries them.
-            node_name: String::new(),
-            generation: 0,
-            shard_checksum: 0,
-            cluster_id: None,
-            shards: msg.shards,
-        };
-        if let Some(refusal) = self.merge_remote_shards(taken) {
-            return Err(refusal);
+        match self.merge_remote_shards(theirs) {
+            Some(left_out) => Err(left_out),
+            None => Ok(self.own_shard_map()),
         }
+    }
+}
+
+impl ClusterCoordinator {
+    /// This node's shard map, and which cluster it is of.
+    fn own_shard_map(&self) -> MergeRemoteShards {
         let (generation, shard_checksum) = self.get_cluster_state_info();
-        Ok(MergeRemoteShards {
+        MergeRemoteShards {
             node_id: self.cluster.local_node_id,
             node_name: self.cluster.local_node_name.clone(),
             shards: self.shard_assignments.clone(),
             generation,
             shard_checksum,
-            cluster_id: self.cluster_id_for(msg.peer),
-        })
+            cluster_id: self.cluster_id.settled(),
+            cluster_name: Some(self.cluster.cluster_config.cluster_name.clone()),
+        }
     }
-}
 
-impl ClusterCoordinator {
     /// Merge the shard map `msg` brings. What the sender says of its own shards wins; what it
     /// says of another node's only fills in an owner nothing is known of, so a map it has not
     /// brought up to date cannot undo what that owner said itself.
     ///
-    /// Answers the refusal to send when the sender's shards are not taken in (V1).
-    pub(crate) fn merge_remote_shards(&mut self, msg: MergeRemoteShards) -> Option<JoinRefused> {
+    /// Answers why, when the sender's shards are not taken in: it is of another cluster (AA27), or
+    /// refused (V1).
+    pub(crate) fn merge_remote_shards(&mut self, msg: MergeRemoteShards) -> Option<LeftOut> {
+        if let Some(left_out) = self.leave_out_other_cluster(&msg) {
+            return Some(left_out);
+        }
         let MergeRemoteShards {
             node_id: sender,
             node_name,
@@ -1553,10 +1572,11 @@ impl ClusterCoordinator {
             generation: remote_generation,
             shard_checksum: remote_checksum,
             cluster_id,
+            ..
         } = msg;
 
         if let Some(refusal) = self.refuse_unknown_owners(sender, &mut shards) {
-            return Some(refusal);
+            return Some(LeftOut::Told(refusal));
         }
         if let Some(told) = cluster_id {
             self.take_cluster_id(sender, told);
@@ -1578,6 +1598,7 @@ impl ClusterCoordinator {
                 "ClusterCoordinator: skipping merge - data identical, synced generations"
             );
             self.tell_changed_gap();
+            self.settle_membership();
             return None;
         }
 
@@ -1628,6 +1649,7 @@ impl ClusterCoordinator {
             self.persist_snapshot();
         }
         self.tell_changed_gap();
+        self.settle_membership();
         None
     }
 

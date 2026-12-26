@@ -12,7 +12,7 @@
 #               hold no index and so no ground to refuse, leave it out as well (AA23)
 #   formation   nodes started together find each other and agree on one ring, one of them held
 #               up for seconds in the middle of it too (AA16, AA17); a node started before its
-#               seeds joins once they are up
+#               seeds joins once they are up; and each time the cluster has one ID (AA27)
 #   moved seeds every node but the last goes away and comes back at another address: the last,
 #               alone meanwhile, looks their names up again and finds them (AA15), and learns
 #               from them where a node that is no seed is now (AA25). Three times over, since who
@@ -364,6 +364,12 @@ else
     skip "one member beside the newcomer has nobody to disagree with"
 fi
 
+# has_its_id <when> <logs> — the cluster has one ID, and holds no index. Without one its members took
+# themselves for new nodes, and stopped when a node of another cluster refused them (AA27).
+has_its_id() {
+    check_cmd "$1: one cluster ID on every node, with no index made" probe alike 5 || collect_logs "$2"
+}
+
 section "formation ($FORM_ROUNDS rounds, all $SIZE nodes started together)"
 # Several rounds, because what goes wrong here is a race: on a fresh start the nodes exchange
 # shard maps in one burst of a few tens of milliseconds, and a node that misses one peer's map
@@ -380,6 +386,7 @@ for r in $(seq 1 "$FORM_ROUNDS"); do
         formed=0
         collect_logs "formation-$r"
     fi
+    has_its_id "round $r" "formation-$r"
 done
 
 section "formation with $LAST held up for ${FORM_FREEZE_SECS}s"
@@ -400,6 +407,7 @@ for at in $FORM_FREEZE_AT; do
     wait_nodes "${PORTS[@]}" || fail "held up at ${at}s: every node starts" "a node never answered /_cluster/health"
     check_cmd "held up at ${at}s (paused: $held): every node has the whole ring once it is back" \
         probe converge 5 || collect_logs "held-up-$at"
+    has_its_id "held up at ${at}s" "held-up-$at"
 done
 
 section "late seeds ($LAST started ${LATE_SEED_SECS}s before the others)"
@@ -418,6 +426,7 @@ else
     formed=0
     collect_logs late-seeds
 fi
+has_its_id "$LAST started first" late-seeds
 
 if [ "$formed" -eq 0 ]; then
     # The rest of the suite still has something to say about a cluster that formed. Start one

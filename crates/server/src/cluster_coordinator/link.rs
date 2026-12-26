@@ -32,7 +32,9 @@ use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use super::coordinator::{ClusterCoordinator, converse_with_coordinator};
-use super::messages::{GetRefusals, GetShardAssignments, PeerShardMap};
+use super::messages::{
+    GetRefusals, GetShardAssignments, GetShardMap, LeftOut, MergeRemoteShards, PeerShardMap,
+};
 use crate::remote_peer_pool::RemotePeerPool;
 
 /// The wait after the first exchange that failed. Short: a peer that has only just connected
@@ -458,19 +460,27 @@ async fn exchange_shard_maps(
 ) -> Result<(), String> {
     let peer = link.peer;
     let refused = converse_with_coordinator(pool, peer, |remote| async move {
-        let shards = remote
-            .ask(&GetShardAssignments)
-            .await
-            .map_err(|err| err.to_string())?;
-        match coordinator.ask(PeerShardMap { peer, shards }).await {
+        let theirs = match remote.ask(&GetShardMap).await {
+            Ok(map) => MergeRemoteShards {
+                node_id: peer,
+                ..map
+            },
+            Err(RemoteSendError::UnknownMessage { .. }) => {
+                let shards = remote.ask(&GetShardAssignments).await;
+                MergeRemoteShards::of_shards(peer, shards.map_err(|err| err.to_string())?)
+            }
+            Err(err) => return Err(err.to_string()),
+        };
+        match coordinator.ask(PeerShardMap(theirs)).await {
             Ok(ours) => {
                 remote.ask(&ours).await.map_err(|err| err.to_string())?;
                 Ok(false)
             }
-            Err(SendError::HandlerError(refusal)) => {
+            Err(SendError::HandlerError(LeftOut::Told(refusal))) => {
                 remote.ask(&refusal).await.map_err(|err| err.to_string())?;
                 Ok(true)
             }
+            Err(SendError::HandlerError(LeftOut::Untold)) => Ok(true),
             Err(err) => Err(err.to_string()),
         }
     })

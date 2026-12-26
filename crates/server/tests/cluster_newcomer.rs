@@ -2,7 +2,8 @@
 //! While the cluster holds an index the node is refused (ROADMAP V1), and by every member alike,
 //! those that hold no part of that index too (ROADMAP AA23). A new node stops then, unless the
 //! index was dropped while the member that refuses it was away (ROADMAP AA26); a node of another
-//! cluster goes on, and so do the members it refuses in turn (ROADMAP AA24).
+//! cluster goes on, and so do the members it refuses in turn (ROADMAP AA24), whether or not they
+//! ever held an index, and one that is configured with another name (ROADMAP AA27).
 
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -15,6 +16,8 @@ mod common;
 
 /// On each node.
 const SHARDS: u64 = 3;
+
+const NAME: &str = "newcomer-test";
 
 struct Node {
     child: Child,
@@ -29,8 +32,9 @@ impl Drop for Node {
     }
 }
 
-/// The command that runs a node of the cluster `members`, HTTP on `port` and cluster on `own`.
-fn node(home: &Path, port: u16, own: u16, members: &[u16]) -> Command {
+/// The command that runs a node of the cluster `members` and of that `name`, HTTP on `port` and
+/// cluster on `own`.
+fn node(home: &Path, port: u16, own: u16, members: &[u16], name: &str) -> Command {
     let data = home.join("data");
     std::fs::create_dir_all(&data).expect("data dir");
     let data = data.display().to_string().replace('\\', "/");
@@ -52,7 +56,7 @@ port = {port}
 enabled = true
 bind_address = "127.0.0.1"
 cluster_port = {own}
-cluster_name = "newcomer-test"
+cluster_name = "{name}"
 seed_nodes = [{members}]
 cluster_nodes = [{members}]
 psk = "2f1c0b3a5d7e9f2b4c6d8e0f1a3b5c7d9e0f2a4b6c8d0e1f3a5b7c9d1e2f4a6b"
@@ -76,7 +80,11 @@ max_shards_per_node = {SHARDS}
 
 impl Node {
     async fn start(home: &Path, own: u16, members: &[u16]) -> Node {
-        let (port, child) = common::start_node(|port| node(home, port, own, members)).await;
+        Self::start_as(NAME, home, own, members).await
+    }
+
+    async fn start_as(name: &str, home: &Path, own: u16, members: &[u16]) -> Node {
+        let (port, child) = common::start_node(|port| node(home, port, own, members, name)).await;
         let _ = rustls::crypto::ring::default_provider().install_default();
         Node {
             child,
@@ -138,6 +146,11 @@ impl Node {
     /// Wait until this node names one node it leaves out, for a reason that says `reason`, and
     /// counts `connected` of its two members.
     async fn leaves_out_one(&self, reason: &str, connected: u64) {
+        self.leaves_out_one_of(reason, connected, 2).await;
+    }
+
+    /// As [`leaves_out_one`](Self::leaves_out_one), of a cluster of `nodes`.
+    async fn leaves_out_one_of(&self, reason: &str, connected: u64, nodes: u64) {
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             let path = "/_cluster/health";
@@ -146,9 +159,9 @@ impl Node {
             if named.is_some_and(|named| {
                 let said = |node: &Value| node["reason"].as_str().unwrap().contains(reason);
                 named.len() == 1 && said(&named[0])
-            }) && health["total_nodes"] == 2
+            }) && health["total_nodes"] == nodes
                 && health["connected_nodes"] == connected
-                && health["cluster_total_shards"] == 2 * SHARDS
+                && health["cluster_total_shards"] == nodes * SHARDS
             {
                 return;
             }
@@ -197,7 +210,7 @@ async fn write_one(index: &str, nodes: &[&Node]) -> usize {
 
 /// Run a node that is to be refused, and wait until it has stopped by itself.
 async fn refused(home: &Path, own: u16, members: &[u16]) {
-    let mut child = node(home, common::reserve_port(), own, members)
+    let mut child = node(home, common::reserve_port(), own, members, NAME)
         .stderr(Stdio::null())
         .spawn()
         .expect("spawn cameodb");
@@ -299,6 +312,9 @@ async fn a_member_that_missed_a_drop_stops_no_new_node() {
     }
     assert!(new.child.try_wait().expect("poll node").is_none());
     assert!(!away.holds("old").await, "it has finished the drop");
+    let id = first.cluster_id().await;
+    assert_eq!(new.cluster_id().await, id);
+    assert_eq!(away.cluster_id().await, id);
     for (n, node) in [&first, &away, &new].into_iter().enumerate() {
         let doc = json!({"id": "d1", "doc": {"title": "new"}});
         let path = format!("/api/made-{n}/document");
@@ -332,7 +348,7 @@ async fn a_node_of_another_cluster_stops_no_member() {
     assert_ne!(ours, theirs);
     let stranger = start(2).await;
     for node in [&first, &second] {
-        node.leaves_out_one("", 2).await;
+        node.leaves_out_one("belongs to another cluster", 2).await;
         let search = json!({"query": "*"});
         let (status, found) = node.call(Method::POST, "/api/solo/search", search).await;
         assert_eq!(status, 200, "{found}");
@@ -344,8 +360,8 @@ async fn a_node_of_another_cluster_stops_no_member() {
     alone.leaves_out_one("belongs to another cluster", 1).await;
     assert_eq!(alone.cluster_id().await, ours, "kept over a restart");
     let back = start(holder).await;
-    for (node, reason) in [(&back, "never known"), (&alone, "")] {
-        node.leaves_out_one(reason, 2).await;
+    for node in [&back, &alone] {
+        node.leaves_out_one("belongs to another cluster", 2).await;
     }
     let search = json!({"query": "*"});
     let path = "/api/theirs/search";
@@ -355,4 +371,115 @@ async fn a_node_of_another_cluster_stops_no_member() {
     assert_eq!(stranger.cluster_id().await, theirs);
     drop(stranger);
     tokio::join!(alone.sees(2, "on their own"), back.sees(2, "on their own"));
+}
+
+/// A cluster has its ID once it is whole, with no index to make it, and a node that joins later is
+/// told it. Without one its members stopped, any or all of them, when a node of another cluster
+/// that holds an index refused them.
+#[tokio::test]
+async fn members_that_hold_no_index_go_on_beside_another_cluster() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let homes = ["first", "second", "third", "stranger"].map(|name| dir.path().join(name));
+    let ports = homes.each_ref().map(|_| common::reserve_port());
+    let members = &ports[..2];
+    let theirs = {
+        let alone = Node::start(&homes[3], ports[3], &ports[3..]).await;
+        write_one("theirs", &[&alone]).await;
+        alone.cluster_id().await
+    };
+
+    let start = |n: usize| Node::start(&homes[n], ports[n], members);
+    let (first, second) = tokio::join!(start(0), start(1));
+    tokio::join!(first.sees(2, "formed"), second.sees(2, "formed"));
+    let ours = first.cluster_id().await;
+    let third = start(2).await;
+    let mut nodes = [first, second, third];
+    for node in &nodes {
+        node.sees(3, "joined").await;
+        assert_eq!(node.cluster_id().await, ours);
+    }
+    assert_ne!(ours, theirs);
+
+    let stranger = start(3).await;
+    for node in &nodes {
+        node.leaves_out_one_of("belongs to another cluster", 3, 3)
+            .await;
+    }
+    // Refused by it at every meeting: enough of them for one that would stop to have done so.
+    drop(stranger);
+    let stranger = start(3).await;
+    for node in &mut nodes {
+        node.leaves_out_one_of("belongs to another cluster", 3, 3)
+            .await;
+        assert_eq!(node.cluster_id().await, ours);
+        assert!(node.child.try_wait().expect("poll node").is_none());
+    }
+    assert_eq!(stranger.cluster_id().await, theirs);
+}
+
+/// A node that lists only the others is whole, as it sees it, while it is alone. It is no cluster
+/// then: with an ID of its own it would stay apart from the ones it is configured for.
+#[tokio::test]
+async fn nodes_that_list_only_each_other_form_one_cluster() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let homes = ["first", "second"].map(|name| dir.path().join(name));
+    let ports = homes.each_ref().map(|_| common::reserve_port());
+    let first = Node::start(&homes[0], ports[0], &ports[1..]).await;
+    first.sees(1, "alone").await;
+    let second = Node::start(&homes[1], ports[1], &ports[..1]).await;
+    tokio::join!(first.sees(2, "met"), second.sees(2, "met"));
+    assert_eq!(first.cluster_id().await, second.cluster_id().await);
+}
+
+/// Two nodes with one key and two names became one cluster. Now neither takes the other in and
+/// neither stops, and health says why, with an index held and without; started with the cluster's
+/// name, the same node is one like any other.
+#[tokio::test]
+async fn a_node_with_another_cluster_name_is_left_out_and_goes_on() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let homes = ["first", "second", "misnamed"].map(|name| dir.path().join(name));
+    let ports = homes.each_ref().map(|_| common::reserve_port());
+    let members = &ports[..2];
+    let start = |n: usize| Node::start(&homes[n], ports[n], members);
+    let (first, second) = tokio::join!(start(0), start(1));
+    tokio::join!(first.sees(2, "formed"), second.sees(2, "formed"));
+
+    for holds_index in [false, true] {
+        if holds_index {
+            write_one("solo", &[&first, &second]).await;
+        }
+        let mut other = Node::start_as("another", &homes[2], ports[2], members).await;
+        for node in [&first, &second] {
+            node.leaves_out_one("cluster_name 'another'", 2).await;
+        }
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let path = "/_cluster/health";
+            let (_, health) = other.call(Method::GET, path, Value::Null).await;
+            let named = health["nodes_not_ready"].as_array().expect("a list");
+            let ours = format!("cluster_name '{NAME}'");
+            let said = |node: &Value| node["reason"].as_str().unwrap().contains(&ours);
+            if named.len() == 2 && named.iter().all(said) {
+                assert_eq!(health["cluster_total_shards"], SHARDS, "{health}");
+                break;
+            }
+            assert!(Instant::now() < deadline, "{health}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(other.child.try_wait().expect("poll node").is_none());
+        drop(other);
+        tokio::join!(first.sees(2, "gone"), second.sees(2, "gone"));
+    }
+
+    refused(&homes[2], ports[2], members).await;
+    let holder = if first.holds("solo").await {
+        &first
+    } else {
+        &second
+    };
+    holder.drop_index("solo").await;
+    let third = start(2).await;
+    for node in [&first, &second, &third] {
+        node.sees(3, "with the cluster's name").await;
+    }
 }
