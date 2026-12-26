@@ -579,13 +579,13 @@ impl BulkCtx<'_> {
         let local_results = futures::future::join_all(local_futures).await;
         for (shard_id, positions, outcome) in local_results {
             match outcome {
-                Ok(seq_ids) => {
+                Ok(written) => {
                     tracing::debug!(
                         shard_id = %shard_id,
-                        written_count = seq_ids.len(),
+                        written_count = written,
                         "Local shard batch completed successfully"
                     );
-                    total_written += seq_ids.len();
+                    total_written += written;
                 }
                 Err(e) => {
                     tracing::warn!(

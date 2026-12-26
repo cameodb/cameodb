@@ -8,6 +8,7 @@ use crate::layout::CLEAR_MARKER;
 use crate::*;
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard};
@@ -2923,9 +2924,8 @@ impl HybridStore {
     /// Apply one write: a batch of one, so a single write and a batch cannot differ in what
     /// they check, learn or index. Returns the write's sequence.
     pub fn apply_write(&self, index: &str, op: WalOp) -> Result<u64, StoreError> {
-        let (seq_ids, _) = self.apply_batch(index, vec![op])?;
-        // A batch of one reserves exactly one sequence.
-        Ok(seq_ids[0])
+        // A batch of one is given exactly one sequence.
+        Ok(self.apply_batch(index, vec![op])?.start)
     }
 
     /// Lock `writer_arc`, and hand the guard back only if it is still the writer this shard
@@ -3639,12 +3639,8 @@ impl HybridStore {
     /// which the caller decides on ([`commit_due`](Self::commit_due),
     /// [`commit_index`](Self::commit_index)).
     ///
-    /// Returns the sequence of each operation, and how many ids the index did not hold before.
-    pub fn apply_batch(
-        &self,
-        index: &str,
-        ops: Vec<WalOp>,
-    ) -> Result<(Vec<u64>, usize), StoreError> {
+    /// Returns the sequences the operations were given, one each and in order.
+    pub fn apply_batch(&self, index: &str, ops: Vec<WalOp>) -> Result<Range<u64>, StoreError> {
         self.apply_batch_attempt(index, ops, 1)
     }
 
@@ -3653,22 +3649,16 @@ impl HybridStore {
         index: &str,
         ops: Vec<WalOp>,
         attempt: usize,
-    ) -> Result<(Vec<u64>, usize), StoreError> {
+    ) -> Result<Range<u64>, StoreError> {
         let ops_len = ops.len();
         if ops.is_empty() {
-            return Ok((Vec::new(), 0));
+            return Ok(0..0);
         }
         self.refuse_if_damaged(index)?;
         let batch_deletes = ops
             .iter()
             .filter(|op| matches!(op, WalOp::Delete { .. }))
             .count() as u64;
-
-        tracing::debug!(
-            index = %index,
-            ops_count = ops.len(),
-            "HybridStore: Starting apply_batch"
-        );
 
         // A delete must not bring an index into existence: `get_or_create_index` below creates
         // one when it is absent, which is what a put wants and the opposite of what removing a
@@ -3776,21 +3766,18 @@ impl HybridStore {
             .transpose()
             .map_err(|e| StoreError::Serialization(e.to_string()))?;
 
-        // Reserve a contiguous block of sequence IDs atomically.
+        // Reserve a contiguous block of sequence IDs atomically, one for each op in order.
         // fetch_add returns the previous value; +1 gives the first usable seq.
-        let start_seq = {
-            let before = self
-                .indexes
-                .reserve_seqs(index, ops_len as u64)
-                .ok_or_else(|| {
-                    StoreError::IndexNotFound(format!(
-                        "Sequence counter not found for index: {}",
-                        index
-                    ))
-                })?;
-            before + 1
-        };
-        let seq_ids_iter = (0..ops_len).map(move |i| start_seq + i as u64);
+        let before = self
+            .indexes
+            .reserve_seqs(index, ops_len as u64)
+            .ok_or_else(|| {
+                StoreError::IndexNotFound(format!(
+                    "Sequence counter not found for index: {}",
+                    index
+                ))
+            })?;
+        let sequences = before + 1..before + 1 + ops_len as u64;
 
         let data_table_name = format!("data_{}", index);
         let wal_table_name = format!("wal_{}", index);
@@ -3840,7 +3827,7 @@ impl HybridStore {
         let doc_dict = self.doc_dict(index)?;
         let dict_has_room = doc_dict.len() < doc_codec::DICT_CAP;
         let mut prepared_ops = Vec::with_capacity(ops_len);
-        for (op, seq_id) in ops.into_iter().zip(seq_ids_iter) {
+        for (op, seq_id) in ops.into_iter().zip(sequences.clone()) {
             match op {
                 WalOp::Put { id, json_blob } => {
                     let filtered_json_blob = if has_unstored_fields {
@@ -3858,13 +3845,12 @@ impl HybridStore {
                     })
                     .map_err(|e| StoreError::Serialization(e.to_string()))?;
                     let raw_len = raw.len();
-                    let (doc_bytes, dict_feed) = match doc_codec::encode(
-                        &raw,
-                        &doc_dict,
-                        self.config.document_compression,
-                    ) {
+                    let compressed =
+                        doc_codec::encode(&raw, &doc_dict, self.config.document_compression);
+                    let (doc_bytes, dict_feed) = match compressed {
                         Some(compressed) => (compressed, dict_has_room.then_some(raw)),
-                        None => (raw.clone(), dict_has_room.then_some(raw)),
+                        None if dict_has_room => (raw.clone(), Some(raw)),
+                        None => (raw, None),
                     };
 
                     let tantivy_doc = fields.document(
@@ -3951,15 +3937,13 @@ impl HybridStore {
         }
 
         // Single transaction for all operations.
-        let (final_ops, seq_ids, batch_bytes, grown_dict) = self.on_index_file(index, || {
+        let (final_ops, batch_bytes, grown_dict) = self.on_index_file(index, || {
             let mut write_txn = self.begin_write(&db)?;
             let mut final_ops: Vec<FinalEntry> = Vec::with_capacity(ops_len);
             // Where in `final_ops` an id's entry lives, so a repeat put or delete overwrites in place
             // rather than appending a second entry.
             let mut final_index: HashMap<String, usize> = HashMap::with_capacity(ops_len);
 
-            // Collect sequence IDs during processing
-            let mut seq_ids = Vec::with_capacity(ops_len);
             let mut batch_bytes = 0u64;
             let mut grown_dict: Option<Vec<u8>> = None;
 
@@ -4029,9 +4013,6 @@ impl HybridStore {
                         dict_grew |= doc_codec::grow(dict, feed);
                     }
 
-                    // Collect sequence ID for final result
-                    seq_ids.push(seq_id);
-
                     match kind {
                         PreparedKind::Put { tantivy_doc } => {
                             // What `insert` displaced, which says whether the id already had a row —
@@ -4078,7 +4059,7 @@ impl HybridStore {
             }
 
             write_txn.commit()?;
-            Ok((final_ops, seq_ids, batch_bytes, grown_dict))
+            Ok((final_ops, batch_bytes, grown_dict))
         })?;
 
         // Committed, so rows may now be compressed against it.
@@ -4143,7 +4124,7 @@ impl HybridStore {
                 // it along with everything else the dead writer held since its last commit.
                 drop(writer);
                 self.reopen_after_dead_writer(index, writer_arc, &died)?;
-                return Ok((seq_ids, new_documents_count));
+                return Ok(sequences);
             }
 
             // Counted before the writer is released, so a commit never sees the documents
@@ -4170,14 +4151,7 @@ impl HybridStore {
         // batch cannot reach this point — `ops.is_empty()` returned at the top.
         self.invalidate_size_cache(index);
 
-        tracing::debug!(
-            index = %index,
-            seq_count = seq_ids.len(),
-            new_docs = new_documents_count,
-            "HybridStore: apply_batch completed successfully"
-        );
-
-        Ok((seq_ids, new_documents_count))
+        Ok(sequences)
     }
 
     /// Run `recover` for every index, each on its own scoped thread. A thread per index is

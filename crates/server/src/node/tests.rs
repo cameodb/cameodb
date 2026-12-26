@@ -1182,39 +1182,68 @@ fn a_bulk_delete_without_a_hop_marker_reads_as_a_first_hop() {
     }
 }
 
-/// A merged write hands each caller a contiguous run of the ids it asked for, and the runs
-/// partition the result exactly. A mis-walked offset would give one caller another's
-/// sequence ids, which nothing downstream could detect.
+/// Writes that arrive in one drain are applied in the order they came, as one transaction, and
+/// each caller is told the sequences of its own operations and nobody else's.
 #[test]
-fn a_merged_write_partitions_its_sequence_ids_exactly() {
-    // One single write, a batch of three, another single, a batch of two.
-    let ranges = merged_reply_ranges(&[1, 3, 1, 2], 7).expect("counts match the ids");
-    assert_eq!(
-        ranges,
-        vec![0..1, 1..4, 4..5, 5..7],
-        "each caller owns the run it contributed, in order"
-    );
-    // Contiguous, non-overlapping, and covering everything.
-    assert_eq!(ranges.last().unwrap().end, 7);
+fn writes_of_one_drain_answer_each_caller_for_its_own_operations() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let store = HybridStore::new(writer_test_config(dir.path().to_path_buf()), 1).expect("store");
+    let put = |id: &str, n: u64| storage::WalOp::Put {
+        id: id.to_string(),
+        json_blob: Some(json!({"n": n})),
+    };
+    let mut writes = IndexWrites::default();
+    let mut answers = Vec::new();
+    // One document, a batch of three, a delete, and a batch that writes the first id again.
+    for (ops, defer_commit) in [
+        (vec![put("a", 1)], true),
+        (vec![put("b", 2), put("c", 3), put("d", 4)], true),
+        (vec![storage::WalOp::Delete { id: "c".into() }], true),
+        (vec![put("e", 5), put("a", 6)], false),
+    ] {
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        writes.push(ops, defer_commit, reply);
+        answers.push(answer);
+    }
+    assert!(writes.apply(&store, "drained"));
+
+    let sequences: Vec<std::ops::Range<u64>> = answers
+        .into_iter()
+        .map(|mut answer| answer.try_recv().expect("answered").expect("written"))
+        .collect();
+    let lengths: Vec<u64> = sequences.iter().map(|s| s.end - s.start).collect();
+    assert_eq!(lengths, [1, 3, 1, 2], "one sequence an operation");
+    for (before, after) in sequences.iter().zip(&sequences[1..]) {
+        assert_eq!(
+            before.end, after.start,
+            "in the order they came: {sequences:?}"
+        );
+    }
+    let held = |id: &str| store.get_by_key("drained", id).expect("read");
+    assert!(held("c").is_none(), "the delete came after its put");
+    for id in ["a", "b", "d", "e"] {
+        assert!(held(id).is_some(), "{id} was written");
+    }
 }
 
-/// The storage layer's contract is one sequence id per op. If it is ever not, the merge
-/// must refuse the whole group rather than index past the end — this runs on the writer
-/// thread, where a panic takes every shard's writes down with it.
+/// A drain whose writes cannot be applied tells everyone who waits for it why.
 #[test]
-fn a_merged_write_refuses_a_short_result_rather_than_indexing_past_it() {
-    assert!(
-        merged_reply_ranges(&[1, 3, 2], 5).is_none(),
-        "six ops against five ids must not produce ranges"
-    );
-    assert!(
-        merged_reply_ranges(&[1, 3, 2], 7).is_none(),
-        "six ops against seven ids is just as wrong"
-    );
-    assert!(
-        merged_reply_ranges(&[], 0).is_some(),
-        "an empty merge is fine"
-    );
+fn writes_that_fail_are_answered_to_every_caller() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let store = HybridStore::new(writer_test_config(dir.path().to_path_buf()), 1).expect("store");
+    let mut writes = IndexWrites::default();
+    let mut answers = Vec::new();
+    for id in ["a", "b", "c"] {
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        // A delete does not bring an index into being, so there is nothing to take these.
+        writes.push(vec![storage::WalOp::Delete { id: id.into() }], false, reply);
+        answers.push(answer);
+    }
+    assert!(!writes.apply(&store, "absent"));
+    for mut answer in answers {
+        let failure = answer.try_recv().expect("answered").expect_err("refused");
+        assert!(matches!(failure, StoreError::IndexNotFound(index) if index == "absent"));
+    }
 }
 
 /// A cancelled ask must still give its slot back. `TimeoutLayer` drops the request future

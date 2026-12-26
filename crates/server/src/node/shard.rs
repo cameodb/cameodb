@@ -4,6 +4,7 @@
 use super::*;
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::ops::Range;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as AtomicOrdering},
@@ -20,45 +21,65 @@ use uuid::Uuid;
 use serde_json::Value as JsonValue;
 use storage::{HybridStore, IndexSchema, StorageConfig, StoreError, WalOp};
 
-/// Type alias for single write commands enqueued in the writer thread
-pub(super) type WriteCommand = (WalOp, tokio::sync::oneshot::Sender<Result<u64, StoreError>>);
+/// Where the sequences of one [`StorageCommand::Write`] go: one for each of its ops, in order.
+pub(crate) type WriteReply = tokio::sync::oneshot::Sender<Result<Range<u64>, StoreError>>;
 
-/// Type alias for batch write commands enqueued in the writer thread: the ops, whether the
-/// batch defers the commit decision (`StorageCommand::BatchWrite::defer_commit`), the reply.
-pub(super) type BatchCommand = (
-    Vec<WalOp>,
-    bool,
-    tokio::sync::oneshot::Sender<Result<Vec<u64>, StoreError>>,
-);
-
-/// Where one caller's slice of a merged write goes back to.
-///
-/// A single write and a batch write to the same index are applied as one transaction, so the
-/// replies have to be split by shape as well as by position: a single write is owed its one
-/// sequence id, a batch is owed its own run of them.
-pub(super) enum MergedWriteReply {
-    Single(tokio::sync::oneshot::Sender<Result<u64, StoreError>>),
-    Batch(tokio::sync::oneshot::Sender<Result<Vec<u64>, StoreError>>),
+/// What one drain of the writer's channel holds for one index. Applied as one transaction, whoever
+/// asked for it: N callers cost one fsync, not N.
+#[derive(Default)]
+pub(super) struct IndexWrites {
+    ops: Vec<WalOp>,
+    /// Who waits for an answer, each with how many of `ops` are theirs, in the order of `ops`.
+    callers: Vec<(u64, WriteReply)>,
+    /// A write that does not defer the commit decision is among them.
+    decides_commit: bool,
 }
 
-/// The contiguous run of sequence ids each caller in a merged write owns.
-///
-/// Separated out because it is the part that fails silently: a mis-walked offset hands one
-/// caller another caller's sequence ids and nothing anywhere would notice. `None` when the
-/// storage layer did not return one id per op, which the caller turns into an error for
-/// everyone in the merge rather than an index out of bounds on the writer thread.
-pub(super) fn merged_reply_ranges(
-    op_counts: &[usize],
-    seq_id_count: usize,
-) -> Option<Vec<std::ops::Range<usize>>> {
-    let mut ranges = Vec::with_capacity(op_counts.len());
-    let mut offset = 0usize;
-    for count in op_counts {
-        let end = offset.checked_add(*count)?;
-        ranges.push(offset..end);
-        offset = end;
+impl IndexWrites {
+    pub(super) fn push(&mut self, ops: Vec<WalOp>, defer_commit: bool, reply: WriteReply) {
+        self.callers.push((ops.len() as u64, reply));
+        self.decides_commit |= !defer_commit;
+        if self.ops.is_empty() {
+            self.ops = ops;
+        } else {
+            self.ops.extend(ops);
+        }
     }
-    (offset == seq_id_count).then_some(ranges)
+
+    /// Apply them and answer every caller. Whether they were applied.
+    pub(super) fn apply(self, store: &HybridStore, index: &str) -> bool {
+        let (ops, callers) = (self.ops.len(), self.callers.len());
+        let started = Instant::now();
+        let mut waiting = self.callers.into_iter();
+        match guard_writer_op(store, index, || store.apply_batch(index, self.ops)) {
+            Ok(sequences) => {
+                debug!(
+                    index = %index,
+                    ops,
+                    callers,
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "Writer: writes applied"
+                );
+                let mut next = sequences.start;
+                for (count, reply) in waiting {
+                    let _ = reply.send(Ok(next..next + count));
+                    next += count;
+                }
+                true
+            }
+            Err(e) => {
+                tracing::error!(index = %index, ops, callers, error = %e, "Writer: writes failed");
+                let first = waiting.next();
+                for (_, reply) in waiting {
+                    let _ = reply.send(Err(e.duplicate()));
+                }
+                if let Some((_, reply)) = first {
+                    let _ = reply.send(Err(e));
+                }
+                false
+            }
+        }
+    }
 }
 
 /// Type alias for index deletions enqueued in the writer thread: (index, delete_schema,
@@ -90,12 +111,6 @@ pub(crate) struct MergeSummary {
 pub(super) type MergeCommand = (
     String,
     tokio::sync::oneshot::Sender<Result<Option<storage::MergeStarted>, StoreError>>,
-);
-
-/// Type alias for tracking reply slices when coalescing batch writes
-pub(super) type BatchReplySegment = (
-    usize,
-    tokio::sync::oneshot::Sender<Result<Vec<u64>, StoreError>>,
 );
 
 /// One shard's storage and search, and the writer thread that serializes its writes.
@@ -767,24 +782,21 @@ pub(super) fn spawn_writer_thread(
                     // `Vec::clear` keep the backing storage, so a busy writer pays the growth
                     // once rather than once per drained batch.
                     let mut pending_cmds: Vec<StorageCommand> = Vec::with_capacity(256);
-                    let mut write_groups: HashMap<String, Vec<WriteCommand>> = HashMap::new();
-                    let mut batch_groups: HashMap<String, Vec<BatchCommand>> = HashMap::new();
+                    let mut writes: HashMap<String, IndexWrites> = HashMap::new();
                     let mut commits: Vec<(String, tokio::sync::oneshot::Sender<Result<(), StoreError>>)> = Vec::new();
                     let mut evictions: Vec<(String, tokio::sync::oneshot::Sender<bool>)> = Vec::new();
                     let mut merges: Vec<MergeCommand> = Vec::new();
                     let mut deletions: Vec<DeleteCommand> = Vec::new();
                     let mut rebuilds: Vec<RebuildCommand> = Vec::new();
                     let mut committed_indices: HashSet<String> = HashSet::new();
-                    let mut written_indices: HashSet<String> = HashSet::new();
-                    let mut deferred_only: HashSet<String> = HashSet::new();
-                    let mut mixed: Vec<String> = Vec::new();
-                    // Indexes whose commit is due and waits behind another's — see Phase 4b.
+                    let mut written: Vec<(String, bool)> = Vec::new();
+                    // Indexes whose commit is due and waits behind another's — see Phase 4.
                     // Kept across drains, oldest first.
                     let mut carried: VecDeque<String> = VecDeque::new();
 
                     loop {
                     // With a commit carried, the writer does not wait for a command: it takes
-                    // one if there is one, and otherwise runs a drain of nothing, whose Phase 4b
+                    // one if there is one, and otherwise runs a drain of nothing, whose Phase 4
                     // makes the carried commit. With none, it waits, as it always has.
                     let first_cmd = if carried.is_empty() {
                         match rx.blocking_recv() {
@@ -819,11 +831,9 @@ pub(super) fn spawn_writer_thread(
                         }
                     }
 
-                    // Phase 2: Group commands by type and index for coalescing.
-                    // Both single Write and BatchWrite commands for the same index
-                    // are merged to reduce redb transactions and fsyncs.
-                    write_groups.clear();
-                    batch_groups.clear();
+                    // Phase 2: Group commands by type, and the writes by index, so that all of an
+                    // index's writes in this drain share one redb transaction and its fsync.
+                    writes.clear();
                     commits.clear();
                     evictions.clear();
                     merges.clear();
@@ -835,28 +845,14 @@ pub(super) fn spawn_writer_thread(
                     // index several times results in one re-warm request.
                     committed_indices.clear();
                     // Indices this drain wrote to, whose commit is decided once every reply
-                    // has been sent — see Phase 4b — and among them, those only deferred
-                    // batches reached, recorded by Phase 4 as it applies them. The single
-                    // write path records nothing: a deferred batch is the exception, and it
-                    // carries its own flag.
-                    written_indices.clear();
-                    deferred_only.clear();
+                    // has been sent — see Phase 4 — each with whether only deferred writes
+                    // reached it.
+                    written.clear();
 
                     for cmd in pending_cmds.drain(..) {
                         match cmd {
-                            StorageCommand::Write { index, op, reply } => {
-                                write_groups.entry(index).or_default().push((op, reply));
-                            }
-                            StorageCommand::BatchWrite {
-                                index,
-                                ops,
-                                defer_commit,
-                                reply,
-                            } => {
-                                batch_groups
-                                    .entry(index)
-                                    .or_default()
-                                    .push((ops, defer_commit, reply));
+                            StorageCommand::Write { index, ops, defer_commit, reply } => {
+                                writes.entry(index).or_default().push(ops, defer_commit, reply);
                             }
                             StorageCommand::Commit { index, reply } => {
                                 commits.push((index, reply));
@@ -884,285 +880,21 @@ pub(super) fn spawn_writer_thread(
                         }
                     }
 
-                    // Phase 3a: indexes that received both single writes and batch writes in
-                    // this same drain.
-                    //
-                    // Applied by the two phases below they are two
-                    // `apply_batch` calls — two redb transactions, and with
-                    // `wal_sync` on two fsyncs — for work one transaction covers. The comment
-                    // above has claimed the two are merged since before they were; this is
-                    // where it becomes true. Singles go ahead of batches, which is the order
-                    // the phases below would have applied them in, so which write wins a
-                    // duplicated id does not change.
-                    mixed.clear();
-                    mixed.extend(
-                        write_groups
-                            .keys()
-                            .filter(|index| batch_groups.contains_key(*index))
-                            .cloned(),
-                    );
-
-                    for index in mixed.drain(..) {
-                        #[cfg(feature = "fault-injection")]
-                        fault_injection::panic_if_writer_thread_trap(&index);
-
-                        let writes = write_groups.remove(&index).unwrap_or_default();
-                        let batches = batch_groups.remove(&index).unwrap_or_default();
-
-                        let mut merged_ops: Vec<WalOp> = Vec::new();
-                        let mut segments: Vec<MergedWriteReply> = Vec::new();
-                        let mut op_counts: Vec<usize> = Vec::new();
-                        let mut batch_segments = 0usize;
-                        for (op, reply) in writes {
-                            merged_ops.push(op);
-                            op_counts.push(1);
-                            segments.push(MergedWriteReply::Single(reply));
-                        }
-                        // A single write is in this drain, so the commit is decided as usual
-                        // whatever the batches' flags say.
-                        for (ops, _defer_commit, reply) in batches {
-                            let count = ops.len();
-                            batch_segments += 1;
-                            merged_ops.extend(ops);
-                            op_counts.push(count);
-                            segments.push(MergedWriteReply::Batch(reply));
-                        }
-
-                        let total_ops = merged_ops.len();
-                        let res = guard_writer_op(&writer_store, &index, || {
-                            writer_store.apply_batch(&index, merged_ops)
-                        });
-
-                        let fail_all = |segments: Vec<MergedWriteReply>, error: &StoreError| {
-                            for segment in segments {
-                                let err = Err(error.duplicate());
-                                match segment {
-                                    MergedWriteReply::Single(reply) => {
-                                        let _ = reply.send(err.map(|_: Vec<u64>| 0));
-                                    }
-                                    MergedWriteReply::Batch(reply) => {
-                                        let _ = reply.send(err);
-                                    }
-                                }
-                            }
-                        };
-
-                        match res {
-                            Ok((seq_ids, _new_docs)) => {
-                                // One sequence per op is the storage layer's contract. Checked
-                                // rather than indexed on faith: this runs on the writer thread,
-                                // where a panic takes every shard's writes down with it.
-                                let Some(ranges) = merged_reply_ranges(&op_counts, seq_ids.len())
-                                else {
-                                    tracing::error!(
-                                        index = %index,
-                                        expected = total_ops,
-                                        got = seq_ids.len(),
-                                        "Writer: merged write returned the wrong number of sequence ids"
-                                    );
-                                    fail_all(
-                                        segments,
-                                        &StoreError::Serialization(
-                                            "merged write returned the wrong number of sequence ids"
-                                                .to_string(),
-                                        ),
-                                    );
-                                    continue;
-                                };
-                                written_indices.insert(index.clone());
-                                tracing::debug!(
-                                    index = %index,
-                                    total_ops,
-                                    batch_segments,
-                                    "Writer: merged single and batch writes into one transaction"
-                                );
-
-                                for (segment, range) in segments.into_iter().zip(ranges) {
-                                    match segment {
-                                        MergedWriteReply::Single(reply) => {
-                                            let _ = reply.send(Ok(seq_ids[range.start]));
-                                        }
-                                        MergedWriteReply::Batch(reply) => {
-                                            let _ = reply.send(Ok(seq_ids[range].to_vec()));
-                                        }
-                                    }
-                                }
-                            }
-                            Err(e) => {
-                                tracing::error!(
-                                    index = %index,
-                                    error = %e,
-                                    "Writer: merged single and batch write failed"
-                                );
-                                fail_all(segments, &e);
-                            }
-                        }
-                    }
-
-                    // Phase 3: Process coalesced single writes (biggest optimization).
-                    // Multiple single writes to the same index become one apply_batch call
-                    // with a single redb transaction instead of N separate transactions.
-                    for (index, writes) in &mut write_groups {
+                    // Phase 3: Apply the writes, one transaction for each index.
+                    for (index, pending) in writes.drain() {
                         // Outside guard_writer_op on purpose: this panic escapes the per-command
                         // guard, so it reaches the loop's outer catch and takes the writer thread
                         // down — the path that must mark the writer down and turn health red.
                         #[cfg(feature = "fault-injection")]
-                        fault_injection::panic_if_writer_thread_trap(index);
-                        if writes.len() == 1 {
-                            // Single write — no coalescing overhead needed
-                            let (op, reply) = writes.pop().unwrap();
-                            let res = guard_writer_op(&writer_store, index, || {
-                                writer_store.apply_write(index, op)
-                            });
-                            match &res {
-                                Ok(_) => {
-                                    written_indices.insert(index.clone());
-                                }
-                                Err(e) => tracing::error!(index = %index, error = %e, "Writer: write failed"),
-                            }
-                            let _ = reply.send(res);
-                        } else {
-                            // Coalesced writes — merge N single writes into one batch
-                            let coalesced_count = writes.len();
-                            let (ops, replies): (Vec<WalOp>, Vec<_>) = writes.drain(..).unzip();
+                        fault_injection::panic_if_writer_thread_trap(&index);
 
-                            let res = guard_writer_op(&writer_store, index, || {
-                                writer_store.apply_batch(index, ops)
-                            });
-                            match res {
-                                Ok((seq_ids, _new_docs)) => {
-                                    written_indices.insert(index.clone());
-                                    tracing::debug!(
-                                        index = %index,
-                                        coalesced = coalesced_count,
-                                        "Writer: coalesced {} single writes into one batch",
-                                        coalesced_count
-                                    );
-                                    // Distribute individual seq_ids back to each caller
-                                    for (reply, seq_id) in replies.into_iter().zip(seq_ids) {
-                                        let _ = reply.send(Ok(seq_id));
-                                    }
-                                }
-                                Err(e) => {
-                                    // Broadcast error to all callers in this coalesced group
-                                    let err_msg = e.to_string();
-                                    tracing::error!(
-                                        index = %index,
-                                        coalesced = coalesced_count,
-                                        error = %err_msg,
-                                        "Writer: coalesced batch write failed"
-                                    );
-                                    for reply in replies {
-                                        let _ = reply.send(Err(e.duplicate()));
-                                    }
-                                }
-                            }
+                        let deferred = !pending.decides_commit;
+                        if pending.apply(&writer_store, &index) {
+                            written.push((index, deferred));
                         }
                     }
 
-                    // Phase 4: Process coalesced batch writes.
-                    // Multiple BatchWrite commands for the same index are merged into
-                    // a single apply_batch call, then results are split back to callers.
-                    for (index, batches) in batch_groups.drain() {
-                        // No single write reached this index (Phase 3a took those), so the
-                        // commit decision is deferred when every batch here defers it.
-                        if batches.iter().all(|(_, defer_commit, _)| *defer_commit) {
-                            deferred_only.insert(index.clone());
-                        }
-                        if batches.len() == 1 {
-                            // Single batch — no coalescing overhead needed
-                            let (ops, _, reply) = batches.into_iter().next().unwrap();
-                            let ops_count = ops.len();
-                            let applied_at = Instant::now();
-                            let res = guard_writer_op(&writer_store, &index, || {
-                                writer_store.apply_batch(&index, ops)
-                            });
-                            match &res {
-                                Ok(_) => {
-                                    tracing::debug!(
-                                        index = %index,
-                                        ops_count,
-                                        elapsed_ms = applied_at.elapsed().as_millis() as u64,
-                                        "Writer: batch write applied"
-                                    );
-                                    written_indices.insert(index.clone());
-                                }
-                                Err(e) => tracing::error!(index = %index, error = %e, "Writer: batch write failed"),
-                            }
-                            let _ = reply.send(res.map(|(seq_ids, _)| seq_ids));
-                        } else {
-                            // Coalesced batches — merge N batch writes into one
-                            let coalesced_count = batches.len();
-                            let mut merged_ops: Vec<WalOp> = Vec::new();
-                            let mut reply_segments: Vec<BatchReplySegment> = Vec::new();
-
-                            for (ops, _, reply) in batches {
-                                let op_count = ops.len();
-                                merged_ops.extend(ops);
-                                reply_segments.push((op_count, reply));
-                            }
-
-                            let total_ops = merged_ops.len();
-                            let res = guard_writer_op(&writer_store, &index, || {
-                                writer_store.apply_batch(&index, merged_ops)
-                            });
-                            match res {
-                                Ok((seq_ids, _new_docs)) => {
-                                    // Checked like the merged path above, and for its reason:
-                                    // slicing on faith would panic outside the per-command
-                                    // guard and take the writer thread down.
-                                    let op_counts: Vec<usize> =
-                                        reply_segments.iter().map(|(count, _)| *count).collect();
-                                    let Some(ranges) =
-                                        merged_reply_ranges(&op_counts, seq_ids.len())
-                                    else {
-                                        tracing::error!(
-                                            index = %index,
-                                            expected = total_ops,
-                                            got = seq_ids.len(),
-                                            "Writer: coalesced batch write returned the wrong number of sequence ids"
-                                        );
-                                        for (_op_count, reply) in reply_segments {
-                                            let _ = reply.send(Err(StoreError::Serialization(
-                                                "coalesced batch write returned the wrong number of sequence ids"
-                                                    .to_string(),
-                                            )));
-                                        }
-                                        continue;
-                                    };
-                                    written_indices.insert(index.clone());
-                                    tracing::debug!(
-                                        index = %index,
-                                        coalesced_batches = coalesced_count,
-                                        total_ops = total_ops,
-                                        "Writer: coalesced {} batch writes ({} ops) into one transaction",
-                                        coalesced_count, total_ops
-                                    );
-
-                                    // Split merged seq_ids back to each caller by their original op count
-                                    for ((_op_count, reply), range) in
-                                        reply_segments.into_iter().zip(ranges)
-                                    {
-                                        let _ = reply.send(Ok(seq_ids[range].to_vec()));
-                                    }
-                                }
-                                Err(e) => {
-                                    let err_msg = e.to_string();
-                                    tracing::error!(
-                                        index = %index,
-                                        coalesced_batches = coalesced_count,
-                                        error = %err_msg,
-                                        "Writer: coalesced batch write failed"
-                                    );
-                                    for (_op_count, reply) in reply_segments {
-                                        let _ = reply.send(Err(e.duplicate()));
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    // Phase 4b: the commits this drain's writes made due, decided only now that
+                    // Phase 4: the commits this drain's writes made due, decided only now that
                     // every one of their callers has been answered.
                     //
                     // A write is durable once its redb transaction commits, which happened above
@@ -1171,9 +903,9 @@ pub(super) fn spawn_writer_thread(
                     // every file of it is synced. Deciding it inside each apply made the callers of
                     // that drain wait for it, and told them their write had failed when only the
                     // commit had — the write itself was durable, and the WAL still held it for the
-                    // next commit or a replay. Once per index here, however many groups wrote to it.
+                    // next commit or a replay.
                     //
-                    // An index only deferred batches wrote to is held to the backstop alone:
+                    // An index only deferred writes reached is held to the backstop alone:
                     // their sender commits when it is done, and until then the supervisor's
                     // idle commit or the next undeferred write's interval covers them, as they
                     // cover any write — but not past the ceiling on the uncommitted count,
@@ -1186,11 +918,10 @@ pub(super) fn spawn_writer_thread(
                     // drain after — a drain of nothing when no command is waiting — so a write
                     // waits behind one commit at most. An index at the backstop is not carried:
                     // that is the bound on what a restart replays.
-                    for index in written_indices.drain() {
+                    for (index, deferred) in written.drain(..) {
                         if carried.contains(&index) {
                             continue;
                         }
-                        let deferred = deferred_only.contains(&index);
                         match writer_store.commit_due(&index, deferred) {
                             storage::CommitDue::AtBackstop => {
                                 commit_after_writes(&writer_store, &index, &mut committed_indices);
@@ -1731,73 +1462,36 @@ impl MicroshardActor {
             .map_err(|_| OrchestratorError::Io(std::io::Error::other("Writer thread closed")))
     }
 
-    /// Write a single document via the dedicated writer thread.
-    pub(super) async fn handle_write_via_channel(
-        &self,
-        index: String,
-        op: WalOp,
-    ) -> Result<u64, OrchestratorError> {
-        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-        self.send_write_command(StorageCommand::Write {
-            index,
-            op,
-            reply: reply_tx,
-        })
-        .await?;
-        reply_rx
-            .await
-            .map_err(|_| OrchestratorError::Io(std::io::Error::other("Writer dropped reply")))?
-            .map_err(OrchestratorError::Storage)
-    }
-
-    /// Write a batch of documents via the dedicated writer thread.
-    pub(super) async fn handle_batch_write_via_channel(
-        &self,
-        index: String,
-        ops: Vec<WalOp>,
-    ) -> Result<Vec<u64>, OrchestratorError> {
-        self.batch_write_via_channel(index, ops, false).await
-    }
-
-    /// [`Self::handle_batch_write_via_channel`], with the commit decision left to the caller —
-    /// see `StorageCommand::BatchWrite::defer_commit`.
-    async fn batch_write_via_channel(
+    /// Write `ops` to `index` on the dedicated writer thread, in order and as one transaction, and
+    /// hand back the sequences they were given.
+    ///
+    /// `defer_commit` leaves the commit decision to the caller — see
+    /// [`StorageCommand::Write::defer_commit`].
+    async fn write_ops(
         &self,
         index: String,
         ops: Vec<WalOp>,
         defer_commit: bool,
-    ) -> Result<Vec<u64>, OrchestratorError> {
-        let index_for_log = index.clone();
-        tracing::debug!(
-            shard_id = %self.shard_id,
-            index = %index_for_log,
-            ops_count = ops.len(),
-            "MicroshardActor: Sending batch write to writer thread"
-        );
-        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-        self.send_write_command(StorageCommand::BatchWrite {
-            index,
+    ) -> Result<Range<u64>, OrchestratorError> {
+        if ops.is_empty() {
+            return Ok(0..0);
+        }
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        self.send_write_command(StorageCommand::Write {
+            index: index.clone(),
             ops,
             defer_commit,
-            reply: reply_tx,
+            reply,
         })
         .await?;
-        tracing::debug!(
-            shard_id = %self.shard_id,
-            index = %index_for_log,
-            "MicroshardActor: Waiting for writer thread reply"
-        );
-        let result = reply_rx
+        let sequences = answer
             .await
             .map_err(|_| OrchestratorError::Io(std::io::Error::other("Writer dropped reply")))?
             .map_err(OrchestratorError::Storage)?;
-        tracing::debug!(
-            shard_id = %self.shard_id,
-            index = %index_for_log,
-            seq_count = result.len(),
-            "MicroshardActor: Batch write completed successfully"
-        );
-        Ok(result)
+
+        // Only now, with the ops applied and counted: the idle commit's timer runs from here.
+        self.signal_supervisor(index).await;
+        Ok(sequences)
     }
 
     pub(crate) async fn admin_commit_via_channel(
@@ -2199,24 +1893,18 @@ impl MicroshardActor {
             id,
             json_blob: Some(doc),
         };
-        let seq_id = self.handle_write_via_channel(index.clone(), op).await?;
-
-        // Signal supervisor for this index
-        self.signal_supervisor(index).await;
-
-        Ok(seq_id)
+        Ok(self.write_ops(index, vec![op], false).await?.start)
     }
 
     /// Removes one document, through the same writer thread a write goes through.
     ///
-    /// Deliberately not its own storage path: the command is a `StorageCommand::Write` carrying a
-    /// `WalOp::Delete`, so the delete is coalesced into the same `apply_batch` as the puts that
-    /// arrived with it, takes the same single redb transaction, and counts toward the same commit
-    /// threshold. A put and a delete of one id in the same batch resolve whichever order they
-    /// arrived in: redb keeps the last row, and `apply_batch` coalesces to the last operation
-    /// per id and issues the `delete_term` from whether the id had a row *before the batch* —
-    /// not from what each individual `insert` displaced, which a delete earlier in the same
-    /// batch had already emptied.
+    /// Deliberately not its own storage path: the delete is a `WalOp` like a put, so it is
+    /// coalesced into the same `apply_batch` as the puts that arrived with it, takes the same
+    /// single redb transaction, and counts toward the same commit threshold. A put and a delete of
+    /// one id in the same batch resolve whichever order they arrived in: redb keeps the last row,
+    /// and `apply_batch` coalesces to the last operation per id and issues the `delete_term` from
+    /// whether the id had a row *before the batch* — not from what each individual `insert`
+    /// displaced, which a delete earlier in the same batch had already emptied.
     ///
     /// The supervisor signal is what bounds visibility. A delete removes the redb row at once, so
     /// an `id:VALUE` lookup stops finding it immediately, but the Tantivy `delete_term` only takes
@@ -2227,18 +1915,15 @@ impl MicroshardActor {
         index: String,
         id: String,
     ) -> Result<u64, OrchestratorError> {
-        let sequence = self
-            .handle_write_via_channel(index.clone(), WalOp::Delete { id })
+        let sequences = self
+            .write_ops(index, vec![WalOp::Delete { id }], false)
             .await?;
-
-        self.signal_supervisor(index).await;
-
-        Ok(sequence)
+        Ok(sequences.start)
     }
 
     /// Removes many documents in one transaction, through the same writer thread.
     ///
-    /// One `StorageCommand::BatchWrite` of `WalOp::Delete`s, so the whole batch is one redb
+    /// One `StorageCommand::Write` of `WalOp::Delete`s, so the whole batch is one redb
     /// transaction and one set of Tantivy term deletes — the same path a bulk write takes, which
     /// is why nothing here is specific to deletion beyond the ops it carries.
     pub(super) async fn handle_batch_delete(
@@ -2265,23 +1950,11 @@ impl MicroshardActor {
         ids: Vec<String>,
         defer_commit: bool,
     ) -> Result<usize, OrchestratorError> {
-        if ids.is_empty() {
-            return Ok(0);
-        }
-
-        let ops: Vec<WalOp> = ids.into_iter().map(|id| WalOp::Delete { id }).collect();
-        let expected = ops.len();
-
-        let sequences = self
-            .batch_write_via_channel(index.clone(), ops, defer_commit)
-            .await?;
-
-        self.signal_supervisor(index).await;
-
+        let ops = ids.into_iter().map(|id| WalOp::Delete { id }).collect();
+        let sequences = self.write_ops(index, ops, defer_commit).await?;
         // One sequence per op, so the count is the storage layer's own answer rather than an
         // echo of what was asked for.
-        debug_assert_eq!(sequences.len(), expected);
-        Ok(sequences.len())
+        Ok((sequences.end - sequences.start) as usize)
     }
 
     /// The documents of `index` on this shard that `query` matches as a delete (ROADMAP S1).
@@ -2341,39 +2014,14 @@ impl MicroshardActor {
     }
 
     /// Writes one index's batch through the dedicated writer thread, as one batch: the caller
-    /// groups by index, so the index name is not carried per document.
+    /// groups by index, so the index name is not carried per document. How many it wrote.
     pub(super) async fn handle_batch_write(
         &self,
         index: String,
-        wal_ops: Vec<WalOp>,
-    ) -> Result<Vec<u64>, OrchestratorError> {
-        if wal_ops.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        tracing::debug!(
-            shard_id = %self.shard_id,
-            index = %index,
-            ops_count = wal_ops.len(),
-            "MicroshardActor: Sending batch to writer thread"
-        );
-        let seq_ids = self
-            .handle_batch_write_via_channel(index.clone(), wal_ops)
-            .await?;
-
-        // Signal supervisor AFTER batch completes on the writer thread.
-        // At this point counters are already incremented and the writer thread
-        // may have already committed via maybe_commit_writer. The supervisor
-        // starts its idle-timeout timer from here.
-        self.signal_supervisor(index).await;
-
-        tracing::debug!(
-            shard_id = %self.shard_id,
-            seq_count = seq_ids.len(),
-            "MicroshardActor: Batch write fully completed"
-        );
-
-        Ok(seq_ids)
+        ops: Vec<WalOp>,
+    ) -> Result<usize, OrchestratorError> {
+        let sequences = self.write_ops(index, ops, false).await?;
+        Ok((sequences.end - sequences.start) as usize)
     }
 
     /// Deletes all data for an index from this shard's storage. Answers the version a drop is
