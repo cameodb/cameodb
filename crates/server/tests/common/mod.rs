@@ -2,13 +2,13 @@
 //!
 //! These live in a `tests/common/mod.rs` module so every integration-test binary can include
 //! them without introducing a new crate. Each binary compiles its own copy, which is fine: the
-//! helpers are tiny and the synchronization uses an OS-level file lock, not in-process state.
+//! helpers are tiny, and what keeps two binaries apart is held by the OS, not in-process state.
 
 use std::io::{BufRead, BufReader, Write};
-use std::net::TcpListener;
+use std::net::{TcpListener, UdpSocket};
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 /// Ports handed out here, all below every OS's ephemeral range (macOS and Windows start at
@@ -25,50 +25,46 @@ const PORT_RANGE: std::ops::Range<u16> = 20000..32000;
 /// is handed out implicitly, so only another listener can collide, and the bind below skips
 /// any port one already holds.
 ///
-/// Within a binary a counter keeps concurrent tests apart; between binaries the start depends on
-/// the process id and the cross-process file lock serializes the bind check. Binaries run side by
-/// side have ids close to each other, so the ids are spread: any two less than 50 apart start more
-/// than 170 ports from each other. Started one id apart, each took the ports the other had reserved
-/// and not bound yet, and a test talked to another test's node.
+/// The reservation holds until this process ends, however it ends: see [`Reserved`].
+#[allow(dead_code)] // most test binaries start their nodes through `start_node`
 pub fn reserve_port() -> u16 {
-    static NEXT: AtomicU16 = AtomicU16::new(0);
+    static HELD: Mutex<Vec<Reserved>> = Mutex::new(Vec::new());
 
-    #[cfg(unix)]
-    let _lock = PortLock::acquire();
+    let reserved = Reserved::any();
+    let port = reserved.port;
+    HELD.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(reserved);
+    port
+}
 
-    let span = PORT_RANGE.end - PORT_RANGE.start;
-    let base = (u64::from(std::process::id()) * 7417 % u64::from(span)) as u16;
-    for _ in 0..span {
-        let offset = (base + NEXT.fetch_add(1, Ordering::Relaxed) % span) % span;
-        let port = PORT_RANGE.start + offset;
-        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
-            return port;
+/// A port no other test takes while this lives, in this binary or in one running beside it.
+///
+/// That is what the UDP socket of the same number is for, which a node does not use. With nothing
+/// held, two tests could take one port before either node had bound it, and the one whose node came
+/// second talked to the other's.
+struct Reserved {
+    port: u16,
+    _held: UdpSocket,
+}
+
+impl Reserved {
+    fn any() -> Self {
+        static TRIED: AtomicU16 = AtomicU16::new(0);
+
+        let span = PORT_RANGE.end - PORT_RANGE.start;
+        // Binaries started together look from different places, which only saves them the search.
+        let base = (u64::from(std::process::id()) * 7417 % u64::from(span)) as u16;
+        for _ in 0..span {
+            let offset = (base + TRIED.fetch_add(1, Ordering::Relaxed) % span) % span;
+            let port = PORT_RANGE.start + offset;
+            if let Ok(held) = UdpSocket::bind(("127.0.0.1", port))
+                && TcpListener::bind(("127.0.0.1", port)).is_ok()
+            {
+                return Self { port, _held: held };
+            }
         }
-    }
-    panic!("no free port in {PORT_RANGE:?}");
-}
-
-#[cfg(unix)]
-struct PortLock(std::fs::File);
-
-#[cfg(unix)]
-impl PortLock {
-    fn acquire() -> Self {
-        let path = std::env::temp_dir().join("cameodb_test_port.lock");
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .expect("open port reservation lock file");
-        file.lock().expect("acquire port reservation lock");
-        Self(file)
-    }
-}
-
-#[cfg(unix)]
-impl Drop for PortLock {
-    fn drop(&mut self) {
-        let _ = self.0.unlock();
+        panic!("no free port in {PORT_RANGE:?}");
     }
 }
 
@@ -78,15 +74,17 @@ const START_ATTEMPTS: usize = 5;
 /// Start a node on a port of its own and wait until it answers health.
 ///
 /// `command(port)` writes the node's config for `port` and returns the command that runs it;
-/// its stderr is taken here and passed through. [`reserve_port`] leaves a gap between finding a
-/// port free and the node binding it, and below the ephemeral range only another listener can
-/// fill it — but any application may listen there, and under load the gap is seconds long. The
-/// node then exits with "Address already in use": that exit, and no other, is retried on a new
-/// port. A node that exits for any other reason, or never answers, fails the test as before.
+/// its stderr is taken here and passed through. There is a gap between finding a port free and the
+/// node binding it, seconds long under load. No other test fills it (see [`Reserved`]), but any
+/// application may listen there. The node then exits with "Address already in use": that exit, and
+/// no other, is retried on a new port. A node that exits for any other reason, or never answers,
+/// fails the test as before.
 #[allow(dead_code)] // not every test binary starts its nodes through this
 pub async fn start_node(mut command: impl FnMut(u16) -> Command) -> (u16, Child) {
     for _ in 0..START_ATTEMPTS {
-        let port = reserve_port();
+        // Held until the node answers, which is after it bound the port.
+        let reserved = Reserved::any();
+        let port = reserved.port;
         let mut child = command(port)
             .stderr(Stdio::piped())
             .spawn()
