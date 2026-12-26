@@ -1276,8 +1276,10 @@ impl Message<MergeRemoteShards> for ClusterCoordinator {
         if msg.cluster_name.is_some() {
             self.taken_in_by.insert(msg.node_id);
         }
+        let (sender, told) = (msg.node_id, msg.cluster_id);
         // What is left out is told by this node's own exchange with the sender, which is confirmed.
         let _ = self.merge_remote_shards(msg);
+        self.tell_smaller_id(sender, told);
     }
 }
 
@@ -1323,6 +1325,7 @@ impl ClusterCoordinator {
         if let Some(left_out) = self.leave_out_other_cluster(&msg) {
             return Some(left_out);
         }
+        let forgotten = self.is_forgotten_cluster(&msg);
         let MergeRemoteShards {
             node_id: sender,
             node_name,
@@ -1333,7 +1336,7 @@ impl ClusterCoordinator {
             ..
         } = msg;
 
-        if let Some(refusal) = self.refuse_unknown_owners(sender, &mut shards) {
+        if let Some(refusal) = self.refuse_unknown_owners(sender, &mut shards, forgotten) {
             return Some(LeftOut::Told(refusal));
         }
         if let Some(told) = cluster_id {

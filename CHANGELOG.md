@@ -333,6 +333,11 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
 
 ### Fixed
 
+- **A member that lost its shard map is a member again.** Started once with clustering off, as
+  its refusal to start suggests to a node that never was in a cluster, it made a cluster ID of its
+  own and knew nobody. The members then took each other for strangers, with one ID or two, or
+  exchanged their maps without a pause, a core each. The map of the others names its shards, and by
+  that it knows them.
 - **A failed dial of a connected node no longer fails the requests that node is running.** It could
   while a node came back at another address, or as the nodes met: a write that was stored was
   reported as failed, or sent a second time. Such a request is now reported as not confirmed, and a

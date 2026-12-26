@@ -152,17 +152,15 @@ impl ClusterCoordinator {
     ///
     /// Two members can have different ones, each made by itself: at the first start of a version
     /// with IDs, or with a first index on each at the same time. The smaller stays, and the one
-    /// that has it says so. A node that is no member yet takes what it is told.
+    /// that has it says so ([`Self::tell_smaller_id`]). A node that is no member yet takes what it
+    /// is told.
     pub(super) fn take_cluster_id(&mut self, member: Uuid, told: Uuid) {
         let own = self.cluster_id.known();
         if own == Some(told) {
             return;
         }
         let id = match self.cluster_id.settled() {
-            Some(own) if own < told => {
-                self.links.owe(member, Debt::ShardMap);
-                return;
-            }
+            Some(own) if own < told => return,
             Some(_) => ClusterId::Is(told),
             None => ClusterId::Joining(told),
         };
@@ -170,10 +168,41 @@ impl ClusterCoordinator {
         self.set_cluster_id(id);
     }
 
+    /// `member` gave this node its map unasked, and with it `told`, a larger ID than this node's:
+    /// it is owed this node's map. Only then, as an exchange this node began ends with its map:
+    /// owed after that as well, a peer that keeps its ID was given the map again and again.
+    pub(super) fn tell_smaller_id(&self, member: Uuid, told: Option<Uuid>) {
+        if self
+            .cluster_id
+            .settled()
+            .zip(told)
+            .is_some_and(|(own, told)| own < told)
+        {
+            self.links.owe(member, Debt::ShardMap);
+        }
+    }
+
+    /// Whether `map` is of a cluster that this node is a member of and has forgotten. It is of a
+    /// member of one, and names this node's own shards, which no member of a cluster takes in of a
+    /// node of another; and this node knows nothing of its sender. That is a node that has lost its
+    /// map: started once with clustering off, it made another, of itself alone, and an ID.
+    ///
+    /// Between two that know each other it says nothing: a member's map can name a node that this
+    /// one refused.
+    pub(super) fn is_forgotten_cluster(&self, map: &MergeRemoteShards) -> bool {
+        let local = self.cluster.local_node_id;
+        let names = |node| move |meta: &ShardMetadata| meta.node_id == node;
+        self.cluster_id.settled().is_some()
+            && map.cluster_id.is_some()
+            && map.shards.values().any(names(local))
+            && !self.shard_assignments.values().any(names(map.node_id))
+    }
+
     /// Leave the sender of `map` out when it says that it is of another cluster: configured for one
     /// of another name, or a member of one with another ID (AA27). A node known by its shards is a
     /// member, and stays one: the names of a running cluster's nodes may differ, since nothing
     /// compared them before, and so may the IDs of members that have not met since each made one.
+    /// So is one of a cluster that this node has forgotten ([`Self::is_forgotten_cluster`]).
     pub(super) fn leave_out_other_cluster(&mut self, map: &MergeRemoteShards) -> Option<LeftOut> {
         let sender = map.node_id;
         let own_name = &self.cluster.cluster_config.cluster_name;
@@ -185,10 +214,13 @@ impl ClusterCoordinator {
             }
             return None;
         }
+        let forgotten = other_name.is_none() && self.is_forgotten_cluster(map);
         let before = self.refused_nodes.get(&sender);
         let refusal = match (other_name, map.cluster_id, self.cluster_id.known()) {
             (Some(name), ..) => Refusal::OtherName(name.clone()),
-            (None, Some(theirs), Some(own)) if theirs != own => Refusal::OtherCluster(theirs),
+            (None, Some(theirs), Some(own)) if theirs != own && !forgotten => {
+                Refusal::OtherCluster(theirs)
+            }
             // It said so when it refused this node, and says nothing now.
             (None, None, _) if let Some(said @ Refusal::OtherCluster(_)) = before => said.clone(),
             _ => {
@@ -440,6 +472,9 @@ impl ClusterCoordinator {
     /// its own snapshot's — is never refused, and nothing is refused while no index exists, so a
     /// fresh cluster forms as before.
     ///
+    /// Nor is a member of the cluster this node has `forgotten` ([`Self::is_forgotten_cluster`]),
+    /// or any that it names.
+    ///
     /// A member that holds no index has no ground to refuse, and one that does tells it whom to
     /// leave out (AA23). That word can come before the node does, or the node may never reach the
     /// member that would refuse it, so a node taken in is shown to the others, and any that refuses
@@ -452,6 +487,7 @@ impl ClusterCoordinator {
         &mut self,
         sender: Uuid,
         shards: &mut HashMap<Uuid, ShardMetadata>,
+        forgotten: bool,
     ) -> Option<JoinRefused> {
         let local = self.cluster.local_node_id;
         let mut unknown: std::collections::HashSet<Uuid> = shards
@@ -465,7 +501,7 @@ impl ClusterCoordinator {
                         .any(|known| known.node_id == *owner)
             })
             .collect();
-        let on = if unknown.is_empty() {
+        let on = if unknown.is_empty() || forgotten {
             None
         } else {
             self.live_index()

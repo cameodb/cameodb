@@ -1264,7 +1264,10 @@ mod tests {
         let newcomer = Uuid::new_v4();
         let (new_shard, new_meta) = shard_of(newcomer, 20);
         let mut shards = HashMap::from([(new_shard, new_meta)]);
-        assert!(cc.refuse_unknown_owners(newcomer, &mut shards).is_none());
+        assert!(
+            cc.refuse_unknown_owners(newcomer, &mut shards, false)
+                .is_none()
+        );
         assert_eq!(shards.len(), 1);
         assert!(cc.refused_nodes.is_empty());
     }
@@ -1280,7 +1283,10 @@ mod tests {
         let (shard, meta) = shard_of(member, 10);
         cc.shard_assignments.insert(shard, meta.clone());
         let mut shards = HashMap::from([(shard, meta)]);
-        assert!(cc.refuse_unknown_owners(member, &mut shards).is_none());
+        assert!(
+            cc.refuse_unknown_owners(member, &mut shards, false)
+                .is_none()
+        );
         assert_eq!(shards.len(), 1);
     }
 
@@ -1516,7 +1522,8 @@ mod tests {
 
     /// Members that each made an ID, as every one of a 0.3 cluster does when it is upgraded, end
     /// with the smallest, whoever tells whom first. One that is no member yet takes what it is
-    /// told, and says nothing of it.
+    /// told, and says nothing of it. The one that has the smallest gives its map to a member that
+    /// brings a larger one, and not at the end of an exchange it began, which gave it already.
     #[tokio::test]
     async fn members_end_with_one_cluster_id() {
         use ClusterId::{Is, Joining, None as NoId};
@@ -1524,7 +1531,7 @@ mod tests {
         let member = Uuid::new_v4();
         for (own, told, ends_with, tells) in [
             (Is(large), small, Is(small), true),
-            (Is(small), large, Is(small), true),
+            (Is(small), large, Is(small), false),
             (Is(small), small, Is(small), false),
             (NoId, large, Joining(large), false),
             (Joining(small), large, Joining(large), false),
@@ -1537,9 +1544,56 @@ mod tests {
                 cluster_id: Some(told),
                 ..merge_from(member, shards.collect())
             };
-            assert!(cc.merge_remote_shards(msg).is_none());
+            assert!(cc.merge_remote_shards(msg.clone()).is_none());
             assert_eq!(cc.cluster_id, ends_with);
             assert_eq!(cc.links.owes(member, Debt::ShardMap), tells);
+
+            let links = cc.links.clone();
+            let coordinator = <ClusterCoordinator as kameo::actor::Spawn>::spawn(cc);
+            links.in_sync_with(member);
+            coordinator.ask(msg).await.unwrap();
+            let brings_larger = own == Is(small) && told == large;
+            assert_eq!(links.owes(member, Debt::ShardMap), brings_larger);
+        }
+    }
+
+    /// A member that lost its map and was started once with clustering off has an ID of its own
+    /// and knows nobody. The others' map names its shards, so it is one of theirs: it takes them
+    /// in, with an index as without, and all end with one ID. It took them for another cluster, or
+    /// for strangers once they had its ID. A node of another cluster names none of its shards.
+    #[tokio::test]
+    async fn a_member_that_lost_its_map_takes_its_cluster_in() {
+        let (first, second) = (Uuid::new_v4(), Uuid::new_v4());
+        let (small, large) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = std::sync::Arc::new(open_store(dir.path()));
+        store
+            .store_schema_and_cache("docs", &storage::IndexSchema::default())
+            .unwrap();
+        for (own, theirs) in [(small, large), (large, small), (small, small)] {
+            let mut cc = coordinator_of(3);
+            cc.local_stores = vec![std::sync::Arc::downgrade(&store)];
+            cc.cluster_id = ClusterId::Is(own);
+            let stranger = map_of(first, 10, Some(theirs));
+            assert!(cc.merge_remote_shards(stranger.clone()).is_some());
+            assert_eq!(cc.shard_assignments.len(), 1, "not named by it");
+
+            let mut map = stranger;
+            map.shards.extend(cc.shard_assignments.clone());
+            map.shards.extend([shard_of(second, 20)]);
+            assert!(cc.merge_remote_shards(map).is_none());
+            assert_eq!(cc.shard_assignments.len(), 3);
+            assert_eq!(cc.cluster_id, ClusterId::Is(small));
+            assert!(cc.refused_nodes.is_empty(), "{:?}", cc.refused_nodes);
+
+            // From then on it goes by its own map, as any member: one that it does not know is
+            // refused, whichever member names it.
+            let mut map = map_of(first, 10, Some(small));
+            map.shards.extend(cc.shard_assignments.clone());
+            let newcomer = Uuid::new_v4();
+            map.shards.extend([shard_of(newcomer, 30)]);
+            assert!(cc.merge_remote_shards(map).is_none());
+            assert!(cc.refused_nodes.contains_key(&newcomer));
         }
     }
 
