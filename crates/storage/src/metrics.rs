@@ -26,6 +26,7 @@ use tantivy::schema::{Field, FieldType, IndexRecordOption, Schema};
 use tantivy::{DateTime, DocId, DocSet, Score, SegmentReader, TERMINATED};
 
 use crate::StoreError;
+use crate::text_column::read_terms;
 
 /// How many values of each field an answer lists when the request does not say (ROADMAP A10).
 pub const DEFAULT_VALUES_TOP: usize = 10;
@@ -977,17 +978,10 @@ impl tantivy::collector::SegmentCollector for SegmentMetrics {
 
 /// A string column's kept counts by ordinal, as the strings the ordinals stand for.
 fn str_values(column: &StrColumn, kept: Vec<(u64, u64)>, tally: &mut Tally) -> Result<(), String> {
-    let mut text = String::new();
-    for (ord, count) in kept {
-        text.clear();
-        if column
-            .ord_to_str(ord, &mut text)
-            .map_err(|err| format!("reading a counted value: {err}"))?
-        {
-            tally.add(JsonValue::String(text.clone()), count);
-        }
-    }
-    Ok(())
+    read_terms(column, kept, |count, text| {
+        tally.add(JsonValue::String(text.to_string()), count);
+    })
+    .map_err(|err| format!("reading a counted value: {err}"))
 }
 
 /// Terms walked between two reads of the clock, as the query's own walk checks per documents.

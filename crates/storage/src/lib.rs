@@ -60,6 +60,7 @@ mod schema;
 mod search;
 mod store;
 mod term_regex;
+mod text_column;
 
 #[cfg(test)]
 mod held_file_tests;

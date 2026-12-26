@@ -20,10 +20,11 @@ use std::cmp::Ordering;
 
 use tantivy::collector::sort_key::NaturalComparator;
 use tantivy::collector::{SegmentSortKeyComputer, SortKeyComputer};
-use tantivy::columnar::{Column, ColumnType, DynamicColumn, MonotonicallyMappableToU64, StrColumn};
+use tantivy::columnar::{Column, ColumnType, DynamicColumn, MonotonicallyMappableToU64};
 use tantivy::{DateTime, DocId, Score, SegmentReader};
 
 use crate::SortKey;
+use crate::text_column::TextColumn;
 
 /// The kinds of value a path holds, in the order a sort takes them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -194,7 +195,7 @@ impl SortKeyComputer for SortByJsonPath {
                 ColumnType::Bool => keys.boolean = handle.open_u64_lenient()?,
                 ColumnType::Str => {
                     if let DynamicColumn::Str(column) = handle.open()? {
-                        keys.text = Some(column);
+                        keys.text = Some(TextColumn::new(column));
                     }
                 }
                 // Bytes and ip columns: a json value never writes one.
@@ -210,7 +211,7 @@ impl SortKeyComputer for SortByJsonPath {
 pub(crate) struct PathSegmentKeys {
     number: Option<(Column<u64>, ColumnType)>,
     date: Option<Column<u64>>,
-    text: Option<StrColumn>,
+    text: Option<TextColumn>,
     boolean: Option<Column<u64>>,
     descending: bool,
 }
@@ -272,13 +273,10 @@ impl SegmentSortKeyComputer for PathSegmentKeys {
                 DateTime::from_u64(stored).into_timestamp_secs(),
             ))
         } else if rank == Kind::Text.rank() {
-            self.text.as_ref().and_then(|column| {
-                let mut text = String::new();
-                column
-                    .ord_to_str(stored, &mut text)
-                    .ok()?
-                    .then_some(PathValue::Text(text))
-            })
+            let column = self.text.as_ref();
+            column
+                .and_then(|column| column.term(stored))
+                .map(PathValue::Text)
         } else if rank == Kind::Boolean.rank() {
             Some(PathValue::Boolean(stored != 0))
         } else {

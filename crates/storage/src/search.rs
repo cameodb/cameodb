@@ -10,6 +10,7 @@
 use crate::index_state::{IndexLock, IndexLockGuard};
 use crate::matched::ElementMatcher;
 use crate::store::RowDict;
+use crate::text_column::read_terms;
 use crate::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
@@ -1174,7 +1175,7 @@ impl HybridStore {
                 tantivy::schema::FieldType::Str(_) if field_entry.is_fast() => {
                     collect_sorted!(
                         tantivy::collector::TopDocs::with_limit(limit)
-                            .order_by_string_fast_field(column_name, order),
+                            .order_by((crate::text_column::SortByText::new(column_name), order)),
                         |v: Option<String>| v.map(SortKey::Str)
                     )
                 }
@@ -1288,8 +1289,7 @@ impl HybridStore {
         // Step 1: Extract document IDs from Tantivy results. `id` carries a fast column on
         // indexes built since it gained one, but a per-hit `ord_to_str` re-opens the term
         // block and scans it from the top — slower than a stored-document read on a warm
-        // block cache. The column pays off only as a batch: collect a segment's hit ords,
-        // sort them, and let `sorted_ords_to_term_cb` walk the dictionary once. That is
+        // block cache. The column pays off only as a batch, read in one pass. That is
         // worth doing only when a segment contributes enough hits packed densely enough —
         // a handful of hits spread over the term range would scan most of the dictionary
         // to answer a few ids, so sparse hits keep the stored-document read, which is also
@@ -1371,19 +1371,10 @@ impl HybridStore {
                 if last_ord - first_ord + 1 > DENSE_HIT_SPAN * ord_pos.len() as u64 {
                     continue;
                 }
-                // One walk over the hit ords; the callback fires once per ord in order. A
-                // failed or truncated walk leaves positions unresolved, and the stored
-                // document answers them below.
-                let mut positions_it = ord_pos.iter().map(|&(_, pos)| pos);
-                let _ = column.dictionary().sorted_ords_to_term_cb(
-                    ord_pos.iter().map(|&(ord, _)| ord),
-                    |term| {
-                        if let Some(pos) = positions_it.next() {
-                            resolved[pos] = std::str::from_utf8(term).ok().map(str::to_string);
-                        }
-                        Ok(())
-                    },
-                );
+                // What a failed read leaves unresolved, the stored document answers below.
+                let _ = read_terms(&column, ord_pos, |pos, id| {
+                    resolved[pos] = Some(id.to_string());
+                });
             }
         }
 

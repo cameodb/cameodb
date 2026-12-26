@@ -35,6 +35,7 @@ use tantivy::{DocAddress, DocId, Searcher, SegmentOrdinal};
 use crate::query::prepare_query_parser;
 use crate::schema::StoredDocOwned;
 use crate::search::{deadline_or, with_deadline};
+use crate::text_column::read_terms;
 use crate::*;
 
 /// The candidates a `text` clause's stored-value check reads in one redb transaction.
@@ -342,33 +343,26 @@ fn resolve_ids(
     column: Option<&tantivy::columnar::StrColumn>,
     docs: &[DocId],
 ) -> Result<Vec<String>, StoreError> {
-    let mut ids = Vec::with_capacity(docs.len());
-    let mut text = String::new();
-    for &doc_id in docs {
-        let from_column = column.and_then(|column| {
-            let ord = column.term_ords(doc_id).next()?;
-            text.clear();
-            column
-                .ord_to_str(ord, &mut text)
-                .ok()
-                .filter(|found| *found)
-                .map(|_| text.clone())
+    let mut ids: Vec<Option<String>> = vec![None; docs.len()];
+    if let Some(column) = column {
+        let ords = docs.iter().enumerate().filter_map(|(at, &doc)| {
+            let ord = column.term_ords(doc).next()?;
+            Some((ord, at))
         });
-        let id = match from_column {
-            Some(id) => Some(id),
-            None => {
-                let doc: tantivy::TantivyDocument =
-                    searcher.doc(DocAddress::new(segment_ord, doc_id))?;
-                doc.get_first(fields.id)
-                    .and_then(|value| value.as_str())
-                    .map(str::to_string)
-            }
-        };
-        if let Some(id) = id {
-            ids.push(id);
+        // What a failed read leaves unresolved, the stored document answers.
+        let _ = read_terms(column, ords.collect(), |at, id| {
+            ids[at] = Some(id.to_string());
+        });
+    }
+    for (id, &doc_id) in ids.iter_mut().zip(docs) {
+        if id.is_none() {
+            let doc: tantivy::TantivyDocument =
+                searcher.doc(DocAddress::new(segment_ord, doc_id))?;
+            let stored = doc.get_first(fields.id).and_then(|value| value.as_str());
+            *id = stored.map(str::to_string);
         }
     }
-    Ok(ids)
+    Ok(ids.into_iter().flatten().collect())
 }
 
 /// Refuse what a delete cannot run, and return the `text` clauses to check against stored
