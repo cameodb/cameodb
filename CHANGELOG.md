@@ -333,6 +333,10 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
 
 ### Fixed
 
+- **A failed dial of a connected node no longer fails the requests that node is running.** It could
+  while a node came back at another address, or as the nodes met: a write that was stored was
+  reported as failed, or sent a second time. Such a request is now reported as not confirmed, and a
+  node is not dialed while it is connected.
 - **A member routes by the cluster's ring from its first request after a restart.** For a moment it
   had only its own shards on the ring, and a write it took then was stored on one of them, whoever
   the document belonged to.

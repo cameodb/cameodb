@@ -1309,26 +1309,26 @@ fn handle_kademlia_event(
                     .add_address(&peer, addr.clone());
             }
 
-            // Dial the peer to establish connection for Kameo actor communication
-            // Skip self-dialing
-            if peer != *swarm.local_peer_id() {
-                if let Some(addr) = select_preferred_address(&addr_vec) {
-                    // Only when not already connected or dialing: every routing update used to
-                    // open another connection to a peer we already had — four or five per peer
-                    // on first contact, each one re-running identify and discovery.
-                    let opts = DialOpts::peer_id(peer)
-                        .condition(PeerCondition::DisconnectedAndNotDialing)
-                        .addresses(vec![addr.clone()])
-                        .build();
-                    match swarm.dial(opts) {
-                        Ok(_) => info!("Dialing Kademlia-discovered peer: {} at {}", peer, addr),
-                        Err(e) => {
-                            debug!("Failed to dial peer {}: {}", peer, e);
-                        }
+            // Dial the peer to establish connection for Kameo actor communication. Not one that is
+            // connected: kameo takes a dial of a peer that comes to nothing, one refused as not
+            // needed included, for the end of every request the peer is answering.
+            if peer != *swarm.local_peer_id()
+                && !swarm.is_connected(&peer)
+                && let Some(addr) = select_preferred_address(&addr_vec)
+            {
+                // Only when not already dialing: every routing update used to open another
+                // connection — four or five per peer on first contact, each one re-running
+                // identify and discovery.
+                let opts = DialOpts::peer_id(peer)
+                    .condition(PeerCondition::DisconnectedAndNotDialing)
+                    .addresses(vec![addr.clone()])
+                    .build();
+                match swarm.dial(opts) {
+                    Ok(_) => info!("Dialing Kademlia-discovered peer: {} at {}", peer, addr),
+                    Err(e) => {
+                        debug!("Failed to dial peer {}: {}", peer, e);
                     }
                 }
-            } else {
-                debug!("Skipping self-dial to local peer: {}", peer);
             }
 
             let _ = event_tx.send(CoordinatorEvent::RoutingUpdated {

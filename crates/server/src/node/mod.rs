@@ -207,7 +207,9 @@ pub(crate) fn request_spent_ms() -> Option<u64> {
 /// - `HandlerError`: the peer ran it and answered with an error — its answer, carrying the
 ///   verdict that decides the caller's status.
 /// - A reply lost, cut off or unreadable: the peer may have run it. [`OrchestratorError::Unanswered`],
-///   so that nobody reports it as not done or sends a write twice.
+///   so that nobody reports it as not done or sends a write twice. A failed dial is one: kameo ends
+///   with it every request to that peer, those included that a connection of its is carrying, as
+///   when a peer is back at another address and the dial of its last one runs out.
 /// - Anything else: it did not run there.
 pub(crate) fn remote_answer<T>(
     reply: Result<T, kameo::error::RemoteSendError<OrchestratorError>>,
@@ -219,6 +221,7 @@ pub(crate) fn remote_answer<T>(
         | Sent::ReplyTimeout
         | Sent::NetworkTimeout
         | Sent::ConnectionClosed
+        | Sent::DialFailure
         | Sent::Io(_)
         | Sent::SerializeReply(_)
         | Sent::SerializeHandlerError(_)
@@ -233,7 +236,6 @@ pub(crate) fn remote_answer<T>(
         | Sent::SerializeMessage(_)
         | Sent::DeserializeMessage(_)
         | Sent::SwarmNotBootstrapped
-        | Sent::DialFailure
         | Sent::UnsupportedProtocols => {
             OrchestratorError::Io(std::io::Error::other(err.to_string()))
         }

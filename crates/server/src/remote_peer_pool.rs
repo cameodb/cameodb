@@ -435,6 +435,8 @@ mod tests {
 
         for lost in [
             Sent::ConnectionClosed,
+            // Of any dial of that peer, with its connection up or not.
+            Sent::DialFailure,
             Sent::NetworkTimeout,
             Sent::ReplyTimeout,
             Sent::ActorStopped,
@@ -445,7 +447,7 @@ mod tests {
                 "{answer:?}"
             );
         }
-        for refused in [Sent::DialFailure, Sent::ActorNotRunning, Sent::MailboxFull] {
+        for refused in [Sent::ActorNotRunning, Sent::MailboxFull] {
             let answer = converse(refused).await;
             assert!(
                 matches!(answer, Err(OrchestratorError::PeerUnreachable { .. })),
