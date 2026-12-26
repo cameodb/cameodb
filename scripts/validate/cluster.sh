@@ -37,8 +37,8 @@
 #   moved disks node3's data directory started under another hostname comes back as node3:
 #               its identity, shards and documents, three nodes counted, found again by a
 #               member restarted after the move (V13)
-#   alike       at the end, after all of it, every node holds the same ring, schemas and edits:
-#               nothing in the product compares nodes on a clock, so this does (AA18)
+#   alike       at the end, after all of it, every node holds the same ring, cluster ID, schemas and
+#               edits: nothing in the product compares nodes on a clock, so this does (AA18)
 #   logs        no panic; plus the connection and peer-loss counts the cluster work moves
 #
 # Checks are PASS/FAIL. Lines starting METRIC are measurements, not verdicts: latency and

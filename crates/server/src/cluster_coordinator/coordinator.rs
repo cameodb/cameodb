@@ -18,7 +18,8 @@ use super::link::{Debt, PeerLinks};
 use crate::remote_peer_pool::RemotePeerPool;
 
 use crate::cluster_state::{
-    ClusterStateStore, PersistedClusterConfig, PersistedClusterTopology, current_timestamp,
+    ClusterId, ClusterStateStore, PersistedClusterConfig, PersistedClusterTopology,
+    current_timestamp,
 };
 use crate::cluster_state_machine::ClusterState;
 use crate::distributed::{ClusterStatus, DistributedCluster, NodeInfo, NodeNotReady, NodeStatus};
@@ -70,10 +71,15 @@ pub struct ClusterCoordinator {
     pub(crate) local_stores: Vec<std::sync::Weak<storage::HybridStore>>,
     /// What this node holds of the edited texts and answer shapes.
     pub(crate) system_store: Option<Arc<crate::system_store::SystemStore>>,
-    /// Nodes whose shards are refused (V1), each with who refused it: this node, or the member
-    /// that said so ([`NodesRefused`]). Kept out of the ring and the node registry, and told on
-    /// every connection — see [`PeerShardMap`]. None of them has a shard in `shard_assignments`.
-    pub(crate) refused_nodes: HashMap<Uuid, Uuid>,
+    /// Nodes whose shards are refused (V1), each with the ground for it. Kept out of the ring and
+    /// the node registry, and told on every connection — see [`PeerShardMap`]. None of them has a
+    /// shard in `shard_assignments`.
+    pub(crate) refused_nodes: HashMap<Uuid, Refusal>,
+    /// The cluster this node belongs to (AA24).
+    pub(crate) cluster_id: ClusterId,
+    /// The peers that ID was sent to with this node's shard map. One that did not take it is sent
+    /// the map again.
+    pub(crate) told_cluster_id: std::collections::HashSet<Uuid>,
 
     /// Shared pool of cached RemoteActorRef handles for avoiding repeated lookups
     pub(crate) remote_peer_pool: Option<Arc<RemotePeerPool>>,
@@ -139,6 +145,8 @@ impl ClusterCoordinator {
             local_stores: Vec::new(),
             system_store: None,
             refused_nodes: HashMap::new(),
+            cluster_id: ClusterId::default(),
+            told_cluster_id: std::collections::HashSet::new(),
         }
     }
 
@@ -279,6 +287,8 @@ impl ClusterCoordinator {
             local_stores: Vec::new(),
             system_store: None,
             refused_nodes: HashMap::new(),
+            cluster_id: persisted.config.cluster_id,
+            told_cluster_id: std::collections::HashSet::new(),
         }
     }
 
@@ -376,6 +386,7 @@ impl ClusterCoordinator {
                 generation: self.generation,
                 last_stable_at: Some(current_timestamp()),
                 cluster_name: self.cluster.cluster_config.cluster_name.clone(),
+                cluster_id: self.cluster_id,
             },
             shards: self.shard_assignments.clone(),
             nodes: self.expected_nodes.clone(),
@@ -807,17 +818,12 @@ impl ClusterCoordinator {
             reasons.insert(node.node_id, reason);
         }
         let refused = self.refused_nodes.iter();
-        for (node, by) in refused.filter(|(node, _)| self.is_connected(node)) {
-            let why = if *by == self.cluster.local_node_id {
-                "it holds shards this node has never known, while this node holds an index".into()
-            } else {
-                format!("it holds shards that node {by} refused, which holds an index")
-            };
+        for (node, refusal) in refused.filter(|(node, _)| self.is_connected(node)) {
             reasons.insert(
                 *node,
                 format!(
-                    "{why}: they are left out, so searches here miss what they hold and writes \
-                     here do not reach them"
+                    "{refusal}: its shards are left out, so searches here miss what they hold and \
+                     writes here do not reach them"
                 ),
             );
         }
@@ -1100,6 +1106,7 @@ impl Message<GetStatus> for ClusterCoordinator {
             .values()
             .filter(|s| s.node_id == self.cluster.local_node_id)
             .count();
+        status.cluster_id = self.cluster_id.known();
         status.nodes_not_ready = self.nodes_not_ready();
         if !status.nodes_not_ready.is_empty() && status.health == "green" {
             status.health = "yellow".to_string();
@@ -1214,6 +1221,7 @@ impl Message<SetLocalOrchestrator> for ClusterCoordinator {
         self.local_orchestrator = Some(msg.orchestrator);
         self.local_stores = msg.stores.iter().map(Arc::downgrade).collect();
         self.system_store = Some(msg.system_store);
+        self.settle_cluster_id();
         // One saved with the members by a node that stopped before it could forget it.
         self.forget_lost_newcomers();
         self.evaluate_and_transition_state();
@@ -1467,6 +1475,8 @@ impl Message<PeerLost> for ClusterCoordinator {
         let node_identity = self.format_node_identity(msg.node_id);
         warn!(node = %node_identity, "ClusterCoordinator: peer lost");
         self.links.lost(msg.node_id);
+        self.forget_other_cluster(msg.node_id);
+        self.told_cluster_id.remove(&msg.node_id);
         self.forget_lost_newcomers();
 
         // Invalidate cached remote actor refs for this peer
@@ -1511,6 +1521,7 @@ impl Message<PeerShardMap> for ClusterCoordinator {
             node_name: String::new(),
             generation: 0,
             shard_checksum: 0,
+            cluster_id: None,
             shards: msg.shards,
         };
         if let Some(refusal) = self.merge_remote_shards(taken) {
@@ -1523,6 +1534,7 @@ impl Message<PeerShardMap> for ClusterCoordinator {
             shards: self.shard_assignments.clone(),
             generation,
             shard_checksum,
+            cluster_id: self.cluster_id_for(msg.peer),
         })
     }
 }
@@ -1540,10 +1552,14 @@ impl ClusterCoordinator {
             mut shards,
             generation: remote_generation,
             shard_checksum: remote_checksum,
+            cluster_id,
         } = msg;
 
         if let Some(refusal) = self.refuse_unknown_owners(sender, &mut shards) {
             return Some(refusal);
+        }
+        if let Some(told) = cluster_id {
+            self.take_cluster_id(sender, told);
         }
         self.mapped_nodes.insert(sender);
         let owned = shards.values().filter(|meta| meta.node_id == sender);

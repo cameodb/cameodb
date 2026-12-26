@@ -216,27 +216,16 @@ pub struct SetLocalOrchestrator {
 /// told once, a refused node that was started again joined. A member that leaves the receiver out
 /// on another's word ([`NodesRefused`]) passes the refusal on.
 ///
-/// The receiver stops only if it holds no documents of its own: a node that does is not a
-/// newcomer but another cluster's member, and refuses the sender's shards in turn.
+/// The receiver stops only if it is a newcomer. A node that belongs to a cluster, or holds
+/// documents of its own, has met another cluster and goes on.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JoinRefused {
+    /// The node that says it.
     pub by: Uuid,
     pub reason: String,
-}
-
-impl JoinRefused {
-    pub(crate) fn new(by: Uuid, node: Uuid, index: &str) -> Self {
-        Self {
-            by,
-            reason: format!(
-                "node {by} did not take the shards of node {node} into its ring: the cluster \
-                 holds index '{index}', and a node that brings shards the cluster has never known \
-                 would take key ranges from it while no document moves, so a later write of an \
-                 existing id would leave the old copy behind. Start the node on the data directory \
-                 it had in this cluster, or start a new cluster for it."
-            ),
-        }
-    }
+    /// The cluster `by` belongs to; not said by 0.3.
+    #[serde(default)]
+    pub cluster_id: Option<Uuid>,
 }
 
 impl std::fmt::Display for JoinRefused {
@@ -288,6 +277,10 @@ pub struct DeleteTargets {
     pub(crate) links: super::link::PeerLinks,
 }
 
+/// An index new to the cluster was created on this node. Local only.
+#[derive(Debug, Clone)]
+pub(crate) struct IndexCreated;
+
 /// This node has taken something from a peer that the others may not have: every peer is owed it.
 /// The node it comes from may not reach them all. Local only.
 #[derive(Debug, Clone)]
@@ -308,6 +301,10 @@ pub struct MergeRemoteShards {
     pub generation: u64,
     /// Checksum of all shard metadata (for quick comparison)
     pub shard_checksum: u64,
+    /// The ID of the sender's cluster, said by a member that holds an index: one that holds none
+    /// can take in a node that the others refuse, and must not make it look like a member.
+    #[serde(default)]
+    pub cluster_id: Option<Uuid>,
 }
 
 /// Asked by a node of 0.3 before it pushes its shard map.

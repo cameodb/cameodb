@@ -248,7 +248,8 @@ impl DistributedCluster {
             ping_failures: self.ping_failures,
             bootstrap_successes: self.bootstrap_successes,
             routing_updates: self.routing_updates,
-            nodes_not_ready: Vec::new(), // the coordinator knows the shard maps
+            cluster_id: None, // the coordinator knows it, and the shard maps
+            nodes_not_ready: Vec::new(),
         }
     }
 }
@@ -268,6 +269,8 @@ impl Drop for DistributedCluster {
 #[derive(Debug, Clone, Reply)]
 pub struct ClusterStatus {
     pub cluster_name: String,
+    /// Made with the cluster's first index; see [`crate::cluster_state::ClusterId`].
+    pub cluster_id: Option<Uuid>,
     pub health: String,
     pub total_nodes: usize,
     pub connected_nodes: usize,

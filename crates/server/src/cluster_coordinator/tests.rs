@@ -10,6 +10,7 @@ use crate::distributed::{DistributedCluster, NodeInfo};
 #[allow(clippy::module_inception)]
 mod tests {
     use super::*;
+    use crate::cluster_state::ClusterId;
     use crate::config::ClusterConfig;
     use crate::distributed::NodeStatus;
     use crate::remote_peer_pool::{ConnectionChannel, RemotePeerPool};
@@ -609,6 +610,7 @@ mod tests {
             shards,
             generation: 1,
             shard_checksum: 1,
+            cluster_id: None,
         }
     }
 
@@ -777,7 +779,7 @@ mod tests {
         cc.cluster.peer_discovered(newcomer, String::new(), None);
         cc.evaluate_and_transition_state();
         assert!(cc.ring_gap().is_some());
-        cc.refused_nodes.insert(newcomer, cc.cluster.local_node_id);
+        cc.refused_nodes.insert(newcomer, Refusal::Unknown);
         assert_eq!(cc.ring_gap(), None, "sent away");
 
         let mut alone = coordinator_of(3);
@@ -856,6 +858,7 @@ mod tests {
             // While it stays, this node's answers leave its shards out, and health says so (AA20).
             let status = coordinator.ask(GetStatus).await.unwrap();
             assert_eq!(status.health, "yellow");
+            assert_eq!((status.connected_nodes, status.total_nodes), (1, 1));
             assert_eq!(status.nodes_not_ready.len(), 1, "start {start}");
             let named = &status.nodes_not_ready[0];
             assert_eq!(named.node_id, newcomer);
@@ -1205,19 +1208,173 @@ mod tests {
         assert_eq!(shards.len(), 1);
     }
 
-    /// The refused node stops only when it holds no documents; a node with data of its own is
-    /// another cluster's member and keeps running.
-    #[test]
-    fn only_a_node_without_documents_counts_as_a_newcomer() {
+    /// A refused node stops only when it is new: one with documents of its own is another
+    /// cluster's member, and so is one that was told a cluster's ID, documents or not (AA24).
+    #[tokio::test]
+    async fn only_a_node_of_no_cluster_is_a_newcomer() {
         let empty = tempfile::TempDir::new().unwrap();
         let full = tempfile::TempDir::new().unwrap();
         let mut cc = ClusterCoordinator::new(make_cluster());
+        assert!(cc.is_newcomer());
         let empty_store = store_with_index(empty.path(), 0);
         cc.local_stores = vec![std::sync::Arc::downgrade(&empty_store)];
-        assert!(!cc.holds_documents());
+        assert!(cc.is_newcomer());
         let full_store = store_with_index(full.path(), 2);
         cc.local_stores.push(std::sync::Arc::downgrade(&full_store));
-        assert!(cc.holds_documents());
+        assert!(!cc.is_newcomer());
+
+        let member = Uuid::new_v4();
+        let (mut cc, _) = coordinator_beside(member);
+        assert!(cc.is_newcomer());
+        cc.merge_remote_shards(MergeRemoteShards {
+            cluster_id: Some(Uuid::new_v4()),
+            ..merge_from(member, HashMap::new())
+        });
+        assert!(!cc.is_newcomer());
+    }
+
+    /// The cluster's ID comes with its first index. At the start a node makes one only for an
+    /// index from before there were IDs: a newcomer that was refused can hold one too, and its
+    /// snapshot says that it had no ID.
+    #[tokio::test]
+    async fn the_first_index_makes_the_cluster_s_id() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = store_with_index(dir.path(), 0);
+        for (saved, holds_index, makes_one) in [
+            (ClusterId::NotSaved, false, false),
+            (ClusterId::NotSaved, true, true),
+            (ClusterId::None, true, false),
+        ] {
+            let (mut cc, _) = coordinator_beside(Uuid::new_v4());
+            cc.cluster_id = saved;
+            if holds_index {
+                cc.local_stores = vec![std::sync::Arc::downgrade(&store)];
+            }
+            let generation = cc.generation;
+            cc.settle_cluster_id();
+            assert_eq!(cc.cluster_id.known().is_some(), makes_one, "{saved:?}");
+            assert_ne!(cc.cluster_id, ClusterId::NotSaved);
+            assert_eq!(cc.generation > generation, makes_one, "an ID is saved");
+        }
+
+        // An index made while the node runs. The next one makes no second ID, and is a reason to
+        // tell it only to a peer that has not heard it: one that joined while no index was held.
+        let member = Uuid::new_v4();
+        let (mut cc, _) = coordinator_beside(member);
+        cc.cluster_id = ClusterId::None;
+        cc.local_stores = vec![std::sync::Arc::downgrade(&store)];
+        let links = cc.links.clone();
+        let coordinator = <ClusterCoordinator as kameo::actor::Spawn>::spawn(cc);
+        let map = || PeerShardMap {
+            peer: member,
+            shards: HashMap::new(),
+        };
+        let id = async || coordinator.ask(GetStatus).await.unwrap().cluster_id;
+        assert_eq!(id().await, None);
+        coordinator.ask(IndexCreated).await.unwrap();
+        assert!(links.owes(member, Debt::ShardMap));
+        let made = id().await;
+        assert!(made.is_some());
+        let told = coordinator.ask(map()).await.unwrap().cluster_id;
+        assert_eq!(told, made, "said with the shard map");
+        links.in_sync_with(member);
+        coordinator.ask(IndexCreated).await.unwrap();
+        assert!(!links.owes(member, Debt::ShardMap), "it has heard it");
+        assert_eq!(id().await, made);
+        // One that holds no index says nothing of it: it may be talking to a newcomer.
+        store.delete_index_data("docs", true).unwrap();
+        assert_eq!(coordinator.ask(map()).await.unwrap().cluster_id, None);
+    }
+
+    /// Members that each made an ID, as every one of a 0.3 cluster does when it is upgraded, end
+    /// with the smallest, whoever tells whom first; and one that holds no index with the one it
+    /// is told.
+    #[tokio::test]
+    async fn members_end_with_one_cluster_id() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = store_with_index(dir.path(), 1);
+        let (small, large) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let member = Uuid::new_v4();
+        for (holds_index, own, told, ends_with, tells) in [
+            (true, None, large, large, true),
+            (true, Some(large), small, small, true),
+            (true, Some(small), large, small, true),
+            (true, Some(small), small, small, false),
+            (false, Some(small), large, large, false),
+            (false, None, large, large, false),
+        ] {
+            let (mut cc, _) = coordinator_beside(member);
+            cc.cluster_id = own.map_or(ClusterId::None, ClusterId::Is);
+            if holds_index {
+                cc.local_stores = vec![std::sync::Arc::downgrade(&store)];
+            }
+            let shards = cc.shard_assignments.clone();
+            let shards = shards.into_iter().filter(|(_, m)| m.node_id == member);
+            let msg = MergeRemoteShards {
+                cluster_id: Some(told),
+                ..merge_from(member, shards.collect())
+            };
+            assert!(cc.merge_remote_shards(msg).is_none());
+            assert_eq!(cc.cluster_id, ClusterId::Is(ends_with));
+            assert_eq!(cc.links.owes(member, Debt::ShardMap), tells);
+        }
+    }
+
+    /// A member that holds no index is refused by a node of another cluster with the same name
+    /// and key: it goes on, and leaves that node out from then on, though it has no index to
+    /// refuse it on (AA24). A new connection decides anew. A node of its own cluster that refuses
+    /// it, or one that does not say its cluster, is not left out.
+    #[tokio::test]
+    async fn a_node_of_another_cluster_is_left_out() {
+        let (member, stranger) = (Uuid::new_v4(), Uuid::new_v4());
+        let (ours, theirs) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let refusal = |cluster_id| JoinRefused {
+            by: stranger,
+            reason: "said by the stranger".to_string(),
+            cluster_id,
+        };
+        let (mut cc, members) = coordinator_beside(member);
+        cc.cluster_id = ClusterId::Is(ours);
+        let coordinator = <ClusterCoordinator as kameo::actor::Spawn>::spawn(cc);
+        let shards = HashMap::from([shard_of(stranger, 20)]);
+        let map = || PeerShardMap {
+            peer: stranger,
+            shards: shards.clone(),
+        };
+        let held = async || coordinator.ask(GetShardAssignments).await.unwrap().len();
+
+        meet(&coordinator, stranger).await;
+        coordinator.ask(map()).await.unwrap();
+        for cluster_id in [None, Some(ours)] {
+            coordinator.ask(refusal(cluster_id)).await.unwrap();
+            assert_eq!(held().await, members.len() + 1, "{cluster_id:?}");
+        }
+        coordinator.ask(refusal(Some(theirs))).await.unwrap();
+        assert_eq!(held().await, members.len());
+        let status = coordinator.ask(GetStatus).await.unwrap();
+        assert_eq!((status.health.as_str(), status.total_nodes), ("yellow", 2));
+        let reason = &status.nodes_not_ready[0].reason;
+        assert!(reason.contains(&theirs.to_string()), "{reason}");
+
+        // Its map again, by itself or by way of a member, and the word it is told.
+        match coordinator.ask(map()).await {
+            Err(kameo::error::SendError::HandlerError(told)) => {
+                assert_eq!(told.cluster_id, Some(ours));
+                assert!(told.reason.contains(&theirs.to_string()), "{told}");
+            }
+            other => panic!("taken in again: {other:?}"),
+        }
+        let mut whole = members.clone();
+        whole.extend(shards.clone());
+        coordinator.ask(merge_from(member, whole)).await.unwrap();
+        assert_eq!(held().await, members.len());
+
+        let lost = PeerLost { node_id: stranger };
+        coordinator.ask(lost).await.unwrap();
+        let status = coordinator.ask(GetStatus).await.unwrap();
+        assert_eq!(status.total_nodes, 2, "gone, it is nobody's member");
+        meet(&coordinator, stranger).await;
+        assert!(coordinator.ask(map()).await.is_ok());
     }
 
     /// A damaged index is not in the store's listing, and its documents are not known to be gone.

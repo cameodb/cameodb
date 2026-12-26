@@ -1852,6 +1852,7 @@ round-trip, so a probe flood cannot become mailbox pressure.
   "node_id": "550e8400-e29b-41d4-a716-446655440000",
   "node_name": "17R4",
   "cluster_name": "cameodb-cluster",
+  "cluster_id": "7c9e6679-7425-40de-944b-e07fc1f90ae7",
   "cluster_enabled": false,
   "total_nodes": 1,
   "connected_nodes": 1,
@@ -1898,6 +1899,9 @@ or a read pool saturated with no progress, turns the node `red`.
 when there are none. It names only indexes the caller's key reaches, while the status counts them
 all. See DEPLOYMENT, "When an index's `store.redb` is damaged".
 
+`cluster_id` is made with the cluster's first index, is the same on every member, and is absent until then. It tells
+the cluster from another one with the same name and key.
+
 `nodes_not_ready` lists the nodes this one is connected to, or waits for, and cannot work with, as
 `[{"node_id": "…", "node_name": "7G2", "reason": "…"}]`, and turns the node `yellow`; it is absent
 when there are none. `reason` says which of three it is:
@@ -1909,11 +1913,11 @@ when there are none. `reason` says which of three it is:
   answer, or could not take what it lacks. Requests that need it may answer `503`. It is tried again
   at least every 5 s, and the node is off the list as soon as one try succeeds.
 - *it holds shards this node has never known, while this node holds an index*, or, on a member that holds no
-  part of any index, *it holds shards that node … refused, which holds an index*: a new node was started beside
-  a cluster that holds data, or two clusters that each hold some have met. They leave each other's shards out,
-  so each answers from its own alone. A new node that holds no documents stops by itself, and is then off the
-  list; one that holds some stays on it until one of the two is stopped. See
-  [Deployment](DEPLOYMENT.md#2-multi-node-cluster-deployment).
+  part of any index, *it holds shards that node … refused, which holds an index*, or *it belongs to another
+  cluster, …*: a new node was started beside a cluster that holds data, or two clusters with the same name and
+  key have met. They leave each other's shards out, so each answers from its own alone. A new node stops by
+  itself, and is then off the list; a node of another cluster stays on it until one of the two clusters is given
+  another name or key. See [Deployment](DEPLOYMENT.md#2-multi-node-cluster-deployment).
 
 A member that is not connected is listed only if it never said which shards it holds; otherwise it is the
 difference between `connected_nodes` and `total_nodes`.

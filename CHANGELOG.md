@@ -513,6 +513,14 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
   keys answered `503`. The member that refuses now tells the others, which leave the node out as well.
   Clusters with a declared index, or with more than a few documents, were not exposed.
   Members still on 0.3 do as before until they are upgraded.
+- **A node of another cluster no longer stops a member.** When a node with an index of its own was started with
+  this cluster's name and key, by a copied configuration for example, every member that held no document took
+  itself for a new node that had been refused, and stopped: all of them in a cluster whose indexes were
+  empty. A cluster now has an ID, made with its first index, kept by each member and shown as `cluster_id` in
+  `/_cluster/health`. A member goes on, and the two clusters leave each other's nodes out. To move a node to
+  another cluster, start it on an empty data directory. Clusters from 0.3 get their ID at the first start.
+- **`connected_nodes` in health counts members only.** A node that was refused and stayed connected was
+  counted, so a cluster of two said three.
 - **Members of a cluster find each other in every case.** Two members could stay apart for up to five
   minutes, each connected to the others: no index could be created meanwhile (`503`), and each answered `503`
   for the keys of the other. It happened when nodes were started together, now and then with four or more, as

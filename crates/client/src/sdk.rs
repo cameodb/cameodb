@@ -1808,6 +1808,9 @@ pub struct HealthResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_shards: Option<usize>,
     pub cluster_name: Option<String>,
+    /// Made with the cluster's first index. Absent until then, and from a node older than the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cluster_id: Option<String>,
     pub cluster_enabled: Option<bool>,
     pub total_nodes: Option<usize>,
     pub connected_nodes: Option<usize>,

@@ -59,6 +59,30 @@ pub struct PersistedClusterConfig {
     pub last_stable_at: Option<u64>,
     /// Cluster name for validation
     pub cluster_name: String,
+    #[serde(default)]
+    pub cluster_id: ClusterId,
+}
+
+/// The ID of the cluster a node belongs to, as the node knows it. Made once, with the cluster's
+/// first index, and kept: a node that has one is no newcomer, whoever refuses its shards
+/// (ROADMAP AA24). The name and the key do not tell two clusters apart; both can be the same.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ClusterId {
+    /// Nothing is saved of it: a first start, or a snapshot of 0.3.
+    #[default]
+    NotSaved,
+    /// The node has not been given one: its cluster has no index yet, or did not take it in.
+    None,
+    Is(Uuid),
+}
+
+impl ClusterId {
+    pub fn known(self) -> Option<Uuid> {
+        match self {
+            Self::Is(id) => Some(id),
+            Self::NotSaved | Self::None => None,
+        }
+    }
 }
 
 /// Shard assignment with state tracking
@@ -640,6 +664,7 @@ mod tests {
                 generation: 7,
                 last_stable_at: Some(1),
                 cluster_name: "test".into(),
+                cluster_id: ClusterId::Is(Uuid::new_v4()),
             };
             table
                 .insert("current", serde_json::to_vec(&config).unwrap().as_slice())

@@ -32,7 +32,8 @@ use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
 use crate::cluster_coordinator::{
-    ClusterCoordinator, Debt, GetShardOwners, NewsHere, RegisterLocalShards, RingGap, ShardMetadata,
+    ClusterCoordinator, Debt, GetShardOwners, IndexCreated, NewsHere, RegisterLocalShards, RingGap,
+    ShardMetadata,
 };
 use crate::query::parse_query_keywords;
 use crate::remote_peer_pool::{ConnectionChannel, RemotePeerPool};
@@ -1544,6 +1545,15 @@ async fn pass_on(coordinator: Option<&ActorRef<ClusterCoordinator>>, debt: Debt)
         && let Err(err) = coordinator.tell(NewsHere(debt)).await
     {
         tracing::debug!(error = %err, "The coordinator is gone; nothing is passed on");
+    }
+}
+
+/// Tell the coordinator that an index new to the cluster was created here: see [`IndexCreated`].
+async fn index_created(coordinator: Option<&ActorRef<ClusterCoordinator>>) {
+    if let Some(coordinator) = coordinator
+        && let Err(err) = coordinator.tell(IndexCreated).await
+    {
+        tracing::debug!(error = %err, "The coordinator is gone; it is not told of a new index");
     }
 }
 
@@ -3929,6 +3939,9 @@ impl NodeOrchestrator {
         } else if is_initial_creation {
             // A mint whose documents carry nothing but their key: the index exists all the same.
             Self::persist_schema_to_stores(index, schema_cache, &self.shards).await?;
+        }
+        if is_initial_creation {
+            index_created(self.coordinator.as_ref()).await;
         }
 
         tracing::debug!(
@@ -6707,6 +6720,10 @@ impl NodeOrchestrator {
         }))
         .await?;
         self.schema_cache.put(index, &schema);
+        // Of all nodes, the one that was asked for the index checks the quota: it creates it.
+        if check_quota && held.is_none() {
+            index_created(self.coordinator.as_ref()).await;
+        }
 
         answer(SchemaApplied {
             applied: true,

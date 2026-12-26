@@ -174,6 +174,10 @@ pub struct HealthResponse {
 
     // Cluster-wide status
     pub cluster_name: Option<String>,
+    /// The ID the cluster got with its first index, by which its members tell it from another one
+    /// with the same name and key. Absent until then.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cluster_id: Option<uuid::Uuid>,
     pub cluster_enabled: Option<bool>,
     pub total_nodes: Option<usize>,
     pub connected_nodes: Option<usize>,
@@ -440,6 +444,7 @@ pub(super) async fn health_handler(
         bootstrap_successes: cluster_status.as_ref().map(|s| s.bootstrap_successes),
         routing_updates: cluster_status.as_ref().map(|s| s.routing_updates),
         damaged_indexes,
+        cluster_id: cluster_status.as_ref().and_then(|s| s.cluster_id),
         nodes_not_ready: cluster_status.map_or_else(Vec::new, |s| s.nodes_not_ready),
         degraded: (!degraded.is_empty())
             .then(|| degraded.iter().map(|name| name.to_string()).collect()),

@@ -1,6 +1,7 @@
 //! What a cluster does with a node it has never known, through the real binary: nodes on loopback.
 //! While the cluster holds an index the node is refused (ROADMAP V1), and by every member alike,
-//! those that hold no part of that index too (ROADMAP AA23).
+//! those that hold no part of that index too (ROADMAP AA23). A new node stops then; a node of
+//! another cluster goes on, and so do the members it refuses in turn (ROADMAP AA24).
 
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -114,6 +115,42 @@ impl Node {
         }
     }
 
+    /// What health says of the cluster's ID, once it is there.
+    async fn cluster_id(&self) -> String {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let path = "/_cluster/health";
+            let (_, health) = self.call(Method::GET, path, Value::Null).await;
+            if let Some(id) = health["cluster_id"].as_str() {
+                return id.to_string();
+            }
+            assert!(Instant::now() < deadline, "no ID: {health}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Wait until this node names one node it leaves out, for a reason that says `reason`, and
+    /// counts `connected` of its two members.
+    async fn leaves_out_one(&self, reason: &str, connected: u64) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let path = "/_cluster/health";
+            let (_, health) = self.call(Method::GET, path, Value::Null).await;
+            let named = health["nodes_not_ready"].as_array();
+            if named.is_some_and(|named| {
+                let said = |node: &Value| node["reason"].as_str().unwrap().contains(reason);
+                named.len() == 1 && said(&named[0])
+            }) && health["total_nodes"] == 2
+                && health["connected_nodes"] == connected
+                && health["cluster_total_shards"] == 2 * SHARDS
+            {
+                return;
+            }
+            assert!(Instant::now() < deadline, "{reason}: {health}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
     /// Drop `index` with its schema: a node that keeps the schema holds the index still.
     async fn drop_index(&self, index: &str) {
         let path = format!("/api/{index}?delete_schema=true");
@@ -129,6 +166,27 @@ impl Node {
             .iter()
             .any(|held| held["name"] == index)
     }
+}
+
+/// Write one document, searchable, to a new index of the cluster `nodes`, and say which of them
+/// holds it: one, as an index made by a write is where its documents are.
+async fn write_one(index: &str, nodes: &[&Node]) -> usize {
+    let one = json!({"id": "s1", "doc": {"title": "alone"}});
+    let path = format!("/api/{index}/document");
+    let (status, stored) = nodes[0].call(Method::PUT, &path, one).await;
+    assert_eq!(status, 200, "{stored}");
+    let mut holders = Vec::new();
+    for (n, node) in nodes.iter().enumerate() {
+        // Of the node it is sent to.
+        let path = format!("/_admin/index/{index}/commit");
+        let (status, done) = node.call(Method::POST, &path, json!({})).await;
+        assert_eq!(status, 200, "{done}");
+        if node.holds(index).await {
+            holders.push(n);
+        }
+    }
+    assert_eq!(holders.len(), 1, "one holds it, or this shows nothing");
+    holders[0]
 }
 
 /// Run a node that is to be refused, and wait until it has stopped by itself.
@@ -167,20 +225,7 @@ async fn a_member_without_the_index_leaves_a_refused_node_out_too() {
     );
     tokio::join!(first.sees(2, "formed"), second.sees(2, "formed"));
 
-    let one = json!({"id": "s1", "doc": {"title": "alone"}});
-    let (status, stored) = first.call(Method::PUT, "/api/solo/document", one).await;
-    assert_eq!(status, 200, "{stored}");
-    // A commit is of the node it is sent to, and this does not know which one has the document.
-    for node in [&first, &second] {
-        let path = "/_admin/index/solo/commit";
-        let (status, done) = node.call(Method::POST, path, json!({})).await;
-        assert_eq!(status, 200, "{done}");
-    }
-    assert_ne!(
-        first.holds("solo").await,
-        second.holds("solo").await,
-        "one member holds the index, or this shows nothing"
-    );
+    write_one("solo", &[&first, &second]).await;
 
     // Two new nodes, the first of them started twice: it knows the members then.
     for (start, new) in [(1, 2), (2, 2), (3, 3)] {
@@ -213,4 +258,54 @@ async fn a_member_without_the_index_leaves_a_refused_node_out_too() {
     for node in [&first, &second, &third] {
         node.sees(3, "with no index left").await;
     }
+}
+
+/// Two clusters with the same name and key meet. The member that holds no document looked like a
+/// new node to the other cluster's, and stopped when it was refused. It knows its cluster by its ID,
+/// and leaves the other's node out by itself too: after a restart, with no other member there.
+#[tokio::test]
+async fn a_node_of_another_cluster_stops_no_member() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let homes = ["first", "second", "stranger"].map(|name| dir.path().join(name));
+    let ports = homes.each_ref().map(|_| common::reserve_port());
+    let members = &ports[..2];
+    let theirs = {
+        let alone = Node::start(&homes[2], ports[2], &ports[2..]).await;
+        write_one("theirs", &[&alone]).await;
+        alone.cluster_id().await
+    };
+
+    let start = |n: usize| Node::start(&homes[n], ports[n], members);
+    let (first, second) = tokio::join!(start(0), start(1));
+    tokio::join!(first.sees(2, "formed"), second.sees(2, "formed"));
+    let holder = write_one("solo", &[&first, &second]).await;
+    let empty = 1 - holder;
+    let ours = first.cluster_id().await;
+    assert_eq!(second.cluster_id().await, ours, "the member is told");
+    assert_ne!(ours, theirs);
+    let stranger = start(2).await;
+    for node in [&first, &second] {
+        node.leaves_out_one("", 2).await;
+        let search = json!({"query": "*"});
+        let (status, found) = node.call(Method::POST, "/api/solo/search", search).await;
+        assert_eq!(status, 200, "{found}");
+        assert_eq!(found["total_hits"], 1, "{found}");
+    }
+
+    drop((first, second));
+    let alone = start(empty).await;
+    alone.leaves_out_one("belongs to another cluster", 1).await;
+    assert_eq!(alone.cluster_id().await, ours, "kept over a restart");
+    let back = start(holder).await;
+    for (node, reason) in [(&back, "never known"), (&alone, "")] {
+        node.leaves_out_one(reason, 2).await;
+    }
+    let search = json!({"query": "*"});
+    let path = "/api/theirs/search";
+    let (status, found) = stranger.call(Method::POST, path, search).await;
+    assert_eq!(status, 200, "the stranger goes on as well: {found}");
+    assert_eq!(found["hits"].as_array().expect("hits").len(), 1, "{found}");
+    assert_eq!(stranger.cluster_id().await, theirs);
+    drop(stranger);
+    tokio::join!(alone.sees(2, "on their own"), back.sees(2, "on their own"));
 }

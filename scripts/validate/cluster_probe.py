@@ -47,8 +47,9 @@ show the evidence. Nodes come from CLUSTER_NODES, a comma-separated list of base
   hangups <count>                          clients that hang up in the middle of <count> schema
                                            changes, edits and drops through every node
   alike <seconds>                          every node holds the same within <seconds>: the ring, the
-                                           schema of every index, those named gone* on every node
-                                           or on none, the edited MCP texts and answer shapes
+                                           cluster's ID, the schema of every index, those named
+                                           gone* on every node or on none, the edited MCP texts
+                                           and answer shapes
   owner <tenant> <index>                   an index written through one node, adopted by <tenant>
                                            through another and released through the third: every
                                            node reports each owner, at one schema version
@@ -1009,15 +1010,17 @@ def cmd_hangups(count):
 def held_by(node):
     """What one node holds that every node has to hold alike, or None if it does not answer."""
     with concurrent.futures.ThreadPoolExecutor(8) as pool:
-        texts, shapes, listing = pool.map(
-            lambda path: call("GET", node + path)[2], ("/_mcp/texts", "/_mcp/shapes", "/_indexes"))
-        if not all(isinstance(body, dict) for body in (texts, shapes, listing)):
+        texts, shapes, listing, health = pool.map(
+            lambda path: call("GET", node + path)[2],
+            ("/_mcp/texts", "/_mcp/shapes", "/_indexes", "/_cluster/health"))
+        if not all(isinstance(body, dict) for body in (texts, shapes, listing, health)):
             return None
         names = [entry["name"] for entry in listing["indexes"]]
         configs = pool.map(lambda name: call("GET", f"{node}/api/{name}/_config")[2] or {}, names)
         schemas = {name: (config.get("version"), config.get("thumbprint"))
                    for name, config in zip(names, configs)}
-    return {"schemas": schemas, "texts": texts["texts"], "shapes": shapes.get("shapes")}
+    return {"schemas": schemas, "texts": texts["texts"], "shapes": shapes.get("shapes"),
+            "cluster_id": health.get("cluster_id")}
 
 
 def cmd_alike(seconds):
@@ -1036,6 +1039,9 @@ def cmd_alike(seconds):
         for what in ("texts", "shapes"):
             if len({json.dumps(view[what], sort_keys=True) for view in held.values()}) > 1:
                 unlike.append(f"the edited {what}")
+        ids = {node: view["cluster_id"] for node, view in held.items()}
+        if len(set(ids.values())) > 1:
+            unlike.append(f"the cluster's ID: {ids}")
         names = sorted({name for view in held.values() for name in view["schemas"]})
         for name in names:
             schemas = {view["schemas"][name] for view in held.values() if name in view["schemas"]}
@@ -1046,7 +1052,7 @@ def cmd_alike(seconds):
                 unlike.append(f"the schema of '{name}': {sorted(map(str, schemas))}")
         took = time.time() - started
         if not unlike:
-            print(f"the ring, {len(names)} schemas and the edits are the same on every node "
+            print(f"the ring, the cluster's ID, {len(names)} schemas and the edits are the same on every node "
                   f"({took:.1f}s)")
             return 0
         if took >= seconds:
