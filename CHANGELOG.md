@@ -333,6 +333,12 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
 
 ### Fixed
 
+- **Declaring an index while a first write creates it gives one index.** On a cluster the two could
+  overlap: the nodes the write had reached built the index from its document, and the rest from
+  the declaration. A first write now waits for a declaration that has begun, and takes its schema;
+  a declaration waits for a first write that is creating the index.
+- **A schema change this node refused is not sent to the others.** Documents that arrived between
+  its two phases, or a newer change, had it refused here and stored there, to be put back after.
 - **On a cluster, a search that cannot run is refused through every node.** Asked through a node
   that holds nothing of the index, a query that does not parse, a sort or a metric with no column
   or a bad `grep` pattern was answered `200` with no hits. It is a `400`, as through the others.

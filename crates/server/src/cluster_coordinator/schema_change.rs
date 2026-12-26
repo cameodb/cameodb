@@ -475,7 +475,8 @@ async fn run_change(
         if !readiness.iter().any(|(_, ready)| ready.busy) {
             break readiness;
         }
-        // Another change holds the index on some node. Two changes sent at once each reach
+        // Another change holds the index on some node, or a first write is creating it there and
+        // is over in a moment. Two changes sent at once each reach
         // their own node first and find the other on the rest, so both step back here; each
         // waits a different while and asks again, and one goes first. The second then applies
         // on top of it, at the next version, and both callers are told the truth.
@@ -486,9 +487,9 @@ async fn run_change(
                 0,
                 &[],
                 format!(
-                    "another change to index '{index}' is being applied right now; nothing \
-                     was changed. Read the schema again (GET /api/{index}/_config) and send \
-                     this change again if it is still wanted"
+                    "another change to index '{index}' is being applied right now, or a first \
+                     write is creating it; nothing was changed. Read the schema again (GET \
+                     /api/{index}/_config) and send this change again if it is still wanted"
                 ),
             )));
         }
@@ -496,60 +497,9 @@ async fn run_change(
         tokio::time::sleep(std::time::Duration::from_millis(jitter)).await;
     };
 
-    // A node on a build that does not know ghost fields would read this schema without them and
-    // build a plain column that is never fed — and hash it differently, so the cluster would
-    // reconcile it again and again. Refused until every node knows them.
-    if schema.has_ghost_fields() {
-        let behind: Vec<String> = readiness
-            .iter()
-            .filter(|(_, ready)| !ready.features.iter().any(|feature| feature == "ghost"))
-            .map(|(node, _)| node.name())
-            .collect();
-        if !behind.is_empty() {
-            reach.release(&index, change).await;
-            return Err(OrchestratorError::Validation(format!(
-                "index '{index}' was not changed: it declares ghost fields, and {} run a build \
-                 that does not know them. Upgrade every node first",
-                behind.join(", ")
-            )));
-        }
-    }
-
-    // Likewise json paths: an older build reads the field as the words of its value alone, so
-    // its shards would answer no path and hash the schema differently.
-    if schema.declares_json_paths() {
-        let behind: Vec<String> = readiness
-            .iter()
-            .filter(|(_, ready)| !ready.features.iter().any(|feature| feature == "json_paths"))
-            .map(|(node, _)| node.name())
-            .collect();
-        if !behind.is_empty() {
-            reach.release(&index, change).await;
-            return Err(OrchestratorError::Validation(format!(
-                "index '{index}' was not changed: it declares a json field that indexes paths, \
-                 and {} run a build that does not know them. Upgrade every node first, or \
-                 declare the json fields with \"paths\": false",
-                behind.join(", ")
-            )));
-        }
-    }
-
-    // Likewise ghost functions: an older build refuses a ghost naming them, so it could not read
-    // the schema at all, let alone fill the column as the others do.
-    if schema.declares_ghost_functions() {
-        let behind: Vec<String> = readiness
-            .iter()
-            .filter(|(_, ready)| !ready.features.iter().any(|feature| feature == "ghost_fn"))
-            .map(|(node, _)| node.name())
-            .collect();
-        if !behind.is_empty() {
-            reach.release(&index, change).await;
-            return Err(OrchestratorError::Validation(format!(
-                "index '{index}' was not changed: it declares a ghost with functions (\"fn\"), \
-                 and {} run a build that does not know them. Upgrade every node first",
-                behind.join(", ")
-            )));
-        }
+    if let Err(refusal) = knows_the_schema(&index, &schema, &readiness) {
+        reach.release(&index, change).await;
+        return Err(refusal);
     }
 
     // One version for every node: one past the highest any node holds, a dropped index's record
@@ -735,18 +685,23 @@ async fn run_change(
         pool: reach.pool.clone(),
         links: reach.links.clone(),
     };
+    let stored_here = local_answer.applied;
     let mut outcomes: Vec<(Node, Result<SchemaApplied, OrchestratorError>)> =
         vec![(local_node, Ok(local_answer))];
-    outcomes.extend(
-        peers
-            .ask_all(&apply(false))
-            .await
-            .into_iter()
-            .map(|(node, answer)| {
-                let decoded = answer.and_then(|value| decode::<SchemaApplied>(&node, value));
-                (node, decoded)
-            }),
-    );
+    // Not taken here — documents reached the index, or a newer change did — so it goes no
+    // further, and nothing has to be put back on a peer.
+    if stored_here {
+        outcomes.extend(
+            peers
+                .ask_all(&apply(false))
+                .await
+                .into_iter()
+                .map(|(node, answer)| {
+                    let decoded = answer.and_then(|value| decode::<SchemaApplied>(&node, value));
+                    (node, decoded)
+                }),
+        );
+    }
 
     let mut applied = Vec::new();
     let mut superseded = Vec::new();
@@ -774,6 +729,13 @@ async fn run_change(
         }
     }
 
+    // A node not asked, or one that did not confirm and may be alive, still holds the
+    // reservation: let go now rather than at its expiry, so the next request is not answered
+    // busy.
+    if !stored_here || !unconfirmed.is_empty() {
+        reach.release(&index, change).await;
+    }
+
     // Documents reached the index between the two phases, and the change conflicts with them.
     // The nodes that took it are put back: the schema the cluster held, at a newer version
     // still, so every node agrees on it. They were empty a moment ago, so building them again
@@ -781,7 +743,9 @@ async fn run_change(
     if arrived > 0 {
         late_conflicts.sort();
         late_conflicts.dedup();
-        if let Some(mut previous) = held {
+        if applied.is_empty() {
+            // Nothing to put back.
+        } else if let Some(mut previous) = held {
             previous.version = schema.version.saturating_add(1);
             let restore = ClientOp::ApplySchema {
                 index: index.clone(),
@@ -823,6 +787,9 @@ async fn run_change(
     // it. Every node ends on that one — the rule is the same everywhere, whichever change
     // reached a node first — so this one is reported as not taken, rather than half taken.
     if !superseded.is_empty() {
+        if !applied.is_empty() {
+            reach.links.owe_everyone(Debt::Schemas);
+        }
         return Ok(Step::Refused(refused(
             &index,
             0,
@@ -837,9 +804,6 @@ async fn run_change(
     }
 
     if !unconfirmed.is_empty() {
-        // A node that is alive but did not confirm still holds the reservation; let it go now
-        // rather than at its expiry, so the retry the message asks for is not answered busy.
-        reach.release(&index, change).await;
         return Err(OrchestratorError::PeerUnreachable {
             message: format!(
                 "index '{index}' schema version {} is stored on {} of {} nodes, and not \
@@ -877,6 +841,52 @@ async fn run_change(
         unbuilt,
         new_writes,
     }))
+}
+
+/// Refuse what a node on an older build could not keep: it would read the schema without the part
+/// it does not know, build another index from it, and hash it differently, so the cluster would
+/// reconcile the schema again and again. Refused until every node knows it.
+fn knows_the_schema(
+    index: &str,
+    schema: &IndexSchema,
+    readiness: &[(Node, SchemaReadiness)],
+) -> Result<(), OrchestratorError> {
+    let parts = [
+        // Built as a plain column that is never fed.
+        (schema.has_ghost_fields(), "ghost", "ghost fields", ""),
+        // Read as the words of the value alone, so no path is answered.
+        (
+            schema.declares_json_paths(),
+            "json_paths",
+            "a json field that indexes paths",
+            ", or declare the json fields with \"paths\": false",
+        ),
+        // Not read at all.
+        (
+            schema.declares_ghost_functions(),
+            "ghost_fn",
+            "a ghost with functions (\"fn\")",
+            "",
+        ),
+    ];
+    for (declared, feature, what, or_else) in parts {
+        if !declared {
+            continue;
+        }
+        let behind: Vec<String> = readiness
+            .iter()
+            .filter(|(_, ready)| !ready.features.iter().any(|known| known == feature))
+            .map(|(node, _)| node.name())
+            .collect();
+        if !behind.is_empty() {
+            return Err(OrchestratorError::Validation(format!(
+                "index '{index}' was not changed: it declares {what}, and {} run a build that \
+                 does not know them. Upgrade every node first{or_else}",
+                behind.join(", ")
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// The schema the cluster holds, as an edit is made to it: the one it prefers, with every field

@@ -3437,6 +3437,30 @@ impl OrchestratorEngine {
     }
 }
 
+/// An index reserved for a schema change: see [`NodeOrchestrator::schema_changes`].
+#[derive(Debug)]
+pub(super) struct ReservedChange {
+    pub(super) change: Uuid,
+    until: Instant,
+    /// Dropped with the reservation, which is how a write waiting for the change learns that it
+    /// has ended.
+    ended: tokio::sync::watch::Sender<()>,
+}
+
+impl ReservedChange {
+    pub(super) fn by(change: Uuid) -> Self {
+        Self {
+            change,
+            until: Instant::now() + SCHEMA_CHANGE_RESERVATION,
+            ended: tokio::sync::watch::Sender::new(()),
+        }
+    }
+
+    fn holds(&self) -> bool {
+        self.until > Instant::now()
+    }
+}
+
 #[derive(Debug, Actor, RemoteActor)]
 pub(crate) struct NodeOrchestrator {
     /// The mailbox lane's service estimate, shared with the [`RouterActor`] that gates it.
@@ -3462,7 +3486,11 @@ pub(crate) struct NodeOrchestrator {
     /// The schema change each index is reserved for here, from its `PrepareSchema` until its
     /// `ApplySchema` or `ReleaseSchemaChange` — or [`SCHEMA_CHANGE_RESERVATION`], should the
     /// node coordinating it stop before either.
-    pub(super) schema_changes: HashMap<String, (Uuid, Instant)>,
+    ///
+    /// No index is here and in `minting` at once: a change is told an index being minted is
+    /// busy, and a first write to a reserved one waits for the change. Both at once built an
+    /// index the declaration no longer fitted, on the nodes the write had reached.
+    pub(super) schema_changes: HashMap<String, ReservedChange>,
     /// Rounds agreeing across the cluster on fields this node learned from writes — see
     /// [`crate::cluster_coordinator::SchemaReconciler`].
     pub(super) schema_reconciler: Arc<crate::cluster_coordinator::SchemaReconciler>,
@@ -5626,14 +5654,14 @@ impl NodeOrchestrator {
                 schema,
                 change,
             } => {
-                let now = Instant::now();
-                let busy = self
-                    .schema_changes
-                    .get(&index)
-                    .is_some_and(|(held, until)| *held != change && *until > now);
+                let busy = self.minting.contains_key(&index)
+                    || self
+                        .schema_changes
+                        .get(&index)
+                        .is_some_and(|held| held.change != change && held.holds());
                 if !busy {
                     self.schema_changes
-                        .insert(index.clone(), (change, now + SCHEMA_CHANGE_RESERVATION));
+                        .insert(index.clone(), ReservedChange::by(change));
                 }
                 self.orch_prepare_schema(&index, schema, busy).await
             }
@@ -6394,7 +6422,7 @@ impl NodeOrchestrator {
         if self
             .schema_changes
             .get(index)
-            .is_some_and(|(held, _)| *held == change)
+            .is_some_and(|held| held.change == change)
         {
             self.schema_changes.remove(index);
         }
@@ -7302,16 +7330,10 @@ impl NodeOrchestrator {
         record.map_or(Ok(JsonValue::Null), |record| to_json(&record))
     }
 
-    /// The index a write would have to canvass the peers for, if it would.
-    ///
-    /// A clustered first hop — not forwarded, carrying no schema — to an index this node holds
-    /// no live schema for: exactly the writes whose staged validation would ask every peer
-    /// before deciding. A forwarded share never canvasses (it asks its sender instead), and a
-    /// standalone node's canvass asks nobody, so neither is worth a trip out of the mailbox.
-    pub(super) async fn mint_canvass_needed(&self, op: &ClientOp) -> Option<String> {
-        if !self.config.clustered {
-            return None;
-        }
+    /// The index a write would create, if it would: a first hop — not forwarded, carrying no
+    /// schema — to an index this node holds no live schema for. A forwarded share creates none;
+    /// it asks its sender for the schema instead.
+    pub(super) async fn index_to_mint(&self, op: &ClientOp) -> Option<String> {
         let index = match op {
             ClientOp::Write {
                 index,
@@ -7555,7 +7577,29 @@ impl NodeOrchestrator {
         // clock started at spawn overshoots the client's timeout and loses its tally.
         let arrived = request_started_at();
 
-        if let Some(index) = self.mint_canvass_needed(&msg).await {
+        let to_mint = self.index_to_mint(&msg).await;
+        if let Some(index) = &to_mint
+            && let Some(held) = self.schema_changes.get(index)
+            && held.holds()
+        {
+            let rest = after_change(
+                ctx.actor_ref().downgrade(),
+                index.clone(),
+                msg,
+                held.ended.subscribe(),
+                held.until,
+            );
+            let (delegated, reply) = ctx.reply_sender();
+            tokio::spawn(REQUEST_STARTED_AT.scope(arrived, async move {
+                let result = rest.await;
+                if let Some(reply) = reply {
+                    reply.send(result);
+                }
+            }));
+            return delegated;
+        }
+        // A standalone node's canvass asks nobody, so it is not worth a trip out of the mailbox.
+        if let Some(index) = to_mint.filter(|_| self.config.clustered) {
             let (delegated, reply) = ctx.reply_sender();
             *self.minting.entry(index.clone()).or_default() += 1;
             let canvass = self.schema_canvass();
@@ -7645,6 +7689,34 @@ pub(super) struct MintAfterCanvass {
 /// that cannot be asked any more, after which the write is refused with a retryable `503` and its
 /// retry mints or adopts afresh.
 const MINT_YIELD_WAIT: Duration = Duration::from_secs(5);
+
+/// A first write to an index whose schema is being declared: wait, off the mailbox, for the
+/// change to end, then run the write — against the declaration, or as the index's mint when the
+/// change was refused.
+async fn after_change(
+    orchestrator: kameo::actor::WeakActorRef<NodeOrchestrator>,
+    index: String,
+    op: ClientOp,
+    mut ended: tokio::sync::watch::Receiver<()>,
+    until: Instant,
+) -> Result<JsonValue, OrchestratorError> {
+    let patience = until.min(Instant::now() + MINT_YIELD_WAIT);
+    // An error is the reservation gone, which is what is waited for.
+    if tokio::time::timeout_at(patience.into(), ended.changed())
+        .await
+        .is_err()
+        && Instant::now() < until
+    {
+        return Err(OrchestratorError::SchemaUnconfirmed {
+            index,
+            reason: format!(
+                "its schema is being declared, which had not finished after {}s",
+                MINT_YIELD_WAIT.as_secs()
+            ),
+        });
+    }
+    on_actor(&orchestrator, op).await
+}
 
 /// The rival this node yields to, if it yields at all: the lowest node id among the rivals,
 /// when that is lower than this node's own.
@@ -7847,7 +7919,7 @@ impl NodeOrchestrator {
                 )
                 .await
                 .into(),
-            // `mint_canvass_needed` sends only the two ops above; anything else runs as usual.
+            // `index_to_mint` names only the two ops above; anything else runs as usual.
             other => self.handle_client_op(other).await,
         };
         self.release_mint(&minted, counted);

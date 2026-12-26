@@ -4930,21 +4930,17 @@ fn the_lowest_node_id_wins_a_race_to_mint() {
     assert_eq!(mint_winner(lowest, []), None, "no rivals, no race");
 }
 
-/// Only a clustered first write to an index with no schema leaves the mailbox to canvass.
-///
-/// A forwarded share asks its sender rather than the cluster, a write carrying a schema body
-/// has its answer with it, and a standalone node's canvass asks nobody — none of them waits on
-/// a peer, so none is worth the trip out and back.
+/// A write creates an index only on its first hop, and with no schema carried: a forwarded share
+/// asks its sender for one.
 #[tokio::test]
-async fn only_a_clustered_first_write_canvasses_outside_the_mailbox() {
+async fn only_a_first_hop_with_no_schema_creates_an_index() {
     let dir = tempfile::tempdir().expect("temp dir");
     let orchestrator = clustered_orchestrator(dir.path()).await;
+    let creates = async |op: &ClientOp| orchestrator.index_to_mint(op).await;
 
     assert_eq!(
-        orchestrator
-            .mint_canvass_needed(&first_write("books"))
-            .await,
-        Some("books".to_string())
+        creates(&first_write("books")).await.as_deref(),
+        Some("books")
     );
     let bulk = ClientOp::BulkWrite {
         spent_ms: None,
@@ -4954,16 +4950,13 @@ async fn only_a_clustered_first_write_canvasses_outside_the_mailbox() {
         schema_body: None,
         tenant: None,
     };
-    assert_eq!(
-        orchestrator.mint_canvass_needed(&bulk).await,
-        Some("books".to_string())
-    );
+    assert_eq!(creates(&bulk).await.as_deref(), Some("books"));
 
     let mut forwarded = first_write("books");
     if let ClientOp::Write { forwarded: f, .. } = &mut forwarded {
         *f = true;
     }
-    assert_eq!(orchestrator.mint_canvass_needed(&forwarded).await, None);
+    assert_eq!(creates(&forwarded).await, None);
 
     let mut carried = first_write("books");
     if let ClientOp::Write { schema_body, .. } = &mut carried {
@@ -4974,30 +4967,92 @@ async fn only_a_clustered_first_write_canvasses_outside_the_mailbox() {
         );
         *schema_body = Some(Box::new(schema));
     }
-    assert_eq!(orchestrator.mint_canvass_needed(&carried).await, None);
+    assert_eq!(creates(&carried).await, None);
 
     let read = ClientOp::GetRawSchema {
         index: "books".to_string(),
         minting_by: None,
     };
-    assert_eq!(orchestrator.mint_canvass_needed(&read).await, None);
+    assert_eq!(creates(&read).await, None);
+}
 
-    let standalone_dir = tempfile::tempdir().expect("temp dir");
-    let standalone = NodeOrchestrator::new(
-        NodeConfig {
-            storage_path: standalone_dir.path().to_path_buf(),
-            ..NodeConfig::default()
-        },
-        NodeIdentity::new(),
-        10,
-        4,
-    )
-    .await
-    .expect("an orchestrator with no shards");
-    assert_eq!(
-        standalone.mint_canvass_needed(&first_write("books")).await,
-        None
-    );
+/// A first write to an index whose schema is being declared waits for the declaration, and takes
+/// it. Run between the two phases, it built the index from its own document on the nodes it
+/// reached, and the declaration on the rest. A change that finds the index being created waits
+/// in its turn: it is told the index is busy.
+#[tokio::test]
+async fn a_first_write_and_a_declaration_of_its_index_take_turns() {
+    for clustered in [false, true] {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut node = match clustered {
+            true => clustered_orchestrator(dir.path()).await,
+            false => node_on(dir.path()).await.expect("a first start"),
+        };
+        assert_eq!(node.create_initial_shards(1).await, 1);
+        node.minting.insert("minted".to_string(), 1);
+        let node = <NodeOrchestrator as kameo::actor::Spawn>::spawn(node);
+        let ask = async |op: ClientOp| node.ask(OnActor::in_request(op)).await;
+
+        let mut schema = IndexSchema::default();
+        for (name, kind) in [
+            ("id", TantivyFieldType::Text),
+            ("title", TantivyFieldType::String),
+        ] {
+            let field = FieldDef::new(name.to_string(), kind);
+            schema.fields.insert(name.to_string(), field);
+        }
+        schema.version = 1;
+        let change = Uuid::new_v4();
+        let prepare = |index: &str| ClientOp::PrepareSchema {
+            index: index.to_string(),
+            schema: schema.clone(),
+            change,
+        };
+        let ready = ask(prepare("minted")).await.expect("an answer");
+        assert_eq!(ready["busy"], true, "{ready}");
+
+        for (index, end) in [
+            (
+                "declared",
+                ClientOp::ApplySchema {
+                    index: "declared".to_string(),
+                    schema: schema.clone(),
+                    check_quota: false,
+                    change,
+                },
+            ),
+            (
+                "given_up",
+                ClientOp::ReleaseSchemaChange {
+                    index: "given_up".to_string(),
+                    change,
+                },
+            ),
+        ] {
+            let ready = ask(prepare(index)).await.expect("an answer");
+            assert_eq!(ready["busy"], false, "{ready}");
+            let (writer, op) = (node.clone(), OnActor::in_request(first_write(index)));
+            let write = tokio::spawn(async move { writer.ask(op).await });
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            assert!(!write.is_finished(), "{index}: it did not wait");
+            ask(end).await.expect("the change ends");
+            let written = tokio::time::timeout(Duration::from_secs(3), write).await;
+            let written = written.expect("it goes on").expect("its task");
+            written.expect("written");
+
+            let held = ClientOp::GetRawSchema {
+                index: index.to_string(),
+                minting_by: None,
+            };
+            let held = ask(held).await.expect("created");
+            // Text is what a first write takes a word to be, where no declaration says otherwise.
+            let expected = match index {
+                "declared" => "string",
+                _ => "text",
+            };
+            assert_eq!(held["fields"]["title"]["field_type"], expected, "{held}");
+        }
+    }
 }
 
 /// A first write whose documents are all refused creates nothing. The index it left behind held
