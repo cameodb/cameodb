@@ -634,7 +634,7 @@ impl ClusterCoordinator {
             // Overwrites whatever the subscriber has not read yet: only the latest ring matters.
             // `send` fails only when the receiver is gone, which is the one reason to prune.
             let topology = Topology {
-                ring: self.ring.clone(),
+                ring: Arc::new(self.ring.clone()),
                 gap: self.told_gap.clone(),
             };
             self.topology_subscribers
@@ -802,7 +802,7 @@ impl Message<SubscribeTopology> for ClusterCoordinator {
         // Send the current topology immediately
         self.told_gap = self.ring_gap();
         let topology = Topology {
-            ring: self.ring.clone(),
+            ring: Arc::new(self.ring.clone()),
             gap: self.told_gap.clone(),
         };
         if msg.subscriber.send(topology).is_ok() {

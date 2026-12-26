@@ -4,6 +4,7 @@
 use kameo::Reply;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use uuid::Uuid;
 
 use cluster::ConsistentRing;
@@ -24,7 +25,7 @@ pub struct SubscribeTopology {
 /// never takes its ring for whole while it still routes by the one before.
 #[derive(Debug, Clone, Default)]
 pub struct Topology {
-    pub ring: ConsistentRing,
+    pub ring: Arc<ConsistentRing>,
     /// `None` once every member's shards are on the ring.
     pub gap: Option<RingGap>,
 }

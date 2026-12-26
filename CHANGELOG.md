@@ -215,6 +215,9 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
 
 ### Changed
 
+- **A bulk write to a cluster is faster.** The node that takes it sends the other nodes their
+  documents while it writes its own; it did one after the other.
+
 - **Sorting by text, counting values and deleting by query are faster.** The text of a value is
   read from the index together with its neighbours instead of one at a time. On 300,000 documents
   and one node, a page of 1,000 hits sorted by a text field takes 4 ms instead of 42, the 1,000 most

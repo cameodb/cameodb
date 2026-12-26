@@ -76,7 +76,7 @@ pub(super) type RoutingResult = Result<(Placed, Uuid), (usize, String)>;
 /// moment a batch needs one written.
 pub(super) struct BulkCtx<'a> {
     shards: &'a HashMap<Uuid, MicroshardActor>,
-    ring: &'a ConsistentRing,
+    ring: &'a Arc<ConsistentRing>,
     coordinator: Option<&'a ActorRef<ClusterCoordinator>>,
     remote_peer_pool: Option<&'a RemotePeerPool>,
 }
@@ -108,8 +108,7 @@ impl BulkCtx<'_> {
         let mut local_docs = Vec::new();
         let mut remote_docs = Vec::new();
 
-        // Clone routing ring for parallel access
-        let routing_ring = self.ring.clone();
+        let routing_ring = Arc::clone(self.ring);
         let first_shard_id = self.first_shard_id();
 
         // Schema-based routing: use routing field from schema instead of per-document routing_key
@@ -211,18 +210,10 @@ impl BulkCtx<'_> {
         )
         .await;
 
-        // Separate local and remote batches for parallel processing
-        let mut local_batches = HashMap::new();
-        let mut written = 0usize;
         // Seeded with the documents validation refused, so the response accounts for every
         // item it received: `items_written` counts what was stored, and each of the rest has a
         // reason here.
         let mut errors = rejections;
-
-        // Process local batches from parallel routing
-        for (shard_id, batch) in batches {
-            local_batches.insert(shard_id, batch);
-        }
 
         // Group remote documents by owning node
         let mut remote_by_node: HashMap<Uuid, Vec<Placed>> = HashMap::new();
@@ -233,45 +224,32 @@ impl BulkCtx<'_> {
             }
         }
 
-        // Phase 3.1: Parallel Local Shard Processing
-        let (local_written, local_errors) = self.local_shard_writes(index, local_batches).await?;
-        written += local_written;
+        // This node's shards and the owning nodes at once: a batch takes as long as its slowest
+        // share, where forwarding only after the local writes took both times one after the other.
+        let forwarded_shares = futures::future::join_all(remote_by_node.into_iter().map(
+            |(node_id, batch)| async move {
+                // Kept so a call that never reached the node can still name what it carried.
+                let positions: Vec<usize> = batch.iter().map(|placed| placed.position).collect();
+                let outcome = self.forward_write(node_id, index, batch, schema).await;
+                (node_id, positions, outcome)
+            },
+        ));
+        let ((mut written, local_errors), remote_results) =
+            tokio::join!(self.local_shard_writes(index, batches), forwarded_shares);
         errors.extend(local_errors);
-
-        // Phase 3.2: Parallel Remote Forwarding
-        if !remote_by_node.is_empty() {
-            use futures::future::join_all;
-
-            // Borrowed once, outside: a shared reference is `Copy`, so each `async move`
-            // below takes the reference and not the schema.
-            let established: &IndexSchema = schema;
-            let remote_futures: Vec<_> = remote_by_node
-                .into_iter()
-                .map(|(node_id, batch)| async move {
-                    // Kept so a call that never reached the node can still name what it carried.
-                    let positions: Vec<usize> =
-                        batch.iter().map(|placed| placed.position).collect();
-                    let outcome = self.forward_write(node_id, index, batch, established).await;
-                    (node_id, positions, outcome)
-                })
-                .collect();
-
-            let remote_results = join_all(remote_futures).await;
-
-            for (node_id, positions, outcome) in remote_results {
-                match outcome {
-                    Ok((items, reasons)) => {
-                        written += items;
-                        errors.extend(reasons);
-                    }
-                    // The batch as a whole failed: refused, or — with no answer — unconfirmed.
-                    Err(e) => errors.extend(positions.into_iter().map(|position| {
-                        e.item_reason(
-                            &format!("document {position}"),
-                            &format!("forwarding to node {node_id}"),
-                        )
-                    })),
+        for (node_id, positions, outcome) in remote_results {
+            match outcome {
+                Ok((items, reasons)) => {
+                    written += items;
+                    errors.extend(reasons);
                 }
+                // The batch as a whole failed: refused, or — with no answer — unconfirmed.
+                Err(e) => errors.extend(positions.into_iter().map(|position| {
+                    e.item_reason(
+                        &format!("document {position}"),
+                        &format!("forwarding to node {node_id}"),
+                    )
+                })),
             }
         }
 
@@ -391,7 +369,24 @@ impl BulkCtx<'_> {
             }
         }
 
-        let mut deleted = 0usize;
+        // A batch that was itself forwarded here goes no further. Both ends decide ownership
+        // from their own view of the ring, and while membership changes those views disagree —
+        // two nodes each certain the other owns the shard would otherwise pass the batch back
+        // and forth, a full remote ask carrying every document each time, until something timed
+        // out. Stating the disagreement per id is what `forward_later` does for a single
+        // delete; this is the same rule on the path OB3 left open.
+        if forwarded && !remote_by_node.is_empty() {
+            for (node_id, payloads) in std::mem::take(&mut remote_by_node) {
+                errors.extend(payloads.iter().map(|doc| {
+                    format!(
+                        "{}: forwarded here, but this node does not own its shard either. This node \
+                         and node {node_id} disagree about who does; retry once the \
+                         cluster has settled",
+                        doc.id()
+                    )
+                }));
+            }
+        }
 
         // Local shards in parallel, serial within each: every shard has its own writer thread,
         // and one batch per shard is what makes this one transaction per shard.
@@ -417,7 +412,20 @@ impl BulkCtx<'_> {
             })
             .collect();
 
-        for (shard_id, ids, outcome) in futures::future::join_all(local_futures).await {
+        // Peers that own the rest, asked while this node's shards write, as on a bulk write.
+        let forwarded_shares = futures::future::join_all(remote_by_node.into_iter().map(
+            |(node_id, payloads)| async move {
+                // Kept so a call that never reached the node can still name what it carried.
+                let ids: Vec<String> = payloads.iter().map(|doc| doc.id().to_string()).collect();
+                let outcome = self.forward_delete(node_id, index, payloads).await;
+                (node_id, ids, outcome)
+            },
+        ));
+
+        let mut deleted = 0usize;
+        let (local_results, remote_results) =
+            tokio::join!(futures::future::join_all(local_futures), forwarded_shares);
+        for (shard_id, ids, outcome) in local_results {
             match outcome {
                 Ok(count) => deleted += count,
                 Err(err) => errors.extend(ids.into_iter().map(|id| {
@@ -425,51 +433,17 @@ impl BulkCtx<'_> {
                 })),
             }
         }
-
-        // A batch that was itself forwarded here goes no further. Both ends decide ownership
-        // from their own view of the ring, and while membership changes those views disagree —
-        // two nodes each certain the other owns the shard would otherwise pass the batch back
-        // and forth, a full remote ask carrying every document each time, until something timed
-        // out. Stating the disagreement per id is what `forward_later` does for a single
-        // delete; this is the same rule on the path OB3 left open.
-        if forwarded && !remote_by_node.is_empty() {
-            for (node_id, payloads) in std::mem::take(&mut remote_by_node) {
-                errors.extend(payloads.iter().map(|doc| {
-                    format!(
-                        "{}: forwarded here, but this node does not own its shard either. This node \
-                         and node {node_id} disagree about who does; retry once the \
-                         cluster has settled",
-                        doc.id()
-                    )
-                }));
-            }
-        }
-
-        // Peers that own the rest.
-        if !remote_by_node.is_empty() {
-            let remote_futures = remote_by_node
-                .into_iter()
-                .map(|(node_id, payloads)| async move {
-                    // Kept so a call that never reached the node can still name what it carried.
-                    let ids: Vec<String> =
-                        payloads.iter().map(|doc| doc.id().to_string()).collect();
-                    let outcome = self.forward_delete(node_id, index, payloads).await;
-                    (node_id, ids, outcome)
-                });
-
-            for (node_id, ids, outcome) in futures::future::join_all(remote_futures).await {
-                match outcome {
-                    Ok((count, reasons)) => {
-                        deleted += count;
-                        errors.extend(reasons);
-                    }
-                    // The batch as a whole failed: refused, or — with no answer — unconfirmed.
-                    Err(err) => {
-                        errors.extend(ids.into_iter().map(|id| {
-                            err.item_reason(&id, &format!("forwarding to node {node_id}"))
-                        }))
-                    }
+        for (node_id, ids, outcome) in remote_results {
+            match outcome {
+                Ok((count, reasons)) => {
+                    deleted += count;
+                    errors.extend(reasons);
                 }
+                // The batch as a whole failed: refused, or — with no answer — unconfirmed.
+                Err(err) => errors.extend(
+                    ids.into_iter()
+                        .map(|id| err.item_reason(&id, &format!("forwarding to node {node_id}"))),
+                ),
             }
         }
 
@@ -514,14 +488,15 @@ impl BulkCtx<'_> {
         }))
     }
 
-    /// Process one batch per local shard, all of them in parallel.
+    /// Process one batch per local shard, all of them in parallel: the documents written, and a
+    /// reason for each of the others.
     pub(super) async fn local_shard_writes(
         &self,
         index: &str,
         local_batches: HashMap<Uuid, Vec<Placed>>,
-    ) -> Result<(usize, Vec<String>), OrchestratorError> {
+    ) -> (usize, Vec<String>) {
         if local_batches.is_empty() {
-            return Ok((0, Vec::new()));
+            return (0, Vec::new());
         }
 
         let total_docs: usize = local_batches.values().map(|v| v.len()).sum();
@@ -617,7 +592,7 @@ impl BulkCtx<'_> {
         // or premature (if the caller is about to send more batches). The supervisor
         // guarantees data is committed within the idle timeout window.
 
-        Ok((total_written, all_errors))
+        (total_written, all_errors)
     }
 
     /// Forward a bulk batch to a remote node's orchestrator.
@@ -3508,8 +3483,9 @@ pub(crate) struct NodeOrchestrator {
     pub(super) identity: NodeIdentity,
     /// Node configuration  
     pub(super) config: NodeConfig,
-    /// Consistent hash ring for routing writes based on routing keys
-    pub(super) routing_ring: ConsistentRing,
+    /// Consistent hash ring for routing writes based on routing keys. Shared with the lanes it is
+    /// published to, never copied for them: it holds 256 tokens for every shard of the cluster.
+    pub(super) routing_ring: Arc<ConsistentRing>,
     /// What `routing_ring` lacks, `None` when it is whole; set with it. See [`RingGap`].
     pub(super) ring_gap: Option<RingGap>,
     /// Optional coordinator reference for shard registration
@@ -4617,7 +4593,7 @@ impl NodeOrchestrator {
             writer_liveness: Arc::new(WriterLiveness::default()),
             identity,
             config,
-            routing_ring: ConsistentRing::new(),
+            routing_ring: Arc::new(ConsistentRing::new()),
             ring_gap: None,
             coordinator: None,
             shared_routing_ring: Arc::new(ArcSwap::from_pointee(ConsistentRing::new())),
@@ -4712,7 +4688,7 @@ impl NodeOrchestrator {
 
         // Seed the shared ring with the current canonical state before sharing.
         self.shared_routing_ring
-            .store(Arc::new(self.routing_ring.clone()));
+            .store(Arc::clone(&self.routing_ring));
 
         let engine = Arc::new(OrchestratorEngine {
             shards: ArcSwap::from_pointee(self.shards.clone()),
@@ -4943,7 +4919,7 @@ impl NodeOrchestrator {
         // Single source of truth: `shared_routing_ring` is the same Arc held by
         // both the engine and the RouterActor, so one store fans out to everyone.
         self.shared_routing_ring
-            .store(Arc::new(self.routing_ring.clone()));
+            .store(Arc::clone(&self.routing_ring));
         if let Some(engine) = &self.engine {
             engine.shards.store(Arc::new(self.shards.clone()));
         }
@@ -5483,7 +5459,7 @@ impl NodeOrchestrator {
             vnode_tokens: generate_tokens(shard_id),
             keypair: None,
         };
-        self.routing_ring.add_node(&identity);
+        Arc::make_mut(&mut self.routing_ring).add_node(&identity);
         self.publish_engine_state();
     }
 

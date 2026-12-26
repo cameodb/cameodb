@@ -5238,7 +5238,10 @@ async fn no_index_is_created_while_the_ring_is_partial() {
     let silent = Uuid::new_v4();
     let ring_lacks = async |gap: Option<RingGap>| {
         let ring = ConsistentRing::new();
-        let topology = Topology { ring, gap };
+        let topology = Topology {
+            ring: Arc::new(ring),
+            gap,
+        };
         orchestrator
             .ask(UpdateTopology { topology })
             .await
