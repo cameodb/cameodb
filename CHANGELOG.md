@@ -215,6 +215,9 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
 
 ### Changed
 
+- A bulk write leaves one line in the log at `info`. Its request, routing and forwarding lines are at
+  `debug`.
+
 - **A bulk write to a cluster is faster.** The node that takes it sends the other nodes their
   documents while it writes its own; it did one after the other.
 

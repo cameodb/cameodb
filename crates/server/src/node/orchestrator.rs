@@ -62,7 +62,14 @@ pub(super) struct Placed {
 }
 
 /// Where one document is going, or why it is going nowhere.
-pub(super) type RoutingResult = Result<(Placed, Uuid), (usize, String)>;
+pub(super) type RoutingResult = Result<(Placed, Uuid), (usize, &'static str)>;
+
+/// The largest batch whose documents are validated and routed on the thread that has it.
+///
+/// Handing one over costs two thread hops, onto the blocking pool and from there onto the global
+/// rayon pool, which is unpinned and competes with the writer threads — all to run a handful of
+/// cheap per-document checks. Both hops are pure overhead below this size.
+const INLINE_BATCH_MAX_DOCS: usize = 64;
 
 /// Everything a bulk fan-out reads, borrowed off whichever side of the orchestrator/engine
 /// split is running it.
@@ -104,63 +111,51 @@ impl BulkCtx<'_> {
         start: Instant,
     ) -> Result<JsonValue, OrchestratorError> {
         let items_received = pending.len() + rejections.len();
-        // First, route all documents to determine local vs remote
-        let mut local_docs = Vec::new();
-        let mut remote_docs = Vec::new();
-
-        let routing_ring = Arc::clone(self.ring);
-        let first_shard_id = self.first_shard_id();
-
-        // Schema-based routing: use routing field from schema instead of per-document routing_key
+        let ring = Arc::clone(self.ring);
+        let first_shard = self.first_shard_id();
         let routing_field = schema.get_routing_field().to_string();
+        // The same ladder every other write path climbs, resolved against the routing field this
+        // batch looked up once.
+        let route = move |mut placed: Placed| -> RoutingResult {
+            placed.routing_key = routing_key_for(
+                &routing_field,
+                placed.doc.routing_key.clone(),
+                &placed.doc.id,
+                &placed.doc.doc,
+            );
+            let Some(key) = placed.routing_key.as_ref() else {
+                return Err((
+                    placed.position,
+                    "no routing key could be derived for this document",
+                ));
+            };
+            match ring.get_owner(key).or(first_shard) {
+                Some(shard) => Ok((placed, shard)),
+                None => Err((
+                    placed.position,
+                    "no shard is available to route this document to",
+                )),
+            }
+        };
+        let routed: Vec<RoutingResult> = if pending.len() <= INLINE_BATCH_MAX_DOCS {
+            pending.into_iter().map(route).collect()
+        } else {
+            tokio::task::spawn_blocking(move || pending.into_par_iter().map(route).collect())
+                .await
+                .map_err(|e| OrchestratorError::Io(std::io::Error::other(e)))?
+        };
 
-        // Route documents in parallel
-        let routing_results: Vec<RoutingResult> = tokio::task::spawn_blocking(move || {
-            pending
-                .into_par_iter()
-                .map(|mut placed| {
-                    // The same ladder every other write path climbs, resolved against the
-                    // routing field this batch already looked up once.
-                    placed.routing_key = routing_key_for(
-                        &routing_field,
-                        placed.doc.routing_key.clone(),
-                        &placed.doc.id,
-                        &placed.doc.doc,
-                    );
-
-                    // Route to shard using consistent hash ring
-                    let Some(key) = placed.routing_key.as_ref() else {
-                        return Err((
-                            placed.position,
-                            "no routing key could be derived for this document".to_string(),
-                        ));
-                    };
-                    let Some(target_shard) = routing_ring.get_owner(key).or(first_shard_id) else {
-                        return Err((
-                            placed.position,
-                            "no shard is available to route this document to".to_string(),
-                        ));
-                    };
-
-                    Ok((placed, target_shard))
-                })
-                .collect::<Vec<RoutingResult>>()
-        })
-        .await
-        .map_err(|e| OrchestratorError::Io(std::io::Error::other(e.to_string())))?;
-
-        // Separate local and remote documents. A document that routes nowhere is refused rather
-        // than logged and forgotten: it was received, it will not be written, and the response
-        // has to say so or the counts stop adding up.
-        for result in routing_results {
+        // This node's share, by shard, and the rest. A document that routes nowhere is refused
+        // rather than logged and forgotten: it was received, it will not be written, and the
+        // response has to say so or the counts stop adding up.
+        let mut local_batches: HashMap<Uuid, Vec<Placed>> = HashMap::new();
+        let mut remote_docs = Vec::new();
+        for result in routed {
             match result {
-                Ok((placed, target_shard)) => {
-                    if self.shards.contains_key(&target_shard) {
-                        local_docs.push((placed, target_shard));
-                    } else {
-                        remote_docs.push((placed, target_shard));
-                    }
+                Ok((placed, shard)) if self.shards.contains_key(&shard) => {
+                    local_batches.entry(shard).or_default().push(placed);
                 }
+                Ok(elsewhere) => remote_docs.push(elsewhere),
                 Err((position, reason)) => {
                     tracing::warn!(position, reason, "Routing error");
                     rejections.push(format!("document {position}: {reason}"));
@@ -168,13 +163,9 @@ impl BulkCtx<'_> {
             }
         }
 
-        // Group local documents by shard
-        let batches = NodeOrchestrator::group_local_documents(local_docs);
-        let unique_shards = batches.len();
-
         tracing::debug!(
             items_received = items_received,
-            unique_shards = unique_shards,
+            unique_shards = local_batches.len(),
             remote_docs = remote_docs.len(),
             "BulkWrite grouped items by shard"
         );
@@ -234,8 +225,10 @@ impl BulkCtx<'_> {
                 (node_id, positions, outcome)
             },
         ));
-        let ((mut written, local_errors), remote_results) =
-            tokio::join!(self.local_shard_writes(index, batches), forwarded_shares);
+        let ((mut written, local_errors), remote_results) = tokio::join!(
+            self.local_shard_writes(index, local_batches),
+            forwarded_shares
+        );
         errors.extend(local_errors);
         for (node_id, positions, outcome) in remote_results {
             match outcome {
@@ -277,20 +270,21 @@ impl BulkCtx<'_> {
         }
 
         let duration = start.elapsed();
-        info!(
-            index = %index,
-            items_received = items_received,
-            items_written = written,
-            errors = errors.len(),
-            duration_ms = duration.as_millis(),
-            "BulkWrite completed"
-        );
-
-        if !errors.is_empty() {
+        if errors.is_empty() {
+            info!(
+                index = %index,
+                items_written = written,
+                duration_ms = duration.as_millis(),
+                "BulkWrite completed"
+            );
+        } else {
             warn!(
                 index = %index,
-                error_count = errors.len(),
-                "BulkWrite had some errors"
+                items_received,
+                items_written = written,
+                errors = errors.len(),
+                duration_ms = duration.as_millis(),
+                "BulkWrite completed, and refused some of its documents"
             );
         }
 
@@ -610,8 +604,8 @@ impl BulkCtx<'_> {
         batch: Vec<Placed>,
         established: &IndexSchema,
     ) -> Result<(usize, Vec<String>), OrchestratorError> {
-        info!(
-            "🔎 Forwarding bulk batch to remote: node_id={}, docs={}",
+        debug!(
+            "Forwarding bulk batch to remote: node_id={}, docs={}",
             node_id,
             batch.len()
         );
@@ -4012,12 +4006,7 @@ impl NodeOrchestrator {
             docs.len()
         );
 
-        // Small batches validate inline. Offloading them costs two thread hops (onto this
-        // worker's blocking pool, then a rayon fan-out onto the global rayon pool, which is
-        // unpinned and competes with the writer threads) — all to run a handful of cheap
-        // per-document checks. Both hops are pure overhead below this size.
-        pub(super) const INLINE_VALIDATION_MAX_DOCS: usize = 64;
-        if docs.len() <= INLINE_VALIDATION_MAX_DOCS {
+        if docs.len() <= INLINE_BATCH_MAX_DOCS {
             let results = docs
                 .iter()
                 .map(|doc_payload| validate_document(&doc_payload.id, &doc_payload.doc, schema))
@@ -4046,18 +4035,6 @@ impl NodeOrchestrator {
         Ok((results, docs))
     }
 
-    /// Whether one document can be written, and what the schema would have to learn first.
-    ///
-    /// The only validator, and it was two: a "fast" one for single writes, small batches and
-    /// anything under a thousand documents, and this one past that. They disagreed about the
-    /// same document twice over. The fast one required a value's type to equal the declared
-    /// type exactly, so a number under a text field — a shape the engine stores and indexes
-    /// without complaint — was refused below a thousand documents and written above it; batch
-    /// size decided whether a document was valid. It also never reported a field the schema
-    /// does not have, which left `needs_evolution` permanently false on the path whose caller
-    /// reads it to decide whether the schema has to grow, so a single write carrying a new
-    /// field never grew it while a large batch did.
-    ///
     /// Add the fields validation discovered to the schema.
     ///
     /// `is_initial_creation` decides whether they are searchable. A tantivy schema is fixed when
@@ -6335,19 +6312,6 @@ impl NodeOrchestrator {
                 .apply_bulk_write(&index, pending, rejections, &schema_mut, forwarded, start)
                 .await
         })))
-    }
-
-    /// Helper method to group local documents by shard
-    pub(super) fn group_local_documents(
-        local_docs: Vec<(Placed, Uuid)>,
-    ) -> HashMap<Uuid, Vec<Placed>> {
-        let mut batches: HashMap<Uuid, Vec<Placed>> = HashMap::new();
-
-        for (placed, shard_id) in local_docs {
-            batches.entry(shard_id).or_default().push(placed);
-        }
-
-        batches
     }
 
     #[allow(clippy::too_many_arguments)]

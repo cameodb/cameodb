@@ -1863,7 +1863,8 @@ pub(super) fn search_window_for(op: &ClientOp, default_limit: usize) -> SearchWi
 /// The one validator, for a single write and for a batch of any size. The two paths differ in
 /// *where* the work runs — inline, or fanned out over rayon — which is
 /// `parallel_validate_schema`'s decision to make, and the per-document work is a handful of hash
-/// lookups either way.
+/// lookups either way. It was two, and they disagreed about the same document: batch size decided
+/// whether a number under a text field was valid, and whether a new field grew the schema.
 ///
 /// `id` is the identifier the write arrived with, beside the body rather than in it — see
 /// `unusable_document_identity` for why that is the authoritative one.
