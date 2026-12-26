@@ -795,15 +795,16 @@ have the upgrade done and seen before the node is back, run it with the node sto
 systemctl stop cameodb
 cp -a /var/lib/cameodb /backup/cameodb-0.3     # or a snapshot of the disk
 # install the new package; a stopped node stays stopped
-sudo -u cameodb cameodb check-config -c /etc/cameodb/cameodb.toml    # names what the file has to lose
+sudo -u cameodb cameodb check-config -c /etc/cameodb/cameodb.toml    # names any setting that moved or is gone
 sudo -u cameodb cameodb migrate -c /etc/cameodb/cameodb.toml
 systemctl start cameodb
 ```
 
-**Expect the configuration to need an edit.** If you changed `/etc/cameodb/cameodb.toml`, the package leaves it as it
-is, and the file 0.3 installed sets five settings that are gone. The node does not start on it, and nothing is upgraded
-until it does: `check-config` names every line to delete, and
-[The settings that are gone](CONFIGURATION.md#the-settings-that-are-gone) has a command for it.
+**The configuration 0.3 installed works as it is.** If you changed `/etc/cameodb/cameodb.toml`, the package leaves it
+alone. It sets five settings that are gone and never did anything; the node ignores them and names them when it starts
+([The settings that are gone](CONFIGURATION.md#the-settings-that-are-gone)). What stops the node, before anything is
+upgraded, is one of the four limits still under the name it had before 0.3.3: `check-config` fails on it and says
+[where it went](CONFIGURATION.md#the-spellings-these-replaced).
 
 `migrate` claims the data directories as the node does, so it refuses while a node holds them.
 

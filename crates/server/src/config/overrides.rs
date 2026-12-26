@@ -305,6 +305,8 @@ pub struct CliOverrides {
     pub config_path: Option<String>,
     /// `(flag, raw value)` in the order the flags appeared; a repeated flag keeps the last.
     values: Vec<(&'static str, String)>,
+    /// Whether [`REMOVED_FLAG`] was among them.
+    pub(super) removed_flag: bool,
     /// The environment the [`OVERRIDES`] are read from: the process's own unless a test gave
     /// one. `CAMEODB_CONFIG`, which picks the file rather than overriding a setting, is
     /// always the process's. Setting a variable on the process is unsafe while other threads
@@ -338,6 +340,14 @@ impl CliOverrides {
                     })?,
                 };
                 parsed.config_path = Some(path);
+                continue;
+            }
+
+            if name == REMOVED_FLAG {
+                if inline_value.is_none() {
+                    args.next();
+                }
+                parsed.removed_flag = true;
                 continue;
             }
 
@@ -427,11 +437,12 @@ pub(crate) fn unrecognized_keys(content: &str) -> Vec<String> {
 /// Settings that were taken out in 0.4.0 because nothing read them, each with what an operator who
 /// set it should know instead.
 ///
-/// Refused rather than reported as unknown: whoever wrote a disk threshold believes the node
-/// watches the disk. Not fields kept only to be refused, as the ones that moved to `[limits]` are:
-/// there is no value to repeat back.
+/// Ignored, so that a file of an earlier version still starts the node, which runs as it did with
+/// them. Named with their reason rather than reported as unknown: whoever wrote a disk threshold
+/// believes the node watches the disk. The settings that moved to `[limits]` are refused instead,
+/// because there a value would be lost.
 pub(super) const REMOVED_SETTINGS: &[(&str, &str)] = &[
-    ("node.zone", "no node places documents by zone"),
+    ("node.zone", NO_ZONES),
     (
         "storage.disk_usage_threshold_percent",
         "the node does not watch the disk's free space; have your monitoring do it",
@@ -460,8 +471,11 @@ pub(super) const REMOVED_SETTINGS: &[(&str, &str)] = &[
     ),
 ];
 
-/// The environment variable of `node.zone`, taken out with it.
+pub(super) const NO_ZONES: &str = "no node places documents by zone";
+
+/// The environment variable and the flag of `node.zone`, taken out with it.
 pub(super) const REMOVED_ENV: &str = "CAMEODB_NODE_ZONE";
+pub(super) const REMOVED_FLAG: &str = "--node-zone";
 
 /// Which of [`REMOVED_SETTINGS`] this file sets, TOML or YAML.
 pub(super) fn removed_settings(content: &str) -> Vec<(&'static str, &'static str)> {

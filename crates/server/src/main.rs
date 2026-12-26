@@ -361,6 +361,11 @@ async fn run(args: Vec<String>) -> Result<()> {
             mcp.max_index_description_chars, mcp.max_field_description_chars,
         );
 
+        // Said, and no reason to fail: the node starts on such a file and runs as it did.
+        if let Some(ignored) = cameodb_config.ignored_settings_report() {
+            print!("\n{ignored}\n");
+        }
+
         // Render the matrix before deciding, so a failure arrives with the context of
         // everything that passed rather than as a single line.
         let (warnings, unauthenticated_off_box) = match posture::evaluate(&cameodb_config) {
@@ -1119,6 +1124,9 @@ async fn run(args: Vec<String>) -> Result<()> {
         cameodb_config.network.http.max_concurrent_requests
     );
     println!();
+    if let Some(ignored) = cameodb_config.ignored_settings_report() {
+        println!("⚠️  {ignored}");
+    }
     // `validate()` already accepted this config, so this only re-renders the decision.
     match posture::evaluate(&cameodb_config) {
         Ok(p) => print!("🔒 {}", p.render()),

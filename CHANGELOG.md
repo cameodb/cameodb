@@ -321,10 +321,10 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
   `[storage] disk_usage_threshold_percent` and `wal_segment_size_mb`, `[search]
   enable_streaming_search` and `enable_early_termination`, `[network.cluster] bootstrap_peers`, and
   `[network.cluster.messaging] max_concurrent_requests` and `connection_pool_size`. Whoever set a
-  disk threshold believed the node watches the disk. **Check before upgrading:** a file that sets
-  one is refused, naming every one it sets, and **the file 0.3's packages installed sets five**.
-  Delete those lines; the node runs as it did with them. `cameodb check-config` reports the same, and
-  CONFIGURATION, "The settings that are gone", has a command that drops them.
+  disk threshold believed the node watches the disk. A file that sets one still starts the node,
+  which runs as it did with it; the file 0.3's packages installed sets five. Each is named with its
+  reason when the node starts and by `cameodb check-config`. See CONFIGURATION, "The settings that
+  are gone".
 
 - **The SDK's `http()`**, which handed out the HTTP client that carries the API key in its
   default headers. Nothing called it, and a request sent through it to any other host would

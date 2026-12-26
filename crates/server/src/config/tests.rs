@@ -273,38 +273,63 @@ max_response_bytes = 16777216
         assert_eq!(config.limits.max_record_size_mb, 128);
     }
 
-    /// A setting nothing reads stops the node too, with what to know instead: started with a warning
-    /// in the log, its operator goes on believing that the node watches the disk. Every one is named
-    /// at once, beside any that moved, since 0.3's packaged file sets five of them.
+    /// A setting nothing read does not stop the node, which runs without it as it did with it. It is
+    /// named with what to know instead, or its operator goes on believing that the node watches the
+    /// disk. One that moved is refused beside it, because its value would be lost.
     #[test]
-    fn settings_that_nothing_read_are_refused_all_at_once() {
+    fn settings_that_nothing_read_are_ignored_and_named() {
         for (name, why) in REMOVED_SETTINGS {
             let (table, key) = name.rsplit_once('.').expect("a table and a key");
             let toml = format!("[{table}]\n{key} = 1\n");
-            let error = CameoDbConfig::parse_config_content(&toml, "old.toml")
-                .expect_err("a removed setting is refused")
-                .to_string();
-            assert!(error.contains(&format!("{name} ({why})")), "{error}");
+            let config = CameoDbConfig::parse_config_content(&toml, "old.toml")
+                .expect("a removed setting is read past");
+            let named = format!("{name}: {why}");
+            assert_eq!(config.ignored_settings, std::slice::from_ref(&named));
+            assert!(config.ignored_settings_report().unwrap().contains(&named));
         }
 
-        let yaml = "node:\n  label: a\n  zone: default\nstorage:\n  wal_segment_size_mb: 64\n\
-                    max_record_size_mb: 420\n";
-        let error = CameoDbConfig::parse_config_content(yaml, "old.yaml")
-            .expect_err("a removed setting is refused in YAML")
+        let yaml = "node:\n  label: a\n  zone: default\nstorage:\n  wal_segment_size_mb: 64\n";
+        let config = CameoDbConfig::parse_config_content(yaml, "old.yaml").expect("in YAML too");
+        assert_eq!(config.node.label.as_deref(), Some("a"));
+        assert_eq!(config.ignored_settings.len(), 2);
+
+        let moved = format!("{yaml}max_record_size_mb: 420\n");
+        let error = CameoDbConfig::parse_config_content(&moved, "old.yaml")
+            .expect_err("the one that moved is refused")
             .to_string();
-        for named in [
-            "old.yaml",
-            "node.zone",
-            "storage.wal_segment_size_mb",
-            "max_record_size_mb = 420 under [limits]",
-        ] {
-            assert!(error.contains(named), "{named:?} not in {error}");
-        }
+        assert!(
+            error.contains("max_record_size_mb = 420 under [limits]"),
+            "{error}"
+        );
+        assert!(!error.contains("zone"), "{error}");
 
         // The same words where they are still settings, or are no settings at all.
         let kept = "[network.http]\nmax_concurrent_requests = 7\n\n[security.tenants.zone]\n";
         let config = CameoDbConfig::parse_config_content(kept, "new.toml").expect("still read");
         assert_eq!(config.network.http.max_concurrent_requests, 7);
+        assert_eq!(config.ignored_settings_report(), None);
+    }
+
+    /// The zone's flag and variable are ignored as its setting is, and the flag takes its value
+    /// with it.
+    #[test]
+    fn the_flag_and_variable_of_the_zone_are_ignored_and_named() {
+        for zone in [&["--node-zone", "a"][..], &["--node-zone=a"][..]] {
+            let args = zone.iter().chain(&["--http-port", "9123"]);
+            let cli = CliOverrides::parse(args.map(|arg| arg.to_string()))
+                .expect("the flag is read past")
+                .with_environment(&[("CAMEODB_NODE_ZONE", "a")]);
+            let config = CameoDbConfig::apply_overrides(CameoDbConfig::default(), &cli)
+                .expect("so is the variable");
+            assert_eq!(config.network.http.port, 9123);
+            assert_eq!(
+                config.ignored_settings,
+                [
+                    "--node-zone: no node places documents by zone",
+                    "CAMEODB_NODE_ZONE: no node places documents by zone"
+                ]
+            );
+        }
     }
 
     /// Every config file this repository ships, relative to `crates/server`.

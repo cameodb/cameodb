@@ -307,9 +307,10 @@ The old names are no longer read; move them and start again.
 
 #### The settings that are gone
 
-Eight more were accepted until 0.4.0 and never did anything. A file that sets one is refused in the same way, with
-every one it sets named at once: **delete their lines**, and the node runs as it did with them. The configuration
-that 0.3's packages installed sets the first five, so expect this when you upgrade a node whose file you edited.
+Eight more were accepted until 0.4.0 and never did anything. A file that sets one still starts the node, which runs as
+it did with it: the setting is ignored, and named with its reason when the node starts and by `cameodb check-config`,
+which does not fail for it. The configuration that 0.3's packages installed sets the first five. Delete their lines
+when you next edit the file.
 
 | Setting | What to know instead |
 |---|---|
@@ -322,7 +323,7 @@ that 0.3's packages installed sets the first five, so expect this when you upgra
 | `network.cluster.messaging.max_concurrent_requests` | `[search] max_concurrent_remote_searches` and `broadcast_fanout_limit` bound the requests to other nodes |
 | `network.cluster.messaging.connection_pool_size` | libp2p keeps the connections to the other nodes |
 
-This prints a file without them, for you to look at before it replaces the old one. It leaves a
+This prints a file without them, for you to look at before it replaces the old one, if you want them gone. It leaves a
 `max_concurrent_requests` alone, since `[network.http]` has one that is a setting:
 
 ```bash

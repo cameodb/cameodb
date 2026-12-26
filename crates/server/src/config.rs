@@ -132,6 +132,12 @@ pub struct CameoDbConfig {
     /// place; see `refuse_old_settings`.
     #[serde(default)]
     pub max_record_size_mb: Option<usize>,
+
+    /// What this node was given of [`REMOVED_SETTINGS`], each as `name: what to know instead`.
+    /// Read past, and named at startup and by `check-config`; see
+    /// [`Self::ignored_settings_report`].
+    #[serde(skip)]
+    pub ignored_settings: Vec<String>,
 }
 
 /// `[mcp]` — the MCP endpoint, how long a conversation with it lives, and how much an index may
@@ -1170,7 +1176,7 @@ impl CameoDbConfig {
     /// indistinguishable from an omitted one — it silently leaves the default in place. So
     /// every key that survived parsing without landing anywhere is reported.
     fn parse_config_content(content: &str, path: &str) -> Result<Self> {
-        let config: Self = if path.ends_with(".toml") {
+        let mut config: Self = if path.ends_with(".toml") {
             toml::from_str(content).with_context(|| "Failed to parse TOML configuration")?
         } else if path.ends_with(".yaml") || path.ends_with(".yml") {
             serde_saphyr::from_str(content).with_context(|| "Failed to parse YAML configuration")?
@@ -1181,24 +1187,33 @@ impl CameoDbConfig {
                 .with_context(|| "Failed to parse configuration (tried TOML and YAML)")?
         };
 
-        config.refuse_old_settings(content, path)?;
+        config.refuse_old_settings(path)?;
 
+        let removed = removed_settings(content);
         for key in unrecognized_keys(content) {
-            warn!("Ignoring unknown setting in {}: {}", path, key);
+            if !removed.iter().any(|(name, _)| *name == key) {
+                warn!("Ignoring unknown setting in {}: {}", path, key);
+            }
+        }
+        for (name, why) in removed {
+            warn!("Ignoring a setting that is gone in {path}: {name}: {why}");
+            config.ignored_settings.push(format!("{name}: {why}"));
         }
 
         Ok(config)
     }
 
     /// Refuse a file that still sets any of the four ceilings under the name it had before
-    /// `[limits]`, naming where each one went, or any of [`REMOVED_SETTINGS`].
+    /// `[limits]`, naming where each one went.
     ///
     /// The old names were read, with a warning, from 0.3.3 until 0.4.0. Refused rather than
     /// left to the unknown-key report, which is a line in the log and a node that starts: a
     /// memory limit or a record ceiling back at its default is not a node the operator
     /// configured, and the first sign of it would be the writes it refuses. All of them are
     /// named at once, so one edit fixes the file.
-    fn refuse_old_settings(&self, content: &str, path: &str) -> Result<()> {
+    ///
+    /// [`REMOVED_SETTINGS`] are not refused: the node runs without them as it did with them.
+    fn refuse_old_settings(&self, path: &str) -> Result<()> {
         let moved: Vec<String> = [
             (
                 "max_record_size_mb",
@@ -1226,32 +1241,31 @@ impl CameoDbConfig {
         .map(|(old, new, value)| format!("{old} is now {new} = {value} under [limits]"))
         .collect();
 
-        let mut message = String::new();
-        if !moved.is_empty() {
-            message.push_str(&format!(
-                " {}. The old names are no longer read; move them and start again.",
-                moved.join("; ")
-            ));
-        }
-        let removed: Vec<String> = removed_settings(content)
-            .into_iter()
-            .map(|(name, why)| format!("{name} ({why})"))
-            .collect();
-        if !removed.is_empty() {
-            message.push_str(&format!(
-                " No longer settings, and never did anything: {}. Delete their lines and start \
-                 again; the node runs as it did with them.",
-                removed.join("; ")
-            ));
-        }
-
-        if message.is_empty() {
+        if moved.is_empty() {
             return Ok(());
         }
         Err(ConfigError::OldSettings {
-            message: format!("{path}:{message}"),
+            message: format!(
+                "{path}: {}. The old names are no longer read; move them and start again.",
+                moved.join("; ")
+            ),
         }
         .into())
+    }
+
+    /// The settings this node was given that are gone, one a line, or `None` without any.
+    ///
+    /// For the console, where startup and `check-config` print it: the log has only errors by
+    /// default, and whoever set a disk threshold has to learn that the node does not watch the disk.
+    pub fn ignored_settings_report(&self) -> Option<String> {
+        if self.ignored_settings.is_empty() {
+            return None;
+        }
+        Some(format!(
+            "Ignored: settings that are gone, and never did anything. Their lines can be \
+             deleted.\n  - {}\n",
+            self.ignored_settings.join("\n  - ")
+        ))
     }
 
     /// Apply the environment and then the command line over `config`.
@@ -1260,14 +1274,12 @@ impl CameoDbConfig {
     /// setter, so a flag and its environment variable cannot disagree about what a value
     /// means. The command line is applied second and therefore wins.
     fn apply_overrides(mut config: Self, cli: &CliOverrides) -> Result<Self> {
-        if cli.env_var(REMOVED_ENV).is_some() {
-            return Err(ConfigError::OldSettings {
-                message: format!(
-                    "{REMOVED_ENV} is no longer read, and never did anything: no node places \
-                     documents by zone. Unset it and start again."
-                ),
-            }
-            .into());
+        let zone = [
+            (REMOVED_FLAG, cli.removed_flag),
+            (REMOVED_ENV, cli.env_var(REMOVED_ENV).is_some()),
+        ];
+        for (name, _) in zone.iter().filter(|(_, given)| *given) {
+            config.ignored_settings.push(format!("{name}: {NO_ZONES}"));
         }
 
         for entry in OVERRIDES {
