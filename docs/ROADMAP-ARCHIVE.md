@@ -10632,11 +10632,12 @@ Console, at `/console/`.
   commands that connect an agent or a script. It asks no admin route, so it reads the same with any
   key.
 - **The Console** has *Node* (load, memory, storage, shards, workers), *Agents* (texts and answers)
-  and *Studio* (its files). It opens for a key with `node-admin`; another is told so, and
+  and *WebUI* (the files Studio is made of). It opens for a key with `node-admin`; another is told so, and
   stays in the tab for Studio.
-- **Which of the two is of use to a key** is in the health answer it gets (`pages`), and Studio
-  links to the Console by that. A key that cannot manage the node sees no such link. The Console
-  has none to Studio.
+- **Which of the two is of use to a key** is in the health answer it gets (`pages`), and each links
+  to the other by that, at the bottom of its sidebar. A key that cannot manage the node sees no link
+  to the Console, and a node without Studio shows none to it. The link is the Console's only way to
+  Studio: index names there are plain text.
 - **The Console is always the compiled-in one.** A changed Studio cannot take it along, so it is
   where such a Studio is mended, and `/studio-builtin/` is not needed. `custom.css` styles Studio
   alone; the Console wears it only while it is typed.
