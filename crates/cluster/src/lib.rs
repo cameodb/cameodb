@@ -67,7 +67,7 @@ const VNODE_COUNT: usize = 256;
 /// Each node has a self-sovereign identity consisting of:
 /// - A UUID for global identification, derived from the node's libp2p `PeerId`
 ///   ([`NodeIdentity::from_peer_id_bytes`])
-/// - A human-readable 3-character Base36 name derived from the UUID
+/// - A human-readable Base36 name of 3 or 4 characters, derived from the UUID
 /// - 256 deterministic virtual node tokens for consistent hashing
 ///
 /// The identity can be persisted to disk and reloaded to maintain
@@ -80,7 +80,7 @@ const VNODE_COUNT: usize = 256;
 ///
 /// // Generate a new identity
 /// let identity = NodeIdentity::new();
-/// assert!(identity.name.len() >= 3); // Base36 names are at least 3 chars
+/// assert!(identity.name.len() >= 3); // 3 characters, or 4
 /// assert_eq!(identity.vnode_tokens.len(), 256);
 ///
 /// // Identity is deterministic from UUID
@@ -94,7 +94,7 @@ pub struct NodeIdentity {
     /// Unique identifier for this node: a UUID v5 of its libp2p `PeerId` on a running node, so
     /// the identity follows the keypair; random (v4) only from [`NodeIdentity::new`].
     pub uuid: Uuid,
-    /// Human-readable 3-character Base36 name derived from UUID
+    /// Human-readable Base36 name of 3 or 4 characters, derived from the UUID
     pub name: String,
     /// 256 deterministic hash tokens for consistent hashing ring
     pub vnode_tokens: Vec<u64>,
@@ -154,7 +154,7 @@ impl NodeIdentity {
     ///
     /// This generates:
     /// - A new random UUID (v4)
-    /// - A 3-character Base36 name derived from the first 2 bytes of the UUID
+    /// - A Base36 name of 3 or 4 characters, derived from the first 2 bytes of the UUID
     /// - 256 deterministic virtual node tokens using XXH3(uuid + index)
     ///
     /// # Examples
@@ -269,10 +269,11 @@ impl NodeIdentity {
     }
 }
 
-/// Converts a UUID to a human-readable 3-character Base36 string.
+/// Converts a UUID to a human-readable Base36 string of 3 or 4 characters.
 ///
 /// Takes the first 2 bytes of the UUID, converts to u16, then to Base36.
-/// The result is zero-padded to ensure exactly 3 characters.
+/// The result is zero-padded to at least 3 characters; from 46,656 (`1000`) on it has 4, as
+/// more than a quarter of the names do.
 ///
 /// # Examples
 ///

@@ -1875,7 +1875,7 @@ round-trip, so a probe flood cannot become mailbox pressure.
 {
   "status": "green",
   "node_id": "550e8400-e29b-41d4-a716-446655440000",
-  "node_name": "17R",
+  "node_name": "17R4",
   "node_label": "cameo-node-01",
   "pages": ["studio", "console"],
   "cluster_name": "cameodb-cluster",

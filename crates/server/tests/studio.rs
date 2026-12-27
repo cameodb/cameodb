@@ -288,7 +288,9 @@ async fn a_key_is_told_the_nodes_label_and_the_pages_it_can_use() {
         let told = node.health(Some(key)).await;
         assert_eq!(told["pages"], pages);
         assert_eq!(told["node_label"], json!("workbench"));
-        assert_eq!(told["node_name"].as_str().map(str::len), Some(3), "{told}");
+        // Two bytes in Base36: three characters, or four.
+        let name = told["node_name"].as_str().expect("a name");
+        assert!((3..=4).contains(&name.len()), "{told}");
     }
 }
 

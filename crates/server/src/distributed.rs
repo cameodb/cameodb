@@ -25,7 +25,7 @@ pub struct DistributedCluster {
     pub peer_nodes: HashMap<Uuid, NodeInfo>,
     /// Local node identity
     pub local_node_id: Uuid,
-    /// Local node name (3-char Base36)
+    /// Local node name (Base36, 3 or 4 characters)
     pub local_node_name: String,
     /// Handle to the running swarm runtime (if started)
     swarm_handle: Option<SwarmRuntimeHandle>,
@@ -47,7 +47,7 @@ pub struct DistributedCluster {
 pub struct NodeInfo {
     /// Unique node identifier
     pub node_id: Uuid,
-    /// Human-readable node name (3-char Base36)
+    /// Human-readable node name (Base36, 3 or 4 characters)
     pub node_name: Option<String>,
     /// Node's cluster address
     pub address: String,
