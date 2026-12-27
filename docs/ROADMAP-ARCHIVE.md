@@ -11477,4 +11477,30 @@ reaches the others on their second network alone. The first two and the last did
 
 Each note on a dropped clause was compared with all before it. They are made unique in one pass, and the first 100 are listed. 24 s is now 0.2 s; so is
 a list of 90,000 `min(…)` fields, which took 5.5. What a long query of clauses that do run costs is
-[AA55](../ROADMAP.md#aa55--a-limit-on-the-clauses-of-a-query).
+[AA55](#aa55--a-limit-on-the-clauses-of-a-query).
+
+### AA55 — A limit on the clauses of a query
+
+✅ **Done 2026-12-27**, `f621a96`.
+
+A query may be as long as a request, 128 MB by default, and tantivy keeps some 2 KB for each value, field and shard while it runs, whether or not the
+value is in the index: 1 MB of words over two default fields took 1.1 s and 2.7 GB on 4 shards, 1 MB of prefixes 3.0 s and 5.5 GB. `[search]
+max_query_clauses` (1,024, Lucene's default; `0` is no limit) refuses a longer query with `400`.
+
+- **What counts** is a value as the caller wrote it: a word, a phrase, a range, a regex. A group is none, and a bare word is one whatever the number of
+  default fields. An `IN` list is one, but not at a path of a json field or on a `trigram` field: there it is built as a clause for each element, and 1 MB
+  of it took 2.9 GB and 7.8 GB.
+- **Counted on the text**, in one pass before the grammar builds a tree of it, and again on the text the grammar is given: random texts found ones that the
+  lexer of the passes and the grammar cut differently, where a phrase of the one was a word a clause for the other. A query under 2 KB cannot hold 1,024 clauses
+  and is not counted.
+- **Measured:** 1,024 words over two default fields 16 ms, prefixes 22 ms, ranges 8 ms; 100,000 clauses are refused in 20 to 40 ms, and a set of 100,000 values takes
+  76 ms. What a regex and a long phrase still cost is [AA57](../ROADMAP.md#aa57--what-one-clause-may-still-cost).
+- **On a cluster** each node applies its own. With the limit on one of two nodes a search through the other answered from its own shards and named the refusal in `errors`,
+  and a delete by query was refused whole.
+
+### AA56 — What the grammar could not read was noted without a limit
+
+✅ **Done 2026-12-27**, `563eb34`.
+
+AA54 capped the notes on a query but for the grammar's own, one for each place it stumbled at, which were added behind the cap. 100 KB of empty groups, `() () …`,
+sent 33,000 of them from every shard and took 4.2 s; now 67 ms.
