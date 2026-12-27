@@ -1,6 +1,7 @@
-//! CameoDB Studio through the real binary (Z5): its files are served to anyone, what they show is
-//! not, a node told not to serve them has no such routes, and changed files are served in place of
-//! them until something says they should not be. Two nodes are in `mcp_texts.rs`.
+//! CameoDB Studio and the Console through the real binary (Z5, Z8): their files are served to anyone,
+//! what they show is not, a node told not to serve one of them has no such routes, and changed files
+//! are served in place of Studio's until something says they should not be. Two nodes are in
+//! `mcp_texts.rs`.
 
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -69,6 +70,15 @@ impl Node {
         let response = request.send().await.expect("request");
         let status = response.status().as_u16();
         (status, response.json().await.expect("JSON"))
+    }
+
+    async fn health(&self, key: Option<&str>) -> Value {
+        let mut request = http().get(format!("{}/_cluster/health", self.url));
+        if let Some(key) = key {
+            request = request.bearer_auth(key);
+        }
+        let response = request.send().await.expect("request");
+        response.json().await.expect("JSON")
     }
 
     /// `cameodb studio …` against this node, as an operator types it: what it printed, or the
@@ -142,26 +152,36 @@ fn header(response: &Response, name: header::HeaderName) -> &str {
 }
 
 #[tokio::test]
-async fn a_node_with_keys_serves_the_page_to_anyone_and_its_data_to_nobody() {
+async fn a_node_with_keys_serves_its_pages_to_anyone_and_its_data_to_nobody() {
     let dir = tempfile::tempdir().expect("tempdir");
     let (key, keys) = keygen(dir.path(), "reader");
     let node = Node::start(dir.path(), &format!("[security]\nenabled = true\n{keys}")).await;
 
-    // Both ways in lead to the page, by an address that holds behind a proxy's path.
-    for path in ["/", "/studio"] {
+    // Every way in leads to a page, by an address that holds behind a proxy's path.
+    for (path, to) in [
+        ("/", "studio/"),
+        ("/studio", "studio/"),
+        ("/console", "console/"),
+    ] {
         let response = node.get(path).await;
         assert_eq!(response.status(), 307, "{path}");
-        assert_eq!(header(&response, header::LOCATION), "studio/");
+        assert_eq!(header(&response, header::LOCATION), to);
     }
     for (path, kind, holds) in [
         ("/studio/", "text/html", "studio.js"),
         ("/studio/index.html", "text/html", "studio.js"),
+        ("/studio/ui.js", "text/javascript", "'use strict'"),
         ("/studio/studio.js", "text/javascript", "'use strict'"),
-        ("/studio/code.js", "text/javascript", "'use strict'"),
-        ("/studio/agents.js", "text/javascript", "'use strict'"),
-        ("/studio/files.js", "text/javascript", "'use strict'"),
-        ("/studio/studio.css", "text/css", "--accent"),
+        ("/studio/ui.css", "text/css", "--accent"),
+        ("/studio/studio.css", "text/css", ".record"),
         ("/studio/favicon.svg", "image/svg+xml", "<svg"),
+        ("/console/", "text/html", "console.js"),
+        ("/console/ui.js", "text/javascript", "'use strict'"),
+        ("/console/console.js", "text/javascript", "'use strict'"),
+        ("/console/code.js", "text/javascript", "'use strict'"),
+        ("/console/agents.js", "text/javascript", "'use strict'"),
+        ("/console/files.js", "text/javascript", "'use strict'"),
+        ("/console/console.css", "text/css", ".nside"),
     ] {
         let response = node.get(path).await;
         assert_eq!(response.status(), 200, "{path}");
@@ -186,8 +206,15 @@ async fn a_node_with_keys_serves_the_page_to_anyone_and_its_data_to_nobody() {
         .expect("request");
     assert_eq!(again.status(), 304);
 
-    assert_eq!(node.get("/studio/secrets.txt").await.status(), 404);
-    assert_eq!(node.get("/studio/..%2Fcameodb.toml").await.status(), 404);
+    for path in [
+        "/studio/secrets.txt",
+        "/studio/..%2Fcameodb.toml",
+        "/studio/console.js",
+        "/console/studio.js",
+        "/console/..%2Fcameodb.toml",
+    ] {
+        assert_eq!(node.get(path).await.status(), 404, "{path}");
+    }
 
     // What the page asks for is refused without the key, and answered with it.
     assert_eq!(node.get("/_indexes").await.status(), 401);
@@ -200,21 +227,69 @@ async fn a_node_with_keys_serves_the_page_to_anyone_and_its_data_to_nobody() {
     assert_eq!(listed.status(), 200);
 }
 
+/// Each page is switched off by itself, `/` leads to the one there is, and the node says which
+/// those are.
 #[tokio::test]
-async fn a_node_told_not_to_serve_studio_has_no_such_routes() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let node = Node::start(dir.path(), "[studio]\nenabled = false\n").await;
-    for path in [
-        "/",
-        "/studio",
-        "/studio/",
-        "/studio/studio.js",
-        "/studio-builtin/",
-        "/_studio/files",
+async fn a_node_told_not_to_serve_a_page_has_no_such_routes() {
+    let studio = ["/studio", "/studio/", "/studio/studio.js", "/_studio/files"];
+    let console = ["/console", "/console/", "/console/console.js"];
+    for (config, off, home, pages) in [
+        (
+            "[studio]\nenabled = false\n",
+            &studio[..],
+            Some("console/"),
+            json!(["console"]),
+        ),
+        (
+            "[console]\nenabled = false\n",
+            &console[..],
+            Some("studio/"),
+            json!(["studio"]),
+        ),
+        (
+            "[studio]\nenabled = false\n[console]\nenabled = false\n",
+            &[&studio[..], &console[..]].concat(),
+            None,
+            Value::Null,
+        ),
     ] {
-        assert_eq!(node.get(path).await.status(), 404, "{path}");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let node = Node::start(dir.path(), config).await;
+        for path in studio.iter().chain(&console) {
+            let status = node.get(path).await.status().as_u16();
+            assert_eq!(status == 404, off.contains(path), "{path}: {config}");
+        }
+        let root = node.get("/").await;
+        match home {
+            Some(to) => assert_eq!(header(&root, header::LOCATION), to, "{config}"),
+            None => assert_eq!(root.status(), 404),
+        }
+        assert_eq!(node.health(None).await["pages"], pages, "{config}");
+        assert_eq!(node.get("/_indexes").await.status(), 200);
     }
-    assert_eq!(node.get("/_indexes").await.status(), 200);
+}
+
+/// Who asks decides which pages they are told of: the Console is of use to a key that may manage the
+/// node. The node goes by its label, which nobody without a key is told.
+#[tokio::test]
+async fn a_key_is_told_the_nodes_label_and_the_pages_it_can_use() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (admin, admins) = keygen(dir.path(), "admin");
+    let (reader, readers) = keygen(dir.path(), "reader");
+    let config =
+        format!("[node]\nlabel = \" workbench \"\n[security]\nenabled = true\n{admins}{readers}");
+    let node = Node::start(dir.path(), &config).await;
+    let nobody = node.health(None).await;
+    assert_eq!(nobody, json!({"status": nobody["status"]}));
+    for (key, pages) in [
+        (&admin, json!(["studio", "console"])),
+        (&reader, json!(["studio"])),
+    ] {
+        let told = node.health(Some(key)).await;
+        assert_eq!(told["pages"], pages);
+        assert_eq!(told["node_label"], json!("workbench"));
+        assert_eq!(told["node_name"].as_str().map(str::len), Some(3), "{told}");
+    }
 }
 
 /// A folder pulled, changed and pushed is what the node serves; what it came with stays in reach,
@@ -227,7 +302,7 @@ async fn changed_files_are_served_in_place_of_the_nodes_own() {
     let look = folder.to_str().expect("UTF-8");
     let (page, script) = (
         node.text("/studio/").await,
-        node.text("/studio/studio.js").await,
+        node.text("/studio/ui.js").await,
     );
 
     let said = node.studio(None, &["pull", look]).expect("pull");
@@ -248,10 +323,10 @@ async fn changed_files_are_served_in_place_of_the_nodes_own() {
     let font = [0x77, 0x4f, 0x46, 0x32, 0x00, 0xff, 0xfe];
     let mine = script.replacen("'use strict'", "'use strict'; /* ours */", 1);
     std::fs::write(folder.join("custom.css"), "body { --mine: 1; }\n").unwrap();
-    std::fs::write(folder.join("studio.js"), &mine).unwrap();
+    std::fs::write(folder.join("ui.js"), &mine).unwrap();
     std::fs::write(folder.join("ours.woff2"), font).unwrap();
     std::fs::write(folder.join(".DS_Store"), "x").unwrap();
-    let tag = header(&node.get("/studio/studio.js").await, header::ETAG).to_string();
+    let tag = header(&node.get("/studio/ui.js").await, header::ETAG).to_string();
     let pushed = node.studio_json(None, &["push", look]);
     assert_eq!(
         (&pushed["revision"], &pushed["served"], &pushed["warnings"]),
@@ -265,11 +340,11 @@ async fn changed_files_are_served_in_place_of_the_nodes_own() {
             .map(|file| file["name"].as_str().unwrap().to_string())
             .collect()
     };
-    assert_eq!(changed(&pushed), ["custom.css", "ours.woff2", "studio.js"]);
+    assert_eq!(changed(&pushed), ["custom.css", "ours.woff2", "ui.js"]);
 
     // To anyone, under the same policy, and new to a browser that has the old one.
     let served = http()
-        .get(format!("{}/studio/studio.js", node.url))
+        .get(format!("{}/studio/ui.js", node.url))
         .header(header::IF_NONE_MATCH, tag)
         .send()
         .await
@@ -282,18 +357,19 @@ async fn changed_files_are_served_in_place_of_the_nodes_own() {
     assert_eq!(served.bytes().await.unwrap(), &font[..]);
     assert_eq!(node.text("/studio/").await, page);
 
-    // The way back in when a change broke the page.
-    assert_eq!(node.get("/studio-builtin").await.status(), 307);
-    assert_eq!(node.text("/studio-builtin/").await, page);
-    assert_eq!(node.text("/studio-builtin/studio.js").await, script);
-    assert_eq!(node.get("/studio-builtin/ours.woff2").await.status(), 404);
+    // The way back in when a change broke Studio: the Console loads none of them, not even in place
+    // of a file the two share.
+    assert_eq!(node.text("/console/ui.js").await, script);
+    for path in ["/console/ours.woff2", "/console/custom.css"] {
+        assert_eq!(node.get(path).await.status(), 404, "{path}");
+    }
 
     // A folder that is behind, and one that never saw the node's files, replace nothing.
     let (status, _) = node
         .put_files(json!({"files": {"custom.css": "b {}"}}))
         .await;
     assert_eq!(status, 200);
-    assert_eq!(node.text("/studio/studio.js").await, script);
+    assert_eq!(node.text("/studio/ui.js").await, script);
     std::fs::write(folder.join("custom.css"), "i {}").unwrap();
     let refused = node.studio(None, &["push", look]).expect_err("behind");
     assert!(refused.contains("412"), "{refused}");
@@ -336,19 +412,19 @@ async fn changed_files_are_served_in_place_of_the_nodes_own() {
     }
 
     node.studio_json(None, &["restore", "--revision", "1", "--if-match", "2"]);
-    assert_eq!(node.text("/studio/studio.js").await, mine);
+    assert_eq!(node.text("/studio/ui.js").await, mine);
     // After a restart as before it.
     drop(node);
     let node = Node::start(dir.path(), "").await;
-    assert_eq!(node.text("/studio/studio.js").await, mine);
+    assert_eq!(node.text("/studio/ui.js").await, mine);
     let reset = node.studio_json(None, &["reset"]);
     assert_eq!(changed(&reset), [""; 0]);
-    assert_eq!(node.text("/studio/studio.js").await, script);
+    assert_eq!(node.text("/studio/ui.js").await, script);
     assert_eq!(node.get("/studio/ours.woff2").await.status(), 404);
     let kept: Vec<_> = reset["history"].as_array().unwrap().iter().collect();
     assert_eq!(
         kept[0]["files"],
-        json!(["custom.css", "ours.woff2", "studio.js"])
+        json!(["custom.css", "ours.woff2", "ui.js"])
     );
 }
 

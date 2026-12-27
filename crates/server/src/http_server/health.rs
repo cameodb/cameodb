@@ -155,6 +155,7 @@ fn health_actor_budget(request_timeout: Duration) -> Duration {
 
 use crate::authz::Authz;
 use crate::cluster_coordinator::GetStatus;
+use crate::config::Pages;
 use crate::distributed::NodeNotReady;
 use crate::http_server::error::AppError;
 use crate::node::ClientOp;
@@ -171,6 +172,14 @@ pub struct HealthResponse {
     pub status: String,
     pub node_id: String,
     pub node_name: String,
+    /// What `[node] label` calls the node. Absent where that is empty.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub node_label: Option<String>,
+    /// The web pages this node serves that are of use to the caller: `studio`, and `console` to a
+    /// key that may manage the node. Each page links to the other by it, and the Console knows
+    /// from it which key to turn away. Absent when there is none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pages: Vec<String>,
 
     // Cluster-wide status
     pub cluster_name: Option<String>,
@@ -381,6 +390,9 @@ pub(super) async fn health_handler(
     // of the process and the shard count is a lock-free snapshot, so neither needs a queue.
     let node_id = state.node_id.to_string();
     let node_name = state.node_name.clone();
+    let manages = authz
+        .as_ref()
+        .is_some_and(|Extension(authz)| authz.manages_the_node());
     let shard_count = state.router.live_shard_count();
 
     // Served from the last count rather than counted here — see `IndexCounts`. Only the first
@@ -422,6 +434,8 @@ pub(super) async fn health_handler(
         status,
         node_id,
         node_name,
+        node_label: state.node_label.clone(),
+        pages: pages_for(state.pages, manages),
         cluster_name: cluster_status.as_ref().map(|s| s.cluster_name.clone()),
         cluster_enabled: cluster_status.as_ref().map(|s| s.cluster_enabled),
         total_nodes: cluster_status.as_ref().map(|s| s.total_nodes),
@@ -451,6 +465,18 @@ pub(super) async fn health_handler(
     };
 
     Ok(Json(response).into_response())
+}
+
+/// Those of `served` that are of use to a caller who does or does not manage the node.
+fn pages_for(served: Pages, manages: bool) -> Vec<String> {
+    [
+        ("studio", served.studio),
+        ("console", served.console && manages),
+    ]
+    .into_iter()
+    .filter(|(_, usable)| *usable)
+    .map(|(page, _)| page.to_string())
+    .collect()
 }
 
 /// Fold "this body is incomplete" into the reported status.
@@ -489,8 +515,8 @@ fn worst_status(
 #[cfg(test)]
 mod tests {
     use super::{
-        HEALTH_ACTOR_BUDGET_MAX, HEALTH_ACTOR_BUDGET_MIN, IndexCounts, IndexCountsReading,
-        count_indexes, degrade_status, health_actor_budget, worst_status,
+        HEALTH_ACTOR_BUDGET_MAX, HEALTH_ACTOR_BUDGET_MIN, IndexCounts, IndexCountsReading, Pages,
+        count_indexes, degrade_status, health_actor_budget, pages_for, worst_status,
     };
     use std::time::Duration;
     use tokio::time::Instant;
@@ -592,6 +618,16 @@ mod tests {
         assert_eq!(worst_status("green".to_string(), 1, false), "red");
         assert_eq!(worst_status("yellow".to_string(), 2, false), "red");
         assert_eq!(worst_status("red".to_string(), 1, false), "red");
+    }
+
+    #[test]
+    fn a_key_is_told_of_the_pages_it_can_use() {
+        let pages = |studio, console, manages| pages_for(Pages { studio, console }, manages);
+        assert_eq!(pages(true, true, true), ["studio", "console"]);
+        assert_eq!(pages(true, true, false), ["studio"]);
+        assert_eq!(pages(true, false, true), ["studio"]);
+        assert_eq!(pages(false, true, true), ["console"]);
+        assert!(pages(false, true, false).is_empty());
     }
 
     #[test]

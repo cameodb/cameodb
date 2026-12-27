@@ -618,7 +618,8 @@ pub enum ClientCommand {
 
     /// The files of CameoDB Studio, the workbench the node serves at /studio/: taken into a
     /// folder, changed there, and served on every node in place of the ones it came with, with
-    /// no build and no restart. Those stay reachable at /studio-builtin/. Needs an admin key.
+    /// no build and no restart. The Console at /console/ loads none of them, so a Studio that no
+    /// longer works can be mended there. Needs an admin key.
     Studio {
         #[command(subcommand)]
         subcommand: StudioCommand,

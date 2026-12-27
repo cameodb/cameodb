@@ -376,14 +376,17 @@ async fn run(args: Vec<String>) -> Result<()> {
         } else {
             println!("MCP: disabled, /mcp is not mounted");
         }
-        println!(
-            "Studio: {}",
-            if cameodb_config.studio_enabled() {
-                "served at /studio/"
+        let pages = cameodb_config.pages();
+        for (page, path, served) in [
+            ("Studio", "/studio/", pages.studio),
+            ("Console", "/console/", pages.console),
+        ] {
+            if served {
+                println!("{page}: served at {path}");
             } else {
-                "not served"
+                println!("{page}: not served");
             }
-        );
+        }
         // Outside the branch: they hold for every schema declared, whether /mcp is mounted or not.
         println!(
             "Descriptions: index up to {} characters, field up to {}",
@@ -750,8 +753,12 @@ async fn run(args: Vec<String>) -> Result<()> {
         orchestrator.identity().name,
         orchestrator.identity().uuid
     );
-    if let Some(label) = cameodb_config.node.label.as_deref() {
-        println!("Node label: {}", label);
+    let node_label = cameodb_config.node.label.as_deref().map(str::trim);
+    let node_label = node_label
+        .filter(|label| !label.is_empty())
+        .map(str::to_string);
+    if let Some(label) = &node_label {
+        println!("Node label: {label}");
     }
     println!("Active shards: {}", orchestrator.shard_count());
 
@@ -875,6 +882,8 @@ async fn run(args: Vec<String>) -> Result<()> {
         index_counts: Default::default(),
         node_id,
         node_name,
+        node_label,
+        pages: cameodb_config.pages(),
         router: router_actor,
         coordinator: coordinator_actor.clone(),
         stream_batch_size: cameodb_config.search.stream_batch_size,
@@ -923,7 +932,6 @@ async fn run(args: Vec<String>) -> Result<()> {
             request_timeout_secs: cameodb_config.effective_request_timeout_secs(),
             admin_enabled: cameodb_config.network.http.admin_enabled,
             mcp: &cameodb_config.mcp,
-            studio_enabled: cameodb_config.studio_enabled(),
         },
     );
 
@@ -1061,7 +1069,8 @@ async fn run(args: Vec<String>) -> Result<()> {
         println!("  (MCP is disabled, /mcp is not mounted)");
     }
 
-    if cameodb_config.studio_enabled() {
+    let pages = cameodb_config.pages();
+    if pages.studio {
         println!("  GET  /studio/ - CameoDB Studio: open {protocol}://{bind_address}/studio/");
         if let Some(changed) = system_store.changed_studio().as_ref() {
             let files: Vec<&str> = changed.names().collect();
@@ -1076,6 +1085,11 @@ async fn run(args: Vec<String>) -> Result<()> {
         }
     } else {
         println!("  (Studio is not served)");
+    }
+    if pages.console {
+        println!("  GET  /console/ - CameoDB Console: open {protocol}://{bind_address}/console/");
+    } else {
+        println!("  (The Console is not served)");
     }
 
     println!();

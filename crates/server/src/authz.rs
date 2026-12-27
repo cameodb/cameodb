@@ -183,17 +183,17 @@ const ROUTES: &[RouteRule] = &[
     rule("POST",   "/mcp/sse",                          Access::Mcp),
     rule("POST",   "/mcp/messages",                     Access::Mcp),
 
-    // Studio's files, the same on every node. Mounted only when Studio is on. Public because a
-    // browser opens a page before anyone can give it a key; everything the page then asks for is
-    // asked of the routes above, with the key its user pastes.
+    // The files of Studio and of the Console, the same on every node. Each mounted only when it is
+    // on. Public because a browser opens a page before anyone can give it a key; everything the
+    // page then asks for is asked of the routes above, with the key its user pastes.
     rule("GET",    "/",                                 Access::Public),
     rule("GET",    "/studio",                           Access::Public),
     rule("GET",    "/studio/",                          Access::Public),
     rule("GET",    "/studio/{file}",                    Access::Public),
-    rule("GET",    "/studio-builtin",                   Access::Public),
-    rule("GET",    "/studio-builtin/",                  Access::Public),
-    rule("GET",    "/studio-builtin/{file}",            Access::Public),
-    // Changing them is a node-admin's: a script put there runs in the browser of everyone who
+    rule("GET",    "/console",                          Access::Public),
+    rule("GET",    "/console/",                         Access::Public),
+    rule("GET",    "/console/{file}",                   Access::Public),
+    // Changing Studio's is a node-admin's: a script put there runs in the browser of everyone who
     // opens Studio, with the key they paste.
     rule("GET",    "/_studio/files",                    Access::Needs(Capability::NodeAdmin)),
     rule("PUT",    "/_studio/files",                    Access::Needs(Capability::NodeAdmin)),
@@ -301,6 +301,15 @@ impl Authz {
     /// The question handlers actually ask: "may this response say more than the minimum?"
     pub fn is_identified(&self) -> bool {
         !matches!(self, Authz::Anonymous)
+    }
+
+    /// Whether the caller may manage the node, as the Console does.
+    pub fn manages_the_node(&self) -> bool {
+        match self {
+            Authz::Disabled => true,
+            Authz::Anonymous => false,
+            Authz::Key(entry) => entry.has(Capability::NodeAdmin),
+        }
     }
 
     /// The `key_id` to attribute an action to, if there is one.

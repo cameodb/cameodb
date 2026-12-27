@@ -1,21 +1,17 @@
-// The Studio page: the files this page is made of, and those an admin changed (`/_studio/files`).
+// The Studio page: the files Studio is made of, and those an admin changed (`/_studio/files`).
 // `custom.css` is edited here; the others are pulled into a folder and pushed, with `cameodb studio`.
+// None of them is loaded by the Console, so what is changed badly is mended here.
 'use strict';
 
 const CUSTOM = 'custom.css';
-// At `/studio-builtin/` the files are the node's own whatever was changed, and what is typed or
-// saved is not put on: this is where a change that broke the page is mended.
-const BUILT_IN = new URL('.', location.href.split('#')[0]).pathname.endsWith('/studio-builtin/');
 const PICTURE = /\.(png|ico)$/;
 // Of a file that is not text, `content` is an object.
 const isText = f => typeof f?.content === 'string';
 const noLastBreak = s => s.replace(/\n$/, '');
 
-const studio = {
+const files = {
   seq: 0, busy: false, refused: null, data: null, own: null, name: '', mode: 'edit',
   draft: null,             // `custom.css` as typed and not saved
-  ran: null,               // the changed files this window was loaded with, as far as it can tell
-  on: null,                // the `custom.css` this window was last given
   said: null, sheet: null,
 
   // ---------- reading
@@ -30,12 +26,11 @@ const studio = {
       this.own = own.ok ? { fingerprint: own.data.fingerprint, files: new Map(own.data.files.map(f => [f.name, f])) } : null;
     }
     if (this.draft === this.saved()) this.draft = null;
-    this.ran ??= this.running();
     this.preview();
     this.count();
     return true;
   },
-  // For the sidebar, once a key is known to be an admin's or none is asked for.
+  // For the sidebar, before the page is opened.
   async peek() {
     if (this.data || this.refused) return;
     const r = await api('GET', '/_studio/files');
@@ -43,7 +38,7 @@ const studio = {
   },
   forget() { this.leave(); this.data = this.refused = this.said = null; this.count(); },
   drop() { this.draft = null; this.preview(); this.count(); },
-  leave() { this.seq++; },
+  leave() { this.seq++; this.preview(); },
   unsaved() { return this.draft == null ? 0 : 1; },
   count() {
     const n = this.data?.files.filter(f => f.changed).length || 0, off = this.data?.served === false;
@@ -52,16 +47,14 @@ const studio = {
   },
   file(name) { return this.data.files.find(f => f.name === name); },
   saved() { return this.file(CUSTOM)?.content ?? ''; },
-  // All but `custom.css`, which is put on without a reload.
-  running() { return toJson(this.data.served ? this.data.files.filter(f => f.changed && f.name !== CUSTOM).map(f => [f.name, f.content]) : []); },
   editing() { return this.name === CUSTOM && this.data.served !== false; },
 
   // ---------- the page
   async show() {
-    document.title = 'Studio · CameoDB Studio';
+    title('Studio');
     if (S.rendered !== 'studio') {
       this.leave(); S.rendered = 'studio'; this.said = null; this.name = '';
-      $('#main').innerHTML = `<div class="page"><header class="nh"><h1>Studio</h1>${BUILT_IN ? '<span class="ed">built-in</span>' : ''}<span class="small id">The files this page is made of. ${clustered() ? 'Every' : 'The'} node serves a changed one in place of the one it came with</span><span class="small num" id="f-flash" role="status"></span></header>
+      $('#main').innerHTML = `<div class="page"><header class="nh"><h1>Studio</h1><span class="small id">The files Studio is made of. ${clustered() ? 'Every' : 'The'} node serves a changed one in place of the one it came with</span><span class="small num" id="f-flash" role="status"></span></header>
         <div id="f-state"><div class="empty">Loading…</div></div></div>`;
       const seq = ++this.seq, ok = await this.load();
       if (seq !== this.seq) return;
@@ -72,7 +65,7 @@ const studio = {
           <div class="et"><button id="f-m-edit" data-act="f-mode" data-m="edit"></button><button id="f-m-diff" data-act="f-mode" data-m="diff"></button><span class="small num" id="f-lines"></span></div>
           <div class="onote" id="f-note"></div>
           <div class="src nums" id="f-src"><pre class="hl" id="f-code" aria-hidden="true"></pre><textarea class="ta" id="f-text" spellcheck="false" aria-label="${CUSTOM}"></textarea></div><pre class="whole hl" id="f-whole" tabindex="0"></pre><div class="df" id="f-diff" tabindex="0" aria-label="Comparison"></div>
-          <div class="said" id="f-said"></div><div class="ef" id="f-foot"><span class="small num grow" id="f-size"></span><span class="small">${BUILT_IN ? 'Not shown here: this is the built-in Studio' : 'Shown in this window as you type, and to everyone once saved'}</span></div></section></div>
+          <div class="said" id="f-said"></div><div class="ef" id="f-foot"><span class="small num grow" id="f-size"></span><span class="small">Shown in this window as you type, and in everyone's Studio once saved</span></div></section></div>
         <div class="card connect" id="f-cmds"></div>`);
       $('#f-text').addEventListener('input', () => this.typed());
       editorKeys($('#f-text'), true);
@@ -84,7 +77,7 @@ const studio = {
     for (const id of ['#f-src', '#f-whole', '#f-diff']) $(id).scrollTop = 0;
   },
   explain() {
-    const r = this.refused, [title, say] = r.status === 403 ? ['This page needs an admin key', 'The key you gave may not change what Studio is made of.'] : ['The node did not answer', esc(errorOf(r))];
+    const r = this.refused, [title, say] = r.status === 404 ? ['Studio is off on this node', 'It is turned on by <span class="mono">[studio] enabled = true</span> in its configuration.'] : ['The node did not answer', esc(errorOf(r))];
     $('#f-state').innerHTML = `<div class="empty"><b>${title}</b>${say}</div>`;
   },
 
@@ -95,21 +88,13 @@ const studio = {
     this.said = null; $('#f-flash').textContent = '';
     this.preview(); this.sync();
   },
-  // What was typed is put on in this window alone, in place of the one that is served.
+  // What is typed is put on in this window while the page is open: the two share their colours and
+  // most of their shapes. What is saved is Studio's alone.
   preview() {
-    const link = $('link[href^="custom.css"]');
-    if (BUILT_IN || !link) return;
-    link.disabled = this.draft != null;
-    if (this.draft != null) {
-      this.sheet ??= new CSSStyleSheet(); this.sheet.replaceSync(this.draft);
-      document.adoptedStyleSheets = [this.sheet];
-      return;
-    }
-    const now = !this.data ? this.on : this.data.served ? this.saved() : '';
-    if (now === this.on) { document.adoptedStyleSheets = []; return; }
-    // Saved here or by somebody else. What was typed stays on until it is there.
-    link.onload = () => { if (this.draft == null) document.adoptedStyleSheets = []; };
-    link.href = `${CUSTOM}?${this.data.revision}`; this.on = now;
+    if (this.draft == null || S.route.page !== 'studio') { document.adoptedStyleSheets = []; return; }
+    this.sheet ??= new CSSStyleSheet({ baseURL: new URL('studio/', BASE).href });
+    this.sheet.replaceSync(this.draft);
+    document.adoptedStyleSheets = [this.sheet];
   },
   // All the changed files with `custom.css` as typed. Without a rule in it, it is the node's own.
   asTyped() {
@@ -156,9 +141,8 @@ const studio = {
     // The client takes a path of the node's own for a folder only with its last slash.
     const to = BASE.pathname === '/' ? NODE : BASE.href;
     const key = auth.key ? ', with an admin key in CAMEODB_API_KEY' : '', upgraded = d.why_not === 'upgraded';
-    const cmd = (label, text) => `<div><div class="small">${label}</div><div class="code"><code>${esc(text)}</code><button class="btn" data-act="copy-text" data-text="${esc(text)}">Copy</button></div></div>`;
-    put($('#f-cmds'), cmd(upgraded ? `Take this version's files${key}` : `Take the files into a folder, and change them there${key}`, `cameodb studio pull ${upgraded ? 'new --built-in' : 'look'} -c ${to}`)
-      + cmd(upgraded ? 'Put your changes into them, then send them' : `Send the folder back${clustered() ? ', to every node' : ''}`, `cameodb studio push ${upgraded ? 'new' : 'look'} -c ${to}`));
+    put($('#f-cmds'), commandHtml(upgraded ? `Take this version's files${key}` : `Take the files into a folder, and change them there${key}`, `cameodb studio pull ${upgraded ? 'new --built-in' : 'look'} -c ${to}`)
+      + commandHtml(upgraded ? 'Put your changes into them, then send them' : `Send the folder back${clustered() ? ', to every node' : ''}`, `cameodb studio push ${upgraded ? 'new' : 'look'} -c ${to}`));
     this.count();
   },
   drawState(changed, off, stop, wait) {
@@ -166,7 +150,6 @@ const studio = {
     // As the node counts them: what is not text is kept in base64.
     const size = changed.reduce((s, f) => s + (isText(f) ? f.bytes : Math.ceil(f.bytes / 3) * 4), 0);
     const meta = [`Revision ${d.revision}`, signed(d), n && `${fmtBytes(size)} of ${fmtBytes(d.max_bytes)}`].filter(Boolean).map(esc).join(' · ');
-    const other = `<a class="btn" href="${esc(new URL(BUILT_IN ? 'studio/#/studio' : 'studio-builtin/#/studio', BASE).href)}">Open the ${BUILT_IN ? 'served' : 'built-in'} Studio</a>`;
     const reset = `<button class="btn" data-act="f-reset" ${stop} title="${wait}">Reset to built-in</button>`;
     const accept = `<button class="btn" data-act="f-accept" ${stop} title="${wait}">Serve ${them} as ${n === 1 ? 'it is' : 'they are'}</button>`;
     const kept = `${plural(n, 'changed file')} ${are} kept and not served`;
@@ -175,11 +158,9 @@ const studio = {
       made_without_key: [`${kept}: ${n === 1 ? 'it was' : 'they were'} made without a key.`, `This node asks for keys now, and a script in ${them} would run with the key of everyone who opens Studio. Look at ${them}, and serve ${them} if ${n === 1 ? 'it is' : 'they are'} yours.`],
       problem: [`${kept}: this version of the node cannot serve ${them}.`, esc(d.problem || '')],
     }[d.why_not];
-    const stale = !BUILT_IN && this.ran != null && this.running() !== this.ran;
-    put($('#f-state'), (off ? `<div class="alert"><div class="grow"><b>${why?.[0] ?? `${kept}.`}</b> ${why?.[1] ?? esc(d.problem || '')}<div class="small num">${meta}</div></div>${d.why_not === 'problem' ? '' : accept}${reset}${BUILT_IN ? other : ''}</div>`
-      : n ? `<div class="card state"><span class="dot green"></span><b>${plural(n, 'changed file')} ${are} served</b><span class="small num grow">${meta}</span>${other}${reset}</div>`
-        : `<div class="card state"><span class="dot"></span><b>Nothing is changed</b><span class="small grow">A change of looks goes in ${CUSTOM}, which is loaded last and stays through upgrades.</span>${BUILT_IN ? other : ''}</div>`)
-      + (stale ? '<div class="alert"><div class="grow"><b>This window still runs the files from before.</b> Reload it to run the ones served now.</div><button class="btn" data-act="f-reload">Reload</button></div>' : ''));
+    put($('#f-state'), (off ? `<div class="alert"><div class="grow"><b>${why?.[0] ?? `${kept}.`}</b> ${why?.[1] ?? esc(d.problem || '')}<div class="small num">${meta}</div></div>${d.why_not === 'problem' ? '' : accept}${reset}</div>`
+      : n ? `<div class="card state"><span class="dot green"></span><b>${plural(n, 'changed file')} ${are} served</b><span class="small num grow">${meta}</span>${reset}</div>`
+        : `<div class="card state"><span class="dot"></span><b>Nothing is changed</b><span class="small grow">A change of looks goes in ${CUSTOM}, which is loaded last and stays through upgrades.</span></div>`));
   },
   drawFile(off, dirty) {
     const f = this.file(this.name), edits = this.editing(), custom = this.name === CUSTOM, own = this.own?.files.get(f.name), mine = edits && dirty;
@@ -203,10 +184,9 @@ const studio = {
     $('#f-whole').classList.toggle('hidden', edits || diff); $('#f-diff').classList.toggle('hidden', !diff);
     if (diff) put($('#f-diff'), compareHtml(noLastBreak(base), noLastBreak(text), { around: 3, kind: kindOf(f.name) }));
     if (!edits && !diff) {
-      const where = f.changed ? 'studio' : 'studio-builtin';
       $('#f-whole').classList.toggle('nums', isText(f));
       if (isText(f)) showCode($('#f-whole'), noLastBreak(f.content), kindOf(f.name));
-      else put($('#f-whole'), PICTURE.test(f.name) && !(f.changed && off) ? `<img alt="${esc(f.name)}" src="${esc(new URL(`${where}/${enc(f.name)}?${this.data.revision}`, BASE).href)}">` : '<span class="small">Not text, so it is not shown here.</span>');
+      else put($('#f-whole'), PICTURE.test(f.name) && !(f.changed && off) ? `<img alt="${esc(f.name)}" src="${esc(new URL(`studio/${enc(f.name)}?${this.data.revision}`, BASE).href)}">` : '<span class="small">Not text, so it is not shown here.</span>');
     }
     $('#f-foot').classList.toggle('hidden', !edits);
     if (edits) $('#f-size').textContent = fmtBytes(bytesOf(mine ? this.draft : f.content));
@@ -217,17 +197,16 @@ const studio = {
 
 Object.assign(ACTS, {
   'f-pick': el => go({ page: 'studio', file: el.dataset.name }),
-  'f-mode': el => { studio.mode = el.dataset.m; studio.sync(); },
-  'f-save': () => studio.change('PUT', studio.asTyped(), true),
-  'f-discard': () => { studio.draft = null; studio.said = null; $('#f-text').value = studio.saved(); studio.preview(); studio.sync(); },
-  'f-restore': el => studio.change('PUT', { restore: Number(el.dataset.r) }),
-  'f-accept': () => studio.change('PUT', { accept: true }),
-  'f-reset': () => studio.change('DELETE'),
-  'f-reload': () => location.reload(),
+  'f-mode': el => { files.mode = el.dataset.m; files.sync(); },
+  'f-save': () => files.change('PUT', files.asTyped(), true),
+  'f-discard': () => { files.draft = null; files.said = null; $('#f-text').value = files.saved(); files.preview(); files.sync(); },
+  'f-restore': el => files.change('PUT', { restore: Number(el.dataset.r) }),
+  'f-accept': () => files.change('PUT', { accept: true }),
+  'f-reset': () => files.change('DELETE'),
 });
 document.addEventListener('keydown', e => {
   if (!(e.metaKey || e.ctrlKey) || e.key !== 's' || S.route.page !== 'studio') return;
   e.preventDefault();
   $('#f-save')?.click();
 });
-window.addEventListener('beforeunload', e => { if (studio.unsaved()) e.preventDefault(); });
+window.addEventListener('beforeunload', e => { if (files.unsaved()) e.preventDefault(); });

@@ -52,15 +52,15 @@ impl DoorClass {
 /// and so is not refused for the backlog.
 ///
 /// Two kinds. What an overload is read on: `/_admin/*` holds the queue depth and the count of
-/// refusals, and Studio is the page that shows them, its files costing no worker anything. And what
-/// ends one: a key, a tenant or a group is suspended or limited under `/_keys`, `/_tenants` and
+/// refusals, and the Console is the page that shows them, Studio the one beside it; their files
+/// cost no worker anything. And what ends one: a key, a tenant or a group is suspended or limited under `/_keys`, `/_tenants` and
 /// `/_groups`. Refused with the rest, the caller flooding the node could not be stopped until its
 /// flood was over.
 pub(crate) fn is_for_the_operator(path: &str) -> bool {
     let first = path.trim_start_matches('/').split('/').next();
     matches!(
         first,
-        Some("_admin" | "_keys" | "_tenants" | "_groups" | "studio" | "studio-builtin")
+        Some("_admin" | "_keys" | "_tenants" | "_groups" | "studio" | "console")
     )
 }
 
@@ -351,7 +351,8 @@ mod tests {
     fn what_ends_an_overload_passes_the_backlog() {
         for path in [
             "/_admin/workers",
-            "/studio/app.js",
+            "/studio/studio.js",
+            "/console/",
             "/_keys",
             "/_keys/ab12",
             "/_tenants/acme/keys/ab12",

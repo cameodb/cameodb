@@ -124,6 +124,10 @@ pub struct CameoDbConfig {
     #[serde(default)]
     pub studio: StudioConfig,
 
+    /// The page the node is managed on: `[console]`.
+    #[serde(default)]
+    pub console: ConsoleConfig,
+
     /// Where the node's log goes besides standard output: `[logging]`.
     #[serde(default)]
     pub logging: LoggingConfig,
@@ -239,10 +243,30 @@ impl Default for McpConfig {
 pub struct StudioConfig {
     /// Whether the node serves it (default: yes, except under profile `external`).
     ///
-    /// Unset, the profile decides — see [`CameoDbConfig::studio_enabled`]. Off, its routes are
-    /// absent rather than refusing. The files are public and hold no data: what the page shows, it
-    /// reads through the API with the key its user gives it.
+    /// Unset, the profile decides — see [`CameoDbConfig::pages`]. Off, its routes are absent
+    /// rather than refusing. The files are public and hold no data: what the page shows, it reads
+    /// through the API with the key its user gives it.
     pub enabled: Option<bool>,
+}
+
+/// `[console]` — the CameoDB Console, where the node is managed, at `/console/`.
+///
+/// Apart from `[studio]`, so that a node can offer the one to everybody who searches it without
+/// the other.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields, default)]
+pub struct ConsoleConfig {
+    /// Whether the node serves it (default: yes, except under profile `external`), as
+    /// [`StudioConfig::enabled`] is read. Public files too, and of no use without a key that may
+    /// manage the node.
+    pub enabled: Option<bool>,
+}
+
+/// Which of its web pages a node serves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Pages {
+    pub studio: bool,
+    pub console: bool,
 }
 
 /// `[logging]` — a log file beside standard output, and the level both are written at.
@@ -486,7 +510,8 @@ pub struct TlsConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NodeConfig {
-    /// Human-readable label for this node (optional, for logs/dashboards)
+    /// What people call this node: printed at start, in the health answer a key gets, and shown in
+    /// Studio and the Console with the node's own short name beside it, `label (NAME)`.
     #[serde(default = "default_node_label_opt")]
     pub label: Option<String>,
 
@@ -1341,13 +1366,15 @@ impl CameoDbConfig {
         Ok(())
     }
 
-    /// Whether this node serves Studio: what `[studio] enabled` says, or else yes unless the node
-    /// is declared reachable from an untrusted network, where nothing is served by default that a
-    /// client does not need.
-    pub fn studio_enabled(&self) -> bool {
-        self.studio
-            .enabled
-            .unwrap_or(self.node.profile != Some(crate::posture::Profile::External))
+    /// Which web pages this node serves: for each what its `enabled` says, or else yes unless the
+    /// node is declared reachable from an untrusted network, where nothing is served by default
+    /// that a client does not need.
+    pub fn pages(&self) -> Pages {
+        let otherwise = self.node.profile != Some(crate::posture::Profile::External);
+        Pages {
+            studio: self.studio.enabled.unwrap_or(otherwise),
+            console: self.console.enabled.unwrap_or(otherwise),
+        }
     }
 
     fn validate_logging(&self) -> Result<()> {
@@ -1865,7 +1892,9 @@ impl CameoDbConfig {
         let mut config = Self::default();
         config.node.profile = Some(profile);
         // What the profile decides when nothing is written, written where an operator looks.
-        config.studio.enabled = Some(config.studio_enabled());
+        let pages = config.pages();
+        config.studio.enabled = Some(pages.studio);
+        config.console.enabled = Some(pages.console);
         let mut needs = Vec::new();
         if profile != Profile::Local {
             let http = &mut config.network.http;

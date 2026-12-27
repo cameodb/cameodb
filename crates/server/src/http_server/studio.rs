@@ -1,14 +1,14 @@
-//! CameoDB Studio, the browser workbench, served by the node it shows (ROADMAP Z5).
+//! CameoDB Studio, the browser workbench, and the Console, where the node is managed: two pages
+//! served by the node they show (ROADMAP Z5, Z8).
 //!
-//! The files are compiled in ([`crate::studio_files`]), so a node carries its Studio with it and
-//! the two cannot be of different versions. They are public: they are the same on every node and
-//! say nothing about this one. What the page shows it asks of the ordinary API, from the browser,
-//! with the key its user pastes, and is refused what that key is refused.
+//! The files are compiled in ([`crate::studio_files`]), so a node carries its pages with it and
+//! they cannot be of another version. They are public: they are the same on every node and say
+//! nothing about this one. What a page shows it asks of the ordinary API, from the browser, with
+//! the key its user pastes, and is refused what that key is refused.
 //!
-//! An admin may put files of their own in place of them, through `/_studio/files`, on every node.
-//! `/studio-builtin/` serves the compiled-in ones whatever was changed: the way back in when a
-//! change broke the page. It is a folder beside `/studio/` and not one in it, since the page finds
-//! its node one folder up.
+//! An admin may put files of their own in place of Studio's, through `/_studio/files`, on every
+//! node. The Console's are always the compiled-in ones: it is the way back in when a change broke
+//! Studio. It is a folder beside `/studio/`, since a page finds its node one folder up.
 
 use std::collections::BTreeMap;
 
@@ -45,8 +45,9 @@ pub(super) async fn to_studio_handler() -> Response {
     redirect("studio/")
 }
 
-pub(super) async fn to_built_in_studio_handler() -> Response {
-    redirect("studio-builtin/")
+/// `/console`, and `/` where Studio is off.
+pub(super) async fn to_console_handler() -> Response {
+    redirect("console/")
 }
 
 fn redirect(to: &'static str) -> Response {
@@ -70,16 +71,16 @@ pub(super) async fn studio_file_handler(
     answer(standing(&state, &name), uri, &headers).await
 }
 
-pub(super) async fn built_in_studio_page_handler(uri: Uri, headers: HeaderMap) -> Response {
-    answer(studio_files::built_in(INDEX), uri, &headers).await
+pub(super) async fn console_page_handler(uri: Uri, headers: HeaderMap) -> Response {
+    answer(studio_files::console(INDEX), uri, &headers).await
 }
 
-pub(super) async fn built_in_studio_file_handler(
+pub(super) async fn console_file_handler(
     Path(name): Path<String>,
     uri: Uri,
     headers: HeaderMap,
 ) -> Response {
-    answer(studio_files::built_in(&name), uri, &headers).await
+    answer(studio_files::console(&name), uri, &headers).await
 }
 
 /// The file `name` as it stands: the changed one where there is one and the set is served.

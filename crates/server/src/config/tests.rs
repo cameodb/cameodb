@@ -891,35 +891,65 @@ max_response_bytes = 16777216
         );
     }
 
-    /// Studio is served unless the node faces an untrusted network, and what is written wins.
+    /// Studio and the Console are served unless the node faces an untrusted network, and what is
+    /// written for one of them wins, for that one.
     #[test]
-    fn studio_follows_the_profile_until_it_is_set() {
+    fn the_pages_follow_the_profile_until_they_are_set() {
         use crate::posture::Profile;
 
+        let both = |served| Pages {
+            studio: served,
+            console: served,
+        };
         let mut config = CameoDbConfig::default();
-        assert!(config.studio_enabled(), "no profile is a loopback bind");
+        assert_eq!(config.pages(), both(true), "no profile is a loopback bind");
         for (profile, served) in [
             (Profile::Local, true),
             (Profile::Internal, true),
             (Profile::External, false),
         ] {
             config.node.profile = Some(profile);
-            config.studio.enabled = None;
-            assert_eq!(config.studio_enabled(), served, "{profile}");
-            for set in [true, false] {
-                config.studio.enabled = Some(set);
-                assert_eq!(config.studio_enabled(), set, "{profile}");
+            (config.studio.enabled, config.console.enabled) = (None, None);
+            assert_eq!(config.pages(), both(served), "{profile}");
+            for studio in [true, false] {
+                config.studio.enabled = Some(studio);
+                config.console.enabled = None;
+                assert_eq!(
+                    config.pages(),
+                    Pages {
+                        studio,
+                        console: served
+                    },
+                    "{profile}"
+                );
+                config.console.enabled = Some(!studio);
+                assert_eq!(
+                    config.pages(),
+                    Pages {
+                        studio,
+                        console: !studio
+                    },
+                    "{profile}"
+                );
             }
             let sample = CameoDbConfig::generate_sample_config(profile).expect("sample");
-            assert!(
-                sample.contains(&format!("[studio]\nenabled = {served}\n")),
-                "{sample}"
-            );
+            for page in ["studio", "console"] {
+                assert!(
+                    sample.contains(&format!("[{page}]\nenabled = {served}\n")),
+                    "{sample}"
+                );
+            }
         }
-        let parsed: CameoDbConfig =
-            toml::from_str("[studio]\nenabled = false\n").expect("parse [studio]");
-        assert!(!parsed.studio_enabled());
-        assert!(toml::from_str::<CameoDbConfig>("[studio]\nport = 1\n").is_err());
+        for page in ["studio", "console"] {
+            let off = format!("[{page}]\nenabled = false\n");
+            let parsed: CameoDbConfig = toml::from_str(&off).expect(page);
+            let expected = Pages {
+                studio: page != "studio",
+                console: page != "console",
+            };
+            assert_eq!(parsed.pages(), expected);
+            assert!(toml::from_str::<CameoDbConfig>(&format!("[{page}]\nport = 1\n")).is_err());
+        }
     }
 
     /// `[mcp]` is optional, and the defaults are the ones documented on the section.

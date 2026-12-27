@@ -111,6 +111,12 @@ max_field_description_chars = 200
 [studio]
 # enabled = true
 
+# CameoDB Console, at /console/, where the node is managed: its load and memory, what agents are told
+# over MCP, and Studio's files. Public files too, and of no use without an admin key. `enabled` is
+# read as Studio's is, apart from it, so a node can offer Studio and not the Console.
+[console]
+# enabled = true
+
 [network.cluster]
 enabled = false
 bind_address = "0.0.0.0"

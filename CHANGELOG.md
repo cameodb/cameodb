@@ -175,33 +175,44 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
 
 - **CameoDB Studio, served by the node** at `/studio/`, compiled into the binary; `/` leads to it.
   Search and browse an index, narrow it by its values and ranges, match a regular expression where
-  the index has a `trigram` field, read a record beside the table, look through a schema, and watch
-  the node's load, memory and storage. Dark or light. It changes no document, schema or key.
-  - **Its Agents page edits what agents are told and what an index answers them**, for a key with
-    `node-admin`: the MCP texts, checked as they are typed and compared with the default or an
-    earlier revision; and the answer shapes, beside what an agent gets with them. Texts whose
-    default an upgrade changed are pointed out, and so are edits it made unusable, opened to be
-    corrected. For it, `/_mcp/texts` gives each text's `max_bytes` and an `unsent` edit, and
+  the index has a `trigram` field, read a record beside the table, look through a schema, and see all
+  indexes with their documents and storage, and how to connect to them, in an overview. Dark or
+  light. It is for everyone who searches: it changes no document, schema or key.
+
+- **The CameoDB Console, served by the node** at `/console/`, for whoever runs it: a page that takes
+  a key with `node-admin`, and a link to it in Studio for that key alone. A key that may only search
+  is told so and sent on to Studio.
+  - **Its Node page** shows the node's load, memory, shards, workers and storage, refreshed as often
+    as you choose.
+  - **Its Agents page edits what agents are told and what an index answers them**: the MCP texts,
+    checked as they are typed and compared with the default or an earlier revision; and the answer
+    shapes, beside what an agent gets with them. Texts whose default an upgrade changed are pointed
+    out, and so are edits it made unusable, opened to be corrected. For it, `/_mcp/texts` gives each text's `max_bytes` and an `unsent` edit, and
     `/_mcp/shapes` the node's `defaults`.
-  - Its files are public and hold no data. What the page shows it asks of the API, with the key its
-    user pastes, which is kept for the browser tab; `/_admin/*` figures appear for a key with
-    `node-admin`.
-  - **Its Studio page edits its own looks**, for a key with `node-admin`: `custom.css`, shown in the
-    editor's window while it is typed and to everybody once saved. It also shows which files are
-    changed, compares them with the node's own, restores an earlier set, and accepts or resets one an
-    upgrade switched off.
+  - **Its Studio page edits Studio's looks**: `custom.css`, shown in the editor's window while it is
+    typed and in everybody's Studio once saved. It also shows which files are changed, compares them
+    with the node's own, restores an earlier set, and accepts or resets one an upgrade switched off.
   - **Its editors show text in colour**, as it is typed and in comparisons: CSS, JavaScript, HTML and
     SVG with line numbers, each colour a style sheet names underlined in itself; and in the texts for
     agents, names in backquotes and placeholders, one that does not exist marked. Tab and Shift+Tab
     move lines in and out, and Enter keeps the indent; Esc, then Tab, leaves the text.
-  - **Its files can be changed**, on every node, with no build and no restart: `cameodb studio
+
+- **For Studio and the Console:**
+  - Their files are public and hold no data. What a page shows it asks of the API, with the key its
+    user pastes, which is kept for the browser tab and holds in both.
+  - **Studio's files can be changed**, on every node, with no build and no restart: `cameodb studio
     pull|push|status|accept|restore|reset`, `/_studio/files` and the SDK's `studio_files`, with a key
     holding `node-admin`. `custom.css`, empty and loaded last, is for a change of looks. An upgrade
     that brings other Studio files switches changed ones off until an admin accepts them, unless only
     `custom.css` was changed or files only added; and so do keys, on a node where the files were
-    changed without one. `/studio-builtin/` always serves the node's own.
-  - **`[studio] enabled`** turns it off, its routes then absent. Left out, a node of profile
-    `external` does not serve it and any other does. `check-config` has a `studio` rule.
+    changed without one. The Console loads none of them, so a change that broke Studio is undone
+    there.
+  - **`[studio] enabled` and `[console] enabled`** turn each off by itself, its routes then absent.
+    Left out, a node of profile `external` does not serve them and any other does. `check-config` has
+    a rule for each.
+  - **The node goes by its `[node] label`**, with its short name beside it, `workbench (OUG)`. For the
+    pages, `/_cluster/health` tells a key the `node_label`, and in `pages` which of the two it can
+    use.
   - Before, Studio was a page of its own project behind a proxy of its own.
 
 - **`cameodb migrate`** upgrades a stopped node's data to this build's layout, ahead of the

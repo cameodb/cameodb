@@ -25,6 +25,10 @@ pub struct AppState {
     /// session 4).
     pub node_id: uuid::Uuid,
     pub node_name: String,
+    /// What `[node] label` calls it; `None` where that is empty.
+    pub node_label: Option<String>,
+    /// Which of its web pages the node serves: what the router mounts, and health tells a key.
+    pub pages: crate::config::Pages,
     pub coordinator: ActorRef<ClusterCoordinator>,
     /// Number of documents per micro-batch for NDJSON write-stream ingestion
     pub stream_batch_size: usize,

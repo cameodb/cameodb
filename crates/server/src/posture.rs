@@ -393,24 +393,27 @@ pub fn evaluate(config: &CameoDbConfig) -> Result<Posture, String> {
         },
     );
 
-    // --- Studio -----------------------------------------------------------------
+    // --- Studio and the Console ---------------------------------------------------
     // Nothing to refuse on any profile: the files are the same on every node and hold nothing of
     // this one, and what the page asks for is gated as any request is. Under `external` it is
     // served only where the config says so, which is worth a line when the config is read again.
-    push(
-        "studio",
-        match (profile, config.studio_enabled()) {
-            (_, false) => Outcome::Pass("/studio/ not served".to_string()),
-            (Profile::External, true) => Outcome::Warn(
-                "/studio/ is served on an untrusted network: a public page that asks for a key. \
-                 Its files hold no data; if nobody uses it here, set [studio] enabled = false"
-                    .to_string(),
-            ),
-            (_, true) => Outcome::Pass(
-                "/studio/ served: public files, what they show is asked of the API".to_string(),
-            ),
-        },
-    );
+    let pages = config.pages();
+    for (page, served) in [("studio", pages.studio), ("console", pages.console)] {
+        push(
+            page,
+            match (profile, served) {
+                (_, false) => Outcome::Pass(format!("/{page}/ not served")),
+                (Profile::External, true) => Outcome::Warn(format!(
+                    "/{page}/ is served on an untrusted network: a public page that asks for a \
+                     key. Its files hold no data; if nobody uses it here, set [{page}] enabled = \
+                     false"
+                )),
+                (_, true) => Outcome::Pass(format!(
+                    "/{page}/ served: public files, what they show is asked of the API"
+                )),
+            },
+        );
+    }
 
     // --- Audit trail ------------------------------------------------------------
     // A warning rather than a failure even on `external`. A node that refused to start
@@ -817,20 +820,31 @@ mod tests {
     }
 
     #[test]
-    fn studio_is_reported_and_only_warned_about_where_it_was_asked_for() {
-        let outcome = |profile, enabled| {
-            let mut c = config_for(Some(profile), "127.0.0.1");
-            c.studio.enabled = enabled;
-            let checks = evaluate(&c).unwrap().checks;
-            let check = checks.into_iter().find(|c| c.rule == "studio").unwrap();
-            check.outcome
-        };
-        assert!(matches!(outcome(Profile::Local, None), Outcome::Pass(m) if m.contains(" served")));
-        assert!(matches!(outcome(Profile::External, None), Outcome::Pass(m) if m.contains("not ")));
-        assert!(matches!(
-            outcome(Profile::External, Some(true)),
-            Outcome::Warn(_)
-        ));
+    fn the_web_pages_are_reported_and_only_warned_about_where_they_were_asked_for() {
+        for page in ["studio", "console"] {
+            let outcome = |profile, enabled| {
+                let mut c = config_for(Some(profile), "127.0.0.1");
+                if page == "studio" {
+                    c.studio.enabled = enabled;
+                } else {
+                    c.console.enabled = enabled;
+                }
+                let checks = evaluate(&c).unwrap().checks;
+                let check = checks.into_iter().find(|c| c.rule == page).unwrap();
+                check.outcome
+            };
+            let served = format!("/{page}/ served");
+            assert!(
+                matches!(outcome(Profile::Local, None), Outcome::Pass(m) if m.starts_with(&served))
+            );
+            assert!(
+                matches!(outcome(Profile::External, None), Outcome::Pass(m) if m.contains("not "))
+            );
+            assert!(matches!(
+                outcome(Profile::External, Some(true)),
+                Outcome::Warn(m) if m.contains(&format!("[{page}] enabled"))
+            ));
+        }
     }
 
     /// The `node_key` outcome for a config whose data path holds a key file at `mode`, with

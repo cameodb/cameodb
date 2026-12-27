@@ -56,9 +56,9 @@ use crate::http_server::shapes::{
 };
 use crate::http_server::shed::{self, ShedLog};
 use crate::http_server::studio::{
-    built_in_studio_file_handler, built_in_studio_page_handler, list_files_handler,
-    put_files_handler, reset_files_handler, studio_file_handler, studio_page_handler,
-    to_built_in_studio_handler, to_studio_handler,
+    console_file_handler, console_page_handler, list_files_handler, put_files_handler,
+    reset_files_handler, studio_file_handler, studio_page_handler, to_console_handler,
+    to_studio_handler,
 };
 use crate::http_server::tenants::{
     adopt_index_handler, create_key_handler, create_tenant_key_handler, delete_group_handler,
@@ -103,8 +103,6 @@ pub struct RouterConfig<'a> {
     pub admin_enabled: bool,
     /// The `[mcp]` section: which of the MCP transport is mounted, and session lifetime.
     pub mcp: &'a crate::config::McpConfig,
-    /// Whether Studio is served: `[studio] enabled`, or what the profile says.
-    pub studio_enabled: bool,
 }
 
 /// Creates the main HTTP router with all endpoints and middleware
@@ -123,8 +121,8 @@ pub fn create_router(state: AppState, config: &RouterConfig<'_>) -> (Router, Mcp
         request_timeout_secs,
         admin_enabled,
         mcp,
-        studio_enabled,
     } = config;
+    let pages = state.pages;
 
     let body_limit_bytes = max_body_size_mb * 1024 * 1024;
     let (mcp_routes, mcp_handle) = mcp_router::<AppState>(mcp.transport());
@@ -297,18 +295,14 @@ pub fn create_router(state: AppState, config: &RouterConfig<'_>) -> (Router, Mcp
         router
     };
 
-    // Studio's files, public: the page asks for a key and holds nothing until it has one. Absent
-    // when off, as the admin API is.
-    let router = if studio_enabled {
+    // The files of Studio and of the Console, public: each page asks for a key and holds nothing
+    // until it has one. Absent when off, as the admin API is.
+    let router = if pages.studio {
         router
             .route("/", get(to_studio_handler))
             .route("/studio", get(to_studio_handler))
             .route("/studio/", get(studio_page_handler))
             .route("/studio/{file}", get(studio_file_handler))
-            // The compiled-in ones, whatever was changed.
-            .route("/studio-builtin", get(to_built_in_studio_handler))
-            .route("/studio-builtin/", get(built_in_studio_page_handler))
-            .route("/studio-builtin/{file}", get(built_in_studio_file_handler))
             .route(
                 "/_studio/files",
                 get(list_files_handler)
@@ -317,6 +311,21 @@ pub fn create_router(state: AppState, config: &RouterConfig<'_>) -> (Router, Mcp
             )
     } else {
         info!("Studio disabled: /studio and /_studio are not mounted");
+        router
+    };
+    let router = if pages.console {
+        let router = router
+            .route("/console", get(to_console_handler))
+            .route("/console/", get(console_page_handler))
+            .route("/console/{file}", get(console_file_handler));
+        // The way in to a node without Studio.
+        if pages.studio {
+            router
+        } else {
+            router.route("/", get(to_console_handler))
+        }
+    } else {
+        info!("Console disabled: /console is not mounted");
         router
     };
 

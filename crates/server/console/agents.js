@@ -109,7 +109,7 @@ const agents = {
     this.count();
     return !this.refused;
   },
-  // With no key to be refused, or one that has just been let into an admin route.
+  // For the sidebar, before the page is opened.
   peek() { if (!this.texts && !this.off && !this.refused) this.load(); },
   // A key the node stopped accepting takes what it read with it, not what was typed.
   forget() {
@@ -128,7 +128,7 @@ const agents = {
 
   // ---------- the page
   async show() {
-    document.title = 'Agents · CameoDB Studio';
+    title('Agents');
     const fresh = S.rendered !== 'agents';
     if (fresh) {
       this.leave(); S.rendered = 'agents'; this.said = null;
@@ -145,8 +145,7 @@ const agents = {
     if (S.route.tab === 'answers') this.showAnswers(); else this.showTexts();
   },
   explain() {
-    const r = this.refused, [title, say] = r.status === 404 ? ['MCP is off on this node', 'It is turned on by <span class="mono">[mcp] enabled = true</span> in its configuration.']
-      : r.status === 403 ? ['This page needs an admin key', 'The key you gave may not change what agents are told.'] : ['The node did not answer', esc(errorOf(r))];
+    const r = this.refused, [title, say] = r.status === 404 ? ['MCP is off on this node', 'It is turned on by <span class="mono">[mcp] enabled = true</span> in its configuration.'] : ['The node did not answer', esc(errorOf(r))];
     $('#a-body').innerHTML = `<div class="empty grow"><b>${title}</b>${say}</div>`;
   },
   heads() {
@@ -166,7 +165,7 @@ const agents = {
   // ---------- texts
   async showTexts() {
     if (!$('#a-text')) {
-      $('#a-body').innerHTML = `<section class="card tlist" aria-label="Texts"><div class="top"><input class="field" id="a-filter" aria-label="Filter texts" placeholder="Filter ${this.texts.size} texts"><button class="btn" id="a-edited" data-act="a-edited">Edited</button></div><div class="tl" id="a-list"></div></section>
+      $('#a-body').innerHTML = `<section class="tlist" aria-label="Texts"><div class="top"><input class="field" id="a-filter" aria-label="Filter texts" placeholder="Filter ${this.texts.size} texts"><button class="btn" id="a-edited" data-act="a-edited">Edited</button></div><div class="tl" id="a-list"></div></section>
         <section class="edit"><div class="eh"><h2 id="a-name"></h2><span class="small" id="a-kind"></span><button class="btn" id="a-reset" data-act="a-reset">Reset to default</button><button class="btn" id="a-discard" data-act="a-discard">Discard</button><button class="btn" id="a-save" data-act="a-save"></button></div>
           <div class="et"><button id="a-m-edit" data-act="a-mode" data-m="edit">Edit</button><button id="a-m-diff" data-act="a-mode" data-m="diff">Compare</button><label class="small" id="a-with" for="a-against">with</label><select class="small" id="a-against"></select><span class="small num" id="a-lines"></span></div>
           <div class="src" id="a-src"><pre class="hl" id="a-code" aria-hidden="true"></pre><textarea class="ta" id="a-text" spellcheck="false" disabled></textarea></div><div class="df hidden" id="a-diff" tabindex="0" aria-label="Comparison"></div><div class="said" id="a-checks"></div>
@@ -292,7 +291,7 @@ const agents = {
   },
   async showAnswers() {
     if (!$('#s-rows')) {
-      $('#a-body').innerHTML = `<div class="results"><section class="card tpanel answers"><h2><span>What an index answers when the call does not say</span><span class="small"><span class="own">set here</span> · from all indexes, or the default</span></h2><div class="tbox"><table class="at"><thead><tr><th>Index</th><th>Fields of a hit</th><th class="r">Hits</th><th class="r">Characters</th><th>Note</th><th>Hints</th></tr></thead><tbody id="s-rows"></tbody></table></div></section>
+      $('#a-body').innerHTML = `<div class="results"><section class="tpanel answers"><h2><span>What an index answers when the call does not say</span><span class="small"><span class="own">set here</span> · from all indexes, or the default</span></h2><div class="tbox"><table class="at"><thead><tr><th>Index</th><th>Fields of a hit</th><th class="r">Hits</th><th class="r">Characters</th><th>Note</th><th>Hints</th></tr></thead><tbody id="s-rows"></tbody></table></div></section>
         <section class="card pv"><h2><span id="t-title"></span><span class="small" id="t-state"></span></h2><form class="tryq" id="t-form" autocomplete="off"><input class="field mono grow" id="t-q" spellcheck="false" aria-label="Query to try"><button class="btn" type="submit">Run</button></form><div class="cmp" id="t-cmp"></div><div class="tbox" id="t-out"></div></section></div>
         <section class="apanel" id="s-panel" aria-label="Settings"></section>`;
       $('#t-form').addEventListener('submit', e => { e.preventDefault(); this.query = $('#t-q').value.trim() || '*'; this.tryIt(); });

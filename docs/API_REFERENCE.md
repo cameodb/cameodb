@@ -71,7 +71,7 @@ for a `Host` it does not answer to, and `403` for a change carrying another site
 | `GET` `POST` | `/mcp/sse` | `read` at the endpoint, then per tool |
 | `POST` | `/mcp/messages` | `read` at the endpoint, then per tool |
 | `GET` | `/`, `/studio`, `/studio/`, `/studio/{file}` | none (public), with [Studio](CONFIGURATION.md#studio-studio) on: a page and its files, no data |
-| `GET` | `/studio-builtin`, `/studio-builtin/`, `/studio-builtin/{file}` | none (public), with Studio on: the files the node came with, whatever was changed |
+| `GET` | `/console`, `/console/`, `/console/{file}` | none (public), with the [Console](CONFIGURATION.md#console-console) on: a page and its files, no data. `/` leads here with Studio off |
 | `GET` | `/.well-known/oauth-protected-resource`, `…/mcp`, `/.well-known/oauth-authorization-server` | none (public), with [OAuth](#-oauth-for-mcp-clients) on |
 | `POST` | `/oauth/register`, `/oauth/token` | none (public), with OAuth on |
 | `GET` `POST` | `/oauth/authorize` | none (public) — the page takes a key, with OAuth on |
@@ -96,8 +96,8 @@ listed only when `allowed_indexes` names it (`403` otherwise; see
 [Configuration](CONFIGURATION.md#authentication-security)). In a cluster, declare one once every
 node runs 0.4.
 
-**Health is the one public data-plane route, and its body depends on who is asking.** (Studio's
-files and the OAuth endpoints are public too, when they are on; they answer the same to everyone.) An anonymous
+**Health is the one public data-plane route, and its body depends on who is asking.** (The files
+of Studio and the Console and the OAuth endpoints are public too, when they are on; they answer the same to everyone.) An anonymous
 caller gets liveness only; presenting any valid key returns the full body, and so does a node with
 authentication off, to everyone:
 
@@ -202,8 +202,8 @@ answers, up to the size limit again and for at most five seconds, so a client st
 the answer; past that the answer carries `Connection: close`.
 
 `408` under load is the outcome worth alerting on: a `503` costs the node almost nothing, while
-a `408` means a client waited its whole budget. `/_cluster/health`, `/_admin/*` and `/studio/` are
-exempt from the backlog gate, so a node stays diagnosable while it is shedding, and so are `/_keys`,
+a `408` means a client waited its whole budget. `/_cluster/health`, `/_admin/*`, `/studio/` and
+`/console/` are exempt from the backlog gate, so a node stays diagnosable while it is shedding, and so are `/_keys`,
 `/_tenants` and `/_groups`, so that the key causing the load can be suspended or limited.
 
 ### 🔍 Search Operations
@@ -1875,7 +1875,9 @@ round-trip, so a probe flood cannot become mailbox pressure.
 {
   "status": "green",
   "node_id": "550e8400-e29b-41d4-a716-446655440000",
-  "node_name": "17R4",
+  "node_name": "17R",
+  "node_label": "cameo-node-01",
+  "pages": ["studio", "console"],
   "cluster_name": "cameodb-cluster",
   "cluster_id": "7c9e6679-7425-40de-944b-e07fc1f90ae7",
   "cluster_enabled": false,
@@ -1918,6 +1920,10 @@ budget; if the count is not done by then, both read `0` and `degraded` names `to
 read in time; `cluster_name`, `cluster_enabled`, `total_nodes`, `connected_nodes` and `cluster_total_shards` are then `null`. `node_id`, `node_name` and
 `active_shards` are read without waiting on anything, so they are never degraded. A writer that exited abnormally or stalled mid-batch,
 or a read pool saturated with no progress, turns the node `red`.
+
+`node_name` is the short name the node was given, and `node_label` what `[node] label` calls it, absent
+where that is empty. `pages` names the [web pages](CONFIGURATION.md#studio-studio) this node serves that
+the caller's key can use: `studio`, and `console` for a key with `node-admin`. It is absent when there is none.
 
 `damaged_indexes` lists the indexes whose file is damaged on this node, as `[{"index": "books",
 "shards": 1}]` with the number of its shards affected, and turns the node `yellow`; it is absent
@@ -2716,7 +2722,7 @@ curl -s -X PUT http://localhost:9480/_studio/files \
   "fingerprint": "5f0c…",
   "max_bytes": 524288,
   "files": [
-    {"name": "agents.js", "bytes": 63120, "built_in": true, "changed": false},
+    {"name": "ui.js", "bytes": 23399, "built_in": true, "changed": false},
     {"name": "custom.css", "bytes": 28, "built_in": true, "changed": true}
   ],
   "history": [],

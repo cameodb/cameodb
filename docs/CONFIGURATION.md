@@ -335,7 +335,8 @@ sed -E '/^[[:space:]]*(zone|disk_usage_threshold_percent|wal_segment_size_mb|ena
 
 ```toml
 [node]
-# Human-readable label for this node (optional)
+# What people call this node (optional). Studio and the Console show it, with the short name the
+# node was given beside it: "cameo-node-01 (OUG)"
 label = "cameo-node-01"
 ```
 
@@ -609,44 +610,44 @@ HTTP API, this removes the surface rather than guarding it.
 enabled = true   # left out, it follows the profile: served, except under "external"
 ```
 
-CameoDB Studio is the browser workbench the node serves at `/studio/`, compiled into the binary:
-search and browse an index, read a record, look through a schema, watch the node's load, memory and
-storage, and edit [what an agent is told](MCP.md#editing-what-an-agent-is-told),
-[what an index answers it](MCP.md#setting-what-an-index-answers) and
-[its own looks](#changing-studios-files). It changes no document, schema or key. `/` leads to it.
+CameoDB Studio is the browser workbench the node serves at `/studio/`, compiled into the binary, for
+everyone who searches: search and browse an index, read a record, look through a schema. Its Overview
+shows the node's status, all indexes with their documents and storage, and the commands that connect
+an agent or a program. It changes no document, schema or key, and asks nothing that takes an admin's.
+What manages the node is [the Console](#console-console). `/` leads to Studio.
 
 - **The files are public and hold no data.** They are the same on every node, and an admin may
   [change them](#changing-studios-files). Whatever the page shows, it asks of this API from the
   browser, with the key its user pastes, and is refused what that key is refused: a `reader` sees
-  the indexes its scope allows and no admin figures. The key is kept for the browser tab and
+  the indexes its scope allows. The key is kept for the browser tab, there and in the Console, and
   forgotten when the tab closes.
 - **Without keys, anyone who reaches the port reads the data**, with Studio or without it. Studio
   changes what is convenient there, not what is allowed.
-- **Off means absent.** `false` leaves `/`, `/studio`, `/_studio` and all under them unmounted, as
-  `admin_enabled` does the admin API. Left out, a node of profile `external` does not serve it, and
-  any other does; `cameodb check-config` says which, as the `studio` rule, and warns where it is set
-  on under `external`.
-- **The Node page reads `/_admin/memory` and `/_admin/workers`** where the key may; with
-  `admin_enabled = false`, or a key without `node-admin`, it says so in their place.
-- **The Agents page needs a key with `node-admin`**, as `/_mcp/texts` and `/_mcp/shapes` behind it
-  do. With another key, or with `[mcp] enabled = false`, it says so in their place.
+- **Off means absent.** `false` leaves `/studio`, `/_studio` and all under them unmounted, as
+  `admin_enabled` does the admin API, and `/` leads to the Console. Left out, a node of profile
+  `external` does not serve it, and any other does; `cameodb check-config` says which, as the
+  `studio` rule, and warns where it is set on under `external`.
+- **A link to the Console** is in the sidebar for a key that may manage the node, on a node that
+  serves it. Nobody else sees one.
+- **The node is shown by its `[node] label`**, with the short name it was given beside it:
+  `workbench (OUG)`.
 - **Behind a proxy that gives the node a path of its own** (`https://example.com/db/studio/`) it works
   as it is: every address in it is relative. In front of a node without keys the proxy has to pass
   the client's `Host` on, or the page's origin has to be in `cors_allowed_origins`; otherwise its
   searches are refused as [another site's](#web-pages-and-a-node-without-keys).
 - **Its pages load scripts and make requests to this node alone**, by a `Content-Security-Policy`
-  that also refuses inline scripts and being framed.
+  that also refuses inline scripts and being framed. The Console's do too.
 
 #### Changing Studio's files
 
 Studio's page, scripts and styles can be replaced, and files added, without a build or a restart, on
 every node of a cluster. It needs a key with `node-admin`.
 
-**In Studio**, the page of the same name shows which files are changed and whether they are served,
+**In the Console**, the Studio page shows which files are changed and whether they are served,
 compares each with the node's own, restores an earlier set and resets. `custom.css` is edited there,
 in colour, with each colour it names underlined in itself: what you type is shown in your own window
-at once, and to everybody once it is saved. Tab indents there; Esc, then Tab, leaves the text. The
-other files are changed in a folder, **with the client**:
+while the page is open, and in everybody's Studio once it is saved. Tab indents there; Esc, then Tab,
+leaves the text. The other files are changed in a folder, **with the client**:
 
 ```bash
 cameodb studio pull look              # the files, into the folder look
@@ -667,8 +668,8 @@ cameodb studio reset                  # the ones the node came with
   (`cameodb studio pull new --built-in`, then `cameodb studio push new`), or serve the kept ones as
   they are with `cameodb studio accept`. Where only `custom.css` is changed, or files are only added,
   they stay on through upgrades. In a rolling upgrade each node decides this for itself.
-- **`/studio-builtin/` always serves the files the node came with**: the way in when a change broke
-  the page. On its Studio page `custom.css` can be mended, and everything reset.
+- **The Console is never changed by it**: it loads none of these files, not even in place of one the
+  two share (`ui.js`, `ui.css`). So a change that broke Studio is mended there, or everything reset.
 - **Whoever may change a script here can act with every user's key**: it runs in the browser of
   everyone who opens Studio and pastes one. That is why it takes `node-admin`, and why files changed
   on a node without keys are switched off once it has them, until an admin runs `cameodb studio
@@ -681,6 +682,30 @@ cameodb studio reset                  # the ones the node came with
   and `woff2`. A file that is as the node came with it is not kept. The ten sets before are.
 - **`push` is refused when the node's files changed after the folder was pulled**, by somebody else
   or by an upgrade. `--force` sends them anyway.
+
+### Console (`[console]`)
+
+```toml
+[console]
+enabled = true   # left out, it follows the profile as Studio does
+```
+
+The CameoDB Console, at `/console/`, is where the node is managed. It takes a key with `node-admin`,
+or a node without keys; a key that may only search is told so, and can go on to Studio. Its pages:
+
+- **Node:** the node's status, load and memory, its shards and workers, and the storage of every
+  index, refreshed every 10, 30 or 60 seconds or by hand. It reads `/_admin/memory` and
+  `/_admin/workers`; with `admin_enabled = false` it says so in their place.
+- **Agents:** [what an agent is told](MCP.md#editing-what-an-agent-is-told) over MCP, and
+  [what an index answers it](MCP.md#setting-what-an-index-answers). With `[mcp] enabled = false` it
+  says so.
+- **Studio:** [the files Studio is made of](#changing-studios-files). With `[studio] enabled = false`
+  it says so.
+
+It is served, and kept safe, as Studio is: public files that hold no data, the key kept for the tab,
+absent when off, and the `console` rule of `cameodb check-config`. It is set by itself, so a node can
+offer Studio to everyone who searches it and not the Console. Its files are always the ones the node
+came with. Keys, tenants and the audit log are managed with the [client](DEPLOYMENT.md) and the API.
 
 ### Storage Configuration
 
@@ -978,7 +1003,7 @@ profile = "internal"   # local | internal | external
 | TLS | optional | warned if off | **required** |
 | CORS `"*"` | allowed (warned) | rejected | rejected |
 | `/_admin/*` | allowed | allowed | **must be disabled** |
-| [Studio](#studio-studio) at `/studio/` | served | served | not served unless set |
+| [Studio](#studio-studio) at `/studio/`, [the Console](#console-console) at `/console/` | served | served | not served unless set |
 | Cluster PSK | warned | **required** | **required** |
 | Authentication | optional | warned if off; fails `check-config` off a loopback bind | **required** |
 

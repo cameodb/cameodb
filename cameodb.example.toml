@@ -205,6 +205,12 @@ max_field_description_chars = 200
 [studio]
 # enabled = true
 
+# CameoDB Console, at /console/, where the node is managed: its load and memory, what agents are told
+# over MCP, and Studio's files. Public files too, and of no use without an admin key. `enabled` is
+# read as Studio's is, apart from it, so a node can offer Studio and not the Console.
+[console]
+# enabled = true
+
 # Audit trail — who read what. Refusals have always been logged; without this a node cannot
 # say who legitimately read which index, which is the question an incident asks. Reads and
 # MCP tool calls keep a line each; writes are counted per key and index, because a knowledge

@@ -1,5 +1,6 @@
-//! CameoDB Studio's files (Z5): the ones compiled in from `crates/server/studio`, and the ones an
-//! admin put in their place.
+//! The files of the node's web pages: Studio's (Z5), compiled in from `crates/server/studio`, with
+//! the ones an admin put in their place, and the Console's (Z8), from `crates/server/console`, which
+//! are always the compiled-in ones. What both load is in `crates/server/ui`.
 //!
 //! The changed ones are one record of [`crate::system_store`], a set that is kept, sent to the
 //! peers and restored whole: a page and its scripts belong together, and half of a change is a
@@ -30,22 +31,43 @@ pub const INDEX: &str = "index.html";
 /// Where a change of the look goes.
 pub const CUSTOM_CSS: &str = "custom.css";
 
-/// The most a set may hold, as it is kept: three times the compiled-in files, and little enough
+/// The most a set may hold, as it is kept: several times the compiled-in files, and little enough
 /// that the record with its history is one message between nodes.
 pub const MAX_BYTES: usize = 512 * 1024;
 
 const MAX_FILES: usize = 64;
 
-const BUILT_IN: &[(&str, &[u8])] = &[
-    (INDEX, include_bytes!("../studio/index.html")),
-    ("studio.js", include_bytes!("../studio/studio.js")),
-    ("code.js", include_bytes!("../studio/code.js")),
-    ("agents.js", include_bytes!("../studio/agents.js")),
-    ("files.js", include_bytes!("../studio/files.js")),
-    ("studio.css", include_bytes!("../studio/studio.css")),
-    (CUSTOM_CSS, include_bytes!("../studio/custom.css")),
-    ("favicon.svg", include_bytes!("../studio/favicon.svg")),
-    ("favicon.ico", include_bytes!("../studio/favicon.ico")),
+/// A compiled-in file: its name, and what it holds.
+type Named = (&'static str, &'static [u8]);
+
+/// What both pages load.
+const SHARED: &[Named] = &[
+    ("ui.js", include_bytes!("../ui/ui.js")),
+    ("ui.css", include_bytes!("../ui/ui.css")),
+    ("favicon.svg", include_bytes!("../ui/favicon.svg")),
+    ("favicon.ico", include_bytes!("../ui/favicon.ico")),
+];
+
+const STUDIO: [&[Named]; 2] = [
+    SHARED,
+    &[
+        (INDEX, include_bytes!("../studio/index.html")),
+        ("studio.js", include_bytes!("../studio/studio.js")),
+        ("studio.css", include_bytes!("../studio/studio.css")),
+        (CUSTOM_CSS, include_bytes!("../studio/custom.css")),
+    ],
+];
+
+const CONSOLE: [&[Named]; 2] = [
+    SHARED,
+    &[
+        (INDEX, include_bytes!("../console/index.html")),
+        ("console.js", include_bytes!("../console/console.js")),
+        ("agents.js", include_bytes!("../console/agents.js")),
+        ("files.js", include_bytes!("../console/files.js")),
+        ("code.js", include_bytes!("../console/code.js")),
+        ("console.css", include_bytes!("../console/console.css")),
+    ],
 ];
 
 /// The kinds of file there may be, and whether one is text.
@@ -88,25 +110,39 @@ pub struct File {
     pub body: Bytes,
 }
 
-/// The compiled-in file `name`.
+/// Studio's compiled-in file `name`.
 pub fn built_in(name: &str) -> Option<File> {
-    let (name, body) = BUILT_IN.iter().find(|(known, _)| *known == name)?;
+    file_of(STUDIO, name)
+}
+
+/// The Console's file `name`.
+pub fn console(name: &str) -> Option<File> {
+    file_of(CONSOLE, name)
+}
+
+fn file_of(page: [&'static [Named]; 2], name: &str) -> Option<File> {
+    let (name, body) = page
+        .into_iter()
+        .flatten()
+        .find(|(known, _)| *known == name)?;
     Some(File {
         content_type: type_of(name)?.0,
         body: Bytes::from_static(body),
     })
 }
 
+/// The names of Studio's compiled-in files.
 pub fn built_in_names() -> impl Iterator<Item = &'static str> {
-    BUILT_IN.iter().map(|(name, _)| *name)
+    STUDIO.into_iter().flatten().map(|(name, _)| *name)
 }
 
-/// SHA-256 over the compiled-in files a set may have been made to go with: all but
+/// SHA-256 over Studio's compiled-in files, which a set may have been made to go with: all but
 /// [`CUSTOM_CSS`], which every set goes with.
 pub fn fingerprint() -> &'static str {
     static FINGERPRINT: LazyLock<String> = LazyLock::new(|| {
-        let mut files: Vec<_> = BUILT_IN
-            .iter()
+        let mut files: Vec<_> = STUDIO
+            .into_iter()
+            .flatten()
             .filter(|(name, _)| *name != CUSTOM_CSS)
             .collect();
         files.sort_unstable();
@@ -402,8 +438,16 @@ mod tests {
     use uuid::Uuid;
 
     fn text(name: &str) -> String {
-        let file = built_in(name).expect(name);
+        text_of(built_in(name).expect(name))
+    }
+
+    fn text_of(file: File) -> String {
         String::from_utf8(file.body.to_vec()).expect("utf-8")
+    }
+
+    fn scripts_of(page: [&'static [Named]; 2]) -> Vec<&'static str> {
+        let names = page.into_iter().flatten().map(|(name, _)| *name);
+        names.filter(|name| name.ends_with(".js")).collect()
     }
 
     fn set(files: &[(&str, &str)]) -> BTreeMap<String, Vec<u8>> {
@@ -434,36 +478,80 @@ mod tests {
     /// page would only look or act wrong. So there is none in the page, nor in what the scripts
     /// write.
     #[test]
-    fn nothing_in_the_page_needs_what_the_policy_refuses() {
-        for name in [INDEX, "studio.js", "code.js", "agents.js", "files.js"] {
-            let text = text(name);
-            for inline in [
-                " style=\"",
-                "<style",
-                "javascript:",
-                " onclick=",
-                " onload=",
-                "eval(",
-                "new Function",
-            ] {
-                assert!(!text.contains(inline), "{name} holds {inline:?}");
+    fn nothing_in_the_pages_needs_what_the_policy_refuses() {
+        for page in [STUDIO, CONSOLE] {
+            let scripts = scripts_of(page);
+            for name in scripts.iter().chain([&INDEX]) {
+                let text = text_of(file_of(page, name).expect(name));
+                for inline in [
+                    " style=\"",
+                    "<style",
+                    "javascript:",
+                    " onclick=",
+                    " onload=",
+                    "eval(",
+                    "new Function",
+                ] {
+                    assert!(!text.contains(inline), "{name} holds {inline:?}");
+                }
             }
+            let index = text_of(file_of(page, INDEX).unwrap());
+            assert_eq!(index.matches("<script").count(), scripts.len());
+            assert_eq!(index.matches("<script src=\"").count(), scripts.len());
         }
-        assert_eq!(text(INDEX).matches("<script").count(), 4);
-        assert_eq!(text(INDEX).matches("<script src=\"").count(), 4);
     }
 
-    /// Everything the page loads is one of the files served beside it, and its own sheet is last.
+    /// The scripts of a page share one scope, and a name declared by two of them ends the second
+    /// before its first line, which nobody sees but the reader of a page without its editors.
     #[test]
-    fn every_file_the_page_names_is_served() {
-        let page = text(INDEX);
-        let named: Vec<&str> = names_in(&page).collect();
-        for name in &named {
-            assert!(built_in(name).is_some(), "{name}");
+    fn no_two_scripts_of_a_page_declare_a_name() {
+        for page in [STUDIO, CONSOLE] {
+            let mut declared = BTreeMap::new();
+            for script in scripts_of(page) {
+                let text = text_of(file_of(page, script).unwrap());
+                for line in text.lines() {
+                    let line = line.strip_prefix("async ").unwrap_or(line);
+                    let words = ["const ", "let ", "function ", "class "];
+                    let Some(rest) = words.iter().find_map(|word| line.strip_prefix(word)) else {
+                        continue;
+                    };
+                    let part = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$';
+                    let name = rest
+                        .split(|c| !part(c))
+                        .next()
+                        .unwrap_or_default()
+                        .to_string();
+                    let other = declared.insert(name.clone(), script);
+                    assert_eq!(other, None, "{script} declares {name} again");
+                }
+            }
+            assert!(declared.contains_key("api") && declared.contains_key("page"));
         }
-        assert!(named.len() >= 8, "read {named:?} of the page's files");
-        let sheets: Vec<_> = named.iter().filter(|name| name.ends_with(".css")).collect();
-        assert_eq!(sheets.last(), Some(&&CUSTOM_CSS));
+    }
+
+    /// Everything a page loads is one of the files served beside it, and Studio's own sheet is
+    /// last. The Console does not load it: a change of looks cannot take away the way to undo it.
+    #[test]
+    fn every_file_the_pages_name_is_served() {
+        for page in [STUDIO, CONSOLE] {
+            let index = text_of(file_of(page, INDEX).unwrap());
+            let named: Vec<&str> = names_in(&index).collect();
+            for name in &named {
+                assert!(file_of(page, name).is_some(), "{name}");
+            }
+            let all: Vec<_> = page.into_iter().flatten().map(|(name, _)| *name).collect();
+            for name in all.iter().filter(|name| **name != INDEX) {
+                assert!(named.contains(name), "nothing loads {name}");
+            }
+        }
+        let index = text(INDEX);
+        assert_eq!(
+            names_in(&index)
+                .filter(|name| name.ends_with(".css"))
+                .last(),
+            Some(CUSTOM_CSS)
+        );
+        assert!(console(CUSTOM_CSS).is_none());
         // What is compiled in passes the check a change does.
         let all: BTreeMap<_, _> = built_in_names()
             .map(|name| (name, text_or_base64(name)))
