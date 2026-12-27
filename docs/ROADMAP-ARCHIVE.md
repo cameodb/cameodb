@@ -11494,7 +11494,7 @@ max_query_clauses` (1,024, Lucene's default; `0` is no limit) refuses a longer q
   lexer of the passes and the grammar cut differently, where a phrase of the one was a word a clause for the other. A query under 2 KB cannot hold 1,024 clauses
   and is not counted.
 - **Measured:** 1,024 words over two default fields 16 ms, prefixes 22 ms, ranges 8 ms; 100,000 clauses are refused in 20 to 40 ms, and a set of 100,000 values takes
-  76 ms. What a regex and a long phrase still cost is [AA57](../ROADMAP.md#aa57--what-one-clause-may-still-cost).
+  76 ms. What a regex and a long phrase still cost is [AA57](#aa57--a-long-phrase-and-a-large-regex-are-several-clauses).
 - **On a cluster** each node applies its own. With the limit on one of two nodes a search through the other answered from its own shards and named the refusal in `errors`,
   and a delete by query was refused whole.
 
@@ -11504,3 +11504,29 @@ max_query_clauses` (1,024, Lucene's default; `0` is no limit) refuses a longer q
 
 AA54 capped the notes on a query but for the grammar's own, one for each place it stumbled at, which were added behind the cap. 100 KB of empty groups, `() () …`,
 sent 33,000 of them from every shard and took 4.2 s; now 67 ms.
+
+### AA57 — A long phrase and a large regex are several clauses
+
+✅ **Done 2026-12-27**, `508b089`.
+
+A phrase and a regex were a clause each ([AA55](#aa55--a-limit-on-the-clauses-of-a-query)), and either can take far more than a word: one phrase of 140,000 words 2.3 GB on a
+node of 4 shards, one value of a million characters on a `trigram` field 7.3 GB, and 1,024 regexes such as `/.*w12[a-z]{1,30}.*/` 2.1 GB. The aim is 1 GB for the heaviest query
+the limit lets through, which is 256 KB for a clause on each shard.
+
+- **A phrase is a clause for each 128 terms** it is looked up as, 2 KB each, in all the fields it is looked for in. The field's analyzer says how many, so a value its
+  field splits and one on a `trigram` field count alike. The text the grammar is given is held to the terms that many clauses may take.
+- **A regex is a clause for each 256 KB of its automaton,** and the largest allowed is 4 MB, or 16 clauses. It is built with `regex-automata`, which `regex` already brings: a few
+  bytes for a state where tantivy's own takes 4 KB, and an exact size to count. Each pattern is built once and handed to the query, where it was built once for the check and
+  again to run. The guard on what a pattern unrolls to is gone, since the builder does not recurse and gives up at a size.
+- **Nothing that ran is refused:** of 787 patterns 400 ran before and 714 do now, those 400 among them, and 400 random patterns match what they matched. `.*error.{8}`, `.{0,60}` and
+  `[^\w]{5}` were too large before. `\w` still takes in every non-ASCII character: exact, it is 90 times the size, and `\w{1,64}` would be refused.
+
+| Query, each the largest within 1,024 clauses | Time | The node's memory at its peak, 0.08 GB at rest |
+|---|---|---|
+| one phrase of 131,072 words, or of 43,690 over three default fields | 3.0 s, 2.5 s | 1.09 GB, 1.08 GB |
+| one value of 131,000 characters on a `trigram` field | 3.0 s | 1.07 GB |
+| 68 regexes of 3.7 MB, 15 clauses each | 20 s | 1.09 GB |
+| 1,024 regexes such as `/.*w12[a-z]{1,30}.*/`, which took 6.1 s and 2.1 GB | 0.23 s | 0.16 GB |
+
+Searches without a regex are as fast as before. Those with one are 1.1 to 4 times as fast, and with `[^\w]` 150 times. What a prefix, a range and a regex take on a large
+index is [AA58](../ROADMAP.md#aa58--a-prefix-a-range-and-a-regex-hold-a-bit-for-every-document).

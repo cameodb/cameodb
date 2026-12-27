@@ -459,6 +459,8 @@ phrase and the largest regexes a query may hold take about 1 GB on such a node.
 - **A large regex is one for every 256 KB of the automaton it is run as.** Nearly every pattern written by
   hand is under that, `[^\w]+` and `.*error.{8}` included, and the largest allowed, of 4 MB, is 16
   clauses.
+- **A prefix, a text range and a regex grow with the index:** each also holds a bit for every document of the
+  segment it reads. On a node of 4 shards 1,024 of them take another 1 GB at ten million documents.
 - **A set is one clause, however long:** `sku: IN [a b c]` is how to ask for many values of a field. At
   a path of a json field (`cells.unit: IN [a b]`) and on a `trigram` field a set is built as a clause
   for each of its values, so there each value is one.
