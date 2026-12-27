@@ -178,8 +178,8 @@ pub const OPERATORS: &[Operator] = &[
             ),
             Caveat::all(
                 "A pattern over 1024 characters, or one whose automaton is too large, is refused \
-                 with `400`. Lazy repetition, `^`, `$` and `\\b` are not available. A regex names \
-                 its field, and on a `trigram` field is dropped and reported.",
+                 with `400`. `^`, `$` and `\\b` are not available. A regex names its field, and on a \
+                 `trigram` field is dropped and reported.",
             ),
             Caveat::all(
                 "`\\w`, `\\W` and wide Unicode classes such as `\\p{L}` match every non-ASCII \

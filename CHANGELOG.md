@@ -219,9 +219,16 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
   refused with `400`, naming the limit. There was none, and 1 MB of words took 2.7 GB of memory on a
   node of 4 shards, so a key that may only read could use up the node's. A set of any length,
   `sku: IN [a b c]`, is one clause, except at a path of a json field and on a `trigram` field, where
-  each of its values is one. **Check before upgrading:** a client that joins more than 1,024 values with `OR` has to
+  each of its values is one. A phrase of more than 128 words is one for every 128 of them, and a large
+  regex several, so the heaviest phrase or regexes a query may hold take about 1 GB on such a node.
+  **Check before upgrading:** a client that joins more than 1,024 values with `OR` has to
   send a set, or the node a higher `[search] max_query_clauses` (`--max-query-clauses`,
   `CAMEODB_MAX_QUERY_CLAUSES`; `0` is no limit).
+
+- **A regex over a field's terms is lighter, and more of them run.** `title:/pattern/` is run by an
+  automaton of some kilobytes where the one before took hundreds, or megabytes. `/\w+9/` is answered
+  four times as fast, and one with `[^\w]` 150 times. `/.*error.{8}/`, `/.{0,60}/` and `/[^\w]{5}/`,
+  refused as too large before, run, and so does lazy repetition. What a pattern matches is unchanged.
 
 - A bulk write leaves one line in the log at `info`. Its request, routing and forwarding lines are at
   `debug`.
@@ -767,9 +774,9 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
 
 - **A short regex can no longer stop a node.** `title:/((a?)?){100000}/`, 25 characters, overflowed
   the stack while its automaton was built, and ended the process; `/(a?){200000}/` took gigabytes
-  and minutes instead. Anyone allowed to search or validate a query could send one. What a pattern
-  unrolls to is now worked out before it is built, and one past 16,384 steps is refused, as any
-  regex too large to run is. `[^\w]+`, the largest in ordinary use, is under 10,000.
+  and minutes instead. Anyone allowed to search or validate a query could send one. The automaton is
+  now built without recursion, and a pattern that would make one of more than 4 MB is refused, the
+  two above within milliseconds.
 
 - **`CAMEODB_SECURITY_ENABLED=on` turned authentication off.** A switch given by a flag or an
   environment variable was on for `true`, `1` and `yes`, and off for anything else, a misspelling

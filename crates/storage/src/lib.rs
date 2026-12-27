@@ -276,9 +276,10 @@ pub struct QueryPolicy {
     /// Most clauses a query may hold (`[search] max_query_clauses`); `0` is no limit. A query past it
     /// is refused before it is parsed.
     ///
-    /// Each value a query looks for takes some 2 KB in each field and segment while it runs, so a
+    /// Each word a query looks for takes some 2 KB in each field and segment while it runs, so a
     /// query as long as a request may be took gigabytes. A word, a phrase, a range and a regex are a
-    /// clause each; so is a set, except where it is built as a clause for each element.
+    /// clause each, and several where they take more than 256 KB; so is a set, except where it is
+    /// built as a clause for each element.
     pub max_query_clauses: usize,
 
     /// Most candidates a grep verifies on one shard (ROADMAP Y6, `[search]

@@ -79,7 +79,7 @@ fn a_query_past_the_limit_is_refused_on_every_path_that_reads_one() {
 
     for limit in [10, 0] {
         let refusal = refusal(store.search_documents("docs", &past, limit, None));
-        assert!(refusal.contains("holds 40 clauses"), "{refusal}");
+        assert!(refusal.contains("at least 40 clauses"), "{refusal}");
         assert!(refusal.contains("limit of 8"), "{refusal}");
     }
     let validation = store.validate_query("docs", &past).unwrap().unwrap();
@@ -128,6 +128,42 @@ fn a_bare_prefix_is_one_clause_whatever_it_becomes() {
         .search_documents("docs", &prefixes.join(" "), 100, None)
         .unwrap();
     assert_eq!(outcome.total_hits, 33);
+}
+
+/// A phrase of more than 128 words is a clause for each 128 of them, and so is any value looked up as so
+/// many terms.
+#[test]
+fn a_long_phrase_is_several_clauses() {
+    let temp = TempDir::new().unwrap();
+    let store = store(&temp, 8);
+    let phrase = |field: &str, words: usize| format!("{field}:\"{}\"", values("w", words));
+    let search = |query: String| store.search_documents("docs", &query, 10, None);
+    assert_eq!(search(phrase("title", 1024)).unwrap().total_hits, 0);
+    refusal(search(phrase("title", 1025)));
+    // One value, on a field that does not split it.
+    assert!(search(phrase("tag", 5000)).is_ok());
+    // A window for each character but the last two.
+    assert!(search(format!("code:{}", "x".repeat(1026))).is_ok());
+    refusal(search(format!("code:{}", "x".repeat(1027))));
+    // In each of the default fields, which are four.
+    assert!(search(format!("\"{}\"", values("w", 200))).is_ok());
+    refusal(search(format!("\"{}\"", values("w", 600))));
+}
+
+/// A regex counts for the memory its automaton takes, which is one clause for nearly all of them.
+#[test]
+fn a_large_regex_is_several_clauses() {
+    let temp = TempDir::new().unwrap();
+    let store = store(&temp, 8);
+    let search = |query: String| store.search_documents("docs", &query, 100, None);
+    let ordinary: Vec<String> = (0..8)
+        .map(|n| format!("tag:/.*{n}[a-z]{{0,30}}/"))
+        .collect();
+    assert_eq!(search(ordinary.join(" ")).unwrap().total_hits, 32);
+    let large = |n: usize| format!(r"tag:/t{n}[\p{{L}}--x]{{1,8}}/");
+    assert!(search(large(0)).is_ok());
+    let large: Vec<String> = (0..7).map(large).collect();
+    refusal(search(large.join(" ")));
 }
 
 #[test]

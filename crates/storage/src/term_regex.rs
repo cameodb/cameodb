@@ -13,21 +13,28 @@
 //!   slash is followed by more value, so the clause is not a regex but a path-shaped value, and it
 //!   is dropped with a note asking for quotes, as it always was. The grammar's lenient parse reads
 //!   it as a regex *and* a stray term, so the value is taken out of the text before it parses.
-//! - **What a pattern may cost.** A pattern longer than [`MAX_PATTERN_CHARS`], one that unrolls to
-//!   more than [`MAX_PROGRAM_STEPS`], or one whose automaton passes the size tantivy's regex builder
-//!   bounds, is refused as a whole query.
-//! - **What a wide class compiles to.** tantivy builds a term regex as a DFA over UTF-8 bytes,
-//!   and a Unicode class of hundreds of ranges — `\w`, `\W`, `\p{L}` — costs 250–400 ms to build
-//!   and refuses `a\w{2,8}` outright. [`widen_classes`] writes each such class as its ASCII part
-//!   and every non-ASCII character, which builds in under a millisecond. A term `\w` matched
-//!   still matches; a term holding a non-ASCII symbol (`–`, `€`, `²`) can match too.
+//! - **What a pattern costs.** Its automaton says how much memory it takes, and it counts for that much
+//!   against the clauses a query may hold ([`crate::clause_limit`]); an ordinary one is one clause. A
+//!   pattern longer than [`MAX_PATTERN_CHARS`], or one whose automaton passes [`MAX_AUTOMATON_BYTES`],
+//!   refuses the query. tantivy's own builder is not used: it keeps 4 KB for each state where this one
+//!   keeps a few bytes, is ten times as slow, and recurses once for each step of a chain of optional
+//!   ones, which ran a read thread out of its stack.
+//! - **What a wide class compiles to.** A Unicode class of hundreds of ranges — `\w`, `\W`, `\p{L}` —
+//!   takes a hundred times the memory of a plain one, and `\w{1,64}` passes the bound. [`widen_classes`]
+//!   writes each such class as its ASCII part and every non-ASCII character. A term `\w` matched still
+//!   matches; a term holding a non-ASCII symbol (`–`, `€`, `²`) can match too.
 
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
-use regex_syntax::hir::{Class, Hir, HirKind};
-use regex_syntax::utf8::Utf8Sequences;
+use regex_automata::dfa::{Automaton as _, StartKind, dense};
+use regex_automata::nfa::thompson;
+use regex_automata::util::primitives::StateID;
+use regex_automata::{Anchored, MatchKind};
+use tantivy::query::{AutomatonWeight, EnableScoring, Query, Weight};
 use tantivy::query_grammar::{UserInputAst, UserInputLeaf};
+use tantivy::schema::Field;
 
 use crate::StoreError;
 use crate::query::rewrite_clauses;
@@ -36,14 +43,12 @@ use crate::schema::{IndexSchema, TantivyFieldType};
 /// Longest pattern, in characters, a term regex may be.
 pub(crate) const MAX_PATTERN_CHARS: usize = 1024;
 
-/// Most steps a pattern may compile to, its repetitions written out: `(a?){1000}` is 4,001.
-///
-/// tantivy's builder recurses once per step of a chain of optional ones, on a read thread's 2 MiB
-/// stack, and running out of that aborts the node. It also goes over every step for each of up to a
-/// thousand states and 256 bytes. Its own bound, 10 MiB of steps, held neither: the 25 characters
-/// of `((a?)?){100000}` stopped the node, and `(a?){200000}` ran for minutes. At this many it takes
-/// under 512 KiB of stack and about a second; `[^\w]+`, the largest in ordinary use, is 9,881.
-const MAX_PROGRAM_STEPS: usize = 1 << 14;
+/// The largest automaton a pattern may make. Patterns written by hand stay under a tenth of it.
+const MAX_AUTOMATON_BYTES: usize = 4 << 20;
+
+/// The most memory a pattern may take with its repetitions written out, the step before the automaton.
+/// It bounds the time as well: `((a?)?){100000}` is given up within milliseconds.
+const MAX_BUILD_BYTES: usize = 2 << 20;
 
 /// What the pass made of a query.
 #[derive(Debug, Default)]
@@ -131,77 +136,146 @@ pub(crate) fn separate_path_values(query: &str, schema: &IndexSchema) -> PathVal
     out
 }
 
-/// Refuse a query holding a pattern past a cap: too long, unrolling to too much to build, or
-/// compiled into more than tantivy's regex builder allows. A pattern that is merely invalid is left
-/// to the parser, which drops its clause and reports why, as for any clause it cannot run.
-pub(crate) fn check_patterns(text: &str) -> Result<(), StoreError> {
+/// A pattern built to run over a field's terms, matching a term whole.
+#[derive(Debug)]
+pub(crate) struct TermAutomaton {
+    dfa: dense::DFA<Vec<u32>>,
+    start: StateID,
+}
+
+/// Why a pattern was not built.
+#[derive(Debug)]
+enum Unbuilt {
+    /// It passes [`MAX_AUTOMATON_BYTES`] or [`MAX_BUILD_BYTES`].
+    TooLarge,
+    /// It is not a pattern, or none that can run over terms.
+    Invalid(String),
+}
+
+impl TermAutomaton {
+    fn build(pattern: &str) -> Result<Self, Unbuilt> {
+        let parsed = regex_syntax::Parser::new()
+            .parse(&widen_classes(pattern))
+            .map_err(|error| Unbuilt::Invalid(error.to_string()))?;
+        if !parsed.properties().look_set().is_empty() {
+            let reason = "a regex matches a whole term, and takes no `^`, `$` or `\\b`";
+            return Err(Unbuilt::Invalid(reason.to_string()));
+        }
+        let nfa = thompson::Config::new()
+            .nfa_size_limit(Some(MAX_BUILD_BYTES))
+            .which_captures(thompson::WhichCaptures::None);
+        let nfa = thompson::Compiler::new()
+            .configure(nfa)
+            .build_from_hir(&parsed)
+            .map_err(|_| Unbuilt::TooLarge)?;
+        let dfa = dense::Config::new()
+            .start_kind(StartKind::Anchored)
+            .match_kind(MatchKind::All)
+            .dfa_size_limit(Some(MAX_AUTOMATON_BYTES))
+            .determinize_size_limit(Some(MAX_AUTOMATON_BYTES));
+        let dfa = dense::Builder::new()
+            .configure(dfa)
+            .build_from_nfa(&nfa)
+            .map_err(|_| Unbuilt::TooLarge)?;
+        // Every pattern that looks at nothing around it has one.
+        let start = dfa.universal_start_state(Anchored::Yes);
+        let start = start.ok_or(Unbuilt::TooLarge)?;
+        Ok(Self { dfa, start })
+    }
+
+    /// The memory it takes for as long as the query runs.
+    pub(crate) fn bytes(&self) -> usize {
+        self.dfa.memory_usage()
+    }
+}
+
+impl tantivy_fst::Automaton for TermAutomaton {
+    type State = StateID;
+
+    fn start(&self) -> StateID {
+        self.start
+    }
+
+    // The automaton tells a match one byte late, or at the end of the text.
+    fn is_match(&self, state: &StateID) -> bool {
+        self.dfa.is_match_state(self.dfa.next_eoi_state(*state))
+    }
+
+    fn can_match(&self, state: &StateID) -> bool {
+        !self.dfa.is_dead_state(*state)
+    }
+
+    fn accept(&self, state: &StateID, byte: u8) -> StateID {
+        self.dfa.next_state(*state, byte)
+    }
+}
+
+/// The documents with a term of `field` that `automaton` matches.
+#[derive(Debug, Clone)]
+pub(crate) struct TermRegexQuery {
+    pub(crate) field: Field,
+    pub(crate) automaton: Arc<TermAutomaton>,
+}
+
+impl Query for TermRegexQuery {
+    fn weight(&self, _scoring: EnableScoring<'_>) -> tantivy::Result<Box<dyn Weight>> {
+        let automaton = self.automaton.clone();
+        Ok(Box::new(AutomatonWeight::<TermAutomaton>::new(
+            self.field, automaton,
+        )))
+    }
+}
+
+/// The patterns of a query, each built, or why it was not.
+pub(crate) type TermAutomata = HashMap<String, Result<Arc<TermAutomaton>, String>>;
+
+/// Build the patterns of `text`, the query as the grammar reads it. Each is given to `count`, which
+/// refuses the query once its patterns take too much.
+///
+/// A pattern past a cap refuses the query too. One that is merely invalid has its clause dropped, with
+/// the reason, as any clause that cannot run ([`crate::query_build`]).
+pub(crate) fn build_patterns(
+    text: &str,
+    mut count: impl FnMut(&TermAutomaton) -> Result<(), StoreError>,
+) -> Result<TermAutomata, StoreError> {
+    let mut patterns = TermAutomata::new();
     if !text.contains('/') {
-        return Ok(());
+        return Ok(patterns);
     }
     let (ast, _) = crate::nesting::parse_lenient(text);
-    let mut refusal = None;
-    visit(&ast, &mut |pattern| {
-        if refusal.is_some() {
-            return;
+    let mut written = Vec::new();
+    visit(&ast, &mut |pattern| written.push(pattern.to_string()));
+    for pattern in written {
+        if patterns.contains_key(&pattern) {
+            continue;
         }
         let length = pattern.chars().count();
         if length > MAX_PATTERN_CHARS {
-            refusal = Some(format!(
+            return Err(refusal(format!(
                 "a regex of {length} characters is past the limit of {MAX_PATTERN_CHARS}"
-            ));
-        } else if too_large(&widen_classes(pattern)) {
-            refusal = Some(
-                "a regex is too large: its automaton passes the size a search may build; write \
-                 a shorter pattern or fewer alternatives and repetitions"
-                    .to_string(),
-            );
+            )));
         }
-    });
-    match refusal {
-        Some(message) => Err(StoreError::QueryParser(
-            tantivy::query::QueryParserError::SyntaxError(message),
-        )),
-        None => Ok(()),
+        let built = match TermAutomaton::build(&pattern) {
+            Ok(automaton) => {
+                count(&automaton)?;
+                Ok(Arc::new(automaton))
+            }
+            Err(Unbuilt::Invalid(reason)) => Err(reason),
+            Err(Unbuilt::TooLarge) => {
+                return Err(refusal(
+                    "a regex is too large: its automaton passes the size a search may build; write a \
+                     shorter pattern or fewer alternatives and repetitions"
+                        .to_string(),
+                ));
+            }
+        };
+        patterns.insert(pattern, built);
     }
+    Ok(patterns)
 }
 
-/// Whether building `pattern` costs more than a search may spend on it. Its size is worked out from
-/// the parsed pattern first, since the build itself is what does not survive a large one.
-fn too_large(pattern: &str) -> bool {
-    let Ok(parsed) = regex_syntax::Parser::new().parse(pattern) else {
-        return false;
-    };
-    program_steps(&parsed) > MAX_PROGRAM_STEPS
-        // The error type is not public; its variants for a pattern that compiles too big are the
-        // two this names, the rest being syntax the parser reports.
-        || tantivy_fst::Regex::new(pattern).is_err_and(|error| {
-            let kind = format!("{error:?}");
-            kind.starts_with("CompiledTooBig") || kind.starts_with("TooManyStates")
-        })
-}
-
-/// The steps tantivy's builder makes of a pattern, or a few more: one per byte or byte range, and
-/// one or two per choice. Every part counts for one at least, so that repeating nothing costs too.
-fn program_steps(pattern: &Hir) -> usize {
-    let steps = match pattern.kind() {
-        HirKind::Empty | HirKind::Look(_) | HirKind::Class(Class::Bytes(_)) => 0,
-        HirKind::Literal(literal) => literal.0.len(),
-        HirKind::Class(Class::Unicode(class)) => class
-            .iter()
-            .flat_map(|range| Utf8Sequences::new(range.start(), range.end()))
-            .map(|sequence| sequence.len() + 2)
-            .sum(),
-        HirKind::Capture(group) => program_steps(&group.sub),
-        HirKind::Repetition(repeated) => {
-            let times = repeated.max.unwrap_or(repeated.min.saturating_add(1));
-            program_steps(&repeated.sub).saturating_mul(times as usize)
-        }
-        HirKind::Concat(parts) | HirKind::Alternation(parts) => parts
-            .iter()
-            .map(program_steps)
-            .fold(parts.len(), usize::saturating_add),
-    };
-    steps.saturating_add(1)
+fn refusal(message: String) -> StoreError {
+    StoreError::QueryParser(tantivy::query::QueryParserError::SyntaxError(message))
 }
 
 /// A class with more non-ASCII ranges than this is widened: Unicode `\w` holds about 770 of
@@ -409,10 +483,27 @@ mod tests {
         assert_eq!(pass.text, "f:/a+/ OR (f:/b/)");
     }
 
-    /// A pattern is measured before it is built. These took the stack of the thread they were built
-    /// on, and the node with it, or ran for minutes.
+    fn build(pattern: &str) -> Result<TermAutomaton, String> {
+        TermAutomaton::build(pattern).map_err(|unbuilt| format!("{unbuilt:?}"))
+    }
+
+    /// Whether `automaton` matches `term`, as the walk over a field's terms asks it: a term none of
+    /// whose beginnings `can_match` is not reached.
+    fn matches<A: tantivy_fst::Automaton>(automaton: &A, term: &str) -> bool {
+        let mut state = automaton.start();
+        for byte in term.bytes() {
+            if !automaton.can_match(&state) {
+                return false;
+            }
+            state = automaton.accept(&state, byte);
+        }
+        automaton.is_match(&state)
+    }
+
+    /// These took the stack of the thread they were built on, and the node with it, or ran for
+    /// minutes.
     #[test]
-    fn a_pattern_that_unrolls_to_too_much_is_refused_unbuilt() {
+    fn a_pattern_that_unrolls_to_too_much_is_refused_at_once() {
         let started = std::time::Instant::now();
         for pattern in [
             "((a?)?){100000}",
@@ -422,14 +513,14 @@ mod tests {
             r"[^\x00-\x{10FFFF}]{4000000000}",
             r"([^\x00-\x{10FFFF}]{4000000000}){4000000000}",
         ] {
-            let query = format!("f:/{pattern}/");
-            let refused = check_patterns(&query).expect_err(pattern).to_string();
+            let refused = build_patterns(&format!("f:/{pattern}/"), |_| Ok(()));
+            let refused = refused.expect_err(pattern).to_string();
             assert!(refused.contains("too large"), "{refused}");
         }
-        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        let elapsed = started.elapsed();
+        assert!(elapsed < std::time::Duration::from_secs(1), "{elapsed:?}");
     }
 
-    /// What a search can build it still builds, the widest classes included.
     #[test]
     fn a_pattern_a_search_can_build_is_let_through() {
         for pattern in [
@@ -437,15 +528,58 @@ mod tests {
             r"[^\w]+",
             r"[\w--_]+",
             r"\w+_reload",
+            r"\w{1,64}",
             "[0-9a-f]{64}",
             "(foo|bar|baz)+.*",
             "a{900}",
-            // Left to the parser, which says what is wrong with it.
-            "a(",
+            // tantivy's own builder refuses these.
+            ".*error.{8}",
+            ".{0,60}",
+            "(([a-z]|[0-9])?){990}",
         ] {
-            let checked = check_patterns(&format!("f:/{pattern}/"));
-            assert!(checked.is_ok(), "{pattern}: {checked:?}");
+            let built = build(pattern).expect(pattern);
+            assert!(built.bytes() <= MAX_AUTOMATON_BYTES, "{pattern}");
         }
+        for pattern in ["a(", "^a", "a$", r"a\b"] {
+            let built = build_patterns(&format!("f:/{pattern}/"), |_| Ok(())).unwrap();
+            assert!(built[pattern].is_err(), "{pattern}");
+        }
+    }
+
+    /// The automaton matches what tantivy's own does, on patterns and terms put together at random.
+    #[test]
+    fn an_automaton_matches_what_the_pattern_says() {
+        const PIECES: [&str; 14] = [
+            "a", "b", "ž", ".", "[ab]", "[^a]", "[a-ž]", r"\d", "(a|bb)", "(ab)?", "b*", "(a|ž)+",
+            "a{2,3}", "(b?a){2}",
+        ];
+        const LETTERS: [&str; 6] = ["a", "b", "ž", "1", "日", "-"];
+        let mut seed = 0x2545_F491_4F6C_DD1D_u64;
+        let mut next = |below: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % below as u64) as usize
+        };
+        let (mut matched, mut missed) = (0, 0);
+        for _ in 0..400 {
+            let mut pattern: String = (0..1 + next(4)).map(|_| PIECES[next(14)]).collect();
+            if next(3) == 0 {
+                pattern = format!("({pattern})*|{}", PIECES[next(14)]);
+            }
+            let ours = build(&pattern).expect(&pattern);
+            let tantivys = tantivy_fst::Regex::new(&pattern).expect(&pattern);
+            for _ in 0..60 {
+                let term: String = (0..next(7)).map(|_| LETTERS[next(6)]).collect();
+                let expected = matches(&tantivys, &term);
+                assert_eq!(matches(&ours, &term), expected, "{pattern} on {term:?}");
+                match expected {
+                    true => matched += 1,
+                    false => missed += 1,
+                }
+            }
+        }
+        assert!(matched > 1000 && missed > 1000, "{matched} {missed}");
     }
 
     #[test]
@@ -490,7 +624,7 @@ mod tests {
     }
 
     #[test]
-    fn a_widened_class_matches_what_unicode_word_matches_and_builds_fast() {
+    fn a_widened_class_matches_what_unicode_word_matches_and_stays_small() {
         let exact = regex::Regex::new(r"^\w+$").unwrap();
         let wide = regex::Regex::new(&format!("^{}$", widen_classes(r"\w+"))).unwrap();
         for term in ["functionhash", "žličnjak", "日本語", "naïve_x"] {
@@ -500,18 +634,8 @@ mod tests {
         for term in ["a–b", "x²"] {
             assert!(!exact.is_match(term) && wide.is_match(term), "{term}");
         }
-        // Built as written, `a\w{2,8}` passes the automaton cap; widened, it builds.
-        assert!(tantivy_fst::Regex::new(r"a\w{2,8}").is_err());
-        // Both builds take ~15 ms in a debug build on a developer machine; unwidened, one
-        // Unicode \w build took 250–400 ms in release. The bound sits between the two with
-        // room for a shared CI runner running every test at once, where 100 ms was exceeded.
-        let started = std::time::Instant::now();
-        tantivy_fst::Regex::new(&widen_classes(r"a\w{2,8}")).unwrap();
-        tantivy_fst::Regex::new(&widen_classes(r"Function[A-Z]\w*Hash\w*")).unwrap();
-        let elapsed = started.elapsed();
-        assert!(
-            elapsed < std::time::Duration::from_secs(1),
-            "two widened builds took {elapsed:?}"
-        );
+        // As written it takes a hundred times the memory, and the longer one is refused.
+        assert!(build(r"a\w{2,8}").unwrap().bytes() < 32 << 10);
+        assert!(build(r"\w{1,64}").unwrap().bytes() < 256 << 10);
     }
 }

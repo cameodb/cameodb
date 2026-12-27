@@ -1721,7 +1721,7 @@ async fn a_query_past_the_nodes_clauses_is_refused() {
     let (status, refused) = post_json(&standard, "/api/docs/search", past.clone()).await;
     assert_eq!(status, 400, "{refused}");
     let told = refused.to_string();
-    assert!(told.contains("holds 1025 clauses"), "{told}");
+    assert!(told.contains("at least 1025 clauses"), "{told}");
     assert!(told.contains("max_query_clauses"), "{told}");
     for (path, body) in [
         (

@@ -444,14 +444,21 @@ max_concurrent_shard_searches = 32
 max_concurrent_remote_searches = 8
 ```
 
-**`max_query_clauses` — how long a query may be.** Each value a query looks for takes some 2 KB of
+**`max_query_clauses` — how long a query may be.** Each word a query looks for takes some 2 KB of
 memory in each field and shard while it runs, whether or not the index holds it. A query may be as
 long as a request, so without a limit a megabyte of words took 2.7 GB on a node of 4 shards, and a
-key that may only read could use up the node's memory with a few of them.
+key that may only read could use up the node's memory with a few of them. At the default the longest
+phrase and the largest regexes a query may hold take about 1 GB on such a node.
 
 - **A word, a phrase, a range, a comparison and a regex are a clause each.** A group is none, and
   neither is an operator. A word with no field in front of it is one clause, although it is looked for
   in every default field ([`max_default_fields`](#max_default_fields--how-many-fields-an-unqualified-term-searches)).
+- **A long phrase is one for every 128 words,** in all the fields it is looked for in: 300 words in one
+  field are 3 clauses, and with no field in front and three default fields 8. The same holds for any
+  value its field splits into that many words, and on a `trigram` field for every 128 characters.
+- **A large regex is one for every 256 KB of the automaton it is run as.** Nearly every pattern written by
+  hand is under that, `[^\w]+` and `.*error.{8}` included, and the largest allowed, of 4 MB, is 16
+  clauses.
 - **A set is one clause, however long:** `sku: IN [a b c]` is how to ask for many values of a field. At
   a path of a json field (`cells.unit: IN [a b]`) and on a `trigram` field a set is built as a clause
   for each of its values, so there each value is one.

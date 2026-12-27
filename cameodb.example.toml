@@ -317,7 +317,8 @@ reclaim_deleted_ratio = 0
 # `partial: true` (0: verify all).
 grep_max_candidates = 50000
 # Most clauses a query may hold: each word, phrase, range and regex is one, and a set of any length,
-# `field: IN [a b c]`, is one. A longer query is refused (0: no limit).
+# `field: IN [a b c]`, is one; a phrase is one for every 128 words, and a large regex several. A longer
+# query is refused (0: no limit).
 max_query_clauses = 1024
 # Hits a search returns when it names no limit: at least 1, at most
 # security.limits.max_search_limit (0 is refused at startup).

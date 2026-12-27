@@ -4512,6 +4512,7 @@ dependencies = [
  "parking_lot",
  "redb",
  "regex",
+ "regex-automata",
  "regex-syntax",
  "rust-stemmers",
  "serde",

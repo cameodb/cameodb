@@ -901,8 +901,10 @@ pub struct SearchConfig {
     ///
     /// A word, a phrase, a range and a regex are a clause each, a group none. A set of any length,
     /// `field: IN [a b c]`, is one, except at a path of a json field and on a trigram field, where
-    /// each of its values is one. Each value a query looks for takes some 2 KB in each field and
-    /// shard while it runs, so without a limit a query of a megabyte took gigabytes.
+    /// each of its values is one. A phrase of more than 128 words is one for every 128 of them, and a
+    /// regex one for every 256 KB of its automaton. Each word a query looks for takes some 2 KB in
+    /// each field and shard while it runs, so without a limit a query of a megabyte took gigabytes;
+    /// at the default the heaviest phrase or regexes take about one on a node of 4 shards.
     #[serde(default = "default_max_query_clauses")]
     pub max_query_clauses: usize,
 

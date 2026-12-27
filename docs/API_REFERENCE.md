@@ -615,9 +615,10 @@ curl -s -X POST http://localhost:9480/api/books/search \
 > `validate_query` reports it as a syntax error naming the limit.
 >
 > **Length:** a query may hold 1,024 clauses, or as many as the node's `[search] max_query_clauses`
-> says. Each word, phrase, range and regex is one, and a longer query is refused the same way. To ask
-> for many values of a field write a set, `sku: IN [a b c]`: it is one clause of any length, except at
-> a path of a json field and on a `trigram` field, where each of its values is one.
+> says. Each word, phrase, range and regex is one, and a longer query is refused the same way. A phrase
+> of more than 128 words is one for every 128 of them, and a regex that makes a large automaton is
+> several. To ask for many values of a field write a set, `sku: IN [a b c]`: it is one clause of any
+> length, except at a path of a json field and on a `trigram` field, where each of its values is one.
 
 #### Streaming Search
 The same search, its hits written one per line, so a client reads them without holding the whole answer.
@@ -1317,14 +1318,14 @@ A regex literal ends where its clause ends — the closing slash is followed by 
 the end of the query. So `location:/electronics/phones` is not a regex: it is dropped and reported
 with a note asking for quotes, `location:"/electronics/phones"`, as it always was; a facet field's
 path is its own value and is not affected. A pattern of more than 1024 characters, or one whose
-automaton is too large to build, is refused with `400`; an invalid one, and lazy repetition, `^`,
-`$` and `\b`, are dropped and reported. A regex must name its field, is dropped on a `trigram`
+automaton passes 4 MB, is refused with `400`; an invalid one, and one with `^`, `$` or `\b`, is
+dropped and reported. A regex must name its field, is dropped on a `trigram`
 field, and is refused by a delete by query, which matches values. A hit does not report the array
 elements a regex matched.
 
 `\w`, `\W` and the other wide Unicode classes, such as `\p{L}`, are run as their ASCII part plus
-every non-ASCII character: built exactly, such a class costs a quarter to half a second for each
-shard, and `a\w{2,8}` is too large to build at all. So `/\w+/` matches `žličnjak` and `日本語` as
+every non-ASCII character: exact, such a class makes an automaton a hundred times as large, and
+`\w{1,64}` is too large to run at all. So `/\w+/` matches `žličnjak` and `日本語` as
 Unicode `\w` does, and also a term that holds a non-ASCII symbol such as `–` or `€`. Inside a
 negated class, `[^\w]`, or a class set operation (`&&`, `--`, `~~`), a class is exact. `\d` and
 `\s` are exact.

@@ -31,6 +31,8 @@ rust-stemmers = "1.2"
 # Both already in the lock, through the server and tracing-subscriber.
 regex = "1.13"
 regex-syntax = "0.8"
+# The automaton of a term regex, `field:/pattern/`. Already in the lock, through regex.
+regex-automata = { version = "0.4", default-features = false, features = ["std", "syntax", "unicode", "dfa-build"] }
 tracing = { workspace = true }
 chrono = { version = "0.4.44", features = ["serde"] }
 dashmap = "6.1.0"

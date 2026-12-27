@@ -10,7 +10,7 @@ use tantivy::Index;
 use tantivy::query_grammar::{LenientError, UserInputAst};
 use tantivy::schema::Field;
 
-use crate::clause_limit::{check_clauses, check_rewritten_clauses};
+use crate::clause_limit::ClauseCount;
 use crate::lexer::{Leaf, Lexer, Piece};
 use crate::nesting::{check_depth, check_rewritten_depth, is_foreign_space, parse_lenient};
 use crate::query_build::{alternatives, complete_exclusions, excludes_only};
@@ -234,23 +234,6 @@ pub(crate) fn prepare_query_parser(
     let query = rewrite_shadow_fields(query, schema);
 
     let tantivy_schema = tantivy_index.schema();
-    check_clauses(&query, &tantivy_schema, policy.max_query_clauses)?;
-
-    // A leading wildcard onto the ghost that answers it (ROADMAP Y4), before any pass reads the
-    // clause as the source's. The text is what the query names from here on, which is what its
-    // unresolvable fields are read from: a source that is not indexed is answered by its ghost.
-    let wildcards =
-        crate::leading_wildcard::answer_leading_wildcards(&query, schema, tantivy_index, policy);
-    let query = wildcards.text;
-
-    // A value opening with `/` that is not a regex literal (ROADMAP Y5), taken out before the
-    // grammar reads it as a regex and a stray term; then the patterns that are regexes, capped.
-    let paths = crate::term_regex::separate_path_values(&query, schema);
-    let query = paths.text;
-    crate::term_regex::check_patterns(&query)?;
-    let mut wildcards_dropped = wildcards.dropped;
-    wildcards_dropped.extend(paths.dropped);
-
     // Only text, string and JSON fields are default search fields, so an unqualified term is never
     // attempted against a numeric or date field — which the parser reports as a type error
     // rather than as a non-match. Computed first, because an unqualified prefix is expanded
@@ -278,6 +261,32 @@ pub(crate) fn prepare_query_parser(
         schema.default_fields.as_deref(),
         policy.max_default_fields,
     );
+    let default_query_fields: Vec<Field> = selected
+        .iter()
+        .filter_map(|name| fields.indexed_fields.get(name).copied())
+        .collect();
+
+    let mut clauses = ClauseCount::new(
+        tantivy_index,
+        &default_query_fields,
+        policy.max_query_clauses,
+    );
+    clauses.query(&query)?;
+
+    // A leading wildcard onto the ghost that answers it (ROADMAP Y4), before any pass reads the
+    // clause as the source's. The text is what the query names from here on, which is what its
+    // unresolvable fields are read from: a source that is not indexed is answered by its ghost.
+    let wildcards =
+        crate::leading_wildcard::answer_leading_wildcards(&query, schema, tantivy_index, policy);
+    let query = wildcards.text;
+
+    // A value opening with `/` that is not a regex literal (ROADMAP Y5), taken out before the
+    // grammar reads it as a regex and a stray term.
+    let paths = crate::term_regex::separate_path_values(&query, schema);
+    let query = paths.text;
+    let mut wildcards_dropped = wildcards.dropped;
+    wildcards_dropped.extend(paths.dropped);
+
     // Reported only when it made a difference to *this* query. The grammar is consulted only
     // then, so an index under the cap pays nothing for the check.
     let narrowed = (truncated && has_unqualified_clause(&query)).then(|| NarrowedDefaultFields {
@@ -285,10 +294,6 @@ pub(crate) fn prepare_query_parser(
         available,
         declared: schema.default_fields.is_some(),
     });
-    let default_query_fields: Vec<Field> = selected
-        .iter()
-        .filter_map(|name| fields.indexed_fields.get(name).copied())
-        .collect();
 
     // Normalize date literals against the schema so naive inputs match indexed Date fields,
     // then facets, then rewrite single-term prefixes into ranges.
@@ -311,12 +316,8 @@ pub(crate) fn prepare_query_parser(
     // are already bare by now — and only what the grammar cannot carry is held.
     let (text, held) = hold_quoted_ranges(&normalized_query);
     check_rewritten_depth(&text)?;
-    check_rewritten_clauses(
-        &text,
-        &tantivy_schema,
-        policy.max_query_clauses,
-        default_query_fields.len(),
-    )?;
+    clauses.rewritten(&text)?;
+    let regexes = crate::term_regex::build_patterns(&text, |regex| clauses.regex(regex))?;
     // The json fields, by what a clause can ask of them — see [`screen_clauses`]. Paths are the
     // schema's word, since a json column is built alike with them or without; whether a path can
     // take a range is the built column's, which has a fast column or does not.
@@ -373,6 +374,7 @@ pub(crate) fn prepare_query_parser(
         json_fields,
         ip_fields,
         trigram_fields,
+        regexes,
         dropped_wildcards: wildcards_dropped,
         path_values: paths.written,
         default_fields: selected,
@@ -400,6 +402,8 @@ pub(crate) struct PreparedQuery {
     ip_fields: Vec<String>,
     /// The trigram fields, by name — see [`screen_clauses`].
     trigram_fields: Vec<String>,
+    /// The query's regexes, built — see [`crate::term_regex`].
+    regexes: crate::term_regex::TermAutomata,
     /// The leading wildcards no ghost answered, `(field, value)`, already noted — see
     /// [`crate::leading_wildcard`].
     dropped_wildcards: HashSet<(String, String)>,
@@ -426,6 +430,7 @@ impl PreparedQuery {
         let built = crate::query_build::build(
             &self.parser,
             &self.tantivy_schema,
+            &self.regexes,
             ast,
             exclusions,
             &mut errors,
@@ -832,19 +837,7 @@ fn screen_clause(
                         "a trigram field holds windows of three characters, so a regex on \
                              `{name}` could match one window only; the clause was dropped"
                     )),
-                    // A wide Unicode class built as written costs hundreds of milliseconds.
-                    Some(_) => {
-                        let widened = crate::term_regex::widen_classes(pattern);
-                        return Some(match widened {
-                            std::borrow::Cow::Borrowed(_) => UserInputAst::Leaf(leaf),
-                            std::borrow::Cow::Owned(pattern) => {
-                                UserInputAst::Leaf(Box::new(UserInputLeaf::Regex {
-                                    field: field.clone(),
-                                    pattern,
-                                }))
-                            }
-                        });
-                    }
+                    Some(_) => return Some(UserInputAst::Leaf(leaf)),
                 }
                 return None;
             }
@@ -2421,8 +2414,7 @@ mod random_text_tests {
     }
 
     /// Any text comes through every pass that reads one, and what they leave is read by the grammar.
-    /// The clauses counted in it are never fewer than the grammar reads: a limit one under those
-    /// refuses the text.
+    /// The clauses counted in it are never fewer than the grammar reads.
     #[test]
     fn no_text_breaks_the_passes() {
         const PIECES: &[&str] = &[
@@ -2437,7 +2429,7 @@ mod random_text_tests {
             state ^= state >> 27;
             (state.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 33) as usize % n
         };
-        let columns = tantivy::schema::Schema::builder().build();
+        let index = Index::create_in_ram(tantivy::schema::Schema::builder().build());
         for _ in 0..20_000 {
             let query: String = (0..1 + below(12))
                 .map(|_| PIECES[below(PIECES.len())])
@@ -2456,10 +2448,8 @@ mod random_text_tests {
 
             for text in [laid_out.as_ref(), &hold_quoted_ranges(&laid_out).0] {
                 let read = leaves(&parse_lenient(text).0);
-                if read > 1 {
-                    let counted = check_rewritten_clauses(text, &columns, read - 1, 1);
-                    assert!(counted.is_err(), "{text:?}: {read} clauses read");
-                }
+                let counted = ClauseCount::new(&index, &[], 1024).rewritten_terms(text);
+                assert!(counted >= read, "{text:?}: {read} read, {counted} counted");
             }
         }
     }

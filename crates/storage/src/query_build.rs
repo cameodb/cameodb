@@ -20,6 +20,8 @@ use tantivy::query_grammar::{
 };
 use tantivy::schema::{Field, Schema};
 
+use crate::term_regex::{TermAutomata, TermRegexQuery};
+
 pub(crate) type Members = Vec<(Option<Occur>, UserInputAst)>;
 
 /// Whether `ast` is a group that says only what to leave out.
@@ -86,6 +88,7 @@ pub(crate) fn complete_exclusions(ast: UserInputAst) -> UserInputAst {
 pub(crate) fn build(
     parser: &QueryParser,
     schema: &Schema,
+    regexes: &TermAutomata,
     ast: UserInputAst,
     exclusions: bool,
     errors: &mut Vec<QueryParserError>,
@@ -94,6 +97,7 @@ pub(crate) fn build(
     let mut builder = Builder {
         parser,
         schema,
+        regexes,
         errors,
         notes,
     };
@@ -126,6 +130,7 @@ enum Part {
 struct Builder<'a> {
     parser: &'a QueryParser,
     schema: &'a Schema,
+    regexes: &'a TermAutomata,
     errors: &'a mut Vec<QueryParserError>,
     notes: &'a mut Vec<String>,
 }
@@ -179,6 +184,11 @@ impl Builder<'_> {
             self.errors.push(unknown);
             return Part::Dropped;
         }
+        if let UserInputLeaf::Regex { field, pattern } = &leaf
+            && let Some(part) = self.regex(field.as_deref(), pattern)
+        {
+            return part;
+        }
         let leaf = match (self.json_path(&leaf), leaf) {
             (
                 Some((column, path)),
@@ -225,6 +235,26 @@ impl Builder<'_> {
         let (field, path) = self.schema.find_field(named(leaf)?)?;
         let json = self.schema.get_field_entry(field).field_type().is_json();
         (json && !path.is_empty()).then(|| (field, path.to_string()))
+    }
+
+    /// The regex of a clause on a text or string field; on any other the parser says why it cannot run.
+    /// The parser is not given one to build: see [`crate::term_regex`].
+    fn regex(&mut self, name: Option<&str>, pattern: &str) -> Option<Part> {
+        let (field, _) = self.schema.find_field(name?)?;
+        if !self.schema.get_field_entry(field).field_type().is_str() {
+            return None;
+        }
+        let reason = match self.regexes.get(pattern) {
+            Some(Ok(automaton)) => {
+                let automaton = automaton.clone();
+                return Some(Part::Runs(Box::new(TermRegexQuery { field, automaton })));
+            }
+            Some(Err(reason)) => reason,
+            None => "it was not built",
+        };
+        let invalid = QueryParserError::UnsupportedQuery(format!("Invalid regex: {reason}"));
+        self.errors.push(invalid);
+        Some(Part::Dropped)
     }
 
     fn range_at_path(
@@ -384,6 +414,7 @@ mod tests {
         let built = build(
             parser,
             &index.schema(),
+            &TermAutomata::new(),
             ast,
             exclusions,
             &mut errors,
