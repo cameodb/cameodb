@@ -13,25 +13,25 @@ const page = {
     return true;
   },
   // What the sidebar counts, unless the page shown has just asked for it.
-  loaded() { if (S.route.page !== 'agents') agents.peek(); if (S.route.page !== 'studio') files.peek(); },
+  loaded() { if (S.route.page !== 'agents') agents.peek(); if (S.route.page !== 'webui') files.peek(); },
   forget() { agents.forget(); files.forget(); },
   unsaved: () => agents.unsaved() + files.unsaved(),
   drop() { agents.drop(); files.drop(); },
 };
 
 // ======================================================================= routing
-// #/node  |  #/agents?name=<text>  |  #/agents/answers?index=<index, or * for all>  |  #/studio?file=<name>
+// #/node  |  #/agents?name=<text>  |  #/agents/answers?index=<index, or * for all>  |  #/webui?file=<name>
 function parseHash() {
   const { at, p } = address();
   if (!at) return { page: 'bad' };
   if (at[0] === 'node') return { page: 'node' };
   if (at[0] === 'agents') return at[1] === 'answers' ? { page: 'agents', tab: 'answers', index: p.get('index') || '' } : { page: 'agents', tab: 'texts', name: p.get('name') || '' };
-  if (at[0] === 'studio') return { page: 'studio', file: p.get('file') || '' };
+  if (at[0] === 'webui') return { page: 'webui', file: p.get('file') || '' };
   return { page: at.length ? 'bad' : 'home' };
 }
 function hashOf(r) {
   if (r.page === 'agents') return r.tab === 'answers' ? `#/agents/answers${r.index ? `?index=${enc(r.index)}` : ''}` : `#/agents${r.name ? `?name=${enc(r.name)}` : ''}`;
-  if (r.page === 'studio') return `#/studio${r.file ? `?file=${enc(r.file)}` : ''}`;
+  if (r.page === 'webui') return `#/webui${r.file ? `?file=${enc(r.file)}` : ''}`;
   return '#/node';
 }
 const go = (r, { quiet = false } = {}) => goTo(hashOf(r), quiet);
@@ -41,17 +41,17 @@ async function route() {
   if (!S.loaded) return;
   if (r.page !== 'node') live.leave();
   if (r.page !== 'agents') agents.leave();
-  if (r.page !== 'studio') files.leave();
+  if (r.page !== 'webui') files.leave();
   if (r.page === 'home') return go({ page: 'node' }, { quiet: true });
   renderSide();
   if (r.page === 'node') return live.show(node);
   if (r.page === 'agents') return agents.show();
-  if (r.page === 'studio') return files.show();
+  if (r.page === 'webui') return files.show();
   S.rendered = ''; title();
   $('#main').innerHTML = '<div class="empty"><b>This address does not name a page</b><a href="#/node">Open the node</a></div>';
 }
 function renderSide() {
-  for (const name of ['node', 'agents', 'studio']) {
+  for (const name of ['node', 'agents', 'webui']) {
     const on = S.route.page === name, a = $(`#nav-${name}`);
     a.classList.toggle('on', on);
     if (on) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');

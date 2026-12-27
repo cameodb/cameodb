@@ -177,7 +177,7 @@ function renderConn() {
   $('#conn-s').textContent = `${BASE.host}${h?.queue_depth != null ? ` · ${fmtNum(h.queue_depth)} waiting` : ''}`;
   $('#conn').title = h ? `${nodeName(h)} ${h.node_id || ''}`.trim() : S.healthError || '';
   $('#btn-lock').classList.toggle('hidden', !auth.key);
-  // Studio's way to the Console, while it is known.
+  // The way to the other page, where the node serves it and the key may use it.
   if (h) document.querySelectorAll('[data-page]').forEach(a => a.classList.toggle('hidden', !serves(a.dataset.page)));
 }
 

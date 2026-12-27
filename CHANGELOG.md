@@ -180,8 +180,8 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
   light. It is for everyone who searches: it changes no document, schema or key.
 
 - **The CameoDB Console, served by the node** at `/console/`, for whoever runs it: a page that takes
-  a key with `node-admin`, and a link to it in Studio for that key alone. A key that may only search
-  is told so.
+  a key with `node-admin`. Studio links to it for that key alone, and it links back. A key that may
+  only search is told so.
   - **Its Node page** shows the node's load, memory, shards, workers and storage, refreshed as often
     as you choose.
   - **Its Agents page edits what agents are told and what an index answers them**: the MCP texts,
@@ -189,7 +189,7 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
     shapes, beside what an agent gets with them. Texts whose default an upgrade changed are pointed
     out, and so are edits it made unusable, opened to be corrected. For it, `/_mcp/texts` gives each text's `max_bytes` and an `unsent` edit, and
     `/_mcp/shapes` the node's `defaults`.
-  - **Its Studio page edits Studio's looks**: `custom.css`, shown in the editor's window while it is
+  - **Its WebUI page edits Studio's looks**: `custom.css`, shown in the editor's window while it is
     typed and in everybody's Studio once saved. It also shows which files are changed, compares them
     with the node's own, restores an earlier set, and accepts or resets one an upgrade switched off.
   - **Its editors show text in colour**, as it is typed and in comparisons: CSS, JavaScript, HTML and

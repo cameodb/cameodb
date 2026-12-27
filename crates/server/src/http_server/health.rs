@@ -176,7 +176,7 @@ pub struct HealthResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub node_label: Option<String>,
     /// The web pages this node serves that are of use to the caller: `studio`, and `console` to a
-    /// key that may manage the node. Studio links to the Console by it, and the Console knows
+    /// key that may manage the node. The two link to each other by it, and the Console knows
     /// from it which key to turn away. Absent when there is none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pages: Vec<String>,

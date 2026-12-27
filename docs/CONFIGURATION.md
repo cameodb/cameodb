@@ -643,7 +643,7 @@ What manages the node is [the Console](#console-console). `/` leads to Studio.
 Studio's page, scripts and styles can be replaced, and files added, without a build or a restart, on
 every node of a cluster. It needs a key with `node-admin`.
 
-**In the Console**, the Studio page shows which files are changed and whether they are served,
+**In the Console**, the WebUI page shows which files are changed and whether they are served,
 compares each with the node's own, restores an earlier set and resets. `custom.css` is edited there,
 in colour, with each colour it names underlined in itself: what you type is shown in your own window
 while the page is open, and in everybody's Studio once it is saved. Tab indents there; Esc, then Tab,
@@ -692,7 +692,7 @@ enabled = true   # left out, it follows the profile as Studio does
 
 The CameoDB Console, at `/console/`, is where the node is managed. It takes a key with `node-admin`,
 or a node without keys; a key that may only search is told so, and stays in the tab for Studio.
-Nothing here links to Studio, which has an address of its own. Its pages:
+Where the node serves Studio, a link at the bottom of the sidebar leads to it. Its pages:
 
 - **Node:** the node's status, load and memory, its shards and workers, and the storage of every
   index, refreshed every 10, 30 or 60 seconds or by hand. It reads `/_admin/memory` and
@@ -700,7 +700,7 @@ Nothing here links to Studio, which has an address of its own. Its pages:
 - **Agents:** [what an agent is told](MCP.md#editing-what-an-agent-is-told) over MCP, and
   [what an index answers it](MCP.md#setting-what-an-index-answers). With `[mcp] enabled = false` it
   says so.
-- **Studio:** [the files Studio is made of](#changing-studios-files). With `[studio] enabled = false`
+- **WebUI:** [the files Studio is made of](#changing-studios-files). With `[studio] enabled = false`
   it says so.
 
 It is served, and kept safe, as Studio is: public files that hold no data, the key kept for the tab,

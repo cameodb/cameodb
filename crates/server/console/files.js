@@ -1,4 +1,4 @@
-// The Studio page: the files Studio is made of, and those an admin changed (`/_studio/files`).
+// The WebUI page: the files Studio is made of, and those an admin changed (`/_studio/files`).
 // `custom.css` is edited here; the others are pulled into a folder and pushed, with `cameodb studio`.
 // None of them is loaded by the Console, so what is changed badly is mended here.
 'use strict';
@@ -42,8 +42,8 @@ const files = {
   unsaved() { return this.draft == null ? 0 : 1; },
   count() {
     const n = this.data?.files.filter(f => f.changed).length || 0, off = this.data?.served === false;
-    $('#studio-n').textContent = this.draft != null ? 'unsaved' : off ? 'not served' : n ? `${fmtNum(n)} changed` : '';
-    $('#studio-n').classList.toggle('w', off);
+    $('#webui-n').textContent = this.draft != null ? 'unsaved' : off ? 'not served' : n ? `${fmtNum(n)} changed` : '';
+    $('#webui-n').classList.toggle('w', off);
   },
   file(name) { return this.data.files.find(f => f.name === name); },
   saved() { return this.file(CUSTOM)?.content ?? ''; },
@@ -51,10 +51,10 @@ const files = {
 
   // ---------- the page
   async show() {
-    title('Studio');
-    if (S.rendered !== 'studio') {
-      this.leave(); S.rendered = 'studio'; this.said = null; this.name = '';
-      $('#main').innerHTML = `<div class="page"><header class="nh"><h1>Studio</h1><span class="small id">The files Studio is made of. ${clustered() ? 'Every' : 'The'} node serves a changed one in place of the one it came with</span><span class="small num" id="f-flash" role="status"></span></header>
+    title('WebUI');
+    if (S.rendered !== 'webui') {
+      this.leave(); S.rendered = 'webui'; this.said = null; this.name = '';
+      $('#main').innerHTML = `<div class="page"><header class="nh"><h1>Studio's web interface</h1><span class="small id">The files Studio is made of. ${clustered() ? 'Every' : 'The'} node serves a changed one in place of the one it came with</span><span class="small num" id="f-flash" role="status"></span></header>
         <div id="f-state"><div class="empty">Loading…</div></div></div>`;
       const seq = ++this.seq, ok = await this.load();
       if (seq !== this.seq) return;
@@ -91,7 +91,7 @@ const files = {
   // What is typed is put on in this window while the page is open: the two share their colours and
   // most of their shapes. What is saved is Studio's alone.
   preview() {
-    if (this.draft == null || S.route.page !== 'studio') { document.adoptedStyleSheets = []; return; }
+    if (this.draft == null || S.route.page !== 'webui') { document.adoptedStyleSheets = []; return; }
     this.sheet ??= new CSSStyleSheet({ baseURL: new URL('studio/', BASE).href });
     this.sheet.replaceSync(this.draft);
     document.adoptedStyleSheets = [this.sheet];
@@ -114,7 +114,7 @@ const files = {
     if (!$('#f-list') || !this.data) return;
     if (this.refused) { this.refused = null; $('#f-flash').textContent = ''; this.said = { error: notice('What is served now could not be read.', 'Reload this page.', 'bad') }; }
     else this.said = r.ok ? { html: saidOf(r, $('#f-flash')) } : { error: r.status === 409 ? notice('It was not saved: the node was upgraded since you opened this.', 'Look at the files again, then save.') : r.status === 412 && this.draft == null ? notice('This was changed since you opened it.', 'These are the files as they are now.') : notSaved(r) };
-    if (!this.file(this.name)) return go({ page: 'studio', file: '' }, { quiet: true });
+    if (!this.file(this.name)) return go({ page: 'webui', file: '' }, { quiet: true });
     if (r.ok && this.name !== CUSTOM) this.mode = this.file(this.name).changed ? 'diff' : 'edit';
     if (this.draft == null) $('#f-text').value = this.saved();
     this.sync();
@@ -196,7 +196,7 @@ const files = {
 };
 
 Object.assign(ACTS, {
-  'f-pick': el => go({ page: 'studio', file: el.dataset.name }),
+  'f-pick': el => go({ page: 'webui', file: el.dataset.name }),
   'f-mode': el => { files.mode = el.dataset.m; files.sync(); },
   'f-save': () => files.change('PUT', files.asTyped(), true),
   'f-discard': () => { files.draft = null; files.said = null; $('#f-text').value = files.saved(); files.preview(); files.sync(); },
@@ -205,7 +205,7 @@ Object.assign(ACTS, {
   'f-reset': () => files.change('DELETE'),
 });
 document.addEventListener('keydown', e => {
-  if (!(e.metaKey || e.ctrlKey) || e.key !== 's' || S.route.page !== 'studio') return;
+  if (!(e.metaKey || e.ctrlKey) || e.key !== 's' || S.route.page !== 'webui') return;
   e.preventDefault();
   $('#f-save')?.click();
 });
