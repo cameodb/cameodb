@@ -11253,3 +11253,228 @@ it on an empty data directory (DEPLOYMENT).
 Why not earlier still. An ID made by each node at its first start, as its node ID is, does not say whether the node is the first of a
 new cluster or a new one for a cluster that exists, and that is what the ID decides. One worked out of the name and the key is the
 same in two clusters that were given the same, and only those can meet: nodes with different keys cannot connect.
+
+### The review of 2026-12-26: one node and the cluster end to end
+
+AA28 to AA54, from one pass over the code of 0.4.0: what one node and a cluster answer, asked on real nodes and compared with a model, then three
+reviews of the code (schema and writes, queries and storage, membership). A finding was reproduced, on real nodes or in a test, before it was fixed, but
+for what AA44 says.
+
+**Checked on the final code (`dfbad44`):**
+
+- Every test of the workspace: 1,930 pass, one is ignored. One failed in the first run beside the others, a test that
+  allowed for no delay (corrected, `a45346f`).
+- The suites: deps 9, posture 47, auth 118, provisioning 162, tls 9, remote-sources 5, artifact 17 (one known skip), provisioning-linux 40, none failed.
+- The cluster suite with two (81), three (89) and four nodes (89). Run beside another one, the three-node suite failed one check: 2 of 169 index
+  creations took over 5 s, while the other suite's volumes were being removed on the same disk. Alone none took 0.6 s.
+- 57,238 answers of one node and of three, compared with a model: written on every path, searched, paged, sorted and measured, then
+  again after a restart, a kill and a compaction. None was wrong.
+- Data of 0.3.11 opened after a stop and after a kill under load: every acknowledged document there.
+- Before and after on XFS. One node, 5 rounds: every arm within 1.2%, but bulks of 4,000, −2.2% there and +1.2% in ten more rounds. Three nodes, 4 rounds: bulks of
+  1,000 documents 62,600 → 82,800 documents/s with one client and 131,900 → 186,400 with six, bulks of 50 with six clients 10,200 → 17,000; single writes and searches
+  the same.
+
+**Measured and not done:** a cache of the schema's fingerprint (it costs 1.4 to 10 µs), merging the nodes' pages by typed keys instead of JSON
+(no gain, sorted pages 2% slower), and a shorter way for a single write that is forwarded.
+
+**A finding that was none:** a frozen node whose connection is full of a bulk is marked lost after 37 s, as an idle one is. That is what
+CONFIGURATION says of the default pings.
+
+### AA28 — Pages of tied hits repeated some documents and missed others
+
+✅ **Done 2026-12-26**, `806acdd`.
+
+Among hits with the same sort value or score, the node asked put its own first. A search paged through a load balancer
+repeated some documents and missed others. Hits are merged in the order of the nodes' ids now, whichever node merges them.
+
+### AA29 — `data load` stored an empty list as null
+
+✅ **Done 2026-12-26**, `b160775`.
+
+A `[]` in a JSON or NDJSON source was fitted as a list of which the field refuses every element. It stays the empty list it is.
+
+### AA30 — An index deleted under load came back
+
+✅ **Done 2026-12-26**, `4153ba4`.
+
+A node with no record of the drop took the schema that late writes carry for the index's own. The delete names a version now, and every
+node records the drop at it, held or not. The store refuses a schema at or below its record of a drop, under the lock of the index's file.
+An index is made above the highest such record of the cluster.
+
+### AA31 — A refused first write created the index
+
+✅ **Done 2026-12-26**, `e7d3bcf`.
+
+A first write with no valid document left a schema with the key alone, so the fields of the corrected write were typed as additions to an
+index that exists, and were not searchable. It leaves nothing now. A write that gave way to a peer making the same index
+starts over once that ends, instead of waiting five seconds and answering `503`.
+
+### AA32 — A refused search was a 200 through a node without the index
+
+✅ **Done 2026-12-26**, `bdf1428`.
+
+The node asked holds nothing of the index, so it had no refusal of its own and merged its peers' into an empty page. Their refusal is the answer now.
+
+### AA33 — A declaration and a first write of one index could split it
+
+✅ **Done 2026-12-26**, `27a608b`.
+
+A node takes part in one of the two at a time. A schema change is told that the index is busy, and a first write waits for the end of the
+change, which it hears of and does not poll for.
+
+### AA34 — A node starts as a member or not at all
+
+✅ **Done 2026-12-26**, `e60b3b3`.
+
+The orchestrator heard of the cluster last of all at a start, and answered until then from its own shards as if they were all. It is given
+the ring of the last run before it listens. A node whose swarm cannot start ends with the reason; it printed a line and served
+alone. A system without a name server looks names up in its hosts file.
+
+### AA35 — A short regex could stop the node
+
+✅ **Done 2026-12-26**, `6c29837`.
+
+`title:/((a?)?){100000}/` ran a read thread out of its stack, which ends the process: tantivy's regex builder recurses once for each step of a
+chain of optional ones. What a pattern compiles to is counted before anything is built, and more than 16,384 steps are refused. Every
+pattern found to build before still does. Tried on the released 0.3.11: the node ends with a stack overflow.
+
+### AA36 — What a query quotes is what it finds
+
+✅ **Done 2026-12-26**, `6ee5efe`.
+
+A line break, a tab or a second space inside quotes was made one plain space, so a quoted value found another document, and a delete by query
+deleted it. The query is laid out by its clauses, and what is quoted stays as it stands. A value in `field:( … )` goes through
+the rewrites it has after `field:`.
+
+### AA37 — A clause runs whole or is dropped and named
+
+✅ **Done 2026-12-26**, `78a7909`.
+
+The query is built from the grammar's tree one clause at a time (`query_build.rs`). A range with one bad bound ran open at that end, and a clause
+on an unknown field ran as a path in a default json field, though it was reported as dropped. Exclusions are complete at any depth and inside
+`field:( … )`, checked on 6,000 random arrangements against a model.
+
+### AA38 — A range at a json path failed or compared the wrong values
+
+✅ **Done 2026-12-26**, `ce80888`.
+
+A path has no declared type. The bounds are read as every kind both can be, and the range is asked of the values of each: numbers exactly,
+date-times, strings by their text. Two bounds of different kinds stopped the search before.
+
+### AA39 — Clauses at the edge of what they take
+
+✅ **Done 2026-12-26**, `c3028db`.
+
+Among them: a prefix with a bracket or a space in it, an ip range past the last address (it found every one), a field with a dot in its
+name, `id:IN[a b]`, `grep` on `İ` and a final `Σ`, a phrase in a cut array, and passes over a query that took the square of its length.
+
+### AA40 — A failed dial ended requests a peer was running
+
+✅ **Done 2026-12-26**, `c73acf5`.
+
+kameo ends every request to a peer when a dial of it fails, those a connection is carrying included. The answer was read as "it did not run
+there". It is not confirmed either way now, and a peer that is connected is no longer dialed.
+
+### AA41 — A member that lost its shard map was taken for a stranger
+
+✅ **Done 2026-12-26**, `f8c55c5`.
+
+A node that is named, with its own shards, by a settled member of a cluster it does not know is a member that has forgotten. It takes the sender
+and the nodes it names in, and the two IDs are settled as between members.
+
+### AA42 — A test could talk to another test's node
+
+✅ **Done 2026-12-26**, `4fe66e1`.
+
+A port was found free and not held, so two test programs could take the same one. It is held by a UDP socket of the same number.
+
+### AA43 — A member that was stopping could take a stranger in
+
+✅ **Done 2026-12-26**, `f646fb8`.
+
+The stores close before the swarm ends. In between a member found no index of its own, so it had no ground to refuse a node that brings new
+shards. It decides nothing about membership now. What a member holds is read from the list of its indexes, no longer from every index's file.
+
+### AA44 — A first step between nodes that failed was not tried again
+
+✅ **Done 2026-12-26**, `4238295`.
+
+A registration that failed was logged and left, and a peer whose introduction failed was not announced until the next one. The first is tried
+until it succeeds; the connection of the second is closed, and the search for a missing peer makes another. A link is marked
+refused only if nothing newer was decided. **Not exercised:** the first two on real nodes; the third has a test.
+
+### AA45 — The cluster's state is worked out in one place
+
+✅ **Done 2026-12-26**, `5d6e993`.
+
+Active, degraded and failed were decided at three places and health at two more, by rules that had drifted. `ClusterState::of` decides. The ring is no
+longer saved with each change of the topology, since nothing read it. The pool of peers has one kind of cache for both actors.
+
+### AA46 — The terms of a text column are read together
+
+✅ **Done 2026-12-27**, `b653658`.
+
+Tantivy reads one term by unpacking a block of the dictionary and walking it from its beginning. A page of 1,000 hits sorted by a text field did
+that for each hit (quickwit-oss/tantivy#2776). `text_column.rs` reads a term with its neighbours, or any set of terms in one walk; a sort, a sort by a
+json path, the counted values and a delete by query use it.
+
+On 300,000 documents and one node (15 cores): a page of 1,000 hits sorted by text 42 → 4 ms, the 1,000 most frequent values of a field 38 → 3 ms, a delete by
+query of 200,000 documents 0.94 → 0.40 s. It takes the copy [AA13](../ROADMAP.md#aa13--the-copies-aa4-to-aa8-left) names, for the delete.
+
+### AA47 — One path writes to an index
+
+✅ **Done 2026-12-27**, `ecea5bd`.
+
+A put, a delete, a batch and a batch of deletes each had a command, a queue in the writer's drain and a way of answering. There is one,
+`StorageCommand::Write`, and the writes of an index in one drain are applied in the order they arrived. Single writes went ahead of batches.
+
+### AA48 — A bulk's local and forwarded shares are written at once
+
+✅ **Done 2026-12-27**, `614a65b`.
+
+The node that takes a bulk asked the others only after its own shards had written. It does both at once, and the routing ring is shared, no longer
+copied for each bulk with 256 tokens for every shard of the cluster.
+
+### AA49 — The write stream reads its body in one place
+
+✅ **Done 2026-12-27**, `ecb9fb0`.
+
+`write_stream.rs`: one type cuts the body into lines, one gathers, writes and accounts for them. A byte is looked at once, and a line that arrived in one
+chunk is not copied. The empty line of a file with CRLF line ends was reported as a bad document.
+
+### AA50 — A small bulk is routed on the thread that has it
+
+✅ **Done 2026-12-27**, `ebce164`.
+
+Up to 64 documents, as they were already validated. A bulk writes one log line at `info` instead of four.
+
+### AA51 — A search and its stream are asked in one place
+
+✅ **Done 2026-12-27**, `c63792d`.
+
+`asked_search` checks a request, charges it and builds what the node runs. It was some 70 lines twice.
+
+### AA52 — The request gate classifies a request once
+
+✅ **Done 2026-12-27**, `b3d7b3f`.
+
+The route's rule was looked up again after the decision and twice more for a refusal, and the audit record was put together in three places. It takes the
+two copies [AA13](../ROADMAP.md#aa13--the-copies-aa4-to-aa8-left) names.
+
+### AA53 — A node listens on every address it is given
+
+✅ **Done 2026-12-27**, `923fd7a`.
+
+One address was picked of `bind_address` and `listen_addrs`, the first over IPv4. The node listens on them all, reads an IPv6 address with and without
+brackets, and stops when one cannot be used, where it listened on every interface instead. A seed's name stands for its IPv6 address when it has no other.
+
+Tried with three containers each: a network of IPv6 alone, `::` as the address, names from a hosts file without a name server, and a node that
+reaches the others on their second network alone. The first two and the last did not form a cluster before.
+
+### AA54 — The notes on a long query took the square of their number
+
+✅ **Done 2026-12-27**, `dfbad44`.
+
+Each note on a dropped clause was compared with all before it. They are made unique in one pass, and the first 100 are listed. 24 s is now 0.2 s; so is
+a list of 90,000 `min(…)` fields, which took 5.5. What a long query of clauses that do run costs is
+[AA55](../ROADMAP.md#aa55--a-limit-on-the-clauses-of-a-query).

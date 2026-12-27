@@ -92,7 +92,7 @@ on one.
 | V — Cluster HA | ◐ Partial | V1–V13, opened 2026-11-08; V1 (a node bringing new shards refused) and V13 (a node moved to another machine) done 2026-11-09, with OB26, O4 and N17's cluster items, in 0.3.10. A cluster is partitioned (`replication_factor = 1`, today's behaviour, for systems that are not critical or whose HA is in the hardware) or replicated; two nodes are partitioned or a mirror. Phase 1, HA: the mirror — document versions, the change stream, the copy operation (V2–V5), with the schema round working with a peer down (OB26's bootstrap is done); no shard placement needed. Phase 2, a robust partitioned cluster: N11, then cluster metadata on a quorum of voters with a single-key compare-and-set, no Raft log, and shards owned by the cluster (V6–V8). Phase 3: move, drain, rebalance (V10) and replication with fewer copies than nodes (V9). Phase 4: online reindex and splitting (V11, V12) |
 | U — Post-0.3.9 features | ✅ Done, released in 0.3.10 on 2026-11-15 | U3, `raw_fold` — a whole value matched in any case, diacritics folded — done 2026-11-09, in 0.3.10. U1, CJK analyzers — `cjk` (characters and character pairs, so Chinese, Japanese and Korean are searchable by word) and `cjk_fold` (traditional Chinese folded to simplified first, so a query in either script finds both) — done 2026-11-06. U2, Japanese and Korean folds — `cjk_ja_fold` (old-style kanji to new) and `cjk_ko_fold` (Hanja to Hangul, with the initial-sound rule) — done 2026-11-06 |
 | Z — The system store, and what it serves | ◐ Partial | Z1–Z7, opened 2026-12-23. Done the same day: Z1 (a web page kept off a node without keys), Z2 (the system indexes and the node's own settings store), Z3 (MCP texts edited with `cameodb mcp`) and Z4 (answer shapes set for all indexes, and per index where one differs, with `cameodb mcp shape`). Z5 (Studio served by the node, with pages for the MCP texts and answer shapes, its files changed with `cameodb studio`) done 2026-12-24. Z6 (saved queries as MCP tools) is later; Z7 (a notebook) is an experiment in its own repository first |
-| AA — Pre-0.4.0 whole-code review | ◐ Partial | AA1–AA27, opened 2026-12-24. Done 2026-12-25: AA1, nine defects in what 0.4.0 carries — a short query that stopped a node, a cluster's search that lost its marks, a switch set to `on` read as off, and six more — and AA2–AA8, everything else the review found that answered wrongly: queries read by one lexer, lost answers of a peer, MCP describing one node of a cluster, key files checked before they are written, refusals in one form, damage and sizes said wrongly — AA12, the suites, the upgrade and the benchmark run again on that code, and AA14, a node that introduced itself without an address and was not found for five minutes. After 0.4.0: AA10, the large files split in commits that only move code; the shell (AA9) and the copies that are left (AA13). The documents (AA11) done 2026-12-26; what they claimed that the code did not do was AA19, eight settings that nothing read, and what checking them led to was AA20, a member that lost its metadata and reported green, and AA21, a delete by query with its limit judged on part of the count, all three done the same day; the suite run on them found AA22, a refused node that kept the cluster from creating an index, done as well, and AA23, members that did not agree on a refusal, done too; checking that one found AA24, members without documents that a stranger's refusal stopped, done with an ID for the cluster, and AA25, two members that moved apart and met after five minutes, done too. Added for 0.4.0 on 2026-12-25: an index created while a node's ring was partial (AA16, done the same day), one link per peer that owes an exchange until it is answered, with a refused node that joined on its second start (AA17, done the same day), the periodic pull and sweep removed, and what only they repaired made to repair itself (AA18, done the same day), and health of a peer that is not found or not in sync, with the last three local ticks turned into deadlines (AA15, done the same day) |
+| AA — Pre-0.4.0 whole-code review | ◐ Partial | AA1–AA55, opened 2026-12-24. AA28–AA54 are the end-to-end review of 2026-12-26, all done; AA55, a limit on the clauses of a query, is open. Done 2026-12-25: AA1, nine defects in what 0.4.0 carries — a short query that stopped a node, a cluster's search that lost its marks, a switch set to `on` read as off, and six more — and AA2–AA8, everything else the review found that answered wrongly: queries read by one lexer, lost answers of a peer, MCP describing one node of a cluster, key files checked before they are written, refusals in one form, damage and sizes said wrongly — AA12, the suites, the upgrade and the benchmark run again on that code, and AA14, a node that introduced itself without an address and was not found for five minutes. After 0.4.0: AA10, the large files split in commits that only move code; the shell (AA9) and the copies that are left (AA13). The documents (AA11) done 2026-12-26; what they claimed that the code did not do was AA19, eight settings that nothing read, and what checking them led to was AA20, a member that lost its metadata and reported green, and AA21, a delete by query with its limit judged on part of the count, all three done the same day; the suite run on them found AA22, a refused node that kept the cluster from creating an index, done as well, and AA23, members that did not agree on a refusal, done too; checking that one found AA24, members without documents that a stranger's refusal stopped, done with an ID for the cluster, and AA25, two members that moved apart and met after five minutes, done too. Added for 0.4.0 on 2026-12-25: an index created while a node's ring was partial (AA16, done the same day), one link per peer that owes an exchange until it is answered, with a refused node that joined on its second start (AA17, done the same day), the periodic pull and sweep removed, and what only they repaired made to repair itself (AA18, done the same day), and health of a peer that is not found or not in sync, with the last three local ticks turned into deadlines (AA15, done the same day) |
 | X — Stored documents, compressed | ✅ Done, released in 0.3.10 on 2026-11-15 | X1 done 2026-11-13: a document row in a shard's `store.redb` is LZ4-compressed against a 64 KB dictionary of the index's first documents, append-only so every row stays readable as it fills. Text rows take 29–61% of their bytes, bulk ingest +20%, search and single writes unchanged; `cameodb compact --rewrite` compresses what a node wrote before. 0.3.9 cannot read what 0.3.10 then writes. X2 done 2026-11-14: `[storage] document_compression = "lz4"` (default) or `"zstd"` (level 1), per node, for writes only — rows of both kinds are always read; prose rows 45% of their bytes against LZ4's 61%; dictionary size, level, frame and trained dictionaries measured |
 | Y — Indexing posture: code, substrings, regex and JSON | ✅ Done, released in 0.3.11 on 2026-11-30 | Y1, the `code`, `code_ident` and `code_stem` analyzers, done 2026-11-28. Y2, the `trigram` and `default_fold` analyzers, done 2026-11-28. Y3, ghost functions — `reverse`, `basename`, `dirname`, `extension`, `host` — done 2026-11-28. Y4, leading wildcards answered from ghosts, done 2026-11-28. Y5, term regex, and Y6, grep over stored text, done 2026-11-29. Y8, a wide json field listed a part at a time, done 2026-11-28. Y7, the code index loader with C and C++, done 2026-11-29. Y9, MCP search answers shaped for the agent, and Y10, several searches per call and `chars`, done 2026-11-29; the group archived 2026-11-30. |
 | W — Mixed-workload review | ✅ Done, released in 0.3.10 on 2026-11-15 | W1–W7 done 2026-11-13: a review of one node taking searches, bulk and single writes and deletes by query together. One bug (an index lost its idle commit when its shard's writer thread was replaced), one cadence regression (the operation backstop committed ahead of the interval under bulk), a delete by query that paid a store lookup per match on any index under ingestion, unserialized reader reloads, admission at the door that let one kind of request take every permit, and a worker that stopped serving reads behind its limit of set-aside writes |
@@ -320,7 +320,9 @@ Checked against `git log 6221e97..00b4e4b` (110 commits) and the tree.
   [AA25](docs/ROADMAP-ARCHIVE.md#aa25--two-members-that-moved-apart-find-each-other-after-five-minutes) and
   [AA26](docs/ROADMAP-ARCHIVE.md#aa26--a-member-that-comes-back-stops-a-new-node-over-an-index-that-is-gone) and
   [AA27](docs/ROADMAP-ARCHIVE.md#aa27--the-clusters-id-from-the-moment-it-is-formed-and-its-name-compared), all done the same day.
-- **Left before 0.4.0:** the release itself; AA19 to AA27 are done. Z6 and Z7 are not part of it.
+- **The end-to-end review of the same day:** [AA28 to AA54](docs/ROADMAP-ARCHIVE.md#the-review-of-2026-12-26-one-node-and-the-cluster-end-to-end), done by 2026-12-27.
+  It filed [AA55](#aa55--a-limit-on-the-clauses-of-a-query).
+- **Left before 0.4.0:** the release itself, and a decision on AA55; AA19 to AA54 are done. Z6 and Z7 are not part of it.
 - **Nothing else moved:** N11, the rest of N12–N17, O3, O5, OB27's `forget`, CH3, CH13–CH15, A1, A3, A5, A11, B1,
   B2, E2, E3, F3, F10, F12, R3, V2–V12, Z6, Z7, AA9, AA10 and AA13 stand as filed.
 
@@ -702,6 +704,34 @@ first written down here, so the chronology stays visible under the cost ordering
 | [AA25](docs/ROADMAP-ARCHIVE.md#aa25--two-members-that-moved-apart-find-each-other-after-five-minutes) | Two members that moved apart find each other after five minutes — with four nodes, half the time; and new clusters that did not form; done 2026-12-26 | — | 2026-12-26 | ✅ |
 | [AA26](docs/ROADMAP-ARCHIVE.md#aa26--a-member-that-comes-back-stops-a-new-node-over-an-index-that-is-gone) | A member that comes back stops a new node over an index that is gone — every time, when the drop was made while it was away; done 2026-12-26 | — | 2026-12-26 | ✅ |
 | [AA27](docs/ROADMAP-ARCHIVE.md#aa27--the-clusters-id-from-the-moment-it-is-formed-and-its-name-compared) | The cluster's ID from the moment it is formed, and its name compared — a cluster that never held an index was stopped by a node of another; two names made one cluster; done 2026-12-26 | — | 2026-12-26 | ✅ |
+| [AA28](docs/ROADMAP-ARCHIVE.md#aa28--pages-of-tied-hits-repeated-some-documents-and-missed-others) | Pages of tied hits repeated some documents and missed others — every node had an order of its own; done 2026-12-26 | — | 2026-12-26 | ✅ |
+| [AA29](docs/ROADMAP-ARCHIVE.md#aa29--data-load-stored-an-empty-list-as-null) | `data load` stored an empty list as null; done 2026-12-26 | — | 2026-12-26 | ✅ |
+| [AA30](docs/ROADMAP-ARCHIVE.md#aa30--an-index-deleted-under-load-came-back) | An index deleted under load came back — on the nodes that had dropped it; done 2026-12-26 | — | 2026-12-26 | ✅ |
+| [AA31](docs/ROADMAP-ARCHIVE.md#aa31--a-refused-first-write-created-the-index) | A refused first write created the index; done 2026-12-26 | — | 2026-12-26 | ✅ |
+| [AA32](docs/ROADMAP-ARCHIVE.md#aa32--a-refused-search-was-a-200-through-a-node-without-the-index) | A refused search was a 200 through a node without the index; done 2026-12-26 | — | 2026-12-26 | ✅ |
+| [AA33](docs/ROADMAP-ARCHIVE.md#aa33--a-declaration-and-a-first-write-of-one-index-could-split-it) | A declaration and a first write of one index could split it; done 2026-12-26 | — | 2026-12-26 | ✅ |
+| [AA34](docs/ROADMAP-ARCHIVE.md#aa34--a-node-starts-as-a-member-or-not-at-all) | A node starts as a member or not at all — answers from its own shards alone at the start; alone after a failed start of the swarm; done 2026-12-26 | — | 2026-12-26 | ✅ |
+| [AA35](docs/ROADMAP-ARCHIVE.md#aa35--a-short-regex-could-stop-the-node) | A short regex could stop the node — 25 characters, from any key that may read; in 0.3.11 too; done 2026-12-26 | — | 2026-12-26 | ✅ |
+| [AA36](docs/ROADMAP-ARCHIVE.md#aa36--what-a-query-quotes-is-what-it-finds) | What a query quotes is what it finds — another document was found, or deleted; done 2026-12-26 | — | 2026-12-26 | ✅ |
+| [AA37](docs/ROADMAP-ARCHIVE.md#aa37--a-clause-runs-whole-or-is-dropped-and-named) | A clause runs whole or is dropped and named; done 2026-12-26 | — | 2026-12-26 | ✅ |
+| [AA38](docs/ROADMAP-ARCHIVE.md#aa38--a-range-at-a-json-path-failed-or-compared-the-wrong-values) | A range at a json path failed or compared the wrong values; done 2026-12-26 | — | 2026-12-26 | ✅ |
+| [AA39](docs/ROADMAP-ARCHIVE.md#aa39--clauses-at-the-edge-of-what-they-take) | Clauses at the edge of what they take — small ones; done 2026-12-26 | — | 2026-12-26 | ✅ |
+| [AA40](docs/ROADMAP-ARCHIVE.md#aa40--a-failed-dial-ended-requests-a-peer-was-running) | A failed dial ended requests a peer was running — a write sent twice, or stored and reported as failed; done 2026-12-26 | — | 2026-12-26 | ✅ |
+| [AA41](docs/ROADMAP-ARCHIVE.md#aa41--a-member-that-lost-its-shard-map-was-taken-for-a-stranger) | A member that lost its shard map was taken for a stranger — two members with an ID each exchanged their maps without end; done 2026-12-26 | — | 2026-12-26 | ✅ |
+| [AA42](docs/ROADMAP-ARCHIVE.md#aa42--a-test-could-talk-to-another-tests-node) | A test could talk to another test's node — tests only; done 2026-12-26 | — | 2026-12-26 | ✅ |
+| [AA43](docs/ROADMAP-ARCHIVE.md#aa43--a-member-that-was-stopping-could-take-a-stranger-in) | A member that was stopping could take a stranger in; done 2026-12-26 | — | 2026-12-26 | ✅ |
+| [AA44](docs/ROADMAP-ARCHIVE.md#aa44--a-first-step-between-nodes-that-failed-was-not-tried-again) | A first step between nodes that failed was not tried again — until a restart, or for five minutes; done 2026-12-26 | — | 2026-12-26 | ✅ |
+| [AA45](docs/ROADMAP-ARCHIVE.md#aa45--the-clusters-state-is-worked-out-in-one-place) | The cluster's state is worked out in one place — 570 lines gone, 210 new; done 2026-12-26 | — | 2026-12-26 | ✅ |
+| [AA46](docs/ROADMAP-ARCHIVE.md#aa46--the-terms-of-a-text-column-are-read-together) | The terms of a text column are read together — a page sorted by text ten times as fast; done 2026-12-27 | — | 2026-12-26 | ✅ |
+| [AA47](docs/ROADMAP-ARCHIVE.md#aa47--one-path-writes-to-an-index) | One path writes to an index — the writer thread of N15; 350 lines gone; done 2026-12-27 | — | 2026-12-26 | ✅ |
+| [AA48](docs/ROADMAP-ARCHIVE.md#aa48--a-bulks-local-and-forwarded-shares-are-written-at-once) | A bulk's local and forwarded shares are written at once — on three nodes, a third to two thirds more documents a second; done 2026-12-27 | — | 2026-12-26 | ✅ |
+| [AA49](docs/ROADMAP-ARCHIVE.md#aa49--the-write-stream-reads-its-body-in-one-place) | The write stream reads its body in one place; done 2026-12-27 | — | 2026-12-26 | ✅ |
+| [AA50](docs/ROADMAP-ARCHIVE.md#aa50--a-small-bulk-is-routed-on-the-thread-that-has-it) | A small bulk is routed on the thread that has it; done 2026-12-27 | — | 2026-12-26 | ✅ |
+| [AA51](docs/ROADMAP-ARCHIVE.md#aa51--a-search-and-its-stream-are-asked-in-one-place) | A search and its stream are asked in one place; done 2026-12-27 | — | 2026-12-26 | ✅ |
+| [AA52](docs/ROADMAP-ARCHIVE.md#aa52--the-request-gate-classifies-a-request-once) | The request gate classifies a request once; done 2026-12-27 | — | 2026-12-26 | ✅ |
+| [AA53](docs/ROADMAP-ARCHIVE.md#aa53--a-node-listens-on-every-address-it-is-given) | A node listens on every address it is given — `listen_addrs` did nothing, and IPv6 alone made no cluster; done 2026-12-27 | — | 2026-12-26 | ✅ |
+| [AA54](docs/ROADMAP-ARCHIVE.md#aa54--the-notes-on-a-long-query-took-the-square-of-their-number) | The notes on a long query took the square of their number — 1 MB of unknown fields held a search thread for 24 s; done 2026-12-27 | — | 2026-12-26 | ✅ |
+| [AA55](#aa55--a-limit-on-the-clauses-of-a-query) | A limit on the clauses of a query — 1 MB of words takes 2.7 GB of memory | — | 2026-12-27 | 📋 |
 
 ---
 
@@ -2409,7 +2439,7 @@ as two extensions (`Caller` and `Authz`) where one extractor would do.
 
 ### N15 — Per-index state, and node state, each with one owner
 
-**Planned; the storage half done 2026-12-13.** The node, writer-thread, bulk, shard-map and
+**Planned; the storage half done 2026-12-13.** The node, bulk, shard-map and
 smaller-owner halves are left.
 
 - ✅ **Storage — done 2026-12-13.** `HybridStore` kept 18 fields keyed by index name.
@@ -2453,10 +2483,7 @@ smaller-owner halves are left.
   and owned `WriteCtx`, `BulkCtx` and `OwnedBulkView`. **Change:** `Arc<OrchestratorEngine>` built
   in `new()` as the single owner; the actor keeps `minting`, `mint_rivals`, `schema_changes` and
   the pool handles; its fast paths call the engine and take the slow path on `NeedsActor`.
-- **The writer thread.** `spawn_writer_thread` (`shard.rs:707`, 494 lines) has Phase 3 (single
-  writes), Phase 3a (mixed) and Phase 4 (batches), which are one algorithm; Phase 4 slices
-  `seq_ids` unchecked (`:1042`), the panic 3a's `merged_reply_ranges` was written to prevent.
-  **Change:** one `apply_segments(index, Vec<MergedWriteReply>)`.
+- ✅ **The writer thread — done 2026-12-27** as [AA47](docs/ROADMAP-ARCHIVE.md#aa47--one-path-writes-to-an-index).
 - **Bulk.** `apply_bulk_write` (`orchestrator.rs:94–371`) and `apply_bulk_delete` (`:372–591`) are
   one pipeline written twice — route, one-hop refusal, assignments, peers, fan-out, the accounting
   assert — and have drifted: delete refuses forwarded items *after* `GetShardAssignments`, write
@@ -3522,6 +3549,51 @@ benchmark of its own.
 - ✅ [**AA25 — Two members that moved apart find each other after five minutes**](docs/ROADMAP-ARCHIVE.md#aa25--two-members-that-moved-apart-find-each-other-after-five-minutes)
 - ✅ [**AA26 — A member that comes back stops a new node over an index that is gone**](docs/ROADMAP-ARCHIVE.md#aa26--a-member-that-comes-back-stops-a-new-node-over-an-index-that-is-gone)
 - ✅ [**AA27 — The cluster's ID from the moment it is formed, and its name compared**](docs/ROADMAP-ARCHIVE.md#aa27--the-clusters-id-from-the-moment-it-is-formed-and-its-name-compared)
+- ✅ [**AA28 — Pages of tied hits repeated some documents and missed others**](docs/ROADMAP-ARCHIVE.md#aa28--pages-of-tied-hits-repeated-some-documents-and-missed-others)
+- ✅ [**AA29 — `data load` stored an empty list as null**](docs/ROADMAP-ARCHIVE.md#aa29--data-load-stored-an-empty-list-as-null)
+- ✅ [**AA30 — An index deleted under load came back**](docs/ROADMAP-ARCHIVE.md#aa30--an-index-deleted-under-load-came-back)
+- ✅ [**AA31 — A refused first write created the index**](docs/ROADMAP-ARCHIVE.md#aa31--a-refused-first-write-created-the-index)
+- ✅ [**AA32 — A refused search was a 200 through a node without the index**](docs/ROADMAP-ARCHIVE.md#aa32--a-refused-search-was-a-200-through-a-node-without-the-index)
+- ✅ [**AA33 — A declaration and a first write of one index could split it**](docs/ROADMAP-ARCHIVE.md#aa33--a-declaration-and-a-first-write-of-one-index-could-split-it)
+- ✅ [**AA34 — A node starts as a member or not at all**](docs/ROADMAP-ARCHIVE.md#aa34--a-node-starts-as-a-member-or-not-at-all)
+- ✅ [**AA35 — A short regex could stop the node**](docs/ROADMAP-ARCHIVE.md#aa35--a-short-regex-could-stop-the-node)
+- ✅ [**AA36 — What a query quotes is what it finds**](docs/ROADMAP-ARCHIVE.md#aa36--what-a-query-quotes-is-what-it-finds)
+- ✅ [**AA37 — A clause runs whole or is dropped and named**](docs/ROADMAP-ARCHIVE.md#aa37--a-clause-runs-whole-or-is-dropped-and-named)
+- ✅ [**AA38 — A range at a json path failed or compared the wrong values**](docs/ROADMAP-ARCHIVE.md#aa38--a-range-at-a-json-path-failed-or-compared-the-wrong-values)
+- ✅ [**AA39 — Clauses at the edge of what they take**](docs/ROADMAP-ARCHIVE.md#aa39--clauses-at-the-edge-of-what-they-take)
+- ✅ [**AA40 — A failed dial ended requests a peer was running**](docs/ROADMAP-ARCHIVE.md#aa40--a-failed-dial-ended-requests-a-peer-was-running)
+- ✅ [**AA41 — A member that lost its shard map was taken for a stranger**](docs/ROADMAP-ARCHIVE.md#aa41--a-member-that-lost-its-shard-map-was-taken-for-a-stranger)
+- ✅ [**AA42 — A test could talk to another test's node**](docs/ROADMAP-ARCHIVE.md#aa42--a-test-could-talk-to-another-tests-node)
+- ✅ [**AA43 — A member that was stopping could take a stranger in**](docs/ROADMAP-ARCHIVE.md#aa43--a-member-that-was-stopping-could-take-a-stranger-in)
+- ✅ [**AA44 — A first step between nodes that failed was not tried again**](docs/ROADMAP-ARCHIVE.md#aa44--a-first-step-between-nodes-that-failed-was-not-tried-again)
+- ✅ [**AA45 — The cluster's state is worked out in one place**](docs/ROADMAP-ARCHIVE.md#aa45--the-clusters-state-is-worked-out-in-one-place)
+- ✅ [**AA46 — The terms of a text column are read together**](docs/ROADMAP-ARCHIVE.md#aa46--the-terms-of-a-text-column-are-read-together)
+- ✅ [**AA47 — One path writes to an index**](docs/ROADMAP-ARCHIVE.md#aa47--one-path-writes-to-an-index)
+- ✅ [**AA48 — A bulk's local and forwarded shares are written at once**](docs/ROADMAP-ARCHIVE.md#aa48--a-bulks-local-and-forwarded-shares-are-written-at-once)
+- ✅ [**AA49 — The write stream reads its body in one place**](docs/ROADMAP-ARCHIVE.md#aa49--the-write-stream-reads-its-body-in-one-place)
+- ✅ [**AA50 — A small bulk is routed on the thread that has it**](docs/ROADMAP-ARCHIVE.md#aa50--a-small-bulk-is-routed-on-the-thread-that-has-it)
+- ✅ [**AA51 — A search and its stream are asked in one place**](docs/ROADMAP-ARCHIVE.md#aa51--a-search-and-its-stream-are-asked-in-one-place)
+- ✅ [**AA52 — The request gate classifies a request once**](docs/ROADMAP-ARCHIVE.md#aa52--the-request-gate-classifies-a-request-once)
+- ✅ [**AA53 — A node listens on every address it is given**](docs/ROADMAP-ARCHIVE.md#aa53--a-node-listens-on-every-address-it-is-given)
+- ✅ [**AA54 — The notes on a long query took the square of their number**](docs/ROADMAP-ARCHIVE.md#aa54--the-notes-on-a-long-query-took-the-square-of-their-number)
+
+### AA55 — A limit on the clauses of a query
+
+📋 **Planned; the number is to be decided.** A query may be as long as a request, 128 MB by default, and tantivy keeps some 2 KB for each word, field and
+shard while it runs, whether or not the word is in the index. Measured on one node with 4 shards, 5,000 small documents and two default fields:
+
+| Query | 10 KB | 100 KB | 1 MB |
+|---|---|---|---|
+| words, over the default fields | 21 ms | 0.11 s, 0.3 GB | 1.1 s, 2.7 GB |
+| words of one field | 6 ms | 53 ms | 0.6 s, 0.6 GB |
+| prefixes, over the default fields | 31 ms | 0.25 s, 0.8 GB | 3.0 s, 5.5 GB |
+| regexes | 0.5 s, 0.5 GB | 4.4 s, 3.2 GB | 41 s, 8.8 GB |
+| one `IN` list | 3 ms | 14 ms | 0.12 s |
+| a phrase | 8 ms | 10 ms | 76 ms |
+
+So a key that may only read can use up a node's memory with a few requests. **Change:** `[search] max_query_clauses`, counted on the tree the
+query is built from, an `IN` list as one, with a refusal (`400`) that names the setting and the `IN` list as the way to ask for many values. A limit on the
+characters would refuse long `IN` lists of ids, which are cheap and in use. Lucene's default is 1,024.
 
 ### AA9 — The shell reads the command line's grammar
 
@@ -3586,15 +3658,14 @@ and is written twice or does more than it has to. (reported) but where marked.
 - What a route is, is decided in six places: the route table, the door's class, the operator's list, the
   health path, the open OAuth paths and the audit's roll-up. A column in the table, which its test
   then covers.
-- A key without a list of indexes builds one to be asked about on every request (checked), the route table
-  is scanned two or three times, and the audit record is built in three places.
+- A key without a list of indexes builds one to be asked about on every request (checked). The route table scanned two or three
+  times and the audit record built in three places are done ([AA52](docs/ROADMAP-ARCHIVE.md#aa52--the-request-gate-classifies-a-request-once)).
 - `if_match`, `audited_json` and `change_everywhere` live with one feature and serve four.
 
 *Storage.*
 
-- The id of a hit is found three ways. A delete by query reads one term at a time, which the search's own
-  comment calls slower than reading the document, and a grep reads the document. The search's batch,
-  for all three.
+- The id of a hit is found two ways: a search and a delete by query read a batch of terms at once
+  ([AA46](docs/ROADMAP-ARCHIVE.md#aa46--the-terms-of-a-text-column-are-read-together)), and a grep reads the document.
 - Stored rows have four readers, and grep's never grows the index's cache. One, with the deadline, the
   dictionary and the cache in it.
 - Parse, note what was dropped, decide whether anything is left: written five times, and `validate_query`
