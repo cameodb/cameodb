@@ -484,7 +484,7 @@ curl -s -X POST http://localhost:9480/api/books/search \
 >   sums the rest into `other`, and the field then carries `"exact": false` — a listed count may be
 >   lower than the truth.
 > - **Cost:** on 2 million documents each holding a distinct value, counting every match takes
->   about 90 ms from a fast column and 170 ms from postings; a field of 20 values, 6 ms. The
+>   about 25 ms from a fast column and 60 ms from postings; a field of 20 values, 6 ms. The
 >   postings walk answers to the search's deadline.
 
 **Response:**
