@@ -10618,6 +10618,45 @@ by the other.
 **Left out:** saved columns and filters for an index, and searches shared between users. Both would
 go in this store or a system index, after 0.4.0 if they are missed.
 
+*Since [Z8](#z8--the-console-apart-from-studio) the pages for the node, the texts, the answers and
+the files are in the Console, and `/studio-builtin/` is gone.*
+
+### Z8 — The Console, apart from Studio
+
+✅ **Done 2026-12-27, for 0.4.0.** Studio had grown to two things: a place to search, for everybody
+with a key, and the pages an admin manages the node on. The second is now a page of its own, the
+Console, at `/console/`.
+
+- **Studio** keeps search, filters, records and schema as they were. Its *Overview* takes the place
+  of "Node & connect": status, cluster, documents and storage, every index with its size, and the
+  commands that connect an agent or a script. It asks no admin route, so it reads the same with any
+  key.
+- **The Console** has *Node* (load, memory, storage, shards, workers), *Agents* (texts and answers)
+  and *Studio* (its files). It opens for a key with `node-admin`; another is told so, kept, and
+  offered Studio.
+- **Which of the two is of use to a key** is in the health answer it gets (`pages`), and each page
+  links to the other by that. A key that cannot manage the node sees no link to the Console.
+- **The Console is always the compiled-in one.** A changed Studio cannot take it along, so it is
+  where such a Studio is mended, and `/studio-builtin/` is not needed. `custom.css` styles Studio
+  alone; the Console wears it only while it is typed.
+- **A switch of its own**, `[console] enabled`, read as `[studio] enabled` is: off under `external`,
+  on otherwise. Without Studio, `/` leads to the Console. The posture check covers both.
+- **One line between blocks**, edge to edge, in place of boxes with gaps, at every width of the
+  window. What both pages share is in `crates/server/ui`.
+- **The node by its label**, with the short name beside it, `label (NAME)`: `node_label` in the
+  health answer. A label could be set before and was only printed at start.
+
+Two faults found on the way, both older than the split. An answer to a key given before took away the
+one given since, so a second key entered before the first was refused was lost. And in a narrow
+window the node's workers had no height.
+
+**Checked:** both pages driven in Chromium, WebKit and Firefox on a release build, with a key that may
+search and one that may manage, on nodes without Studio, without the Console, and without the admin
+routes and MCP; every page at four widths, dark and light; and both on a cluster of three with one
+node stopped.
+
+**Later:** pages for keys, tenants and the audit log.
+
 ## AA. Pre-0.4.0 whole-code review — delivered items
 
 The open items are in [ROADMAP.md](../ROADMAP.md#aa-pre-040-whole-code-review--partial).
