@@ -773,6 +773,52 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
   repeat of the introduction ran the whole exchange of shard maps. A node's log shows the version
   each peer runs. 0.3 nodes still find a 0.4 node as before, for an upgrade one node at a time.
 
+- **An index created while a cluster was still forming could store documents twice, and stop a
+  node.** A node that stalled for more than 5 s just as it connected left its peers without its
+  shards: they went on with a partial ring, reported `green`, and created an index by it. Documents
+  that belong on the missing node were then stored on another, a later write of the same id
+  through a whole node left that copy behind, and some 10 s later the missing node was taken for a newcomer and shut
+  itself down. An index is now created only when every node has every other's shard map; until then
+  a first write to a new index and `PUT /api/{index}/_config` for one answer `503`, and nothing is
+  created. `GET /_cluster/health` is `yellow` meanwhile and names the node it waits for under the
+  new `nodes_not_ready`, which the SDK and Studio show. Only a cluster being formed was exposed: a
+  restarted node starts from the shard map it saved.
+
+- **A node the cluster had refused joined when it was started again.** A node that brings new
+  shards to a cluster holding an index is refused and stops. Each member told it so once, for as
+  long as that member ran: on its second start nobody did, it reported `green`, and it wrote
+  documents by a ring that included its own shards. 300 stored ids written again through it left
+  101 of them stored twice. A service that restarts a failed node, as the packaged Linux service
+  does, was enough. It is now told on every connection, until it answers, and stops each time.
+
+- **A peer that missed something while connected was brought in line only by a timer.** A shard
+  map, a schema change, a drop or an edited MCP text that a connected peer did not take was sent
+  once; the exchange gave up on the first timeout, and the next try was the 10 s or 30 s tick.
+  Each node now keeps what it owes every peer and tries again within 100 ms, then at most 5 s
+  apart, until the peer confirms it or disconnects. Records are compared with the peer that
+  connected as soon as it answers, not 2 s later with every peer.
+
+- **A shard map that arrived late could undo a newer one, or mark a lost peer as connected.** A
+  node took every shard in a peer's map as that peer described it, other nodes' included, so a
+  peer that was behind could put back what the owner had replaced; and any map marked its sender
+  connected, also when it arrived after the connection had closed. The node that holds a shard now
+  decides where it is, and only a connection says that a peer is connected.
+
+- **A client that hung up could leave a schema change or a delete made on some nodes only.** `PUT
+  /api/{index}/_config`, `PATCH /api/{index}/_schema` and `DELETE /api/{index}` ran as part of their
+  request, so a client that closed the connection, or a request that ran out of time, stopped them
+  between two nodes. On 0.3.11, of 60 schema changes and 60 deletes whose clients hung up right after
+  sending them, 7 and 2 were made on some nodes only. The schemas agreed again after about a minute; a
+  delete that keeps the schema was never finished, and its documents stayed on the other nodes. Such
+  a change now runs to its end once it has started, and so do an index's new owner and the edits of MCP
+  texts, answer shapes and Studio.
+
+- **Nodes stopped trying to agree on the fields that writes taught them.** When a new field reaches
+  two nodes with different values, the nodes agree on one schema in a round that takes every node.
+  With a node away or not answering it was given up after 30 tries, some 13 minutes, each with a
+  warning. It now waits for the missing node to connect, and otherwise goes on until the nodes
+  agree, with one warning after 5 s.
+
 ### Security
 
 - **A short query can no longer stop a node.** A query nested thousands of levels deep overflowed
@@ -823,52 +869,6 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
   curve25519-dalek 5, which retires the RUSTSEC-2026-0620 exception (curve25519-dalek 4.1.3's
   AVX-512 backend). Two advisories remain excepted: RUSTSEC-2024-0436 (`paste`) and
   RUSTSEC-2026-0543 (`chrono`).
-
-- **An index created while a cluster was still forming could store documents twice, and stop a
-  node.** A node that stalled for more than 5 s just as it connected left its peers without its
-  shards: they went on with a partial ring, reported `green`, and created an index by it. Documents
-  that belong on the missing node were then stored on another, a later write of the same id
-  through a whole node left that copy behind, and some 10 s later the missing node was taken for a newcomer and shut
-  itself down. An index is now created only when every node has every other's shard map; until then
-  a first write to a new index and `PUT /api/{index}/_config` for one answer `503`, and nothing is
-  created. `GET /_cluster/health` is `yellow` meanwhile and names the node it waits for under the
-  new `nodes_not_ready`, which the SDK and Studio show. Only a cluster being formed was exposed: a
-  restarted node starts from the shard map it saved.
-
-- **A node the cluster had refused joined when it was started again.** A node that brings new
-  shards to a cluster holding an index is refused and stops. Each member told it so once, for as
-  long as that member ran: on its second start nobody did, it reported `green`, and it wrote
-  documents by a ring that included its own shards. 300 stored ids written again through it left
-  101 of them stored twice. A service that restarts a failed node, as the packaged Linux service
-  does, was enough. It is now told on every connection, until it answers, and stops each time.
-
-- **A peer that missed something while connected was brought in line only by a timer.** A shard
-  map, a schema change, a drop or an edited MCP text that a connected peer did not take was sent
-  once; the exchange gave up on the first timeout, and the next try was the 10 s or 30 s tick.
-  Each node now keeps what it owes every peer and tries again within 100 ms, then at most 5 s
-  apart, until the peer confirms it or disconnects. Records are compared with the peer that
-  connected as soon as it answers, not 2 s later with every peer.
-
-- **A shard map that arrived late could undo a newer one, or mark a lost peer as connected.** A
-  node took every shard in a peer's map as that peer described it, other nodes' included, so a
-  peer that was behind could put back what the owner had replaced; and any map marked its sender
-  connected, also when it arrived after the connection had closed. The node that holds a shard now
-  decides where it is, and only a connection says that a peer is connected.
-
-- **A client that hung up could leave a schema change or a delete made on some nodes only.** `PUT
-  /api/{index}/_config`, `PATCH /api/{index}/_schema` and `DELETE /api/{index}` ran as part of their
-  request, so a client that closed the connection, or a request that ran out of time, stopped them
-  between two nodes. On 0.3.11, of 60 schema changes and 60 deletes whose clients hung up right after
-  sending them, 7 and 2 were made on some nodes only. The schemas agreed again after about a minute; a
-  delete that keeps the schema was never finished, and its documents stayed on the other nodes. Such
-  a change now runs to its end once it has started, and so do an index's new owner and the edits of MCP
-  texts, answer shapes and Studio.
-
-- **Nodes stopped trying to agree on the fields that writes taught them.** When a new field reaches
-  two nodes with different values, the nodes agree on one schema in a round that takes every node.
-  With a node away or not answering it was given up after 30 tries, some 13 minutes, each with a
-  warning. It now waits for the missing node to connect, and otherwise goes on until the nodes
-  agree, with one warning after 5 s.
 
 ## [0.3.11] - 2026-11-30
 
