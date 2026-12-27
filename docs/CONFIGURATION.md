@@ -691,7 +691,8 @@ enabled = true   # left out, it follows the profile as Studio does
 ```
 
 The CameoDB Console, at `/console/`, is where the node is managed. It takes a key with `node-admin`,
-or a node without keys; a key that may only search is told so, and can go on to Studio. Its pages:
+or a node without keys; a key that may only search is told so, and stays in the tab for Studio.
+Nothing here links to Studio, which has an address of its own. Its pages:
 
 - **Node:** the node's status, load and memory, its shards and workers, and the storage of every
   index, refreshed every 10, 30 or 60 seconds or by hand. It reads `/_admin/memory` and

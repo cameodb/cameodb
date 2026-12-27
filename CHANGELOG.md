@@ -181,7 +181,7 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
 
 - **The CameoDB Console, served by the node** at `/console/`, for whoever runs it: a page that takes
   a key with `node-admin`, and a link to it in Studio for that key alone. A key that may only search
-  is told so and sent on to Studio.
+  is told so.
   - **Its Node page** shows the node's load, memory, shards, workers and storage, refreshed as often
     as you choose.
   - **Its Agents page edits what agents are told and what an index answers them**: the MCP texts,

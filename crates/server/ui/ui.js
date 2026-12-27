@@ -192,14 +192,13 @@ function showLock(why, { head = 'This node asks for a key', keep = false } = {})
   $('#app').classList.add('hidden'); $('#lock').classList.remove('hidden');
   $('#lock-h').textContent = head;
   $('#lock-bad').textContent = why; $('#lock-bad').classList.toggle('hidden', !why);
-  $('#lock-to')?.classList.toggle('hidden', !keep || !serves($('#lock-to').dataset.for));
   $('#lock-key').value = ''; $('#lock-key').focus();
 }
 
 // ======================================================================= a page that keeps itself current
 const PERIODS = [[0, 'None'], [10, '10s'], [30, '30s'], [60, '60s']];
 // Studio's overview and the Console's node are drawn by this. Each is
-//   { key, title, body(), read?(), draw(health), table: { title, head, cell(i), link(name) } }
+//   { key, title, body(), read?(), draw(health), table: { title, head, cell(i), link?(name) } }
 // where `body` holds `#n-cards` and the table (`live.tableHtml`), and `read` asks for what is its own.
 const live = {
   now: null, busy: false, at: 0, tried: 0, failed: false, sizesAt: 0, sizesMs: 0, seq: 0,
@@ -257,7 +256,7 @@ const live = {
     this.control();
   },
   drawAlert(d) {
-    const hurt = d.damaged_indexes || [], open = $('#n-help') && !$('#n-help').classList.contains('hidden'), link = hurt.length === 1 && this.now.table.link(hurt[0].index);
+    const hurt = d.damaged_indexes || [], open = $('#n-help') && !$('#n-help').classList.contains('hidden'), link = hurt.length === 1 && this.now.table.link?.(hurt[0].index);
     put($('#n-alert'), (d.degraded?.length ? `<div class="notice">The node is slow to answer: ${esc(d.degraded.join(', '))} could not be read in time.</div>` : '')
       + (d.nodes_not_ready?.length ? `<div class="notice">Not ready: ${d.nodes_not_ready.map(n => `node ${esc(n.node_name || n.node_id.slice(0, 8))}: ${esc(n.reason)}`).join('. ')}.</div>` : '') + (hurt.length ? `<section class="alert"><div class="grow">
       <b>${hurt.length === 1 ? `${esc(hurt[0].index)} has a damaged file on ${plural(hurt[0].shards, 'shard')} of this node` : `${hurt.length} indexes have damaged files: ${hurt.map(x => `${esc(x.index)} (${plural(x.shards, 'shard')})`).join(', ')}`}</b>
@@ -273,7 +272,7 @@ const live = {
     const all = S.indexes.slice().sort((a, b) => (totalOf(b) || 0) - (totalOf(a) || 0) || a.name.localeCompare(b.name));
     const max = Math.max(1, ...all.map(i => totalOf(i) || 0)), focused = document.activeElement?.closest?.('#n-rows a')?.getAttribute('href');
     put($('#n-rows'), all.map(i => {
-      const t = totalOf(i) || 0, n = i.document_count || 0, to = link(i.name);
+      const t = totalOf(i) || 0, n = i.document_count || 0, to = link?.(i.name);
       return `<tr><td class="k">${to ? `<a href="${to}">${esc(i.name)}</a>` : esc(i.name)}${damageOf(i.name) ? '<span class="tag">damaged</span>' : ''}</td><td class="r">${fmtNum(n)}</td><td class="r">${fmtBytes(i.data_size_bytes)}</td><td class="r">${fmtBytes(i.index_size_bytes)}</td><td class="r">${fmtBytes(t)}</td>
         <td class="r">${n ? fmtBytes(t / n) : '—'}</td><td class="r">${cell(i)}</td><td class="sz"><div class="size" data-w="${(t / max) * 100}"><span class="sd" data-w="${t ? ((i.data_size_bytes || 0) / t) * 100 : 0}"></span><span class="sx"></span></div></td></tr>`;
     }).join('') || '<tr><td colspan="8">No indexes yet.</td></tr>');

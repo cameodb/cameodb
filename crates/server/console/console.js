@@ -61,7 +61,7 @@ function renderSide() {
 // ======================================================================= the node
 const node = {
   key: 'node', title: 'Node', mem: null, wk: null,
-  table: { title: 'Storage', head: 'Warm shards', cell: i => `${i.warm_shards ?? '?'} of ${i.shard_count ?? '?'}`, link: name => (serves('studio') ? `../studio/#/i/${enc(name)}` : '') },
+  table: { title: 'Storage', head: 'Warm shards', cell: i => `${i.warm_shards ?? '?'} of ${i.shard_count ?? '?'}` },
   body() {
     this.mem = this.wk = null;
     return `<div class="tiles" id="n-cards"><div class="empty grow">Loading…</div></div>
