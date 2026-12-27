@@ -10634,8 +10634,9 @@ Console, at `/console/`.
 - **The Console** has *Node* (load, memory, storage, shards, workers), *Agents* (texts and answers)
   and *Studio* (its files). It opens for a key with `node-admin`; another is told so, kept, and
   offered Studio.
-- **Which of the two is of use to a key** is in the health answer it gets (`pages`), and each page
-  links to the other by that. A key that cannot manage the node sees no link to the Console.
+- **Which of the two is of use to a key** is in the health answer it gets (`pages`), and Studio
+  links to the Console by that. A key that cannot manage the node sees no such link. The Console's
+  sidebar has none to Studio: its entry of that name is the files, and two would be confusing.
 - **The Console is always the compiled-in one.** A changed Studio cannot take it along, so it is
   where such a Studio is mended, and `/studio-builtin/` is not needed. `custom.css` styles Studio
   alone; the Console wears it only while it is typed.
