@@ -752,7 +752,7 @@ impl HybridStore {
         };
 
         // The query itself is not run: what is wanted is what reading it found.
-        let read = prepared.read(&schema);
+        let read = prepared.read_to_report(&schema);
         Ok(Some(QueryValidation {
             normalized_query: prepared.shown(),
             syntax_errors: read.syntax_errors,

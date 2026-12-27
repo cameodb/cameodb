@@ -411,7 +411,7 @@ pub(crate) struct PreparedQuery {
 impl PreparedQuery {
     /// Read the query leniently, so one bad clause does not fail the whole of it, and note what
     /// was lost. Each clause runs whole or not at all: see [`crate::query_build`].
-    pub(crate) fn read(&self, schema: &IndexSchema) -> ReadQuery {
+    fn read(&self, schema: &IndexSchema) -> ReadQuery {
         let (ast, grammar_errors) = self.tree();
         let syntax_errors: Vec<String> = grammar_errors
             .iter()
@@ -432,7 +432,6 @@ impl PreparedQuery {
         let mut discarded = describe_discarded_all(&errors, &self.named, schema);
         discarded.extend(self.notes.iter().cloned());
         discarded.extend(notes);
-        let discarded = listed(discarded);
         let lost = !discarded.is_empty() || !syntax_errors.is_empty();
         ReadQuery {
             // Nothing to run is an answer only to a query that asks for nothing.
@@ -441,6 +440,14 @@ impl PreparedQuery {
             syntax_errors,
             discarded,
         }
+    }
+
+    /// [`read`](Self::read) for a validation, which reports what was lost and runs nothing.
+    pub(crate) fn read_to_report(&self, schema: &IndexSchema) -> ReadQuery {
+        let mut read = self.read(schema);
+        read.syntax_errors = listed(read.syntax_errors);
+        read.discarded = listed(read.discarded);
+        read
     }
 
     /// [`read`](Self::read) for a query about to run: a syntax error is one more clause lost, and
@@ -452,6 +459,7 @@ impl PreparedQuery {
             .drain(..)
             .map(|error| describe_discarded(&tantivy::query::QueryParserError::SyntaxError(error)));
         read.discarded.splice(0..0, syntax);
+        read.discarded = listed(read.discarded);
         // A dropped clause does not move the result set one way: it widens a conjunction, narrows
         // a disjunction, and empties a query that had nothing else to run. Only the last is
         // knowable from here, and it is the one worth separating: the zero an emptied query
@@ -933,8 +941,8 @@ fn screen_trigram_leaf(
     }
 }
 
-/// The most notes listed about one query. Every few characters of one can cost it a clause, and the
-/// notes are merged across shards and nodes and all sent to the caller.
+/// The most notes listed about one query, the grammar's own among them. Every few characters of one
+/// can cost it a clause, and the notes are merged across shards and nodes and all sent to the caller.
 const MAX_NOTES: usize = 100;
 
 /// `notes` as they are listed: each said once, in order, and those past [`MAX_NOTES`] counted.

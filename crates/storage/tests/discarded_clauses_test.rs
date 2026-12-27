@@ -362,6 +362,23 @@ fn a_recovered_ambiguity_is_not_reported_but_a_real_syntax_error_still_is() {
     );
 }
 
+/// What the grammar cannot read is noted once per position, and those notes are counted past a
+/// hundred like the others: 33,000 of them, sent back by every shard, took a search 4 s.
+#[test]
+fn what_the_grammar_cannot_read_is_listed_up_to_a_hundred() {
+    let temp = TempDir::new().unwrap();
+    let store = store_with_two_docs(&temp, "docs");
+    let query = format!("tag:active {}", "() ".repeat(500));
+
+    let outcome = store.search_documents("docs", &query, 10, None).unwrap();
+    assert_eq!(outcome.total_hits, 1);
+    let validation = store.validate_query("docs", &query).unwrap().unwrap();
+    for notes in [outcome.discarded, validation.syntax_errors] {
+        assert_eq!(notes.len(), 101, "{notes:?}");
+        assert_eq!(notes[100], "400 more notes on this query are not listed");
+    }
+}
+
 #[test]
 fn the_kv_bypass_reports_nothing_because_it_never_reaches_the_parser() {
     // `id:value` short-circuits to a redb lookup, so no parse happens.
