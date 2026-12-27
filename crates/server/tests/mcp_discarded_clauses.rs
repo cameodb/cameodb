@@ -317,6 +317,33 @@ async fn validate_query_catches_a_query_that_balances_but_does_not_parse() {
     );
 }
 
+/// A query past the node's limit on clauses is refused before it is parsed, and the refusal an agent
+/// gets, from the search and from the validation, names the limit and the set that stays under it.
+#[tokio::test]
+async fn a_query_past_the_nodes_clauses_tells_the_agent_how_to_ask() {
+    let node = TestNode::start().await;
+    node.seed("docs").await;
+    let query = vec!["rust"; 1025].join(" ");
+    let arguments = json!({"index": "docs", "query": query});
+
+    let (is_error, refusal) = node.call_tool("search_index", arguments.clone()).await;
+    assert!(is_error, "{refusal}");
+    let (is_error, verdict) = node.call_tool("validate_query", arguments).await;
+    assert!(!is_error, "{verdict}");
+    let verdict: Value = serde_json::from_str(&verdict).expect("structured result");
+    assert_eq!(
+        verdict["query_analysis"]["parses"],
+        json!(false),
+        "{verdict}"
+    );
+
+    let said = verdict["query_analysis"]["syntax_errors"].to_string();
+    for told in [refusal, said] {
+        assert!(told.contains("limit of 1024"), "{told}");
+        assert!(told.contains("field: IN [a b c]"), "{told}");
+    }
+}
+
 /// What the engine parsed is not doubted beside its verdict: a bracket inside a phrase or a regex
 /// opens nothing, and the word `limit` is a word unless a search would take it for the clause.
 /// With no index named there is no verdict, and the count of brackets is what is left.

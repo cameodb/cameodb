@@ -233,6 +233,8 @@ impl McpLimitsConfig {
             max_default_fields: self.max_default_fields,
             // `[search] grep_max_candidates`, set over this where the node starts.
             grep_max_candidates: storage::grep::DEFAULT_GREP_MAX_CANDIDATES,
+            // `[search] max_query_clauses`, the same way.
+            max_query_clauses: storage::DEFAULT_MAX_QUERY_CLAUSES,
         }
     }
 

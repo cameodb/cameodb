@@ -613,6 +613,11 @@ curl -s -X POST http://localhost:9480/api/books/search \
 > `field:( ... )`, is a level until it closes, and each `NOT` a level until the term or group it
 > negates ends — `NOT (NOT (a))` is four. A deeper query is refused with `400`, and
 > `validate_query` reports it as a syntax error naming the limit.
+>
+> **Length:** a query may hold 1,024 clauses, or as many as the node's `[search] max_query_clauses`
+> says. Each word, phrase, range and regex is one, and a longer query is refused the same way. To ask
+> for many values of a field write a set, `sku: IN [a b c]`: it is one clause of any length, except at
+> a path of a json field and on a `trigram` field, where each of its values is one.
 
 #### Streaming Search
 The same search, its hits written one per line, so a client reads them without holding the whole answer.

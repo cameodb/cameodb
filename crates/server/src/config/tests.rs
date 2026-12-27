@@ -192,6 +192,22 @@ mod tests {
         assert_eq!(config.search.grep_max_candidates, 500);
     }
 
+    /// A node that sets nothing has the limit; 0 is taken, and lifts it.
+    #[test]
+    fn a_query_is_limited_to_1024_clauses_unless_search_says_otherwise() {
+        let read = |text: &str| toml::from_str::<CameoDbConfig>(text).expect("partial config");
+        for (text, limit) in [
+            ("", 1024),
+            ("[search]\ndefault_search_limit = 5\n", 1024),
+            ("[search]\nmax_query_clauses = 5000\n", 5000),
+            ("[search]\nmax_query_clauses = 0\n", 0),
+        ] {
+            let config = read(text);
+            assert_eq!(config.search.max_query_clauses, limit, "{text}");
+            assert!(config.validate().is_ok(), "{text}");
+        }
+    }
+
     #[test]
     fn reclaim_deleted_ratio_is_off_by_default_and_a_share_below_one() {
         assert_eq!(CameoDbConfig::default().search.reclaim_deleted_ratio, 0.0);
@@ -1134,6 +1150,7 @@ max_response_bytes = 16777216
                 expand_unqualified_prefix: true,
                 max_default_fields: 64,
                 grep_max_candidates: storage::grep::DEFAULT_GREP_MAX_CANDIDATES,
+                max_query_clauses: storage::DEFAULT_MAX_QUERY_CLAUSES,
             }
         );
         assert_eq!(

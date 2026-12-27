@@ -434,11 +434,32 @@ reclaim_deleted_ratio = 0
 # answers from those it verified and says `partial`.
 grep_max_candidates = 50000
 
+# Most clauses a query may hold (default: 1024; 0: no limit). A query past it is refused with `400`.
+# A set of any length, `field: IN [a b c]`, is one clause.
+max_query_clauses = 1024
+
 # Most local shards one search reads at a time, and most other nodes it asks at a time
 # (defaults: 32 and 8).
 max_concurrent_shard_searches = 32
 max_concurrent_remote_searches = 8
 ```
+
+**`max_query_clauses` — how long a query may be.** Each value a query looks for takes some 2 KB of
+memory in each field and shard while it runs, whether or not the index holds it. A query may be as
+long as a request, so without a limit a megabyte of words took 2.7 GB on a node of 4 shards, and a
+key that may only read could use up the node's memory with a few of them.
+
+- **A word, a phrase, a range, a comparison and a regex are a clause each.** A group is none, and
+  neither is an operator. A word with no field in front of it is one clause, although it is looked for
+  in every default field ([`max_default_fields`](#max_default_fields--how-many-fields-an-unqualified-term-searches)).
+- **A set is one clause, however long:** `sku: IN [a b c]` is how to ask for many values of a field. At
+  a path of a json field (`cells.unit: IN [a b]`) and on a `trigram` field a set is built as a clause
+  for each of its values, so there each value is one.
+- **It holds for every query:** a search, a count, a delete by query and an MCP tool call. A refusal
+  names the setting; `validate_query` reports it as a syntax error.
+- **Each node applies its own**, on the shards it holds, so set it the same on every node of a cluster.
+  A node that refuses a query others take counts as failed in their answer: the hits are those of the
+  other shards, and `errors` has the refusal.
 
 **`reclaim_deleted_ratio` — deleted documents given back without asking.** A delete only marks
 a document dead in its segment; the disk comes back when the segment is merged. Off, an index
@@ -1642,7 +1663,8 @@ shard. Where each field holds its own vocabulary the other fields are dictionary
   existing indexes the moment the node starts. Set it the same on every node of a cluster: shards
   on nodes with different caps would search different fields for one query. A declared list
   travels with the schema and avoids the question.
-- **The number of terms is not bounded here.** A query of K words is still up to K × 64 clauses.
+- **The number of words is not bounded here**, but by [`[search]
+  max_query_clauses`](#search-configuration): a query of K words looks each up in up to 64 fields.
 - **It also bounds `expand_unqualified_prefix`**, which expands a bare prefix across these same
   fields.
 

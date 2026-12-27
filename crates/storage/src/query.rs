@@ -10,6 +10,7 @@ use tantivy::Index;
 use tantivy::query_grammar::{LenientError, UserInputAst};
 use tantivy::schema::Field;
 
+use crate::clause_limit::{check_clauses, check_rewritten_clauses};
 use crate::lexer::{Leaf, Lexer, Piece};
 use crate::nesting::{check_depth, check_rewritten_depth, is_foreign_space, parse_lenient};
 use crate::query_build::{alternatives, complete_exclusions, excludes_only};
@@ -137,7 +138,7 @@ pub(crate) fn rewrite_clauses(
 
 /// The field a name as written stands for. Escapes are the query's, not the field's: `k8s\.node`
 /// names the field `k8s.node`.
-fn field_name(written: &str) -> Cow<'_, str> {
+pub(crate) fn field_name(written: &str) -> Cow<'_, str> {
     if written.contains('\\') {
         Cow::Owned(written.replace('\\', ""))
     } else {
@@ -212,8 +213,8 @@ fn date_literal_value(value: &str) -> Option<String> {
 /// a different default field set, a different normalization — would be worse than none: it would
 /// disagree with the search it exists to predict.
 ///
-/// Refuses a query nested past [`MAX_QUERY_DEPTH`](crate::nesting::MAX_QUERY_DEPTH) before any
-/// pass parses it.
+/// Refuses a query nested past [`MAX_QUERY_DEPTH`](crate::nesting::MAX_QUERY_DEPTH), or of more
+/// clauses than the node runs ([`QueryPolicy::max_query_clauses`]), before any pass parses it.
 pub(crate) fn prepare_query_parser(
     tantivy_index: &Index,
     fields: &SchemaFields,
@@ -231,6 +232,9 @@ pub(crate) fn prepare_query_parser(
     // Shadow names first, so every later rewriter — and the parser — sees only fields the
     // Tantivy schema actually carries.
     let query = rewrite_shadow_fields(query, schema);
+
+    let tantivy_schema = tantivy_index.schema();
+    check_clauses(&query, &tantivy_schema, policy.max_query_clauses)?;
 
     // A leading wildcard onto the ghost that answers it (ROADMAP Y4), before any pass reads the
     // clause as the source's. The text is what the query names from here on, which is what its
@@ -251,7 +255,6 @@ pub(crate) fn prepare_query_parser(
     // attempted against a numeric or date field — which the parser reports as a type error
     // rather than as a non-match. Computed first, because an unqualified prefix is expanded
     // across exactly these fields and must not disagree with where an unqualified term goes.
-    let tantivy_schema = tantivy_index.schema();
     let candidates = fields
         .indexed_fields
         .iter()
@@ -308,6 +311,12 @@ pub(crate) fn prepare_query_parser(
     // are already bare by now — and only what the grammar cannot carry is held.
     let (text, held) = hold_quoted_ranges(&normalized_query);
     check_rewritten_depth(&text)?;
+    check_rewritten_clauses(
+        &text,
+        &tantivy_schema,
+        policy.max_query_clauses,
+        default_query_fields.len(),
+    )?;
     // The json fields, by what a clause can ask of them — see [`screen_clauses`]. Paths are the
     // schema's word, since a json column is built alike with them or without; whether a path can
     // take a range is the built column's, which has a fast column or does not.
@@ -347,14 +356,7 @@ pub(crate) fn prepare_query_parser(
     let trigram_fields: Vec<String> = fields
         .indexed_fields
         .iter()
-        .filter(
-            |(_, field)| match tantivy_schema.get_field_entry(**field).field_type() {
-                tantivy::schema::FieldType::Str(options) => options
-                    .get_indexing_options()
-                    .is_some_and(|indexing| indexing.tokenizer() == TRIGRAM),
-                _ => false,
-            },
-        )
+        .filter(|(_, field)| holds_trigrams(tantivy_schema.get_field_entry(**field)))
         .map(|(name, _)| name.clone())
         .collect();
     let mut parser = tantivy::query::QueryParser::for_index(tantivy_index, default_query_fields);
@@ -760,6 +762,16 @@ struct ScreenFields<'a> {
 /// The tokenizer whose fields hold three-character windows rather than words — see
 /// [`screen_trigram_leaf`].
 pub(crate) const TRIGRAM: &str = "trigram";
+
+/// Whether a column is of the [`TRIGRAM`] tokenizer.
+pub(crate) fn holds_trigrams(column: &tantivy::schema::FieldEntry) -> bool {
+    match column.field_type() {
+        tantivy::schema::FieldType::Str(options) => options
+            .get_indexing_options()
+            .is_some_and(|indexing| indexing.tokenizer() == TRIGRAM),
+        _ => false,
+    }
+}
 
 /// Characters in a trigram: a value shorter has none, and finds nothing.
 pub(crate) const TRIGRAM_WIDTH: usize = 3;
@@ -2400,7 +2412,17 @@ mod lay_out_tests {
 mod random_text_tests {
     use super::*;
 
+    fn leaves(ast: &UserInputAst) -> usize {
+        match ast {
+            UserInputAst::Clause(members) => members.iter().map(|(_, member)| leaves(member)).sum(),
+            UserInputAst::Boost(inner, _) => leaves(inner),
+            UserInputAst::Leaf(_) => 1,
+        }
+    }
+
     /// Any text comes through every pass that reads one, and what they leave is read by the grammar.
+    /// The clauses counted in it are never fewer than the grammar reads: a limit one under those
+    /// refuses the text.
     #[test]
     fn no_text_breaks_the_passes() {
         const PIECES: &[&str] = &[
@@ -2415,6 +2437,7 @@ mod random_text_tests {
             state ^= state >> 27;
             (state.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 33) as usize % n
         };
+        let columns = tantivy::schema::Schema::builder().build();
         for _ in 0..20_000 {
             let query: String = (0..1 + below(12))
                 .map(|_| PIECES[below(PIECES.len())])
@@ -2430,6 +2453,14 @@ mod random_text_tests {
                 }
             }
             complete_exclusions(parse_lenient(&laid_out).0);
+
+            for text in [laid_out.as_ref(), &hold_quoted_ranges(&laid_out).0] {
+                let read = leaves(&parse_lenient(text).0);
+                if read > 1 {
+                    let counted = check_rewritten_clauses(text, &columns, read - 1, 1);
+                    assert!(counted.is_err(), "{text:?}: {read} clauses read");
+                }
+            }
         }
     }
 }

@@ -897,6 +897,15 @@ pub struct SearchConfig {
     #[serde(default = "default_grep_max_candidates")]
     pub grep_max_candidates: usize,
 
+    /// Most clauses a query may hold (default: 1,024; 0 is no limit). A query past it is refused.
+    ///
+    /// A word, a phrase, a range and a regex are a clause each, a group none. A set of any length,
+    /// `field: IN [a b c]`, is one, except at a path of a json field and on a trigram field, where
+    /// each of its values is one. Each value a query looks for takes some 2 KB in each field and
+    /// shard while it runs, so without a limit a query of a megabyte took gigabytes.
+    #[serde(default = "default_max_query_clauses")]
+    pub max_query_clauses: usize,
+
     /// Moved to `[limits] total_memory_limit_mb`. Kept only to refuse a file that sets it here, naming the new
     /// place; see `refuse_old_settings`.
     #[serde(default)]
@@ -2024,6 +2033,7 @@ impl Default for SearchConfig {
             merge_num_threads: default_merge_num_threads(),
             reclaim_deleted_ratio: 0.0,
             grep_max_candidates: default_grep_max_candidates(),
+            max_query_clauses: default_max_query_clauses(),
             total_memory_limit_mb: None,
         }
     }
@@ -2229,6 +2239,7 @@ config_defaults! {
     default_indexer_num_threads -> usize = 1;
     default_merge_num_threads -> usize = 2;
     default_grep_max_candidates -> usize = storage::grep::DEFAULT_GREP_MAX_CANDIDATES;
+    default_max_query_clauses -> usize = storage::DEFAULT_MAX_QUERY_CLAUSES;
     default_supervisor_timeout_secs -> u64 = 3;
     default_commit_interval_ms -> u64 = 2000;
     default_cluster_enabled -> bool = false;

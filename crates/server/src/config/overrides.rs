@@ -186,6 +186,11 @@ pub(crate) const OVERRIDES: &[Override] = &[
         apply: |c, v| { c.search.grep_max_candidates = v.parse()?; Ok(()) },
     },
     Override {
+        flag: "--max-query-clauses", env: "CAMEODB_MAX_QUERY_CLAUSES", kind: FlagKind::Value,
+        placeholder: "<N>", help: "Most clauses a query may hold (0: no limit)",
+        apply: |c, v| { c.search.max_query_clauses = v.parse()?; Ok(()) },
+    },
+    Override {
         flag: "--node-label", env: "CAMEODB_NODE_LABEL", kind: FlagKind::Value,
         placeholder: "<NAME>", help: "Human-readable name for this node",
         apply: |c, v| { c.node.label = Some(v.to_string()); Ok(()) },

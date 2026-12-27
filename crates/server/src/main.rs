@@ -637,6 +637,7 @@ async fn run(args: Vec<String>) -> Result<()> {
         tenant_quotas: keyring.tenant_limits(),
         query_policy: storage::QueryPolicy {
             grep_max_candidates: cameodb_config.search.grep_max_candidates,
+            max_query_clauses: cameodb_config.search.max_query_clauses,
             ..cameodb_config.security.limits.query_policy()
         },
     };

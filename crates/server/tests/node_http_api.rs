@@ -1698,6 +1698,61 @@ async fn an_ip_field_sorts_finds_and_refuses_by_address() {
     assert!(error.contains("\"n/a\""), "the element named: {body}");
 }
 
+/// A node takes 1,024 clauses in a query unless `[search] max_query_clauses` says otherwise, and
+/// refuses one past that wherever a query is taken. A set of any length is one of them.
+#[tokio::test]
+async fn a_query_past_the_nodes_clauses_is_refused() {
+    let numbers = |count: usize| {
+        (0..count)
+            .map(|n| n.to_string())
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let standard = TestNode::start("").await;
+    let raised = TestNode::start("max_query_clauses = 0\n").await;
+    for node in [&standard, &raised] {
+        let documents = [json!({"id": "d1", "doc": {"id": "d1", "title": "rust"}})];
+        let client = node.client();
+        client.bulk_index("docs", &documents).await.expect("write");
+        client.admin_index_commit("docs").await.expect("commit");
+    }
+    let past = json!({"query": format!("rust {}", numbers(1024)), "limit": 1});
+
+    let (status, refused) = post_json(&standard, "/api/docs/search", past.clone()).await;
+    assert_eq!(status, 400, "{refused}");
+    let told = refused.to_string();
+    assert!(told.contains("holds 1025 clauses"), "{told}");
+    assert!(told.contains("max_query_clauses"), "{told}");
+    for (path, body) in [
+        (
+            "/api/docs/search",
+            json!({"query": past["query"], "limit": 0}),
+        ),
+        (
+            "/api/docs/delete",
+            json!({"query": past["query"], "confirm": true}),
+        ),
+    ] {
+        let (status, refused) = post_json(&standard, path, body).await;
+        assert_eq!(status, 400, "{path}: {refused}");
+        assert!(
+            refused.to_string().contains("max_query_clauses"),
+            "{refused}"
+        );
+    }
+
+    let (status, body) = post_json(&raised, "/api/docs/search", past).await;
+    assert_eq!(status, 200, "{body}");
+    for query in [
+        format!("rust {}", numbers(1023)),
+        format!("title: IN [rust {}]", numbers(20_000)),
+    ] {
+        let search = json!({"query": query, "limit": 1});
+        let (status, body) = post_json(&standard, "/api/docs/search", search).await;
+        assert_eq!(status, 200, "{body}");
+    }
+}
+
 /// A query that cannot run is refused on an index only some of the node's shards hold, as it is on
 /// one they all do. The shard with nothing of the index answered no hits, which counted as an
 /// answer beside the refusal and made the search a `200` that matched nothing.

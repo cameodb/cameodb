@@ -215,6 +215,14 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
 
 ### Changed
 
+- **A query may hold 1,024 clauses.** Each word, phrase, range and regex is one; a longer query is
+  refused with `400`, naming the limit. There was none, and 1 MB of words took 2.7 GB of memory on a
+  node of 4 shards, so a key that may only read could use up the node's. A set of any length,
+  `sku: IN [a b c]`, is one clause, except at a path of a json field and on a `trigram` field, where
+  each of its values is one. **Check before upgrading:** a client that joins more than 1,024 values with `OR` has to
+  send a set, or the node a higher `[search] max_query_clauses` (`--max-query-clauses`,
+  `CAMEODB_MAX_QUERY_CLAUSES`; `0` is no limit).
+
 - A bulk write leaves one line in the log at `info`. Its request, routing and forwarding lines are at
   `debug`.
 
