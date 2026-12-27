@@ -215,6 +215,7 @@ async fn writes_are_unmetered_by_default() {
 async fn a_bulk_write_is_charged_for_every_document_it_carries() {
     let node = TestNode::start(SLOW_WRITE_RATE).await;
 
+    let charged = std::time::Instant::now();
     let answer = node.write_bulk("docs", 10).await;
     assert_eq!(
         answer.status,
@@ -230,10 +231,11 @@ async fn a_bulk_write_is_charged_for_every_document_it_carries() {
         "the burst was spent by the bulk request, so the next write should be refused: {}",
         answer.describe()
     );
-    assert_eq!(
-        answer.retry_after.as_deref(),
-        // A token every ten seconds at six a minute, and one token is what this request wants.
-        Some("10"),
+    // A token every ten seconds at six a minute, less what passed since the bulk was charged.
+    let passed = charged.elapsed().as_secs() + 1;
+    let wait = answer.retry_after.as_deref().and_then(|w| w.parse().ok());
+    assert!(
+        wait.is_some_and(|wait: u64| wait <= 10 && wait + passed >= 10),
         "a refusal must carry the wait in a header a client library obeys: {}",
         answer.describe()
     );
