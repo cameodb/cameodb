@@ -11585,3 +11585,30 @@ The RPM marked `/etc/cameodb/cameodb.toml` as `%config`, not `%config(noreplace)
 - **The RPM says `config = "noreplace"`** in `[package.metadata.generate-rpm]`. The new package decides, so it holds for an upgrade from any earlier release, and the new default lies
   beside the operator's as `.rpmnew`.
 - **Checked** on an RPM made from that file, numbered 0.4.0, over the released 0.3.11: all 54 checks pass, where three failed.
+
+### AA61 — A write stream wrote 400 documents at a time
+
+✅ **Done 2026-12-28**, `2d57469`.
+
+Found by measuring [AA60](../ROADMAP.md#aa60--a-file-that-grows-with-every-commit). `POST /api/{index}/document/stream` read 400 documents, wrote them, and read on. A write costs two flushes on every
+shard however few documents it carries, so the stream spent its time waiting for the disk and nothing was read meanwhile.
+
+- **The end of one write starts the next,** with what arrived in between: no timer, and a client that pauses has what it sent written. One write is under way at a time, so a later line of an id
+  still replaces an earlier one.
+- **Bounded:** a write takes at most ten batches of `[search] stream_batch_size`, 4,000 documents by default, and past 4 MB the stream waits for the write under way before it reads on.
+- **The write rate is charged batch by batch as before,** so a stream stops at the same line, and all it was charged for is written.
+
+| Two streams of 60,000 small documents, one after the other, XFS, middle of two rounds | before | now |
+|---|---|---|
+| one node, the stream alone | 58,800/s | 238,800/s |
+| one node, beside three writers and a reader | 45,100/s | 217,100/s |
+| three nodes, alone | 44,500/s | 145,300/s |
+| three nodes, beside three writers and a reader | 27,900/s | 171,500/s |
+
+Beside the stream on one node a single write takes 11 ms instead of 6 at the median and 25 instead of 35 at the 99th percentile, a search 0.6 ms at the median as before and 2.7 instead of 1.6 at the
+99th, for a fifth of the time the load took.
+
+**Not for large documents:** 400 of 10 KB already fill the 4 MB, so a write of them stays one batch. `_bulk`, or a larger `stream_batch_size`, is the way to write those in fewer commits.
+
+The cluster suite passed with two (81 checks, two skipped), three (89) and four nodes (89), and so did `posture` and `auth`. The first run with four nodes had seven bulk writes over the suite's five
+seconds, all begun in the second the two-node suite beside it ended and deleted its volumes from the same disk; alone, none took over 1.2.
