@@ -258,6 +258,14 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
   more are still written 400 at a time, since those already fill the 4 MB: `_bulk`, or a larger
   `stream_batch_size`, is faster for them.
 
+- **An index of terabytes no longer reads its record of free pages back with every write.** With
+  `quick_repair` each commit replaces that record, 128 KB for each GB of a shard's file. One file's
+  cache was at most 256 MB, so from about 1 TB a shard, or with less memory, the record did not fit:
+  each commit read it back and wrote it more than once, up to three times. A file's cache now grows to four times
+  its record, within `total_memory_limit_mb`. On a shard of 1.3 TB a batch of 4 MB reads 4 MB instead
+  of 189 and writes 178 MB instead of 324. A node with too little memory for it says so in its log, at
+  `warn`; [CONFIGURATION](docs/CONFIGURATION.md) says how much an index needs.
+
 - **Sorting by text, counting values and deleting by query are faster.** The text of a value is
   read from the index together with its neighbours instead of one at a time. On 300,000 documents
   and one node, a page of 1,000 hits sorted by a text field takes 4 ms instead of 42, the 1,000 most

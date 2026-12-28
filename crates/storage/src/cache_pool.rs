@@ -7,6 +7,15 @@
 //! it. redb fixes a cache's size when a file opens; the share is taken then, and taken again by
 //! closing and reopening the file once it could be twice what it is
 //! (`HybridStore::grow_index_cache`).
+//!
+//! **A very large file needs more than its square root.** With `quick_repair`, each commit
+//! replaces redb's record of the file's free pages, 128 KB for each GB of file. redb reads the
+//! old one to free its pages, and builds the new one in the write buffer, which is half of the
+//! cache. Measured on files of 32, 64 and 128 GB: with a cache four times the record a commit
+//! reads nothing and writes the record once; at twice it reads some 2 MB; at the record's own
+//! size or less it reads the record two to three times over and writes it as often, for a single
+//! row too. In a node, a shard of 1.3 TB given 256 MB read 189 MB for a batch of 4 MB, and 4 MB
+//! once given 600.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -14,8 +23,10 @@ use std::sync::{Arc, Mutex};
 const MIB: u64 = 1024 * 1024;
 /// The least a file is given: below this redb's cache holds little more than a tree's upper pages.
 const MIN_FLOOR: u64 = MIB;
-/// The most one file is given, the largest size measured.
+/// The most one file is given for its rows, the largest size measured.
 const MAX_GRANT: u64 = 256 * MIB;
+/// The bytes of file for one byte of redb's record of its free pages: 128 KB for each GB.
+const FILE_BYTES_PER_RECORD_BYTE: u64 = 8192;
 /// A file is reopened only for a cache this many times its own: with a square root, four times
 /// the data, so an index loaded from nothing to 10 GB is reopened a handful of times.
 const GROWTH_FACTOR: u64 = 2;
@@ -25,6 +36,8 @@ pub(crate) struct CachePool {
     bytes: u64,
     /// The files the shard can hold open at once, each of which is kept its floor.
     slots: u64,
+    /// Whether each commit writes the record of the file's free pages (`quick_repair`).
+    records_free_pages: bool,
     granted: Mutex<Granted>,
     /// Moves when a share is given back: a file that found the pool short may now have more.
     returns: AtomicU64,
@@ -44,10 +57,11 @@ pub(crate) struct CacheGrant {
 
 impl CachePool {
     /// A pool of `bytes` for a shard that opens at most `slots` files.
-    pub(crate) fn new(bytes: u64, slots: usize) -> Arc<Self> {
+    pub(crate) fn new(bytes: u64, slots: usize, records_free_pages: bool) -> Arc<Self> {
         Arc::new(Self {
             bytes,
             slots: (slots as u64).max(1),
+            records_free_pages,
             granted: Mutex::default(),
             returns: AtomicU64::new(0),
         })
@@ -62,14 +76,27 @@ impl CachePool {
         (self.base() / 4).max(MIN_FLOOR)
     }
 
+    /// The size of redb's record of the free pages of a file of `size` bytes, which each commit
+    /// writes whole; `0` where none does.
+    pub(crate) fn free_page_record(&self, size: u64) -> u64 {
+        if self.records_free_pages {
+            size / FILE_BYTES_PER_RECORD_BYTE
+        } else {
+            0
+        }
+    }
+
     /// What a file of `size` bytes is given while the pool has it: the square root of its size
     /// times the equal share, and an equal share at least, since an index about to be loaded is
-    /// small and its first batches need the write buffer. At most half the pool, so that the first
-    /// large index opened leaves room for a second.
+    /// small and its first batches need the write buffer; and four times its free-page record. At
+    /// most half the pool, so that the first large index opened leaves room for a second, but for
+    /// twice the record, below which every commit reads it back.
     fn target(&self, size: u64) -> u64 {
-        let wanted = ((size as f64 * self.base() as f64).sqrt() as u64).max(self.base());
-        let most = (self.bytes / 2).min(MAX_GRANT).max(self.floor());
-        wanted.clamp(self.floor(), most)
+        let record = self.free_page_record(size);
+        let rows = ((size as f64 * self.base() as f64).sqrt() as u64).max(self.base());
+        let wanted = rows.min(MAX_GRANT).max(4 * record);
+        let most = (self.bytes / 2).max(2 * record);
+        wanted.min(most).max(self.floor())
     }
 
     /// The target, less what the pool cannot spare: every file not yet open is kept its floor.
@@ -156,12 +183,12 @@ mod tests {
 
     /// A shard of the default node: 409 MB over four shards, 32 openings over four shards.
     fn default_shard() -> Arc<CachePool> {
-        CachePool::new(409 * MIB / 4, 8)
+        CachePool::new(409 * MIB / 4, 8, true)
     }
 
     #[test]
     fn a_share_follows_the_square_root_of_the_file() {
-        let pool = CachePool::new(2048 * MIB, 32);
+        let pool = CachePool::new(2048 * MIB, 32, true);
         let share = |size| pool.grant(size).bytes();
         assert_eq!(share(64 * MIB), 64 * MIB);
         assert_eq!(
@@ -194,6 +221,29 @@ mod tests {
         }
     }
 
+    /// An index of 10 TB over 16 shards, on a node with a limit of 96,000 MB, and on smaller ones.
+    #[test]
+    fn a_very_large_file_can_hold_its_free_page_record() {
+        let size = 640 * GIB;
+        let share = |pool_mib: u64, quick_repair| {
+            let pool = CachePool::new(pool_mib * MIB, 2, quick_repair);
+            assert_eq!(
+                pool.free_page_record(size),
+                if quick_repair { 80 * MIB } else { 0 }
+            );
+            pool.grant(size).bytes() / MIB
+        };
+        assert_eq!(share(1200, true), 320, "four times the record");
+        assert_eq!(share(1200, false), 256, "no commit writes one");
+        assert_eq!(share(400, true), 200, "half the pool");
+        assert_eq!(
+            share(200, true),
+            160,
+            "more than half, for twice the record"
+        );
+        assert_eq!(share(100, true), 87, "all but another file's floor");
+    }
+
     #[test]
     fn one_large_index_leaves_room_for_a_second() {
         let pool = default_shard();
@@ -223,9 +273,9 @@ mod tests {
     /// each the least redb is run with.
     #[test]
     fn past_the_cap_or_the_pool_a_file_gets_the_floor() {
-        let pool = CachePool::new(8 * MIB, 2);
+        let pool = CachePool::new(8 * MIB, 2, true);
         let _open = [pool.grant(GIB), pool.grant(GIB)];
         assert_eq!(pool.grant(GIB).bytes(), pool.floor());
-        assert_eq!(CachePool::new(0, 0).grant(GIB).bytes(), MIN_FLOOR);
+        assert_eq!(CachePool::new(0, 0, true).grant(GIB).bytes(), MIN_FLOOR);
     }
 }

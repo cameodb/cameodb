@@ -229,11 +229,21 @@ memory pressure — `total_memory_limit_mb × search.memory_pressure_threshold_p
 the defaults — divided equally among its shards. In each shard an open index's cache grows with the
 square root of its file, so four times the data gets twice the cache: at the defaults
 13 MB, an equal share, for a file of up to 13 MB, 26 MB for one of 51 MB, and from 205 MB up half the
-shard's part, 51 MB, which is the most one file is given. A quarter of an equal share is kept for every index the shard can still open, so
-each finds at least that and the caches never add up to more than the share. The cache follows an index as it is loaded: once it could be twice as
-large, its file is closed and reopened after a commit, in a few milliseconds. There is no setting of
-its own: raise `total_memory_limit_mb`, or lower `max_open_indexes` where fewer indexes are in use,
-to give each more.
+shard's part, 51 MB, which is the most one file is given there; with more memory, 256 MB. A quarter of
+an equal share is kept for every index the shard can still open, so each finds at least that and the
+caches never add up to more than the share. The cache follows an index as it is loaded: once it could
+be twice as large, its file is closed and reopened after a commit, in a few milliseconds. There is no
+setting of its own: raise `total_memory_limit_mb`, or lower `max_open_indexes` where fewer indexes are
+in use, to give each more.
+
+**An index of terabytes needs the memory for its record of free pages.** With `quick_repair` each
+commit writes that record whole, 128 KB for each GB of a shard's file, and a cache smaller than twice
+the record has every commit read it back from disk and write it again, up to three times. So a file is given up to
+four times its record, past the 256 MB, and past half of its shard's part where that is less than
+twice the record. The limit that gives the four times is about 5 GB for each TB of the index, whatever
+the number of shards; half of it is enough for nearly all of the gain. A 10 TB index over 16 shards has
+80 MB of record in each, and is given 320 MB for each from a `total_memory_limit_mb` of about 52,000. A
+node with too little says so when it opens the index, in its log at `warn`.
 
 **`max_body_size_mb × network.http.max_concurrent_requests` has to fit inside
 `total_memory_limit_mb`.** In-flight request bodies are held in memory, so a large body ceiling

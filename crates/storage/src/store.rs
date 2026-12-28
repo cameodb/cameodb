@@ -634,6 +634,7 @@ impl HybridStore {
                 0 => Self::per_shard_open_index_cap(UNCAPPED_OPEN_INDEXES, total_shards),
                 cap => cap,
             },
+            config.quick_repair,
         );
         let (pool_bytes, share_bytes) = cache_pool.describe();
         tracing::info!(
@@ -785,6 +786,18 @@ impl HybridStore {
             self.registry.register(index)?;
         }
         drop(new);
+        let record = self.cache_pool.free_page_record(size);
+        if grant.bytes() < 2 * record {
+            tracing::warn!(
+                index = %index,
+                file_gb = size >> 30,
+                record_mb = record >> 20,
+                cache_mb = grant.bytes() >> 20,
+                "Every commit to this index reads its record of free pages back from disk, up to \
+                 three times over: its cache holds less than twice the record. Raise \
+                 limits.total_memory_limit_mb"
+            );
+        }
         let db = Arc::new(db);
         self.indexes
             .install_db(index, Arc::clone(&db), grant, returns);
