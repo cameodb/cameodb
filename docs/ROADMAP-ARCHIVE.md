@@ -11655,3 +11655,37 @@ replaced, to pass over the segments that cannot hold it; a row does not carry it
 Found while working on AA62. Tantivy's memory-mapped directory keeps an entry for each file it has mapped, and drops those of closed files only where it is asked for the list, which nothing did. Measured: 320
 bytes for each file deleted, so an index that makes a segment every two seconds gathers some 100 MB a day in each shard, until it is closed. The list is now asked for with every delete: 400 KB more after 100,000
 files, instead of 32 MB.
+
+### AA64 — Every commit opened every segment again
+
+✅ **Done 2026-12-28**, `fcfe109`.
+
+Found by recording what each thread of a node reads, for three minutes: 0.3.11, one index of 10 TB in 16 shards and 636 segments, on an array of six NVMe disks, while batches replaced its records.
+The node read 8 GB a second, each disk busy 83% of the time, and wrote some 20 MB a second:
+
+| Threads | Do | Read |
+|---|---|---|
+| `warmup-shard-*` | open the search index after a commit | 70% |
+| `segment_updater` | look up the ids of replaced records | 26% |
+| `cameodb-read` | searches and reads | 4% |
+| `merge_thread_*`, `writer-shard-*` | merge segments, write records | under 0.2% |
+
+A commit gives the index a new searcher, whose segments have no term dictionary open. The warm-up opened those of every indexed field in **every** segment, for the first query after the commit. One
+opening touches some four pages, and a page that is not in memory is read with the disk's read-ahead around it. What the 16 shards read pushed the pages of the round before out of memory, so the next round
+read them again: not one of the 16 threads was idle in any five seconds of the three minutes.
+
+**Now** the warm-up remembers the segments it has opened, and opens only those added since: a commit's own, and what a merge made. A delete adds none. The first warm-up after a start opens them all, once.
+
+One warm-up of 209 MB of term dictionaries, 20 fields, none of it in memory, by the disk's read-ahead: 4 KB, 0.9 MB read; 128 KB, 17 MB; 512 KB, 37 MB; 4 MB, all but 13 MB. On the last, with the
+index's pages dropped from memory before each commit of two records:
+
+| | before | now |
+|---|---|---|
+| read by the warm-up, for each commit | 154 MB | 0 |
+| read by the lookups of the ids | 42 MB | 42 MB |
+| first query on a field after a commit, pages in memory, median of 12 | 0.9 ms | 0.8 ms |
+
+- **What it costs:** a query on a field whose pages have left memory reads them itself: 26 ms, once, in that run.
+- **Not measured:** a node of that size with the change.
+- **The lookups** still pay the read-ahead, for ids whose pages are not in memory; see [AA62](#aa62--a-very-large-index-read-its-record-of-free-pages-back-with-every-commit) for what was tried there. A
+  file's read-ahead is the disk's when the file is opened, so an array set to read less ahead (`blockdev --setra`) needs a restart of the node.
