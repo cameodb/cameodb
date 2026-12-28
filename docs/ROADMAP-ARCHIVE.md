@@ -11689,3 +11689,23 @@ index's pages dropped from memory before each commit of two records:
 - **Not measured:** a node of that size with the change.
 - **The lookups** still pay the read-ahead, for ids whose pages are not in memory; see [AA62](#aa62--a-very-large-index-read-its-record-of-free-pages-back-with-every-commit) for what was tried there. A
   file's read-ahead is the disk's when the file is opened, so an array set to read less ahead (`blockdev --setra`) needs a restart of the node.
+
+### AA65 — A node was killed before it had to be done stopping
+
+✅ **Done 2026-12-28**, `f662f09`.
+
+A stopping node ends its requests, commits, and closes the files of its indexes; what does not end is given up after 120 s. systemd waits 90 s by default and Compose 10, then they kill it.
+Nothing acknowledged is lost, but with `quick_repair = false` a file that was not closed is read whole at the next start. **Now** `cameodb.service` has `TimeoutStopSec=150` and the compose files
+`stop_grace_period: 150s`, and a test fails when either is not longer than the node's own limit.
+
+A stop takes a second or less. Measured with one shard, `quick_repair = false`, a normal stop with exit code 0, and the next start:
+
+| Stopped while | 0.3.11 | now |
+|---|---|---|
+| idle | clean | clean |
+| merging segments | clean | clean |
+| the warm-up opens the segments of an index | repaired, 3 times of 3 | clean, twice of 2 |
+
+In 0.3.11 the warm-up holds the shard's file while it reads, and the process ends without waiting for it; since each index has a file of its own (F13), a stop closes that file while the warm-up still reads the segments.
+By [AA64](#aa64--every-commit-opened-every-segment-again), a 0.3 node with a large index under writes can be in that state all the time, so DEPLOYMENT says how to see that it is quiet before the
+upgrade. A comment said a stop waits for running merges: it does not, they are abandoned and made again.
