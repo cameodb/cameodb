@@ -250,13 +250,13 @@ fn warmup_plan_is_ordered_smallest_first() {
     );
 }
 
-/// A commit publishes a new segment and a new searcher generation, which discards the
-/// per-field caches the previous generation had warmed. Re-warming must therefore do real
-/// work again — a warm that skipped the new generation would leave a write-active index
-/// permanently cold. In the server this re-warm is driven by the shard's warmup thread,
+/// A commit publishes a new segment, which the next warm-up must open — a warm that skipped it
+/// would leave a write-active index permanently cold — while the segments warmed before are left
+/// alone. Opened again after every commit, an index of terabytes read from its disk without end
+/// (AA64). In the server this re-warm is driven by the shard's warmup thread,
 /// which the writer thread notifies after each commit.
 #[test]
-fn commit_invalidates_warmup_and_rewarm_restores_it() {
+fn a_commit_warms_the_segments_it_added_and_no_others() {
     let temp_dir = TempDir::new().expect("temp dir");
     let index = "growing";
 
@@ -266,12 +266,11 @@ fn commit_invalidates_warmup_and_rewarm_restores_it() {
     let first = store.warm_index(index).expect("warm_index").expect("stats");
     assert!(first.segments_warmed > 0, "first warm must do work");
 
-    // Re-warming the same generation is free. Readers reload only from `commit_index`, so
-    // without a commit the generation — and its warmed caches — stay put.
+    // Without a commit there is nothing new to warm.
     let repeat = store.warm_index(index).expect("warm_index").expect("stats");
     assert_eq!(
         repeat.segments_warmed, 0,
-        "an unchanged generation must not be re-warmed"
+        "unchanged segments must not be re-warmed"
     );
 
     assert_eq!(
@@ -282,7 +281,7 @@ fn commit_invalidates_warmup_and_rewarm_restores_it() {
         20
     );
 
-    // A second batch creates a new segment on commit, replacing the searcher generation.
+    // A second batch creates a new segment on commit.
     let ops: Vec<WalOp> = (21..=40)
         .map(|id| WalOp::Put {
             id: format!("doc-{id}"),
@@ -303,18 +302,38 @@ fn commit_invalidates_warmup_and_rewarm_restores_it() {
     );
 
     let after_commit = store.warm_index(index).expect("warm_index").expect("stats");
-    assert!(
-        after_commit.segments_warmed > 0,
-        "the post-commit generation must be warmed, not skipped as already warm"
+    assert_ne!(after_commit.generation, first.generation);
+    assert_eq!(
+        after_commit.segments_warmed,
+        after_commit.segments - first.segments,
+        "the commit's own segment must be warmed, and only that one"
     );
+    assert!(after_commit.segments_warmed > 0);
     assert_eq!(after_commit.num_docs, 40);
     assert!(store.is_index_warm(index));
+
+    // A delete alone reloads the searcher, and leaves every segment with the dictionaries it had.
+    store
+        .apply_batch(
+            index,
+            vec![WalOp::Delete {
+                id: "doc-1".to_string(),
+            }],
+        )
+        .expect("delete");
+    store.commit_index(index).expect("commit");
+    let after_delete = store.warm_index(index).expect("warm_index").expect("stats");
+    assert_ne!(after_delete.generation, after_commit.generation);
+    assert_eq!(after_delete.num_docs, 39);
+    assert_eq!(
+        after_delete.segments_warmed, 0,
+        "a delete adds no segment, so there is nothing to warm"
+    );
 }
 
 /// Deleting an index drops its Tantivy directory and its reader, so the name's next reader
-/// numbers its generations from zero again. Warmup is invalidated by generation equality, so
-/// a leftover entry from the previous life matches the new reader's first generation and the
-/// recreated index is skipped — warm by the map, cold in every segment cache.
+/// numbers its generations from zero again. The recreated index has segments of its own, and must
+/// be warmed whatever its predecessor left behind.
 #[test]
 fn an_index_recreated_after_deletion_is_warmed_again() {
     for delete_schema in [false, true] {
@@ -343,7 +362,7 @@ fn an_index_recreated_after_deletion_is_warmed_again() {
         assert!(
             second.segments_warmed > 0,
             "delete_schema={delete_schema}: the recreated index must be warmed, \
-             not skipped against the generation its predecessor warmed"
+             not skipped against what its predecessor warmed"
         );
     }
 }

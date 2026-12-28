@@ -475,12 +475,12 @@ pub(crate) fn flush_db(db: &Database, quick_repair: bool) -> Result<(), StoreErr
 /// of a few tables are all such a call reads.
 pub(crate) const TRANSIENT_CACHE_BYTES: usize = 1024 * 1024;
 
-/// Build the per-field `InvertedIndexReader`s (term dictionaries) a query needs, so the first
-/// real query pays for neither opening them nor the page faults behind them.
+/// Open the term dictionary of every indexed field of a segment, so that the first query on it
+/// does not wait for the page faults behind them.
 ///
 /// Only inverted indexes are warmed, because in tantivy 0.26 they are the only thing a
 /// `SegmentReader` keeps: `inverted_index()` memoizes into `inv_idx_reader_cache`, so every
-/// later query on this generation reuses the work. The two obvious neighbours do not memoize
+/// later query on the same searcher reuses the work. The two obvious neighbours do not memoize
 /// and were dropped from this function:
 ///
 /// - fast fields — `FastFieldReaders::u64()` and friends go through `read_columns()`, which
@@ -490,9 +490,11 @@ pub(crate) const TRANSIENT_CACHE_BYTES: usize = 1024 * 1024;
 ///   store readers regardless.
 ///
 /// Warming those two bought page-cache residency and nothing else — which a segment this
-/// process just wrote already has. What remains here is per *searcher generation*, not per
-/// segment: tantivy rebuilds every `SegmentReader` on reload, so the cache dies with the
-/// generation that owned it.
+/// process just wrote already has.
+///
+/// Called once for each segment, not for each searcher: a reload rebuilds every `SegmentReader`
+/// and loses what it kept, but the segment's pages were read once already, and opening a
+/// dictionary again is left to the query that wants that field. See [`HybridStore::warm_index`].
 pub(crate) fn warm_segment(index: &str, segment_reader: &tantivy::SegmentReader) {
     for (field, field_entry) in segment_reader.schema().fields() {
         if !field_entry.is_indexed() {
@@ -3561,8 +3563,14 @@ impl HybridStore {
     /// reconstruct for free — and merges are themselves triggered by commits, so an active
     /// index warms its merged segments on the following commit.
     ///
-    /// Safe to call concurrently and repeatedly: an already-warm searcher generation is a
-    /// no-op. Returns `None` when the index has no Tantivy directory yet (nothing to warm).
+    /// Only the segments added since the last call are opened (AA64). Opening one touches some
+    /// four pages for each indexed field, and each page not in memory is read with the disk's
+    /// read-ahead around it, megabytes on a large array. With every segment opened after every
+    /// commit, an index of terabytes read without end, and what it read pushed the pages of the
+    /// round before out of memory.
+    ///
+    /// Safe to call concurrently and repeatedly: with no new segment it is a no-op. Returns
+    /// `None` when the index has no Tantivy directory yet (nothing to warm).
     pub fn warm_index(&self, index: &str) -> Result<Option<IndexWarmupStats>, StoreError> {
         let start = Instant::now();
         self.indexes
@@ -3592,22 +3600,24 @@ impl HybridStore {
 
         let searcher = reader.searcher();
         let generation = searcher.generation().generation_id();
-        let segments = searcher.segment_readers().len();
+        let segment_readers = searcher.segment_readers();
+        let segments = segment_readers.len();
 
-        // Skip if this exact generation was already warmed. `reader.searcher()` hands out the
-        // same searcher until a reload replaces it, so an unchanged generation means the same
-        // SegmentReaders with the same filled caches.
-        let already_warm = self.indexes.warmed_generation(index) == Some(generation);
-
-        let segments_warmed = if already_warm {
-            0
-        } else {
-            for segment_reader in searcher.segment_readers() {
+        // A segment's files never change, and its ID is never given again: deletes make a new
+        // file beside the same term dictionaries, and a merge makes a segment with a new ID.
+        let warmed = self.indexes.warmed_segments(index);
+        let mut segments_warmed = 0;
+        for segment_reader in segment_readers {
+            if !warmed.contains(&segment_reader.segment_id()) {
                 warm_segment(index, segment_reader);
+                segments_warmed += 1;
             }
-            self.indexes.set_warmed_generation(index, generation);
-            segments
-        };
+        }
+        // Replaced, not added to: segments merged away are forgotten with it.
+        if segments_warmed > 0 || warmed.len() != segments {
+            let current = segment_readers.iter().map(|s| s.segment_id()).collect();
+            self.indexes.set_warmed_segments(index, current);
+        }
 
         let stats = IndexWarmupStats {
             index: index.to_string(),
@@ -3624,6 +3634,7 @@ impl HybridStore {
             tracing::debug!(
                 index = %index,
                 segments = stats.segments,
+                segments_warmed = stats.segments_warmed,
                 generation = generation,
                 num_docs = stats.num_docs,
                 elapsed_ms = stats.elapsed_ms,

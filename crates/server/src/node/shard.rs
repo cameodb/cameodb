@@ -703,9 +703,9 @@ pub(super) fn spawn_warmup_thread(
             }
 
             // Serve re-warm requests until the writer thread drops its sender, which
-            // happens when the shard shuts down. `warm_index` skips a searcher
-            // generation it has already warmed, so bursts of commits on one index
-            // collapse into a single warm. Each warm is caught: a panic warming one
+            // happens when the shard shuts down. `warm_index` opens only the segments added
+            // since it last ran, so a commit costs its own segment, and bursts of commits on
+            // one index collapse into a single warm. Each warm is caught: a panic warming one
             // index costs that index its pre-warming, not every later index its re-warm.
             while let Ok(index) = warm_rx.recv() {
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1020,11 +1020,10 @@ pub(super) fn spawn_writer_thread(
                     }
 
                     // Phase 5d: Ask the warmup thread to re-warm the indices we just
-                    // committed. A commit publishes a new segment and replaces the searcher
-                    // generation, which discards the per-field caches the previous generation
-                    // had warmed. `try_send` keeps this strictly best-effort: if the warmup
-                    // thread is behind, the request is dropped rather than stalling writes,
-                    // and those indices simply warm on their next commit or first query.
+                    // committed. A commit publishes a new segment, whose term dictionaries no
+                    // query has opened yet. `try_send` keeps this strictly best-effort: if the
+                    // warmup thread is behind, the request is dropped rather than stalling
+                    // writes, and those indices simply warm on their next commit or first query.
                     for index in committed_indices.drain() {
                         if warm_tx.try_send(index).is_err() {
                             tracing::trace!("Warm request dropped; warmup thread busy or stopped");

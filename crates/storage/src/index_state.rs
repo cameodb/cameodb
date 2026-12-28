@@ -15,13 +15,14 @@
 //! run under a shard lock here touches only the entry it was given, and never drops anything
 //! costly: what is removed is returned, and dropped by the caller after the lock is released.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use dashmap::DashMap;
 use parking_lot::ArcMutexGuard;
 use redb::Database;
+use tantivy::index::SegmentId;
 use tantivy::{IndexReader, IndexWriter};
 
 use crate::cache_pool::CacheGrant;
@@ -152,8 +153,8 @@ pub(crate) struct Held {
     /// The document dictionary as last read from or written to its table. May be behind the
     /// table, never ahead of it.
     doc_dict: Option<Arc<DocDict>>,
-    /// The searcher generation last warmed: an unchanged one holds the same filled caches.
-    warmed_generation: Option<u64>,
+    /// The segments of the searcher last warmed; the next warm-up opens only the others.
+    warmed_segments: Arc<HashSet<SegmentId>>,
     warmup_state: Option<IndexWarmupState>,
     /// The cached sizes, `[fast, full]`: without and with the redb data size.
     sizes: [Option<IndexSizeCache>; 2],
@@ -803,12 +804,14 @@ impl IndexStates {
 
     // ---- Warming -----------------------------------------------------------------------------
 
-    pub(crate) fn warmed_generation(&self, index: &str) -> Option<u64> {
-        self.read(index, |held| held.warmed_generation)
+    /// The segments last warmed; none for an index not warmed since it was opened.
+    pub(crate) fn warmed_segments(&self, index: &str) -> Arc<HashSet<SegmentId>> {
+        self.read(index, |held| Some(Arc::clone(&held.warmed_segments)))
+            .unwrap_or_default()
     }
 
-    pub(crate) fn set_warmed_generation(&self, index: &str, generation: u64) {
-        self.write(index, |held| held.warmed_generation = Some(generation));
+    pub(crate) fn set_warmed_segments(&self, index: &str, segments: HashSet<SegmentId>) {
+        self.write(index, |held| held.warmed_segments = Arc::new(segments));
     }
 
     pub(crate) fn warmup_state(&self, index: &str) -> Option<IndexWarmupState> {

@@ -957,15 +957,15 @@ mod tests {
         }
     }
 
-    /// Warming must actually fill the per-field caches, and must skip a generation it has
-    /// already warmed.
+    /// Warming must actually fill the per-field caches, and must skip segments it has already
+    /// warmed.
     ///
     /// Both halves are invisible to black-box tests: a `warm_index` that silently did nothing
-    /// would leave every query correct but cold, and a missing generation guard would re-warm
-    /// an idle index on every request. This inspects the store's own bookkeeping and tantivy's
+    /// would leave every query correct but cold, and one that forgot what it warmed would read
+    /// every segment again on every request. This inspects the store's own bookkeeping and tantivy's
     /// per-segment cache to pin down both.
     #[test]
-    fn warm_index_fills_caches_and_skips_warm_generations() {
+    fn warm_index_fills_caches_and_skips_warm_segments() {
         let temp_dir = TempDir::new().unwrap();
         let config = StorageConfig {
             max_open_indexes: 0,
@@ -1019,7 +1019,7 @@ mod tests {
         );
         assert_eq!(
             second.segments_warmed, 0,
-            "re-warming an unchanged generation must be a no-op"
+            "re-warming unchanged segments must be a no-op"
         );
 
         // Prove the caches are actually populated rather than merely reported as warm: a
@@ -1034,8 +1034,7 @@ mod tests {
             "warmed segment should resolve its inverted index"
         );
 
-        // A new commit publishes a new generation, which must be warmed again — the per-field
-        // caches live on SegmentReaders that tantivy rebuilds on every reload.
+        // A new commit publishes a new segment, which must be warmed.
         store
             .apply_write(
                 index,
@@ -1050,7 +1049,7 @@ mod tests {
         let third = store.warm_index(index).unwrap().expect("stats");
         assert!(
             third.segments_warmed > 0,
-            "a new searcher generation must be warmed, not skipped"
+            "a new segment must be warmed, not skipped"
         );
         assert_eq!(third.num_docs, 2, "both documents should be searchable");
     }

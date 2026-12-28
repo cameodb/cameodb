@@ -281,7 +281,7 @@ redb and Tantivy block; Kameo actors, Axum and libp2p are async. The two meet in
 | `orch-worker-N` | Searches, writes, deletes and listings: routing, validation, merging. Each worker carries several operations at a time |
 | `writer-shard-<id>` | One per shard: every redb write transaction and Tantivy commit of the shard |
 | `cameodb-read` | Searches and document reads, `search_threads` at a time |
-| `warmup-shard-<id>` | One per shard: opens readers after a start and after each commit. Never on a request's path |
+| `warmup-shard-<id>` | One per shard: opens an index's segments after a start, and those each commit adds. Never on a request's path |
 | Tantivy's own | `indexer_num_threads` and `merge_num_threads` for each index with an open writer |
 
 An async caller reaches the writer thread through a channel and the read pool through

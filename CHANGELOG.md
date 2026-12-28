@@ -390,6 +390,12 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
 
 ### Fixed
 
+- **An index of terabytes that is written to no longer reads from its disk without end.** After every
+  commit the node opened each indexed field of every segment again, so that the next query would not
+  wait for it. Each opening reads a few pages, and the disk's read-ahead around each: a node with an
+  index of 10 TB in 636 segments, on an array of disks, read almost 6 GB a second for this alone, and
+  what it read pushed the pages of the round before out of memory. A commit now opens only the
+  segments it added; a query opens what it needs of the others.
 - **An index written to without pause no longer holds memory for the files it has deleted.** Some 320
   bytes stayed for every file of every segment that a merge had replaced, until the index was closed
   or the node restarted.

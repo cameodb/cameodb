@@ -836,8 +836,8 @@ pub struct IndexWarmupStats {
     pub index: String,
     /// Segments in the searcher that was warmed.
     pub segments: usize,
-    /// Segments actually warmed by this call. Zero means the searcher generation was already
-    /// warm and the call was a no-op.
+    /// Segments this call opened: those added since the last warm-up. Zero means there were none
+    /// and the call was a no-op.
     pub segments_warmed: usize,
     /// Searcher generation this call observed. Tantivy mints a new one on every
     /// `IndexReader::reload()`, and readers here reload only from `commit_index`, so this
