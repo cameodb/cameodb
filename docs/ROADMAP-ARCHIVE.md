@@ -11612,3 +11612,46 @@ Beside the stream on one node a single write takes 11 ms instead of 6 at the med
 
 The cluster suite passed with two (81 checks, two skipped), three (89) and four nodes (89), and so did `posture` and `auth`. The first run with four nodes had seven bulk writes over the suite's five
 seconds, all begun in the second the two-node suite beside it ended and deleted its volumes from the same disk; alone, none took over 1.2.
+
+### AA62 — A very large index read its record of free pages back with every commit
+
+✅ **Done 2026-12-28**, `086be97`.
+
+Found by looking for what an index of 10 TB reads while batches of 64 MB replace its records. With `quick_repair` a commit replaces redb's record of the file's free pages, 128 KB for each GB of file
+(see [F14](../ROADMAP.md#f14--a-write-flushed-to-a-log-its-pages-later)). redb first reads the old record, to free its pages, and builds the new one in the write buffer, which is half of the file's
+cache. Measured on files of 32, 64 and 128 GB:
+
+| The file's cache | One commit reads | and writes |
+|---|---|---|
+| four times the record | nothing | the record once |
+| twice | some 2 MB | the record and some 2 MB |
+| the record's size | the record 2 to 2.6 times | 2.4 to 3 times |
+| half of it or less | 2.7 to 2.9 times | 3 times |
+
+One file was given at most 256 MB, as in 0.3.11, and at most half of its shard's part. **Now** it is given up to four times its record, past both: past the 256 MB as the pool allows, past half of the
+pool for twice the record. Smaller files are given what they were, the shares of the open files still fit in the pool, and there is no setting. An index opened with less than twice its record says so in
+the log at `warn`.
+
+One shard in a node, its file made that large with pages left as holes, and batches of 4 MB:
+
+| The shard's file, the node's limit | before | now |
+|---|---|---|
+| 1.3 TB, 6,000 MB | 189 MB read, 324 written | 4 read, 178 written |
+| 640 GB, 6,000 MB | 4 read, 84 written | 4 read, 84 written |
+| 640 GB, 1,000 MB | 138 read, 184 written | 42 read, 111 written |
+| 640 GB, 700 MB | 190 read, 219 written | 123 read, 173 written |
+
+What is written still holds the whole record for each commit; that is F14's to change.
+
+**Tried and not taken: the lookups of a commit without read-ahead.** A replaced document is deleted by its id, which the commit looks up in every segment, and the kernel reads 128 KB around each page
+it misses. Mapped with `MADV_RANDOM`, 100 scattered ids in 4 million read 11 MB instead of 107. But the read-ahead soon has the whole dictionary in memory, and then nothing is read: a cold commit that deleted
+1,000 or 8,000 ids took 1.4 and 2.4 times as long without it, and batches in too little memory ran 20% slower and read twice as much. What would save the lookups themselves is the sequence of the row that is
+replaced, to pass over the segments that cannot hold it; a row does not carry it.
+
+### AA63 — An open index kept an entry for every file it had deleted
+
+✅ **Done 2026-12-28**, `557ced0`.
+
+Found while working on AA62. Tantivy's memory-mapped directory keeps an entry for each file it has mapped, and drops those of closed files only where it is asked for the list, which nothing did. Measured: 320
+bytes for each file deleted, so an index that makes a segment every two seconds gathers some 100 MB a day in each shard, until it is closed. The list is now asked for with every delete: 400 KB more after 100,000
+files, instead of 32 MB.
