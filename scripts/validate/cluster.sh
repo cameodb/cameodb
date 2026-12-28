@@ -164,7 +164,7 @@ collect_logs() {
 # Containers that hold an address in the moved-seeds phase; compose knows nothing of them.
 holders=()
 cleanup() {
-    [ "${#holders[@]}" -eq 0 ] || run_bounded 60 docker rm -f "${holders[@]}" > /dev/null 2>&1
+    [ "${#holders[@]}" -eq 0 ] || run_bounded 60 docker rm -fv "${holders[@]}" > /dev/null 2>&1
     [ -n "$WORK" ] && [ -f "$WORK/compose.yml" ] && compose down -t 5 > /dev/null 2>&1
     if [ -n "${CLUSTER_KEEP:-}" ] && [ -n "$WORK" ]; then
         printf '\nKept for inspection (CLUSTER_KEEP): %s\n' "$WORK" >&2
@@ -474,7 +474,7 @@ for move in $(seq 1 "$MOVES"); do
         || { collect_logs moved-seeds; break; }
 done
 check_eq "every node but $LAST had an address no node had, each time" "$((MOVES * (SIZE - 1)))" "$moved"
-run_bounded 60 docker rm -f "${holders[@]}" > /dev/null 2>&1
+run_bounded 60 docker rm -fv "${holders[@]}" > /dev/null 2>&1
 holders=()
 
 section "storm (${STORM_SECS}s: $STORM_WRITERS new-index writers and $STORM_DELETERS create+delete loop per node)"

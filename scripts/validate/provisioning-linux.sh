@@ -76,7 +76,7 @@ PROJECT="cameodb-provlinux-$$"
 CTR="$PROJECT"
 WORK="$(mktemp -d)"
 cleanup() {
-    docker rm -f "$CTR" > /dev/null 2>&1
+    docker rm -fv "$CTR" > /dev/null 2>&1
     discard_work "$WORK"
 }
 trap cleanup EXIT

@@ -47,7 +47,7 @@ FORMATS=("${@:-}")
 PROJECT="cameodb-pkgup-$$"
 WORK="$(mktemp -d)"
 cleanup() {
-    docker ps -aq --filter "name=$PROJECT" | while read -r c; do docker rm -f "$c" > /dev/null 2>&1; done
+    docker ps -aq --filter "name=$PROJECT" | while read -r c; do docker rm -fv "$c" > /dev/null 2>&1; done
     discard_work "$WORK"
 }
 trap cleanup EXIT
@@ -200,7 +200,7 @@ EOF
     dx systemctl restart cameodb; sleep 1; wait_serving
     check_eq "after one more restart too" "$books / $lines" "$(documents books) / $(documents lines)"
     check_eq "no error and no panic in the journal" 0 "$(dx journalctl -u cameodb --no-pager 2> /dev/null | grep -c -E 'panicked| ERROR ')"
-    docker rm -f "$CTR" > /dev/null 2>&1
+    docker rm -fv "$CTR" > /dev/null 2>&1
 }
 
 port="${PORT_BASE:-19700}"
