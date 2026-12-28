@@ -11571,3 +11571,17 @@ the limit lets through, which is 256 KB for a clause on each shard.
 
 Searches without a regex are as fast as before. Those with one are 1.1 to 4 times as fast, and with `[^\w]` 150 times. What a prefix, a range and a regex take on a large
 index is [AA58](../ROADMAP.md#aa58--a-prefix-a-range-and-a-regex-hold-a-bit-for-every-document).
+
+### AA59 — An RPM upgrade replaces an edited configuration
+
+✅ **Done 2026-12-28**, `91ca024`.
+
+Found by `package-upgrade`, a suite that installs this build's packages over those of 0.3.11, which none did before: `provisioning-linux` installs one package twice.
+
+The RPM marked `/etc/cameodb/cameodb.toml` as `%config`, not `%config(noreplace)`. When a release changes the shipped file, as 0.4.0 does, rpm moved the operator's aside as
+`.rpmsave`, put the default in its place and restarted the node. One with `[security] enabled = true` answered a search without a key after the upgrade. The DEB kept the file.
+0.3.10 and 0.3.11 ship the same file as each other, so an upgrade between those showed nothing.
+
+- **The RPM says `config = "noreplace"`** in `[package.metadata.generate-rpm]`. The new package decides, so it holds for an upgrade from any earlier release, and the new default lies
+  beside the operator's as `.rpmnew`.
+- **Checked** on an RPM made from that file, numbered 0.4.0, over the released 0.3.11: all 54 checks pass, where three failed.
