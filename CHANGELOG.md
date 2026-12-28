@@ -248,11 +248,10 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
   documents while it writes its own; it did one after the other. On three nodes, batches of 1,000
   documents load 32% faster from one client and 41% from six, and batches of 50 by two thirds.
 
-- **A write stream loads four times as fast.** `POST /api/{index}/document/stream` wrote its body 400
+- **A write stream loads almost three times as fast.** `POST /api/{index}/document/stream` wrote its body 400
   documents at a time, one write after another. While one write is under way it now gathers what
   arrives, up to 4,000 documents or 4 MB, and writes that next. 60,000 small documents go in at
-  239,000/s on one node instead of 59,000, and on three nodes at 145,000/s instead of 44,000. The order
-  of the documents, the write rate and the answer are as before, but `batches` in it counts fewer,
+  258,000/s on one node, where 0.3.11 took 91,000/s. The order of the documents, the write rate and the answer are as before, but `batches` in it counts fewer,
   larger writes. A body that arrives slowly is still written as it comes. `[search]
   stream_batch_size` sets the 400; a write takes at most ten times that. Documents of 10 KB and
   more are still written 400 at a time, since those already fill the 4 MB: `_bulk`, or a larger
@@ -906,6 +905,29 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
   curve25519-dalek 5, which retires the RUSTSEC-2026-0620 exception (curve25519-dalek 4.1.3's
   AVX-512 backend). Two advisories remain excepted: RUSTSEC-2024-0436 (`paste`) and
   RUSTSEC-2026-0543 (`chrono`).
+
+### Performance
+
+Measured 2026-12-28 against the 0.3.11 image: Linux containers on an Apple M5 Pro, data on XFS, the
+packaged defaults without their rate limits, the client on the same machine, four rounds in
+alternating order, medians. One node had 8 cores.
+
+| Workload | 0.3.11 | This release | |
+|---|---|---|---|
+| One node, a write stream of 60,000 documents | 90,904 docs/s | 257,731 docs/s | +184% |
+| One node, bulk of 4,000 | 272,994 docs/s | 269,976 docs/s | −1% |
+| One node, bulk of 50 | 63,883 docs/s | 58,223 docs/s | −9% |
+| One node, single writes | 2,566/s | 2,530/s | −1% |
+| One node, two words or sorted, 10 hits | 7,130/s, 7,517/s | 7,088/s, 7,623/s | −1%, +1% |
+| One node, one word, 10 hits | 18,745/s | 18,092/s | −3% |
+| One node, by id, a count | 28,625/s, 30,696/s | 26,972/s, 28,661/s | −6%, −7% |
+| Three nodes, bulk of 1,000, one client and six | 64,250, 134,375 docs/s | 84,125, 184,125 docs/s | +31%, +37% |
+| Three nodes, bulk of 50, six clients | 9,469 docs/s | 17,081 docs/s | +80% |
+| Three nodes, single writes | 1,243/s | 1,739/s | +40% |
+| Three nodes, searches | 8,435/s, 810/s, 713/s | 8,334/s, 809/s, 705/s | −1% to 0% |
+
+A cluster writes faster, and a stream does on one node. The shortest requests to one node, tens of
+thousands a second, are up to 7% slower, and small batches 9%.
 
 ## [0.3.11] - 2026-11-30
 

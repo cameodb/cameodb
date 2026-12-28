@@ -173,6 +173,34 @@ Signed off by:
 
 <!-- Newest first. Append a filled-in template per release. -->
 
+## v0.4.0 — in preparation
+
+Prepared on 2026-12-28. The code checked is `77df240`; the commits after it change only the package
+suite (`a3e2ab0`), one test (`b070ce6`) and documents. Scope and state: ROADMAP, "Left before 0.4.0".
+
+- `scripts/validate/deps.sh`: PASS, 9/9 (fmt, clippy, audit, deny). Two advisory exceptions, both
+  review-by 2027-03-31: RUSTSEC-2024-0436 and RUSTSEC-2026-0543. rustc 1.99.1 in the tree and both
+  Dockerfiles.
+- Host suites (macOS) on a release build: unit PASS (`cargo test --workspace`), posture 47, auth 118,
+  provisioning 162, tls 9, remote-sources 5, none failed or skipped. To run again at the release build.
+- `artifact` on both musl builds: x86_64 9/9; aarch64 8, one skipped (not position independent).
+- `provisioning-linux`: 40/40 with an arm64 DEB of this code.
+- `package-upgrade`, 0.3.11 to packages of this code numbered 0.4.0 in a scratch copy, x86_64: DEB
+  57/57, RPM 57/57, the 150 s stop timeout among the checks. To run again on the staged packages.
+- `scripts/validate/cluster.sh` on an image built from this code: two nodes 81, two skipped (they need
+  three nodes); three nodes 89; four nodes 89; none failed.
+- Data of the 0.3.11 image opened by this code: after a stop, after a kill under load (83,740
+  acknowledged documents, none lost), and by a cluster upgraded one node at a time.
+- Benchmark against the 0.3.11 image: CHANGELOG, "Performance".
+- `check-config --allow-unauthenticated`: OK on the root example (four warnings),
+  `crates/server/cameodb.toml`, `crates/server/windows/cameodb.toml` and `docker/cameodb-docker.toml`
+  (three each, accepted for `internal`).
+- CI on cameodb/cameodb: green at `a3e2ab0`. It failed once in the cycle, at `398649a`, on a test that
+  read a counter too early; fixed in `b070ce6`.
+
+Not done yet: any Windows build or test since 0.3.11, the version, the staged builds and SBOMs, the
+signatures, the tag, the Docker image, the website, and the compatibility shard of step 12.
+
 ## v0.3.11 — 2026-11-30
 
 Prepared on 2026-11-30 at `826af0c`. Scope and state: ROADMAP, "The 0.3.11 scope" — every item
