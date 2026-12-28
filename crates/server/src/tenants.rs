@@ -1728,9 +1728,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let real = dir.path().canonicalize().unwrap().join("real");
         std::fs::create_dir(&real).unwrap();
-        let root = dir.path().join("linked");
         #[cfg(unix)]
-        std::os::unix::fs::symlink(&real, &root).unwrap();
+        let root = {
+            let linked = dir.path().join("linked");
+            std::os::unix::fs::symlink(&real, &linked).unwrap();
+            linked
+        };
         #[cfg(not(unix))]
         let root = real;
         std::fs::create_dir(root.join("keys.d")).unwrap();

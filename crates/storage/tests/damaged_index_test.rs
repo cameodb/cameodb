@@ -51,7 +51,8 @@ fn fill(store: &HybridStore, index: &str, docs: u32) {
 /// its WAL alone, as a crash leaves them. The shard is made once for all the tests.
 ///
 /// The copy is of a closed shard, and of the one file the five documents then went to: a search
-/// index being written has files that come and go under whoever copies it.
+/// index being written has files that come and go under whoever copies it. The store is dropped
+/// before that file is copied, which commits nothing: Windows locks an open redb file.
 fn crashed_shard(temp: &TempDir) -> PathBuf {
     static CRASHED: LazyLock<TempDir> = LazyLock::new(|| {
         let (live, crashed) = (TempDir::new().unwrap(), TempDir::new().unwrap());
@@ -66,6 +67,7 @@ fn crashed_shard(temp: &TempDir) -> PathBuf {
         for n in 0..5 {
             put(&store, "whole", &format!("tail-{n}")).expect("write");
         }
+        drop(store);
         let file = "whole/store.redb";
         std::fs::copy(live.path().join(file), crashed.path().join(file)).unwrap();
         crashed

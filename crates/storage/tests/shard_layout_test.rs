@@ -980,8 +980,10 @@ fn a_replay_that_cannot_read_the_documents_fails_and_deletes_none() {
             )
             .expect("write");
     }
-    copy_dir(&live, &crashed);
+    // Dropped without a commit, so the five stay in the WAL alone; and before the copy, because
+    // Windows locks an open redb file against reading.
     drop(store);
+    copy_dir(&live, &crashed);
 
     let data = TableDefinition::<&str, &[u8]>::new("data_docs");
     let aside = TableDefinition::<&str, &[u8]>::new("aside");

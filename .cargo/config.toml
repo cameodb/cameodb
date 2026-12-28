@@ -52,9 +52,13 @@ JEMALLOC_SYS_WITH_LG_PAGE = "12"
 # have: 0.3.11 exited with 0xC0000135 there until the Visual C++ Redistributable was
 # installed. A build machine always has it, so only the import check in
 # scripts\build\windows-release.ps1 notices.
+#
+# `/STACK` gives the main thread the 8 MiB it has on Linux and macOS. Windows gives 1 MiB, and in a
+# debug build the bundled client's commands need more than that.
 [target.'cfg(windows)']
 rustflags = [
     "-C", "target-feature=+crt-static",
+    "-C", "link-arg=/STACK:8388608",
     "-C", "link-arg=/DYNAMICBASE",
     "-C", "link-arg=/HIGHENTROPYVA",
     "-C", "link-arg=/NXCOMPAT",

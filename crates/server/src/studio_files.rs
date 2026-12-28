@@ -450,6 +450,15 @@ mod tests {
         names.filter(|name| name.ends_with(".js")).collect()
     }
 
+    /// Nodes built on Windows and on Linux serve the same bytes, or their fingerprints differ: see
+    /// `.gitattributes`.
+    #[test]
+    fn the_compiled_in_files_have_no_windows_line_ends() {
+        for (name, body) in STUDIO.into_iter().chain(CONSOLE).flatten() {
+            assert!(!is_text(name) || !body.contains(&b'\r'), "{name}");
+        }
+    }
+
     fn set(files: &[(&str, &str)]) -> BTreeMap<String, Vec<u8>> {
         files
             .iter()

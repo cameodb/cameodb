@@ -382,7 +382,8 @@ max_response_bytes = 16777216
     /// shipped files had moved.
     #[test]
     fn every_generated_config_loads() {
-        let script = shipped("../../scripts/setup/config-manager.sh");
+        // A checkout on Windows may have Windows line ends.
+        let script = shipped("../../scripts/setup/config-manager.sh").replace("\r\n", "\n");
         let configs: Vec<&str> = script
             .split("<< 'EOF'\n")
             .skip(1)
