@@ -4267,11 +4267,14 @@ async fn a_peers_op_is_counted_where_the_door_looks() {
         stats.service_ewma_read_us.load(AtomicOrdering::Relaxed) > 0,
         "the peer's search was not folded into the read estimate"
     );
-    assert_eq!(
-        stats.outstanding.load(AtomicOrdering::Relaxed),
-        0,
-        "the peer's op left its count behind"
-    );
+    // The answer is sent just before the op's task ends, and the count goes with the task.
+    let gone = tokio::time::timeout(Duration::from_secs(10), async {
+        while stats.outstanding.load(AtomicOrdering::Relaxed) != 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await;
+    assert!(gone.is_ok(), "the peer's op left its count behind");
 }
 
 /// A first boot budgets every shard as one of the shards it creates. A shard's share of the
