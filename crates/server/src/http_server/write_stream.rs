@@ -12,13 +12,14 @@ use axum::{
 };
 use futures::StreamExt;
 use serde_json::Value as JsonValue;
-use tracing::{info, warn};
+use tokio::task::JoinHandle;
+use tracing::{Instrument, info, warn};
 
 use super::write::{batch_answer, json_response, write_rate_message};
 use crate::cluster_coordinator::OperationType;
 use crate::http_server::error::AppError;
 use crate::http_server::{caller_of, tenant_of};
-use crate::node::{ClientOp, DocPayload};
+use crate::node::{ClientOp, DocPayload, REQUEST_STARTED_AT, RouterActor, request_started_at};
 use crate::ratelimit::{Caller, Verdict};
 use crate::state::AppState;
 
@@ -29,6 +30,14 @@ use crate::state::AppState;
 /// same shape of answer from the first N reasons plus a count of the rest, and the node does
 /// not allocate a string per line of a hostile body.
 const MAX_LISTED_STREAM_ERRORS: usize = 100;
+
+/// The most batches of `stream_batch_size` one write of a stream takes. With the default of 400
+/// that is the 4,000 documents `data load` sends in a request, past which there is little to gain.
+const BATCHES_PER_WRITE: usize = 10;
+
+/// What a stream holds of its body, in bytes, before it waits for the write under way: with
+/// large documents this is reached first, and bounds the memory of each stream.
+const HELD_WHILE_WRITING_BYTES: usize = 4 * 1024 * 1024;
 
 /// The longest a stream stopped part-way reads the rest of its body before it answers, and the
 /// longest it waits for the next of it. Longer than the door gives a request it refuses: a
@@ -62,15 +71,9 @@ impl BoundedErrors {
         }
     }
 
-    /// Where the reasons stand now, for [`Self::back_to`].
-    fn mark(&self) -> (usize, u64) {
-        (self.listed.len(), self.suppressed)
-    }
-
-    /// Forget every reason pushed since `mark` was taken.
-    fn back_to(&mut self, (listed, suppressed): (usize, u64)) {
-        self.listed.truncate(listed);
-        self.suppressed = suppressed;
+    fn append(&mut self, other: Self) {
+        self.extend(other.listed);
+        self.suppressed += other.suppressed;
     }
 
     /// The number of reasons held, listed or suppressed — every bad line the body held.
@@ -159,13 +162,34 @@ struct Refused {
     resume_from_line: usize,
 }
 
+/// Documents of a stream, each with its line, and the bytes of those lines.
+#[derive(Default)]
+struct Gathered {
+    docs: Vec<(usize, DocPayload)>,
+    bytes: usize,
+}
+
+impl Gathered {
+    fn append(&mut self, mut other: Self) {
+        self.docs.append(&mut other.docs);
+        self.bytes += other.bytes;
+    }
+}
+
 /// A body being written as it is read, and the account of it: each of its documents is written,
 /// or named in `errors` with the reason.
+///
+/// **One write is under way at a time, and its answer starts the next**, with what the body
+/// brought meanwhile. A write costs a flush on every shard however few documents it carries, so
+/// a body that arrives faster than it is written goes in fewer, larger writes, and one that
+/// arrives slowly goes a batch at a time. One at a time is also what keeps the order: a later
+/// line of an id replaces an earlier one.
 struct StreamLoad<'a> {
     state: &'a AppState,
     index: &'a str,
     caller: Caller,
     tenant: Option<String>,
+    batch_size: usize,
 
     /// The lines read, blanks included, so a reason names the line an operator finds at
     /// `sed -n 41p`.
@@ -174,14 +198,18 @@ struct StreamLoad<'a> {
     documents: usize,
     unparseable: usize,
     written: u64,
+    /// The writes answered.
     batches: usize,
     errors: BoundedErrors,
 
-    /// The documents gathered for the next write, each with its line.
-    batch: Vec<(usize, DocPayload)>,
-    /// The reasons held when `batch` got its first line. A refusal goes back to them: the lines
-    /// from there on are sent again, and are reported then.
-    before_batch: (usize, u64),
+    /// The batch being gathered, until the caller's allowance is charged for it.
+    batch: Gathered,
+    /// The reasons of the lines since that batch got its first one. A refusal drops them: the
+    /// lines from there on are sent again, and are reported then.
+    batch_errors: BoundedErrors,
+    /// The batches charged for, waiting for the write under way.
+    ready: Gathered,
+    writing: Option<JoinHandle<(u64, Vec<String>)>>,
     refused: Option<Refused>,
 }
 
@@ -192,27 +220,44 @@ impl<'a> StreamLoad<'a> {
             index,
             caller,
             tenant,
+            batch_size: state.stream_batch_size.max(1),
             lines: 0,
             documents: 0,
             unparseable: 0,
             written: 0,
             batches: 0,
             errors: BoundedErrors::default(),
-            batch: Vec::new(),
-            before_batch: (0, 0),
+            batch: Gathered::default(),
+            batch_errors: BoundedErrors::default(),
+            ready: Gathered::default(),
+            writing: None,
             refused: None,
         }
     }
 
-    /// Take the next line: gathered for the next write, or reported.
-    fn take(&mut self, line: BodyLine<'_>) {
+    /// Take the next line, and write what is due; `false` once the caller's allowance does not
+    /// cover a batch, where the stream stops.
+    async fn take(&mut self, line: BodyLine<'_>) -> bool {
+        self.gather(line);
+        if self.batch.docs.len() >= self.batch_size && !self.charge() {
+            return false;
+        }
+        if self.holds_enough() {
+            self.answered().await;
+        }
+        self.write_ready();
+        true
+    }
+
+    /// Gather a line for the next write, or report it.
+    fn gather(&mut self, line: BodyLine<'_>) {
         self.lines += 1;
         let line = match line {
             BodyLine::Whole(line) if line.trim_ascii().is_empty() => return,
             BodyLine::Whole(line) => line,
             BodyLine::TooLong => {
                 self.documents += 1;
-                self.errors.push(format!(
+                self.report(format!(
                     "line {}: exceeds the {} MB single-record limit",
                     self.lines,
                     self.state.max_record_size_bytes / (1024 * 1024)
@@ -223,45 +268,103 @@ impl<'a> StreamLoad<'a> {
         self.documents += 1;
         match serde_json::from_slice::<DocPayload>(&line) {
             Ok(doc) => {
-                if self.batch.is_empty() {
-                    self.before_batch = self.errors.mark();
-                }
-                self.batch.push((self.lines, doc));
+                self.batch.docs.push((self.lines, doc));
+                self.batch.bytes += line.len();
             }
             Err(e) => {
                 self.unparseable += 1;
-                self.errors.push(format!("line {}: {e}", self.lines));
+                self.report(format!("line {}: {e}", self.lines));
             }
         }
     }
 
-    /// Write the documents gathered; `false`, and nothing of them written, when the caller's
-    /// allowance does not cover them.
-    async fn flush(&mut self) -> bool {
-        let Some(&(first_line, _)) = self.batch.first() else {
+    /// The reason of a line that is no document.
+    fn report(&mut self, reason: String) {
+        if self.batch.docs.is_empty() {
+            self.errors.push(reason);
+        } else {
+            self.batch_errors.push(reason);
+        }
+    }
+
+    /// Charge the caller for the batch gathered, which is then ready to be written; `false`, and
+    /// nothing of it written, when the allowance does not cover it.
+    ///
+    /// A batch at a time, whatever a write takes, so where a stream stops does not depend on how
+    /// fast it was written. Before the batch is written, not after: a refusal must mean these
+    /// documents were not, or the count the summary reports would not be what the index holds.
+    fn charge(&mut self) -> bool {
+        let Some(&(first_line, _)) = self.batch.docs.first() else {
             return true;
         };
-        // Before the batch is dispatched, not after: a refusal must mean these documents were not
-        // written, or the count the summary reports would not be what the index holds.
+        let batch = std::mem::take(&mut self.batch);
+        let batch_errors = std::mem::take(&mut self.batch_errors);
         if let Verdict::Deny { retry_after_secs } = self
             .state
             .rate_limiter
-            .check_write(&self.caller, self.batch.len() as u32)
+            .check_write(&self.caller, batch.docs.len() as u32)
         {
             self.refused = Some(Refused {
                 retry_after_secs,
                 resume_from_line: first_line,
             });
-            self.errors.back_to(self.before_batch);
             return false;
         }
-        let batch = std::mem::take(&mut self.batch);
+        self.errors.append(batch_errors);
+        self.ready.append(batch);
+        true
+    }
+
+    /// Whether to read no further while a write is under way.
+    fn holds_enough(&self) -> bool {
+        self.ready.docs.len() + self.batch.docs.len() >= BATCHES_PER_WRITE * self.batch_size
+            || self.ready.bytes + self.batch.bytes >= HELD_WHILE_WRITING_BYTES
+    }
+
+    /// Start writing what is ready, unless a write is under way: its answer starts the next.
+    ///
+    /// On a task of its own, so the body is read and parsed meanwhile, with the request's clock.
+    fn write_ready(&mut self) {
+        if self.writing.is_some() || self.ready.docs.is_empty() {
+            return;
+        }
+        let docs = std::mem::take(&mut self.ready).docs;
+        let router = self.state.router.clone();
+        let (index, tenant) = (self.index.to_string(), self.tenant.clone());
+        let write = async move { write_lines(&router, &index, docs, tenant).await };
+        self.writing = Some(tokio::spawn(
+            REQUEST_STARTED_AT
+                .scope(request_started_at(), write)
+                .in_current_span(),
+        ));
+    }
+
+    /// Wait for the write under way, if there is one, and count what it answers. Dropped before
+    /// it ends, it leaves the write to be waited for again.
+    async fn answered(&mut self) {
+        let Some(writing) = &mut self.writing else {
+            return;
+        };
+        let answer = writing.await;
+        self.writing = None;
+        // Never cancelled, so an error is a panic, and this request's to end with.
         let (written, errors) =
-            write_lines(self.state, self.index, batch, self.tenant.as_deref()).await;
+            answer.unwrap_or_else(|err| std::panic::resume_unwind(err.into_panic()));
         self.batches += 1;
         self.written += written;
         self.errors.extend(errors);
-        true
+    }
+
+    /// Write what is still held, and wait until all of it is answered. After a refusal that is
+    /// what was charged for before it.
+    async fn finish(&mut self) {
+        // The batch just refused is gone, so it cannot be charged again, and pass on the tokens
+        // refilled since: it would be written under a 429 naming its first line as where to
+        // resume, and a client resuming there writes it twice.
+        self.charge();
+        self.answered().await;
+        self.write_ready();
+        self.answered().await;
     }
 
     /// What the answer says of the body, whichever answer it is.
@@ -297,10 +400,11 @@ impl<'a> StreamLoad<'a> {
 /// Handler for streaming document write operations (NDJSON input)
 ///
 /// Reads the request body incrementally, a document a line. Documents are gathered into
-/// micro-batches of `stream_batch_size` and each batch is dispatched through the normal routing
-/// path as a `BulkWrite`. This keeps peak memory bounded regardless of total import size.
+/// batches of `stream_batch_size` and written through the normal routing path as a `BulkWrite`,
+/// several batches at once where the body arrives faster than it is written: see [`StreamLoad`].
+/// This keeps peak memory bounded regardless of total import size.
 ///
-/// **A bad line is reported, not fatal.** Micro-batches commit as the body is read, so a request
+/// **A bad line is reported, not fatal.** Batches commit as the body is read, so a request
 /// that aborts partway has already written documents it will not account for — the caller is left
 /// with a `400`, no counts, and no way to know where to resume. So a line that will not parse, or
 /// that is larger than one record may be, is answered like any other refusal: a reason naming the
@@ -314,12 +418,11 @@ pub(super) async fn write_stream_handler(
 ) -> Result<Response, AppError> {
     info!("Write stream request - index: {}", index);
 
-    // Charged a micro-batch at a time, because how many documents this request carries is not
+    // Charged a batch at a time, because how many documents this request carries is not
     // knowable until it has been read — the one route where the allowance cannot be taken up
     // front. So a caller that runs out mid-file gets the same answer the body limit gives: the
     // stream stops, what was written stays written and is reported, and the summary says why.
     let mut load = StreamLoad::new(&state, &index, caller_of(caller), tenant_of(authz));
-    let batch_size = state.stream_batch_size.max(1);
     let mut lines = BodyLines::new(state.max_record_size_bytes);
     // The same allowance every other route gets, counted where this one can see it. See
     // `AppState::max_body_size_bytes`: a raw-`Body` handler is outside every extractor limit,
@@ -333,12 +436,27 @@ pub(super) async fn write_stream_handler(
     let mut over_limit = false;
 
     let mut body = body.into_data_stream();
-    'body: while let Some(chunk) = body.next().await {
-        // The body itself failed, so there is no answer to give: what was written cannot be
-        // reported to a caller whose request did not finish arriving.
-        let chunk = chunk.map_err(|e| {
-            AppError::bad_request(format!("Failed to read request body chunk: {e}"))
-        })?;
+    'body: loop {
+        let chunk = tokio::select! {
+            // What gathered during the write goes now, not when the body brings more.
+            () = load.answered(), if load.writing.is_some() => {
+                load.write_ready();
+                continue;
+            }
+            chunk = body.next() => chunk,
+        };
+        let chunk = match chunk {
+            Some(Ok(chunk)) => chunk,
+            None => break,
+            // The body itself failed, so there is no answer to give: what was written cannot be
+            // reported to a caller whose request did not finish arriving.
+            Some(Err(e)) => {
+                load.answered().await;
+                return Err(AppError::bad_request(format!(
+                    "Failed to read request body chunk: {e}"
+                )));
+            }
+        };
 
         // Counted before the chunk is parsed, and decisive: the stream stops here rather than
         // finishing the lines already received, because the point is to stop doing work for a
@@ -351,8 +469,7 @@ pub(super) async fn write_stream_handler(
 
         let mut rest: &[u8] = &chunk;
         while let Some(line) = lines.next(&mut rest) {
-            load.take(line);
-            if load.batch.len() >= batch_size && !load.flush().await {
+            if !load.take(line).await {
                 break 'body;
             }
         }
@@ -364,14 +481,9 @@ pub(super) async fn write_stream_handler(
         && load.refused.is_none()
         && let Some(line) = lines.unterminated()
     {
-        load.take(line);
+        load.gather(line);
     }
-    // Not after a refusal: the batch still held is the one just refused, and checking it again
-    // could pass on the tokens refilled since. It would then be written under a 429 naming its
-    // first line as where to resume, and a client resuming there writes it twice.
-    if load.refused.is_none() {
-        load.flush().await;
-    }
+    load.finish().await;
 
     // Stopped with the client perhaps still sending: read what is left, so it reads the answer
     // rather than finding the connection closed under its body, which loses the resume line. No
@@ -411,7 +523,7 @@ pub(super) async fn write_stream_handler(
     // `Retry-After` carries the wait, so a client that obeys it can resume.
     if let Some(refused) = &load.refused {
         let status = StatusCode::TOO_MANY_REQUESTS;
-        let error = write_rate_message(batch_size);
+        let error = write_rate_message(load.batch_size);
         let mut answer = load.stopped(status, &error, refused.resume_from_line);
         answer["retry_after_secs"] = refused.retry_after_secs.into();
         let mut response = refusal(status, &answer, close);
@@ -489,16 +601,16 @@ fn refusal(status: StatusCode, answer: &JsonValue, close: bool) -> Response {
     response
 }
 
-/// Dispatch one micro-batch and report its answer in the file's own line numbers.
+/// Dispatch one write and report its answer in the file's own line numbers.
 ///
 /// The engine numbers its reasons against the batch it was handed — `document 3` of five hundred
 /// — which says nothing to someone holding the file. Renumbered here, by the same function the
 /// bulk path uses to renumber a peer's reasons, so `line 1503` is the line to go and fix.
 async fn write_lines(
-    state: &AppState,
+    router: &RouterActor,
     index: &str,
     batch: Vec<(usize, DocPayload)>,
-    tenant: Option<&str>,
+    tenant: Option<String>,
 ) -> (u64, Vec<String>) {
     let (lines, docs): (Vec<usize>, Vec<DocPayload>) = batch.into_iter().unzip();
     let op = ClientOp::BulkWrite {
@@ -507,11 +619,10 @@ async fn write_lines(
         docs,
         forwarded: false,
         schema_body: None,
-        tenant: tenant.map(str::to_string),
+        tenant,
     };
     // No key: a bulk op runs where it was received — see `route_and_handle_inner`.
-    let answer = state
-        .router
+    let answer = router
         .route_and_handle(op, None, OperationType::Write)
         .await;
     match answer {

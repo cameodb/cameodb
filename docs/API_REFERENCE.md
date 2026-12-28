@@ -809,10 +809,16 @@ EOF
 }
 ```
 
-**A bad line is reported, not fatal.** The body is read in micro-batches that commit as they
-fill, so a line that will not parse — or one larger than `limits.max_record_size_mb` — is
-answered with a reason naming it while the rest of the file still loads. Aborting instead would
-leave the documents already committed unreported, with no count and nowhere to resume.
+**The body is written as it arrives**, in batches of `[search] stream_batch_size` documents, 400 by
+default. While one write is under way the next gathers what arrives, up to ten batches or 4 MB, and
+starts when the one before it ends. So a body that arrives faster than it is written goes in fewer,
+larger writes, and one that arrives slowly is not held back. Documents keep their order: of two
+lines with one id, the later one stays. `batches` in the answer counts the writes.
+
+**A bad line is reported, not fatal.** What was written stays written, so a line that will not parse
+— or one larger than `limits.max_record_size_mb` — is answered with a reason naming it while the
+rest of the file still loads. Aborting instead would leave the documents already committed
+unreported, with no count and nowhere to resume.
 
 ```json
 {

@@ -4583,6 +4583,97 @@ async fn a_write_stream_reports_a_bad_line_and_loads_the_rest() {
     );
 }
 
+/// The answer to a search of `index`, with every write so far committed. An index that is not
+/// there yet answers with no hits to count.
+async fn found(node: &TestNode, index: &str, query: &str) -> serde_json::Value {
+    let _ = node.client().admin_index_commit(index).await;
+    let search = json!({"query": query, "limit": 1});
+    post_json(node, &format!("/api/{index}/search"), search)
+        .await
+        .1
+}
+
+/// What a body brings during one write goes together in the next, and in its order.
+///
+/// One id over and over, so a write that overtook another would leave an older version behind.
+#[tokio::test]
+async fn a_write_stream_writes_together_what_arrived_during_a_write() {
+    let node = TestNode::start("stream_batch_size = 2").await;
+    let ndjson: String = (0..500)
+        .map(|n| format!("{{\"id\":\"same\",\"doc\":{{\"n\":{n}}}}}\n"))
+        .collect();
+
+    let (status, body) = post_ndjson(&node, "/api/order/document/stream", &ndjson).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["items_written"], 500, "{body}");
+    let writes = body["batches"].as_u64().expect("batches");
+    assert!(
+        (25..125).contains(&writes),
+        "at most ten batches of two in a write, and not a write for each: {body}"
+    );
+
+    let answer = found(&node, "order", "*").await;
+    assert_eq!(answer["total_hits"], 1, "{answer}");
+    assert_eq!(answer["hits"][0]["n"], 499, "{answer}");
+}
+
+/// Large documents are not gathered by the thousand: past 4 MB a stream waits for its write.
+#[tokio::test]
+async fn a_write_stream_holds_a_bounded_part_of_its_body() {
+    let node = TestNode::start("stream_batch_size = 2").await;
+    let text = "x".repeat(1536 * 1024);
+    let ndjson: String = (0..10)
+        .map(|n| format!("{{\"id\":\"d{n}\",\"doc\":{{\"t\":\"{text}\"}}}}\n"))
+        .collect();
+
+    let (status, body) = post_ndjson(&node, "/api/large/document/stream", &ndjson).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["items_written"], 10, "{body}");
+    assert_eq!(
+        body["batches"], 5,
+        "three documents are past 4 MB, so no write takes more than one batch: {body}"
+    );
+}
+
+/// The end of a write starts the next. A client that pauses, its body still open, has what it
+/// sent written meanwhile, whether or not it ever sends more.
+#[tokio::test]
+async fn a_write_stream_does_not_hold_what_a_slow_client_sent() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let node = TestNode::start("stream_batch_size = 2").await;
+    let lines: String = (0..10)
+        .map(|n| format!("{{\"id\":\"d{n}\",\"doc\":{{\"n\":{n}}}}}\n"))
+        .collect();
+
+    let address = node.url.strip_prefix("http://").expect("an http url");
+    let mut socket = tokio::net::TcpStream::connect(address)
+        .await
+        .expect("connect");
+    let request = format!(
+        "POST /api/slow/document/stream HTTP/1.1\r\nhost: {address}\r\n\
+         content-type: application/x-ndjson\r\ntransfer-encoding: chunked\r\n\
+         connection: close\r\n\r\n{:x}\r\n{lines}\r\n",
+        lines.len()
+    );
+    socket.write_all(request.as_bytes()).await.expect("send");
+
+    // The first two start a write, and the other eight arrived with them.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while found(&node, "slow", "*").await["total_hits"] != 10 {
+        assert!(
+            Instant::now() < deadline,
+            "documents were held until the client sends more"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    socket.write_all(b"0\r\n\r\n").await.expect("end the body");
+    let mut answer = String::new();
+    socket.read_to_string(&mut answer).await.expect("answer");
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    assert!(answer.contains("\"items_written\":10"), "{answer}");
+}
+
 /// A line larger than one record may be is skipped, not fatal, and the file keeps loading.
 #[tokio::test]
 async fn a_write_stream_skips_an_oversized_line() {

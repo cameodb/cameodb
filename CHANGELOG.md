@@ -248,6 +248,16 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
   documents while it writes its own; it did one after the other. On three nodes, batches of 1,000
   documents load 32% faster from one client and 41% from six, and batches of 50 by two thirds.
 
+- **A write stream loads four times as fast.** `POST /api/{index}/document/stream` wrote its body 400
+  documents at a time, one write after another. While one write is under way it now gathers what
+  arrives, up to 4,000 documents or 4 MB, and writes that next. 60,000 small documents go in at
+  239,000/s on one node instead of 59,000, and on three nodes at 145,000/s instead of 44,000. The order
+  of the documents, the write rate and the answer are as before, but `batches` in it counts fewer,
+  larger writes. A body that arrives slowly is still written as it comes. `[search]
+  stream_batch_size` sets the 400; a write takes at most ten times that. Documents of 10 KB and
+  more are still written 400 at a time, since those already fill the 4 MB: `_bulk`, or a larger
+  `stream_batch_size`, is faster for them.
+
 - **Sorting by text, counting values and deleting by query are faster.** The text of a value is
   read from the index together with its neighbours instead of one at a time. On 300,000 documents
   and one node, a page of 1,000 hits sorted by a text field takes 4 ms instead of 42, the 1,000 most

@@ -426,6 +426,11 @@ commit_interval_ms = 2000
 # commit, for the writes that end a burst. Keep it at or above commit_interval_ms.
 supervisor_timeout_secs = 3
 
+# Documents in a batch of `POST /api/{index}/document/stream` (default: 400): what a write rate is
+# charged by, and the least a write takes before the body ends. While one write is under way the
+# next gathers up to ten batches, or 4 MB, and starts when it ends.
+stream_batch_size = 400
+
 # The deleted share past which a segment is rewritten on its own, giving back the disk its deleted
 # documents hold (default: 0, off). Between 0 and 1; 0.3 rewrites a segment once more than 30% of
 # its documents are deleted.
@@ -1503,7 +1508,8 @@ one instant and says nothing about how many arrive in an hour.
   charge is what the request asks the node to index or remove: **1** for `PUT
   /api/{index}/document` and `DELETE /api/{index}/document`, the array length for
   `POST /api/{index}/_bulk` and `POST /api/{index}/_bulk/delete`, and one charge per
-  micro-batch (`search.stream_batch_size`) for `POST /api/{index}/document/stream`.
+  batch of `[search] stream_batch_size` for `POST /api/{index}/document/stream`, however many
+  batches a write takes.
 - **A delete costs what a write costs.** It is a document through the writer, a commit and a
   merge — cheaper to send, not cheaper to serve.
 - **Charged before any of the work happens**, so a refused request leaves the index untouched

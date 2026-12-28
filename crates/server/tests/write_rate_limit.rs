@@ -306,6 +306,34 @@ stream_batch_size = 10
     );
 }
 
+/// A write takes several batches of a stream at once, and each is still charged by itself: the
+/// stream stops at the first one past the allowance, and all of those before it are written.
+#[tokio::test]
+async fn a_write_stream_writes_every_batch_it_was_charged_for() {
+    let node = TestNode::start(
+        r#"
+[search]
+stream_batch_size = 10
+
+[security.limits]
+write_documents_per_minute = 60
+write_burst = 35
+"#,
+    )
+    .await;
+
+    let answer = node.write_stream("docs", 60).await;
+    assert_eq!(answer.status, 429, "{}", answer.describe());
+    assert_eq!(
+        answer.body["items_written"],
+        30,
+        "three batches fit a burst of thirty-five: {}",
+        answer.describe()
+    );
+    assert_eq!(answer.body["resume_from_line"], 31, "{}", answer.describe());
+    assert_eq!(answer.body["errors"], json!([]), "{}", answer.describe());
+}
+
 /// Reads and writes are separate budgets. An agent that has spent its ingest allowance can
 /// still search, which is what makes the two settings independently useful.
 #[tokio::test]

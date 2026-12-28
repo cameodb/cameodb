@@ -883,7 +883,8 @@ pub struct SearchConfig {
     #[serde(default = "default_commit_interval_ms")]
     pub commit_interval_ms: u64,
 
-    /// Number of documents per micro-batch when ingesting NDJSON write streams (default: 500)
+    /// Documents per batch of an NDJSON write stream (default: 400). One write takes up to ten
+    /// of them, where the body arrives faster than it is written.
     #[serde(default = "default_stream_batch_size")]
     pub stream_batch_size: usize,
 
