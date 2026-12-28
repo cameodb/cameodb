@@ -11,8 +11,8 @@
 #   stopped      the way DEPLOYMENT recommends: a stopped node stays stopped, `check-config` and
 #                `migrate` run on what it left, and then it is started
 #
-# and each time that the service runs the new binary, is still enabled, and answers with every
-# document it had, after one more restart too.
+# and each time that the service runs the new binary, is still enabled, is given the time it needs
+# to stop, and answers with every document it had, after one more restart too.
 #
 # Needs Docker, and both packages of a format, for one architecture. On Apple Silicon amd64 runs
 # emulated.
@@ -183,6 +183,8 @@ EOF
     if [ "$after_version" != "$before_version" ]; then pass "the version is another ($before_version, $after_version)"; else fail "the version is another" "both report $after_version"; fi
     if [ "$(main_pid)" != "$pid" ] && [ "$(main_pid)" != 0 ]; then pass "the service was restarted into it"; else fail "the service was restarted into it" "still process $pid"; fi
     check_eq "the service is still enabled" enabled "$(dx systemctl is-enabled cameodb | tr -d '\r')"
+    # Longer than the 120 s the node gives itself, or it is killed with its files open (AA65).
+    check_eq "systemd waits 150 s for the node to stop" "2min 30s" "$(dx systemctl show -p TimeoutStopUSec --value cameodb | tr -d '\r')"
     check_eq "the configuration is not the service's to write" "root:cameodb 640" "$(dx stat -c '%U:%G %a' /etc/cameodb/cameodb.toml | tr -d '\r')"
     check_eq "the keys folders keep their owners" "root:cameodb 750 cameodb:cameodb 750" "$(dx stat -c '%U:%G %a' /etc/cameodb/keys /etc/cameodb/keys.d | tr '\r\n' '  ' | sed 's/  */ /g; s/ $//')"
     if [ "$how" = edited ]; then
