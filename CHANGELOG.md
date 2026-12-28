@@ -390,6 +390,9 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
 
 ### Fixed
 
+- **An index written to without pause no longer holds memory for the files it has deleted.** Some 320
+  bytes stayed for every file of every segment that a merge had replaced, until the index was closed
+  or the node restarted.
 - **A long query of clauses that cannot run, or of many `min(…)` or `max(…)` fields, no longer holds a
   search thread for seconds.** Each note about a dropped clause was compared with all before it, and
   each measured field too: a query of 1 MB naming 83,000 unknown fields took 24 s, and now 0.2 s. At

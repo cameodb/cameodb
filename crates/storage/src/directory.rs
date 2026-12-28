@@ -75,7 +75,13 @@ impl Directory for IndexDirectory {
     }
 
     fn delete(&self, path: &Path) -> Result<(), DeleteError> {
-        self.inner.delete(path)
+        let deleted = self.inner.delete(path);
+        // Tantivy keeps an entry for each file it has mapped, also once the file is gone, and
+        // drops those nobody holds only where it is asked for the list. Without this an index
+        // written to for as long as the node runs keeps one for every file of every segment it
+        // ever had.
+        let _ = self.inner.get_cache_info();
+        deleted
     }
 
     fn exists(&self, path: &Path) -> Result<bool, OpenReadError> {
