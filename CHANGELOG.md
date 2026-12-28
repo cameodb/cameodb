@@ -819,6 +819,13 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
   warning. It now waits for the missing node to connect, and otherwise goes on until the nodes
   agree, with one warning after 5 s.
 
+- **An RPM upgrade keeps a configuration you changed.** When a release changed the shipped
+  `/etc/cameodb/cameodb.toml`, as this one does, `rpm -U` moved an edited one aside as
+  `cameodb.toml.rpmsave`, put the default in its place and restarted the node on it: without its
+  keys, if it had `[security]` on. The edited file now stays, and the new default lies beside it as
+  `cameodb.toml.rpmnew`. The new package decides, so an upgrade from any earlier release is covered.
+  The DEB kept the file already.
+
 ### Security
 
 - **A short query can no longer stop a node.** A query nested thousands of levels deep overflowed

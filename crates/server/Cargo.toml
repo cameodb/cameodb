@@ -121,7 +121,9 @@ assets = [
     # NOTE: cargo-generate-rpm automatically resolves target/release/ to the correct
     # target/<triple>/<profile>/ path when --target and --profile are specified.
     { source = "target/release/cameodb", dest = "/usr/local/bin/cameodb", mode = "755" },
-    { source = "cameodb.toml", dest = "/etc/cameodb/cameodb.toml", mode = "644", config = true },
+    # "noreplace": with `true`, an upgrade whose shipped file changed moves the operator's aside as
+    # `.rpmsave` and starts the node on the defaults, without its keys.
+    { source = "cameodb.toml", dest = "/etc/cameodb/cameodb.toml", mode = "644", config = "noreplace" },
     { source = "cameodb.service", dest = "/usr/lib/systemd/system/cameodb.service", mode = "644" }
 ]
 

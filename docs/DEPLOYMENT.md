@@ -801,8 +801,9 @@ sudo -u cameodb cameodb migrate -c /etc/cameodb/cameodb.toml
 systemctl start cameodb
 ```
 
-**The configuration 0.3 installed works as it is.** If you changed `/etc/cameodb/cameodb.toml`, the package leaves it
-alone. It sets five settings that are gone and never did anything; the node ignores them and names them when it starts
+**The configuration 0.3 installed works as it is.** If you changed `/etc/cameodb/cameodb.toml`, it stays: the RPM puts
+the new default beside it as `cameodb.toml.rpmnew`, and for the DEB `dpkg` asks and proposes to keep yours. The one 0.3
+installed sets five settings that are gone and never did anything; the node ignores them and names them when it starts
 ([The settings that are gone](CONFIGURATION.md#the-settings-that-are-gone)). What stops the node, before anything is
 upgraded, is one of the four limits still under the name it had before 0.3.3: `check-config` fails on it and says
 [where it went](CONFIGURATION.md#the-spellings-these-replaced).
