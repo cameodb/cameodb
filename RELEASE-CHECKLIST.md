@@ -41,6 +41,11 @@ box is a question that has not been answered, not a formality.
    not transfer between platforms — the trust store differs (macOS Keychain, Linux
    `/etc/ssl/certs`, musl containers need `ca-certificates`). See
    [scripts/validate/README.md](scripts/validate/README.md).
+
+   Then install the staged packages over the last release's, which is what users do:
+   ```bash
+   OLD_DIR=dist/0.3.11/linux NEW_DIR=dist/0.4.0/linux scripts/validate/all.sh package-upgrade
+   ```
 6. **Review the advisory exceptions.** `deps.sh` fails once a `review-by` date in
    `deny.toml` has passed. Renewing one means checking for an upstream fix first, not
    moving the date.
