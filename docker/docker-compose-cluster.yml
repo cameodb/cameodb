@@ -14,6 +14,8 @@ services:
         - corporate-ca
     image: cameodb:latest
     container_name: cameodb-node1
+    # The node ends by itself within 120 s; Docker's own 10 s may kill it with its files open.
+    stop_grace_period: 150s
     user: "65532:65532"
     # No Linux capabilities: the node runs as a non-root user on ports above 1024 and needs
     # none, and no-new-privileges keeps it from gaining any.
@@ -73,6 +75,7 @@ services:
         - corporate-ca
     image: cameodb:latest
     container_name: cameodb-node2
+    stop_grace_period: 150s
     user: "65532:65532"
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
@@ -131,6 +134,7 @@ services:
         - corporate-ca
     image: cameodb:latest
     container_name: cameodb-node3
+    stop_grace_period: 150s
     user: "65532:65532"
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]

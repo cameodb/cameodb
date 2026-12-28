@@ -2,6 +2,8 @@ services:
   cameodb:
     image: cameodb:latest
     container_name: cameodb
+    # The node ends by itself within 120 s; Docker's own 10 s may kill it with its files open.
+    stop_grace_period: 150s
     
     # BUILD CONFIGURATION
     build:

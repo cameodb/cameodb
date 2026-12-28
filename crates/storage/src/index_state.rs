@@ -275,7 +275,7 @@ impl IndexStates {
 
     /// Take out everything this shard holds for `index`, leaving its locks to whoever holds
     /// them. The caller drops what is returned, after the map's lock is released: the last
-    /// reference to a writer joins its merge threads when it goes.
+    /// reference to a writer joins its indexing threads when it goes.
     pub(crate) fn take(&self, index: &str) -> Option<Held> {
         let mut taken = None;
         self.map.remove_if_mut(index, |_, state| {

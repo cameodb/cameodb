@@ -396,6 +396,9 @@ DEPLOYMENT, "Upgrading data from 0.3: one file per index".
   index of 10 TB in 636 segments, on an array of disks, read almost 6 GB a second for this alone, and
   what it read pushed the pages of the round before out of memory. A commit now opens only the
   segments it added; a query opens what it needs of the others.
+- **systemd and Docker Compose no longer kill a node that is still closing its files.** A node gives itself 120 s to stop;
+  systemd waited 90 and Compose 10. Both now wait 150. A node killed too early loses nothing it acknowledged, but without `quick_repair` its
+  next start reads each index's file whole.
 - **An index written to without pause no longer holds memory for the files it has deleted.** Some 320
   bytes stayed for every file of every segment that a merge had replaced, until the index was closed
   or the node restarted.

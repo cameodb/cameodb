@@ -1138,10 +1138,9 @@ impl HybridStore {
 
         // Release everything held for every index, rather than leaving it to whenever the last
         // `Arc` to this store happens to drop: the readers hold every open index's mmaps and the
-        // writers tantivy's `.tantivy-writer.lock` flock. Dropping an `IndexWriter` joins its
-        // merge threads, so that cost lands here — inside the caller's shutdown timeout —
-        // instead of on whichever thread outlives it. Dropped after the map's locks are
-        // released, as an eviction drops them.
+        // writers tantivy's `.tantivy-writer.lock` flock. Dropping an `IndexWriter` waits for its
+        // indexing threads, not for a merge: one that is running is abandoned, and made again
+        // later. Dropped after the map's locks are released, as an eviction drops them.
         let held = self.indexes.take_all();
 
         // A final durable commit on every open index's file before it closes, so the next start

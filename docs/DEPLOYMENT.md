@@ -615,6 +615,12 @@ first start of 0.4 converts the data.
 **Removing.** `apt remove` and `dnf remove` leave the data and a config you edited. `apt purge cameodb` **deletes the
 data**: `/var/lib/cameodb`, `/etc/cameodb`, `/var/log/cameodb` and the `cameodb` user.
 
+**Stopping.** `systemctl stop cameodb` ends requests, commits, and closes every index's file, which takes seconds.
+What does not end is given up after 120 s, so the service file has systemd wait 150 (`TimeoutStopSec`), as the compose
+files do (`stop_grace_period`). `docker stop` waits 10 s unless told otherwise: `docker stop -t 150 <container>`. A second
+signal ends the node at once. A node killed before its files are closed loses nothing it acknowledged, but with
+`quick_repair = false` its next start [reads each file whole](CONFIGURATION.md#what-quick_repair-decides).
+
 ### Jemalloc Memory Tuning
 
 CameoDB uses `tikv-jemallocator` as its memory allocator on Linux. The service file sets `MALLOC_CONF` for optimal performance with pinned shard threads:
@@ -799,6 +805,16 @@ cp -a /var/lib/cameodb /backup/cameodb-0.3     # or a snapshot of the disk
 sudo -u cameodb cameodb check-config -c /etc/cameodb/cameodb.toml    # names any setting that moved or is gone
 sudo -u cameodb cameodb migrate -c /etc/cameodb/cameodb.toml
 systemctl start cameodb
+```
+
+**With `quick_repair = false`, end the writes and searches first and wait until the 0.3 node is quiet.** After each commit
+it opens the segments of the index again, and stopped while it does, it leaves the shard's file open although it ends
+normally: the next start repairs the file by reading it whole, hours for terabytes. It is quiet when this shows nothing
+for some minutes:
+
+```bash
+sudo env LC_ALL=C pidstat -d -t -p $(pidof -s cameodb) 5 | \
+  awk '/warmup-shard|writer-shard|cameodb-read/ && ($5>0 || $6>0)'
 ```
 
 **The configuration 0.3 installed works as it is.** If you changed `/etc/cameodb/cameodb.toml`, it stays: the RPM puts

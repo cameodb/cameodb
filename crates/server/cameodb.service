@@ -26,6 +26,9 @@ ExecStart=/usr/local/bin/cameodb --config /etc/cameodb/cameodb.toml
 # effect keeps deciding requests. With [network.http.tls] enabled it also re-reads the
 # certificate and key, so a renewal's deploy hook is `systemctl reload cameodb`.
 ExecReload=/bin/kill -HUP $MAINPID
+# The node closes its files when it stops, and ends by itself after 120 s if it cannot. systemd
+# waits 90 s by default and then kills it, which leaves the files to be repaired at the next start.
+TimeoutStopSec=150
 Restart=on-failure
 User=cameodb
 Group=cameodb

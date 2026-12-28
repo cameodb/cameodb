@@ -69,7 +69,8 @@ const COORDINATOR_SHUTDOWN_TIMEOUT_SECS: u64 = 10;
 const READ_RUNTIME_SHUTDOWN_TIMEOUT_SECS: u64 = 10;
 
 /// Emergency shutdown timeout: forces process exit if total shutdown exceeds this time.
-/// Prevents indefinite hangs from stuck resources.
+/// Prevents indefinite hangs from stuck resources. What stops the node from outside has to wait
+/// longer: `cameodb.service` and the compose files, which a test compares with this.
 const EMERGENCY_SHUTDOWN_TIMEOUT_SECS: u64 = 120;
 
 /// Ends the process once a shutdown has begun and either a second signal arrives or the
@@ -1381,6 +1382,32 @@ async fn run(args: Vec<String>) -> Result<()> {
         anyhow::bail!("this node was refused by the cluster: {reason}");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod stop_timeout_tests {
+    use super::EMERGENCY_SHUTDOWN_TIMEOUT_SECS;
+
+    /// Whoever stops the node waits longer than the node takes at most: killed before, it leaves
+    /// its files open, and without `quick_repair` the next start reads them whole (AA65).
+    #[test]
+    fn systemd_and_docker_wait_longer_than_the_node_takes_to_stop() {
+        let waits = |file: &str, setting: &str| -> Vec<u64> {
+            file.lines()
+                .filter_map(|line| line.trim().strip_prefix(setting))
+                .map(|secs| secs.trim().trim_end_matches('s').parse().unwrap())
+                .collect()
+        };
+        let unit = waits(include_str!("../cameodb.service"), "TimeoutStopSec=");
+        let single = include_str!("../../../docker/docker-compose.yml");
+        let cluster = include_str!("../../../docker/docker-compose-cluster.yml");
+        let single = waits(single, "stop_grace_period:");
+        let cluster = waits(cluster, "stop_grace_period:");
+        assert_eq!((unit.len(), single.len(), cluster.len()), (1, 1, 3));
+        for wait in unit.into_iter().chain(single).chain(cluster) {
+            assert!(wait > EMERGENCY_SHUTDOWN_TIMEOUT_SECS, "{wait}");
+        }
+    }
 }
 
 #[cfg(test)]
