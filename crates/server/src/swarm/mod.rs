@@ -1629,6 +1629,10 @@ mod tests {
         }
     }
 
+    /// How long a peer may take to be found: long for a slow machine, and shorter than the ten
+    /// seconds a dial that hangs takes, which would hide that it was waited for.
+    const FOUND_WITHIN: Duration = Duration::from_secs(8);
+
     /// A seed, a node back at a new address that has met it, and one that has the other only where
     /// it was: that one's swarm, the peer to find, and the two that run.
     async fn one_that_stayed() -> (libp2p::Swarm<DhtBehaviour>, PeerId, [Running; 2]) {
@@ -1684,7 +1688,7 @@ mod tests {
                 }
             }
         };
-        let done = tokio::time::timeout(Duration::from_secs(5), found).await;
+        let done = tokio::time::timeout(FOUND_WITHIN, found).await;
         assert!(done.is_ok(), "not dialed where the seed said it is");
         tokio::join!(seed.stop(), other.stop());
     }
@@ -1720,44 +1724,53 @@ mod tests {
                 }
             }
         };
-        let done = tokio::time::timeout(Duration::from_secs(5), found).await;
+        let done = tokio::time::timeout(FOUND_WITHIN, found).await;
         assert!(done.is_ok(), "waited for the dial that hangs");
         tokio::join!(seed.stop(), other.stop());
     }
 
     /// A peer that could not be reached is missing from then on, met before or not; a peer that
     /// introduces itself is asked for it at once, and it is no longer missing once connected.
+    ///
+    /// Steps that fall due are taken, as the node takes them. Kademlia dials the old address by
+    /// itself half a second after it was told of it, and what the lookup is answered is dialed
+    /// beside that: on Windows a port nobody listens on takes two seconds to refuse.
     #[tokio::test]
     async fn a_peer_that_was_not_reached_is_looked_for_until_it_is() {
         let (mut stayed, moved, [seed, other]) = one_that_stayed().await;
         let mut missing = MissingPeers::default();
         stayed.dial(moved).expect("dial where it was");
         let found = async {
-            let mut asked = false;
-            loop {
-                let event = stayed.select_next_some().await;
-                missing.observe(&event, &mut stayed);
-                if let SwarmEvent::OutgoingConnectionError { .. } = event
-                    && !asked
-                {
-                    let wait = missing.peers[&moved].due - tokio::time::Instant::now();
-                    assert!(wait > SEED_REDIAL_FIRST / 2, "tried again in {wait:?}");
-                    stayed.dial(seed.at.clone()).expect("dial");
-                }
-                if let Some((peer, at)) = introduced(&event)
-                    && peer != moved
-                {
-                    stayed.behaviour_mut().kademlia.add_address(&peer, at);
-                    missing.step_due(&mut stayed);
-                    assert!(missing.peers[&moved].lookup.is_some(), "asked at once");
-                    asked = true;
-                }
-                if !missing.has_peers() && asked {
-                    break;
+            let (mut failed, mut asked) = (false, false);
+            while !asked || missing.has_peers() {
+                select! {
+                    event = stayed.select_next_some() => {
+                        missing.observe(&event, &mut stayed);
+                        if let SwarmEvent::OutgoingConnectionError { .. } = event
+                            && !failed
+                        {
+                            failed = true;
+                            let wait = missing.peers[&moved].due - tokio::time::Instant::now();
+                            assert!(wait > SEED_REDIAL_FIRST / 2, "tried again in {wait:?}");
+                            stayed.dial(seed.at.clone()).expect("dial");
+                        }
+                        if let Some((peer, at)) = introduced(&event)
+                            && peer != moved
+                            && !asked
+                        {
+                            stayed.behaviour_mut().kademlia.add_address(&peer, at);
+                            missing.step_due(&mut stayed);
+                            assert!(missing.peers[&moved].lookup.is_some(), "asked at once");
+                            asked = true;
+                        }
+                    }
+                    _ = tokio::time::sleep_until(missing.next_due()) => {
+                        missing.step_due(&mut stayed);
+                    }
                 }
             }
         };
-        let done = tokio::time::timeout(Duration::from_secs(5), found).await;
+        let done = tokio::time::timeout(FOUND_WITHIN, found).await;
         assert!(done.is_ok(), "still missing");
         assert!(stayed.is_connected(&moved));
         tokio::join!(seed.stop(), other.stop());
