@@ -153,6 +153,8 @@ pub struct Args {
     pub seed_docs: usize,
     /// Documents per request in bulk mode.
     pub batch_size: usize,
+    /// The size a document's JSON is filled up to, in bytes; 0 leaves the short default document.
+    pub doc_bytes: usize,
     pub api_key: Option<String>,
     pub insecure: bool,
     pub keep_index: bool,
@@ -172,6 +174,8 @@ OPTIONS:
     --warmup <SECS>        Unmeasured run first    (default: 5)
     --seed-docs <N>        Documents pre-loaded before measuring (default: 5000)
     --batch-size <N>       Documents per request in bulk mode (default: 500)
+    --doc-bytes <N>        Fill each document with text to about N bytes of JSON
+                           (default: the short document, about 140 bytes)
     --api-key <KEY>        Bearer key, or set CAMEODB_API_KEY
     --insecure             Accept an invalid TLS certificate
     --keep-index           Leave the index behind instead of deleting it
@@ -216,6 +220,7 @@ pub fn parse() -> Result<Option<Args>> {
     let mut warmup = 5u64;
     let mut seed_docs = 5_000usize;
     let mut batch_size = 500usize;
+    let mut doc_bytes = 0usize;
     let mut api_key = std::env::var("CAMEODB_API_KEY").ok();
     let mut insecure = false;
     let mut keep_index = false;
@@ -244,6 +249,7 @@ pub fn parse() -> Result<Option<Args>> {
             "--warmup" => warmup = value()?.parse()?,
             "--seed-docs" => seed_docs = value()?.parse()?,
             "--batch-size" => batch_size = value()?.parse()?,
+            "--doc-bytes" => doc_bytes = value()?.parse()?,
             "--api-key" => api_key = Some(value()?),
             "--insecure" => insecure = true,
             "--keep-index" => keep_index = true,
@@ -263,6 +269,12 @@ pub fn parse() -> Result<Option<Args>> {
     }
     if batch_size == 0 {
         bail!("--batch-size must be at least 1");
+    }
+    if doc_bytes > crate::workload::MAX_DOC_BYTES {
+        bail!(
+            "--doc-bytes may be at most {}",
+            crate::workload::MAX_DOC_BYTES
+        );
     }
 
     let load = resolve_load(
@@ -286,6 +298,7 @@ pub fn parse() -> Result<Option<Args>> {
         warmup: Duration::from_secs(warmup),
         seed_docs,
         batch_size,
+        doc_bytes,
         api_key,
         insecure,
         keep_index,

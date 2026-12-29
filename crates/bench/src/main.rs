@@ -72,6 +72,10 @@ async fn main() -> Result<()> {
     }
 
     print_plan(&args);
+    println!(
+        "documents: {:.0} bytes of JSON on average",
+        workload::mean_document_bytes(args.doc_bytes)
+    );
 
     workload::prepare_index(&client, &args).await?;
     // Measured from here on: a `429` is an outcome to count, and a client that waited it out
@@ -99,7 +103,7 @@ async fn main() -> Result<()> {
             let report =
                 workload::run(Arc::clone(&client), &args, *concurrency, args.duration).await?;
             let wall = started.elapsed();
-            report.print(wall);
+            report.print(wall, workload::mean_document_bytes(args.doc_bytes));
             client.admin_worker_stats().await.ok()
         }
         args::Load::Open(open) => {

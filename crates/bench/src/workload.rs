@@ -6,12 +6,12 @@ use anyhow::{Context, Result};
 use client::sdk::AdminWorkersResponse;
 use client::{CameoClient, failure_status};
 use serde_json::json;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Words the generated documents are built from, so searches have predictable selectivity:
 /// every document contains `bench`, and the rest vary.
-pub(crate) const WORDS: &[&str] = &[
+const WORDS: &[&str] = &[
     "alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta",
 ];
 
@@ -48,7 +48,7 @@ pub async fn prepare_index(client: &CameoClient, args: &Args) -> Result<()> {
         let batch: Vec<_> = (written..(written + BATCH).min(args.seed_docs))
             .map(|i| {
                 let id = format!("seed-{i}");
-                json!({"id": id, "doc": document(&id, i)})
+                json!({"id": id, "doc": document(&id, i, args.doc_bytes)})
             })
             .collect();
         written += batch.len();
@@ -69,15 +69,107 @@ pub async fn prepare_index(client: &CameoClient, args: &Args) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn document(id: &str, seq: usize) -> serde_json::Value {
+/// The document for `seq`. Every published figure up to 0.4.0 was taken with the short one, which
+/// `doc_bytes` 0 still is; a larger `doc_bytes` fills the body with text to that size.
+pub(crate) fn document(id: &str, seq: usize, doc_bytes: usize) -> serde_json::Value {
     let a = WORDS[seq % WORDS.len()];
     let b = WORDS[(seq / WORDS.len()) % WORDS.len()];
+    let mut body = format!("document {seq} covering {a} and {b} for the bench corpus");
+    let frame = r#"{"id":"","title":"bench  ","body":"","seq":}"#.len();
+    let short = frame + id.len() + a.len() + b.len() + body.len() + seq.to_string().len();
+    if let Some(missing) = doc_bytes.checked_sub(short + 1).filter(|n| *n > 0) {
+        body.push(' ');
+        body.push_str(filler(seq, missing));
+    }
     json!({
         "id": id,
         "title": format!("bench {a} {b}"),
-        "body": format!("document {seq} covering {a} and {b} for the bench corpus"),
+        "body": body,
         "seq": seq as i64,
     })
+}
+
+/// The JSON of this run's documents, in bytes, averaged over a spread of them.
+pub fn mean_document_bytes(doc_bytes: usize) -> f64 {
+    const SAMPLE: usize = 500;
+    let total: usize = (0..SAMPLE)
+        .map(|i| {
+            let seq = i * 7_919;
+            document(&format!("b0-{seq}"), seq, doc_bytes)
+                .to_string()
+                .len()
+        })
+        .sum();
+    total as f64 / SAMPLE as f64
+}
+
+/// The largest `--doc-bytes`: a quarter of the text the bodies are cut from, so that documents
+/// of any size still start at many different places in it.
+pub const MAX_DOC_BYTES: usize = TEXT_BYTES / 4;
+const TEXT_BYTES: usize = 8 << 20;
+
+/// `len` bytes of text, starting at a word that `seq` decides.
+fn filler(seq: usize, len: usize) -> &'static str {
+    static TEXT: OnceLock<String> = OnceLock::new();
+    let text = TEXT.get_or_init(|| running_text(TEXT_BYTES));
+    let from = mix(seq as u64) as usize % (text.len() - MAX_DOC_BYTES - 64);
+    let from = from + text[from..].find(' ').map_or(0, |space| space + 1);
+    &text[from..from + len]
+}
+
+/// The `n`th search: two words. In filled documents they are of the text, neither its commonest nor
+/// its rarest, so a search matches a share of the index as a person's does. In the short ones the
+/// first is in every document, and each search matches all of them.
+pub(crate) fn query(n: usize, doc_bytes: usize) -> String {
+    if doc_bytes == 0 {
+        return format!("bench {}", WORDS[n % WORDS.len()]);
+    }
+    let rank = |salt| 100 + mix(2 * n as u64 + salt) as usize % 1_900;
+    format!("{} {}", word(rank(0)), word(rank(1)))
+}
+
+const VOCABULARY: usize = 20_000;
+
+/// The word of a rank in the vocabulary: the rank in base 32, so that no two are alike and the
+/// common ones are short.
+fn word(rank: usize) -> String {
+    const SYLLABLES: [&str; 32] = [
+        "ka", "ro", "mi", "ten", "sol", "ver", "na", "li", "dor", "pe", "sta", "ne", "gra", "ti",
+        "mo", "lan", "ce", "bu", "ri", "fen", "ta", "os", "qui", "dal", "ha", "pre", "sun", "jo",
+        "wa", "cle", "ir", "zu",
+    ];
+    let mut word = String::new();
+    let mut rest = rank + SYLLABLES.len();
+    while rest > 0 {
+        word.push_str(SYLLABLES[rest % SYLLABLES.len()]);
+        rest /= SYLLABLES.len();
+    }
+    word
+}
+
+/// Lowercase ASCII words from a vocabulary of 20,000, a word's frequency falling with its rank as
+/// in a natural text: a few common words, and a long tail of rare ones for the index to hold.
+fn running_text(bytes: usize) -> String {
+    let words: Vec<String> = (0..VOCABULARY).map(word).collect();
+
+    let mut text = String::with_capacity(bytes + 32);
+    let mut draw = 0u64;
+    while text.len() < bytes {
+        draw += 1;
+        let unit = mix(draw) as f64 / u64::MAX as f64;
+        let rank = (VOCABULARY as f64).powf(unit) as usize - 1;
+        text.push_str(&words[rank.min(VOCABULARY - 1)]);
+        text.push(' ');
+    }
+    text
+}
+
+/// SplitMix64: a number spread over all 64 bits, the same for the same input in every run.
+fn mix(n: u64) -> u64 {
+    let n = n.wrapping_add(1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let n = (n ^ (n >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    let n = (n ^ (n >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    n ^ (n >> 31)
 }
 
 pub struct Report {
@@ -94,7 +186,8 @@ pub struct Report {
 }
 
 impl Report {
-    pub fn print(self, wall: Duration) {
+    /// `document_bytes` is what [`mean_document_bytes`] says of this run's documents.
+    pub fn print(self, wall: Duration, document_bytes: f64) {
         let Report {
             writes,
             bulk,
@@ -102,6 +195,17 @@ impl Report {
             searches,
             server_side,
         } = self;
+
+        let secs = wall.as_secs_f64();
+        let per_second = |documents: u64| {
+            if secs > 0.0 {
+                documents as f64 / secs
+            } else {
+                0.0
+            }
+        };
+        let megabytes = |documents: u64| per_second(documents) * document_bytes / 1e6;
+        let single_writes = writes.outcomes.ok;
 
         let searched = !searches.is_empty();
         let bulked = !bulk.is_empty();
@@ -121,16 +225,20 @@ impl Report {
             summary.print();
         }
 
-        if bulked {
-            let secs = wall.as_secs_f64();
-            let docs_per_sec = if secs > 0.0 {
-                bulk_docs.written as f64 / secs
-            } else {
-                0.0
-            };
+        if single_writes > 0 {
             println!(
-                "\n  {:>10}  {} documents, {:.0} docs/s",
-                "bulk total", bulk_docs.written, docs_per_sec
+                "\n  {:>10}  {single_writes} documents, {:.1} MB/s of JSON",
+                "write total",
+                megabytes(single_writes)
+            );
+        }
+        if bulked {
+            println!(
+                "\n  {:>10}  {} documents, {:.0} docs/s, {:.1} MB/s of JSON",
+                "bulk total",
+                bulk_docs.written,
+                per_second(bulk_docs.written),
+                megabytes(bulk_docs.written)
             );
             if let Some(shortfall) = bulk_docs.shortfall() {
                 println!("  {:>10}  {shortfall}", "");
@@ -170,8 +278,9 @@ pub async fn run(
         for worker in 0..concurrency {
             let client = Arc::clone(&client);
             let index = args.index.clone();
+            let doc_bytes = args.doc_bytes;
             tasks.push(tokio::spawn(async move {
-                write_worker(client, index, worker, deadline).await
+                write_worker(client, index, worker, doc_bytes, deadline).await
             }));
         }
     }
@@ -181,8 +290,9 @@ pub async fn run(
             let client = Arc::clone(&client);
             let index = args.index.clone();
             let batch_size = args.batch_size;
+            let doc_bytes = args.doc_bytes;
             tasks.push(tokio::spawn(async move {
-                bulk_worker(client, index, worker, batch_size, deadline).await
+                bulk_worker(client, index, worker, batch_size, doc_bytes, deadline).await
             }));
         }
     }
@@ -191,8 +301,9 @@ pub async fn run(
         for worker in 0..concurrency {
             let client = Arc::clone(&client);
             let index = args.index.clone();
+            let doc_bytes = args.doc_bytes;
             tasks.push(tokio::spawn(async move {
-                search_worker(client, index, worker, deadline).await
+                search_worker(client, index, worker, doc_bytes, deadline).await
             }));
         }
     }
@@ -238,6 +349,7 @@ async fn bulk_worker(
     index: String,
     worker: usize,
     batch_size: usize,
+    doc_bytes: usize,
     deadline: Instant,
 ) -> WorkerOutput {
     let mut samples = Samples::default();
@@ -247,7 +359,7 @@ async fn bulk_worker(
         let batch: Vec<_> = (0..batch_size)
             .map(|i| {
                 let id = format!("b{worker}-{}", seq + i);
-                json!({"id": id, "doc": document(&id, worker * 10_000_000 + seq + i)})
+                json!({"id": id, "doc": document(&id, worker * 10_000_000 + seq + i, doc_bytes)})
             })
             .collect();
         seq += batch_size;
@@ -268,6 +380,7 @@ async fn write_worker(
     client: Arc<CameoClient>,
     index: String,
     worker: usize,
+    doc_bytes: usize,
     deadline: Instant,
 ) -> WorkerOutput {
     let mut samples = Samples::default();
@@ -276,7 +389,7 @@ async fn write_worker(
         // Ids are unique per worker so concurrent writers never collide on one document,
         // which would turn the workload into a contended update of a single key.
         let id = format!("w{worker}-{seq}");
-        let doc = document(&id, worker * 1_000_000 + seq);
+        let doc = document(&id, worker * 1_000_000 + seq, doc_bytes);
         seq += 1;
 
         let started = Instant::now();
@@ -292,14 +405,17 @@ async fn search_worker(
     client: Arc<CameoClient>,
     index: String,
     worker: usize,
+    doc_bytes: usize,
     deadline: Instant,
 ) -> WorkerOutput {
     let mut observed = Samples::default();
     let mut server = Samples::default();
+    // The short documents have eight queries, taken in turn. The others are not run out of.
+    let stride = if doc_bytes == 0 { 1 } else { 1_021 };
     let mut round = 0usize;
     while Instant::now() < deadline {
         // Vary the term so every query does not hit the same warmed posting list.
-        let query = format!("{} {}", "bench", WORDS[(worker + round) % WORDS.len()]);
+        let query = query(worker + round * stride, doc_bytes);
         round += 1;
 
         let started = Instant::now();
@@ -397,5 +513,68 @@ pub fn print_worker_delta(before: &AdminWorkersResponse, after: &AdminWorkersRes
             })
             .collect();
         println!("  shard writers:   {}", placement.join("  "));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Figures published before `--doc-bytes` stay comparable only while this is the document.
+    #[test]
+    fn without_a_size_the_document_is_the_short_one() {
+        assert_eq!(
+            document("b0-9", 9, 0),
+            json!({
+                "id": "b0-9",
+                "title": "bench beta beta",
+                "body": "document 9 covering beta and beta for the bench corpus",
+                "seq": 9,
+            })
+        );
+    }
+
+    #[test]
+    fn a_document_is_filled_to_the_size_asked_for() {
+        for size in [200, 1_024, 10_240, MAX_DOC_BYTES] {
+            for seq in [0, 9, 123_456] {
+                let id = format!("b3-{seq}");
+                assert_eq!(document(&id, seq, size).to_string().len(), size);
+            }
+        }
+        // Smaller than the short document: that one, whole.
+        assert_eq!(document("x", 1, 10), document("x", 1, 0));
+    }
+
+    #[test]
+    fn documents_differ_and_are_the_same_in_every_run() {
+        let body = |seq| document("x", seq, 2_000)["body"].as_str().unwrap()[80..].to_string();
+        assert_ne!(body(1), body(2));
+        assert_eq!(body(1), body(1));
+        assert_eq!(mean_document_bytes(1_024).round(), 1_024.0);
+    }
+
+    /// Searches ask for [`WORDS`]; in the filled text they would change what a search matches.
+    #[test]
+    fn the_filled_text_holds_none_of_the_words_searched_for() {
+        let text = running_text(1 << 20);
+        let mut found = std::collections::HashSet::new();
+        for word in text.split_whitespace() {
+            assert!(word != "bench" && !WORDS.contains(&word), "{word}");
+            found.insert(word);
+        }
+        assert!(found.len() > 10_000, "{} words", found.len());
+    }
+
+    #[test]
+    fn searches_ask_for_words_the_documents_hold() {
+        assert_eq!(query(9, 0), "bench beta");
+        let text = running_text(TEXT_BYTES);
+        let held: std::collections::HashSet<_> = text.split_whitespace().collect();
+        for n in 0..1_000 {
+            let query = query(n, 1_024);
+            assert_eq!(query.split(' ').count(), 2);
+            assert!(query.split(' ').all(|word| held.contains(word)), "{query}");
+        }
     }
 }

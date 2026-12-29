@@ -30,7 +30,7 @@
 
 use crate::args::{Args, Arrival, OpenLoop, Step, Workload};
 use crate::stats::{DocTally, Samples, SecondBucket, ms};
-use crate::workload::{WORDS, document};
+use crate::workload::{document, query};
 use anyhow::Result;
 use client::{CameoClient, failure_status};
 use serde_json::{Value as JsonValue, json};
@@ -107,6 +107,7 @@ fn interarrival(rng: &mut Rng, rate: f64, arrival: Arrival) -> Duration {
 struct RequestContext {
     client: Arc<CameoClient>,
     index: String,
+    doc_bytes: usize,
     /// One fully-built batch, cloned and re-keyed per bulk request. Building 500 documents
     /// from scratch per arrival is harness CPU that would show up as lag, which is the one
     /// number that has to stay trustworthy.
@@ -155,7 +156,7 @@ struct Completion {
 async fn issue(ctx: &RequestContext, workload: Workload, seq: u64, batch_size: usize) -> Answer {
     let outcome = match workload {
         Workload::Search => {
-            let query = format!("bench {}", WORDS[(seq as usize) % WORDS.len()]);
+            let query = query(seq as usize, ctx.doc_bytes);
             ctx.client
                 .search(&ctx.index, &query, Some(10), None, None, None)
                 .await
@@ -169,7 +170,7 @@ async fn issue(ctx: &RequestContext, workload: Workload, seq: u64, batch_size: u
         }
         Workload::Write => {
             let id = format!("w{seq}");
-            let doc = document(&id, seq as usize);
+            let doc = document(&id, seq as usize, ctx.doc_bytes);
             ctx.client
                 .write_document(&ctx.index, &id, &doc, None)
                 .await
@@ -489,10 +490,11 @@ async fn run_step(
     let ctx = Arc::new(RequestContext {
         client,
         index: args.index.clone(),
+        doc_bytes: args.doc_bytes,
         bulk_template: (0..args.batch_size)
             .map(|offset| {
                 let id = format!("b{offset}");
-                json!({ "id": id, "doc": document(&id, offset) })
+                json!({ "id": id, "doc": document(&id, offset, args.doc_bytes) })
             })
             .collect(),
     });

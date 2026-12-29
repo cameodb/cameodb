@@ -34,7 +34,7 @@ spawn and connection setup rather than CameoDB.
 
 ```
 writes (client-observed)      count, throughput, mean, p50/p90/p95/p99/p99.9/max
-bulk requests                 per *request*, plus total documents and docs/s
+bulk requests                 per *request*, plus total documents, docs/s and MB/s of JSON
 searches (client-observed)    the same, for queries
 searches (node-reported)      the node's own took_ms for the same requests
 worker pool                   jobs per worker, core placement, dispatch counters
@@ -66,6 +66,28 @@ with a bad p99 is a different problem from a lopsided one, and `affine` versus `
 says whether shard-affine dispatch was in play. Core placement shows `N` for a thread that is
 pinned and `(N)` for one that asked and was refused — pinning is a no-op on macOS, so every
 run there shows the latter.
+
+## The size of a document
+
+A rate in documents means little without their size, so a run names it, and gives writes in MB/s of
+JSON beside docs/s.
+
+- **The default document is small**, about 130 bytes: an id, a title of three words, a body of ten and
+  a number. Figures published up to 0.4.0 were taken with it, and stay comparable to a run without
+  `--doc-bytes`. Its searches ask for a word every document holds, so each matches the whole index:
+  the slowest kind of search for the size of the index.
+- **`--doc-bytes <N>`** fills the body with text until the document is N bytes of JSON, up to 2 MB. The
+  words are drawn from a vocabulary of 20,000, a few common and most rare, as in a natural text, and
+  are the same in every run. Searches then ask for two words of that text.
+
+```bash
+cameodb-bench --mode bulk --batch-size 2000 --concurrency 16 --doc-bytes 1024
+cameodb-bench --mode search --concurrency 16 --doc-bytes 1024 --seed-docs 500000
+```
+
+Keep a request within a few megabytes: a larger document wants a smaller `--batch-size`. The warm-up
+writes the ids the measured run starts with, so a run that is to give the size of an index on disk
+wants `--warmup 0`.
 
 ## Commits, and why they shape the numbers
 
