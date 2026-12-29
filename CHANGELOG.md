@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-29
+
 **Upgrading from 0.3: the data directory is upgraded in place, and a 0.3 node cannot read it
 afterwards.** Each shard's one `store.redb` becomes a file per index, in the index's directory,
 and the index directories move up out of `indices/`. The node does this itself on its first
