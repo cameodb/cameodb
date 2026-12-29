@@ -216,8 +216,28 @@ the page files compiled in keep their line ends (`4228e65`). Scope and state: RO
   - To run again at 0.4.0, all five stages in one run: the exe and MSI of these carry 0.3.11 and are not
     to be staged.
 
-Not done yet: the version, the staged builds and SBOMs, the Windows files at 0.4.0, the signatures, the
-tag, the Docker image, the website, and the compatibility shard of step 12.
+On the staged files, built from the release commit `50fc663`, 2026-12-29:
+
+- `deps`: 9/9; both advisory exceptions stand, review-by 2027-03-31. `cargo test --workspace`: 1,956 passed.
+- Host suites on `mac/cameodb`: posture 47, auth 118, provisioning 162, tls 9, remote-sources 5, none
+  failed or skipped. `remote-sources` with `linux/cameodb` in a Debian container: 5/5.
+- `artifact` on the x86_64 musl build: 9/9. The aarch64 file in `target/` was still 0.3.11 and is not
+  part of this release.
+- `package-upgrade`, 0.3.11 to the staged DEB and RPM: 114/114, 57 each.
+- `provisioning-linux` with the staged x86_64 DEB: 40/40, from a copy of the script that names its
+  image by `PLATFORM`; the script itself names it by the Docker host, and so cannot run another
+  platform's package.
+- `check-config --allow-unauthenticated`: OK on the four configs, warnings as above.
+- Compatibility tested, shard not in the repo: a shard written by the storage crate at `50fc663`, left
+  as a killed process leaves it, was opened by `compat_fixture_test`: all four tests pass, the three
+  there are and one for this shard.
+- CI: green at the second attempt. The first failed on
+  `a_first_boot_budgets_every_shard_as_one_of_all`: the test starts a node again in the same process,
+  and a warm-up thread of the stopped one could still hold a shard's file. A thread held back 20 ms
+  fails it every time. A restarted service is a new process and is not affected. To be fixed in the
+  test after the release; it can fail a Windows run the same way.
+
+Not done yet: the Windows files at 0.4.0, the signatures, the tag, the Docker image and the website.
 
 ## v0.3.11 — 2026-11-30
 
