@@ -4515,6 +4515,7 @@ dependencies = [
  "regex-automata",
  "regex-syntax",
  "rust-stemmers",
+ "same-file",
  "serde",
  "serde_json",
  "sha2",

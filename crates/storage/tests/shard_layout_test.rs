@@ -14,6 +14,8 @@ use serde_json::{Value as JsonValue, json};
 use storage::{HybridStore, IndexSchema, SchemaState, StorageConfig, StoreError, WalOp};
 use tempfile::TempDir;
 
+mod crash;
+
 const SCHEMA: TableDefinition<&str, &[u8]> = TableDefinition::new("schema");
 const RECOVERY: TableDefinition<&str, u64> = TableDefinition::new("_recovery_meta");
 const DOC_DICT: TableDefinition<&str, &[u8]> = TableDefinition::new("_doc_dict");
@@ -279,11 +281,13 @@ fn a_shard_of_several_indexes_is_split_and_keeps_everything() {
     assert_eq!(gamma.state, SchemaState::Dropped);
 }
 
-#[cfg(unix)]
+/// The file itself, whatever its name is or becomes.
+fn file_at(path: &Path) -> same_file::Handle {
+    same_file::Handle::from_path(path).unwrap()
+}
+
 #[test]
 fn a_shard_of_one_index_is_split_by_renaming_its_file() {
-    use std::os::unix::fs::MetadataExt;
-
     let temp = TempDir::new().unwrap();
     let shard = temp.path();
     let before = {
@@ -296,15 +300,13 @@ fn a_shard_of_one_index_is_split_by_renaming_its_file() {
         before
     };
     fold_into_old_layout(shard);
-    let inode = std::fs::metadata(shard.join("store.redb")).unwrap().ino();
+    let shards_file = file_at(&shard.join("store.redb"));
 
     let store = open(shard);
     assert_new_layout(shard, &["solo"]);
     assert_eq!(
-        std::fs::metadata(shard.join("solo/store.redb"))
-            .unwrap()
-            .ino(),
-        inode,
+        file_at(&shard.join("solo/store.redb")),
+        shards_file,
         "the shard's file became the index's, by rename"
     );
     assert_eq!(snapshot(&store, &["solo"], 50), before);
@@ -353,11 +355,8 @@ fn tables_and_schema_rows(path: &Path) -> (Vec<String>, Vec<String>) {
     (tables, rows)
 }
 
-#[cfg(unix)]
 #[test]
 fn of_several_indexes_the_largest_keeps_the_shards_file_and_the_others_are_copied() {
-    use std::os::unix::fs::MetadataExt;
-
     let temp = TempDir::new().unwrap();
     let shard = temp.path();
     let indexes = ["alpha", "beta", "gamma"];
@@ -373,22 +372,18 @@ fn of_several_indexes_the_largest_keeps_the_shards_file_and_the_others_are_copie
         before
     };
     fold_into_old_layout(shard);
-    let inode = std::fs::metadata(shard.join("store.redb")).unwrap().ino();
+    let shards_file = file_at(&shard.join("store.redb"));
 
     let store = open(shard);
     assert_new_layout(shard, &indexes);
-    let inode_of = |index: &str| {
-        std::fs::metadata(shard.join(index).join("store.redb"))
-            .unwrap()
-            .ino()
-    };
+    let file_of = |index: &str| file_at(&shard.join(index).join("store.redb"));
     assert_eq!(
-        inode_of("beta"),
-        inode,
+        file_of("beta"),
+        shards_file,
         "beta, the largest, kept the shard's file"
     );
-    assert_ne!(inode_of("alpha"), inode);
-    assert_ne!(inode_of("gamma"), inode);
+    assert_ne!(file_of("alpha"), shards_file);
+    assert_ne!(file_of("gamma"), shards_file);
     assert_eq!(snapshot(&store, &indexes, 20), before);
     assert_eq!(hits(&store, "alpha", "*"), 30);
     assert_eq!(hits(&store, "beta", "*"), 400);
@@ -1074,16 +1069,12 @@ fn copy_dir(from: &Path, to: &Path) {
     }
 }
 
-/// The crash is a copy of the shard taken while the store has its files open: what a killed
-/// process leaves on disk. Unix only: Windows locks an open redb file against reading.
-#[cfg(unix)]
+/// The crash is a second process that ends with the shard open.
 #[test]
 fn a_crash_replays_the_index_with_a_tail_and_leaves_every_other_file_closed() {
-    let temp = TempDir::new().unwrap();
-    let shard = temp.path().join("shard");
-    let crashed = temp.path().join("crashed");
-    {
-        let store = open(&shard);
+    let test = "a_crash_replays_the_index_with_a_tail_and_leaves_every_other_file_closed";
+    let shard = crash::crashed(test, |dir| {
+        let store = open(dir);
         fill(&store, "busy", 10);
         fill(&store, "idle", 10);
         fill(&store, "quiet", 10);
@@ -1098,10 +1089,10 @@ fn a_crash_replays_the_index_with_a_tail_and_leaves_every_other_file_closed() {
                 )
                 .unwrap();
         }
-        copy_dir(&shard, &crashed);
-    }
+        store
+    });
 
-    let store = open(&crashed);
+    let store = open(shard.path());
     let plan = store.recover_indices().expect("recover");
     assert_eq!(plan.recovered, ["busy"]);
     assert!(plan.failed.is_empty());
@@ -1109,7 +1100,7 @@ fn a_crash_replays_the_index_with_a_tail_and_leaves_every_other_file_closed() {
     for index in ["idle", "quiet"] {
         assert!(!store.is_index_open(index), "{index} has nothing to replay");
         assert!(
-            file_is_closed(&crashed.join(index).join("store.redb")),
+            file_is_closed(&shard.path().join(index).join("store.redb")),
             "{index}'s file was opened to look, and closed"
         );
     }

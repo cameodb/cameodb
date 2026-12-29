@@ -7,6 +7,9 @@ use serde_json::Value as JsonValue;
 use tantivy::schema::{FAST, Schema};
 use tantivy::{Index, doc};
 
+#[path = "../tests/crash/mod.rs"]
+mod crash;
+
 #[cfg(test)]
 mod index_dir_tests {
     use super::{StoreError, resolve_index_dir};
@@ -3818,27 +3821,20 @@ mod learned_field_tests {
 
 /// `wal_sync = false` and the barrier that keeps Tantivy behind redb (ROADMAP O1).
 ///
-/// The crash is a copy of the store's file taken while the store holds it open: redb writes a
-/// non-durable commit's pages but publishes it on disk only with the next durable commit, so the
-/// copy holds exactly what a killed process would have left.
+/// The crash is a second process that ends with the store open: redb writes a non-durable commit's
+/// pages but publishes it on disk only with the next durable commit.
 #[cfg(test)]
-// Unix only: the crash is a copy of the open store, which Windows locks against reading.
-#[cfg(unix)]
 mod durability_barrier {
     use super::*;
     use redb::{ReadableDatabase, ReadableTableMetadata, TableDefinition};
-    use tempfile::TempDir;
+    use std::path::Path;
 
     const INDEX: &str = "unsynced";
 
-    /// Rows in the index's data table of a copy of the store's file, taken with the store open,
-    /// after writing `docs` documents with `wal_sync` off and then running `before_copy`.
-    fn rows_a_crash_keeps(docs: u32, before_copy: impl FnOnce(&HybridStore)) -> u64 {
-        let temp_dir = TempDir::new().expect("temp dir");
-        let shard = temp_dir.path().join("shard");
-        let crashed = temp_dir.path().join("crashed.redb");
+    /// A store with `docs` documents written with `wal_sync` off, and none committed.
+    fn unsynced_store(shard: &Path, docs: u32) -> HybridStore {
         let config = StorageConfig {
-            shard_path: shard.clone(),
+            shard_path: shard.to_path_buf(),
             wal_sync: false,
             default_batch_size: 100_000,
             ..StorageConfig::default()
@@ -3861,11 +3857,21 @@ mod durability_barrier {
                 )
                 .expect("write");
         }
-        before_copy(&store);
-        std::fs::copy(shard.join(INDEX).join("store.redb"), &crashed).expect("copy the open store");
-        drop(store);
+        store
+    }
 
-        let db = redb::Database::open(&crashed).expect("open the crashed copy");
+    /// Rows in the index's data table that are left after a process wrote `docs` documents, ran
+    /// `before_crash` and ended with the store open. `test` is the test that asks.
+    fn rows_a_crash_keeps(test: &str, docs: u32, before_crash: impl FnOnce(&HybridStore)) -> u64 {
+        let test = format!("tests::durability_barrier::{test}");
+        let shard = crash::crashed(&test, |dir| {
+            let store = unsynced_store(dir, docs);
+            before_crash(&store);
+            store
+        });
+
+        let file = shard.path().join(INDEX).join("store.redb");
+        let db = redb::Database::open(file).expect("open the crashed store");
         let read = db.begin_read().expect("read");
         let table_name = format!("data_{INDEX}");
         match read.open_table(TableDefinition::<&str, &[u8]>::new(&table_name)) {
@@ -3879,39 +3885,49 @@ mod durability_barrier {
         // The first write teaches the schema `n`, and a batch that evolves the schema commits
         // durably whatever `wal_sync` says; the nineteen after it are the unsynced ones.
         assert_eq!(
-            rows_a_crash_keeps(20, |_| {}),
+            rows_a_crash_keeps(
+                "unsynced_writes_are_lost_to_a_crash_without_the_barrier",
+                20,
+                |_| {}
+            ),
             1,
-            "the copy must reproduce a crash, or the tests below prove nothing"
+            "the second process must reproduce a crash, or the tests below prove nothing"
         );
     }
 
     #[test]
     fn the_barrier_makes_every_unsynced_write_durable() {
         assert_eq!(
-            rows_a_crash_keeps(20, |store| store
-                .durability_barrier(INDEX)
-                .expect("barrier")),
+            rows_a_crash_keeps(
+                "the_barrier_makes_every_unsynced_write_durable",
+                20,
+                |store| store.durability_barrier(INDEX).expect("barrier")
+            ),
             20
         );
     }
 
     /// The Tantivy commit runs the barrier first, so a committed segment never cites a row a
-    /// crash could take back. Copied right after the Tantivy commit and before the checkpoint
+    /// crash could take back. Ended right after the Tantivy commit and before the checkpoint
     /// transaction that follows it in `commit_index`, which is durable itself and would make
     /// the rows durable with or without the barrier — the window O1 is about.
     #[test]
     fn a_tantivy_commit_leaves_no_indexed_document_without_its_row() {
         assert_eq!(
-            rows_a_crash_keeps(20, |store| {
-                let writer = store
-                    .indexes
-                    .writer(INDEX)
-                    .expect("the writes opened a writer");
-                let mut writer = writer.lock().expect("writer lock");
-                store
-                    .commit_locked_writer(INDEX, &mut writer)
-                    .expect("tantivy commit");
-            }),
+            rows_a_crash_keeps(
+                "a_tantivy_commit_leaves_no_indexed_document_without_its_row",
+                20,
+                |store| {
+                    let writer = store
+                        .indexes
+                        .writer(INDEX)
+                        .expect("the writes opened a writer");
+                    let mut writer = writer.lock().expect("writer lock");
+                    store
+                        .commit_locked_writer(INDEX, &mut writer)
+                        .expect("tantivy commit");
+                }
+            ),
             20
         );
     }
