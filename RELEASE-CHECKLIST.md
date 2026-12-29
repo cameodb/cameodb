@@ -70,8 +70,10 @@ box is a question that has not been answered, not a formality.
    ```powershell
    .\scripts\build\windows-release.ps1
    ```
-   `-DockerImage` is optional and not part of a release: it adds Linux-container checks on a
-   Windows folder, which are not needed to ship. The result goes here:
+   Turn off sleep first (`powercfg /change standby-timeout-ac 0`): the run takes half an hour or more,
+   and a machine that sleeps in it fails the tests that wait for a node. `-DockerImage` is optional
+   and not part of a release: it adds Linux-container checks on a Windows folder, which are not needed
+   to ship. The result goes here:
    ```
    dist/<version>/windows/cameodb.exe
    ```
@@ -175,10 +177,11 @@ Signed off by:
 
 ## v0.4.0 — in preparation
 
-Prepared on 2026-12-28, Windows on 2026-12-29. The code checked is `77df240`, on Windows `4228e65`. The
-commits between them change the package suite (`a3e2ab0`), tests (`b070ce6`, `4228e65`), documents and,
-for Windows alone, how it is built: the main thread's stack is 8 MiB, and the page files compiled in
-keep their line ends (`4228e65`). Scope and state: ROADMAP, "Left before 0.4.0".
+Prepared on 2026-12-28, Windows on 2026-12-29. The code checked is `77df240`, on Windows `0ad8731`. The
+commits between them change the package suite (`a3e2ab0`), tests (`b070ce6`, `4228e65`, `2d582d2`,
+`0ad8731`), documents and, for Windows alone, how it is built: the main thread's stack is 8 MiB, and
+the page files compiled in keep their line ends (`4228e65`). Scope and state: ROADMAP, "Left before
+0.4.0".
 
 - `scripts/validate/deps.sh`: PASS, 9/9 (fmt, clippy, audit, deny). Two advisory exceptions, both
   review-by 2027-03-31: RUSTSEC-2024-0436 and RUSTSEC-2026-0543. rustc 1.99.1 in the tree and both
@@ -197,14 +200,21 @@ keep their line ends (`4228e65`). Scope and state: ROADMAP, "Left before 0.4.0".
 - `check-config --allow-unauthenticated`: OK on the root example (four warnings),
   `crates/server/cameodb.toml`, `crates/server/windows/cameodb.toml` and `docker/cameodb-docker.toml`
   (three each, accepted for `internal`).
-- CI on cameodb/cameodb: green at `a3e2ab0`. It failed once in the cycle, at `398649a`, on a test that
+- CI on cameodb/cameodb: green at `e371060`. It failed once in the cycle, at `398649a`, on a test that
   read a counter too early; fixed in `b070ce6`.
-- Windows dry run, still numbered 0.3.11, on HPENVY, native, with `windows-release.ps1` at `4228e65`
-  (2026-12-29): preflight, build, test, validate and msi all PASS; `cargo test --workspace` 1,938
-  passed, one ignored (a measurement); `windows.ps1` 39/39. The first run, at `e5ae202`, failed 11
-  tests: the client's commands overflowed the 1 MiB main stack in a debug build, tests copied a redb
-  file that was open, and one read a script with Windows line ends. To run again at 0.4.0: the exe and
-  MSI of these runs carry 0.3.11 and are not to be staged.
+- Windows dry runs, still numbered 0.3.11, on HPENVY, native, with `windows-release.ps1`, 2026-12-29:
+  - `0ad8731`, the last: preflight, build, validate (39/39) and msi PASS; `cargo test --workspace` 1,945
+    passed, two failed, one ignored (a measurement). The two are nodes of the `studio` suite that did
+    not answer within 30 s because the notebook went to sleep; that suite run again: 5/5, five times.
+  - `4228e65`: all five stages PASS, 1,938 passed. `2d582d2` then made nine more tests run on Windows,
+    six of them of a crash (`quick_repair`, the durability barrier, the replay); all nine pass.
+  - Found on the way: the page files compiled in had Windows line ends, so Studio's fingerprint was not
+    that of a node built elsewhere (`4228e65`). And in the tests or the debug build alone: the client's
+    commands overflowed the 1 MiB main stack, tests copied a redb file that was open, one read a script
+    with Windows line ends (`4228e65`), and one did not take the steps a node takes while a refused dial
+    is slow (`0ad8731`).
+  - To run again at 0.4.0, all five stages in one run: the exe and MSI of these carry 0.3.11 and are not
+    to be staged.
 
 Not done yet: the version, the staged builds and SBOMs, the Windows files at 0.4.0, the signatures, the
 tag, the Docker image, the website, and the compatibility shard of step 12.
