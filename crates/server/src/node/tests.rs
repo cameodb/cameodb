@@ -4277,6 +4277,25 @@ async fn a_peers_op_is_counted_where_the_door_looks() {
     assert!(gone.is_ok(), "the peer's op left its count behind");
 }
 
+/// Stops `node` and waits until the files of its shards under `dir` are closed, so that the test
+/// can start another on them. A shard's warm-up thread ends on its own just after the shutdown and
+/// holds the store until then: a node started meanwhile finds the file locked and serves without
+/// that shard. A service that restarts is a new process, which holds nothing of the last.
+async fn stop_for_a_restart(mut node: NodeOrchestrator, dir: &std::path::Path) {
+    node.shutdown_all_shards().await.expect("shutdown");
+    drop(node);
+    for shard in shard_directories(dir) {
+        let file = std::fs::File::open(shard.join("_registry.redb")).expect("the shard's registry");
+        let closed = tokio::time::timeout(Duration::from_secs(10), async {
+            while file.try_lock().is_err() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await;
+        assert!(closed.is_ok(), "a stopped node still holds {shard:?}");
+    }
+}
+
 /// A first boot budgets every shard as one of the shards it creates. A shard's share of the
 /// node's cache and open-index cap is fixed when its store opens, and the first shard used to be
 /// budgeted as the only one — the whole node's cache and cap — until a restart.
@@ -4307,8 +4326,7 @@ async fn a_first_boot_budgets_every_shard_as_one_of_all() {
     assert_eq!(budgets, vec![3, 3, 3]);
 
     // A restart under a lower cap opens only as many as it allows, and budgets for those.
-    orchestrator.shutdown_all_shards().await.expect("shutdown");
-    drop(orchestrator);
+    stop_for_a_restart(orchestrator, dir.path()).await;
     let restarted = NodeOrchestrator::new(
         NodeConfig {
             storage_path: dir.path().to_path_buf(),
@@ -4426,8 +4444,7 @@ async fn a_schema_change_that_reached_some_shards_is_finished_by_a_retry() {
 async fn stopped_node_with_shards(dir: &std::path::Path, count: usize) -> Vec<PathBuf> {
     let mut orchestrator = node_on(dir).await.expect("a first start");
     assert_eq!(orchestrator.create_initial_shards(count).await, count);
-    orchestrator.shutdown_all_shards().await.expect("shutdown");
-    drop(orchestrator);
+    stop_for_a_restart(orchestrator, dir).await;
     shard_directories(dir)
 }
 
@@ -4477,10 +4494,9 @@ async fn a_node_none_of_whose_shards_open_does_not_start() {
     let dir = tempfile::tempdir().expect("temp dir");
     let shards = stopped_node_with_shards(dir.path(), 2).await;
     std::fs::write(shards[0].join("_registry.redb"), b"damaged").expect("damage");
-    let mut node = node_on(dir.path()).await.expect("one shard opens");
+    let node = node_on(dir.path()).await.expect("one shard opens");
     assert_eq!(node.shard_count(), 1);
-    node.shutdown_all_shards().await.expect("shutdown");
-    drop(node);
+    stop_for_a_restart(node, dir.path()).await;
 
     std::fs::write(shards[1].join("_registry.redb"), b"damaged").expect("damage");
     let err = node_on(dir.path())
