@@ -60,7 +60,7 @@ debugging; use the pipeline for releases.
 - **Usage**:
   ```bash
   ./scripts/build/docker-push.sh               # Build + push latest
-  ./scripts/build/docker-push.sh 0.3.11        # Build + push version tag
+  ./scripts/build/docker-push.sh 0.4.0         # Build + push version tag
   ./scripts/build/docker-push.sh --no-push     # Build both platforms, no push
   ```
 - **Audience**: DevOps, release engineers, CI/CD

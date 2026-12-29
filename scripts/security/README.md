@@ -63,7 +63,7 @@ Generates Software Bill of Materials (SBOM) in both SPDX and CycloneDX formats u
 ```bash
 # From Docker image (default) - outputs to scripts/security/
 ./scripts/security/generate-sbom.sh
-./scripts/security/generate-sbom.sh 0.3.11
+./scripts/security/generate-sbom.sh 0.4.0
 
 # From native binary (lists the file, not its Rust packages: the binary carries no list of them)
 ./scripts/security/generate-sbom.sh --native

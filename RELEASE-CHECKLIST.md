@@ -175,8 +175,10 @@ Signed off by:
 
 ## v0.4.0 — in preparation
 
-Prepared on 2026-12-28. The code checked is `77df240`; the commits after it change only the package
-suite (`a3e2ab0`), one test (`b070ce6`) and documents. Scope and state: ROADMAP, "Left before 0.4.0".
+Prepared on 2026-12-28, Windows on 2026-12-29. The code checked is `77df240`, on Windows `4228e65`. The
+commits between them change the package suite (`a3e2ab0`), tests (`b070ce6`, `4228e65`), documents and,
+for Windows alone, how it is built: the main thread's stack is 8 MiB, and the page files compiled in
+keep their line ends (`4228e65`). Scope and state: ROADMAP, "Left before 0.4.0".
 
 - `scripts/validate/deps.sh`: PASS, 9/9 (fmt, clippy, audit, deny). Two advisory exceptions, both
   review-by 2027-03-31: RUSTSEC-2024-0436 and RUSTSEC-2026-0543. rustc 1.99.1 in the tree and both
@@ -197,9 +199,15 @@ suite (`a3e2ab0`), one test (`b070ce6`) and documents. Scope and state: ROADMAP,
   (three each, accepted for `internal`).
 - CI on cameodb/cameodb: green at `a3e2ab0`. It failed once in the cycle, at `398649a`, on a test that
   read a counter too early; fixed in `b070ce6`.
+- Windows dry run, still numbered 0.3.11, on HPENVY, native, with `windows-release.ps1` at `4228e65`
+  (2026-12-29): preflight, build, test, validate and msi all PASS; `cargo test --workspace` 1,938
+  passed, one ignored (a measurement); `windows.ps1` 39/39. The first run, at `e5ae202`, failed 11
+  tests: the client's commands overflowed the 1 MiB main stack in a debug build, tests copied a redb
+  file that was open, and one read a script with Windows line ends. To run again at 0.4.0: the exe and
+  MSI of these runs carry 0.3.11 and are not to be staged.
 
-Not done yet: any Windows build or test since 0.3.11, the version, the staged builds and SBOMs, the
-signatures, the tag, the Docker image, the website, and the compatibility shard of step 12.
+Not done yet: the version, the staged builds and SBOMs, the Windows files at 0.4.0, the signatures, the
+tag, the Docker image, the website, and the compatibility shard of step 12.
 
 ## v0.3.11 — 2026-11-30
 

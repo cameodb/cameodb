@@ -25,10 +25,10 @@ Build multi-platform images (amd64 + arm64) and push to DockerHub:
 ./scripts/build/docker-push.sh
 
 # Build + push with version tag
-./scripts/build/docker-push.sh 0.3.11
+./scripts/build/docker-push.sh 0.4.0
 
 # Build only (no push) for testing
-./scripts/build/docker-push.sh 0.3.11 --no-push
+./scripts/build/docker-push.sh 0.4.0 --no-push
 ```
 
 **Prerequisites:**
@@ -74,7 +74,7 @@ brew install syft  # macOS
 ```bash
 # From Docker image (default)
 ./scripts/security/generate-sbom.sh                    # latest tag
-./scripts/security/generate-sbom.sh 0.3.11              # specific version
+./scripts/security/generate-sbom.sh 0.4.0               # specific version
 
 # From native binary (M1 Mac, Linux)
 cargo build --release
