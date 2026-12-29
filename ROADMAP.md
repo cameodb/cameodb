@@ -329,7 +329,7 @@ Checked against `git log 6221e97..00b4e4b` (110 commits) and the tree.
 - **Found by the checks of 2026-12-28:** [AA59](docs/ROADMAP-ARCHIVE.md#aa59--an-rpm-upgrade-replaces-an-edited-configuration), done the same day.
   Measuring [AA60](#aa60--a-file-that-grows-with-every-commit) led to [AA61](docs/ROADMAP-ARCHIVE.md#aa61--a-write-stream-wrote-400-documents-at-a-time), a write stream four times as fast, done that day too,
   and to [F14](#f14--a-write-flushed-to-a-log-its-pages-later), a log for the writes: the first large item after 0.4.0.
-- **Left before 0.4.0:** the release itself; AA19 to AA57, AA59, AA61 to AA65 and Z8 are done. Z6 and Z7 are not part of it.
+- **0.4.0 was released on 2026-12-29** (`v0.4.0` on `50fc663`): AA19 to AA57, AA59, AA61 to AA65 and Z8 are done. Z6 and Z7 are not part of it.
 - **Nothing else moved:** N11, the rest of N12–N17, O3, O5, OB27's `forget`, CH3, CH13–CH15, A1, A3, A5, A11, B1,
   B2, E2, E3, F3, F10, F12, R3, V2–V12, Z6, Z7, AA9, AA10 and AA13 stand as filed.
 

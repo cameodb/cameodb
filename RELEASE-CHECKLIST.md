@@ -175,7 +175,7 @@ Signed off by:
 
 <!-- Newest first. Append a filled-in template per release. -->
 
-## v0.4.0 — in preparation
+## v0.4.0 — 2026-12-29
 
 Prepared on 2026-12-28, Windows on 2026-12-29. The code checked is `77df240`, on Windows `0ad8731`. The
 commits between them change the package suite (`a3e2ab0`), tests (`b070ce6`, `4228e65`, `2d582d2`,
@@ -242,7 +242,17 @@ test, validate and msi PASS. `cargo test --workspace` 1,947 passed, none failed,
 measurement); validate 39/39. The files copied to the Mac pass the checks of the build stage: the hashes of
 `verify.json` are those of the exe and the MSI, the MSI records that exe, rustc 1.99.1, `cameodb 0.4.0`.
 
-Not done yet: the signatures, the tag, the Docker image and the website.
+Signed and published 2026-12-29 (every artifact has a `.bundle`): both SBOMs, the three Linux files, the
+Mac binary, and the Windows exe and MSI. All eight, downloaded from dl.cameodb.com, are byte for byte
+those of `dist/0.4.0/`; `SHA256SUMS`, each `.sha256` and each signature verify against the published
+`cosign.pub`. The 0.3.11 packages are gone from the site, which names 0.4.0 on every page and says in its
+FAQ that 0.3 cannot read upgraded data.
+
+- Tag `v0.4.0` on `50fc663`; `main` moved to `86e2b57`, two commits of this record later.
+- Docker: `cameodb/cameodb` and `goranc/cameodb`, `0.4.0` and `latest`, the same images; amd64 and arm64
+  start and report 0.4.0.
+- CI on `main`: green. The Windows workflow there had not finished when this was written.
+- No release post yet: the site's newest is that of 0.3.11.
 
 ## v0.3.11 — 2026-11-30
 
