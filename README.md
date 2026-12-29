@@ -1,6 +1,6 @@
 <div align="center">
   <h1>CameoDB</h1>
-  <p><strong>The Precision Layer between Data and AI</strong></p>
+  <p><strong>The engine built to connect your data to AI</strong></p>
   <p>An MCP search database: full-text, key-value and documents in one Rust binary.</p>
 
   [![Rust](https://img.shields.io/badge/rust-1.99.1_(pinned)-blue.svg)](https://www.rust-lang.org)
