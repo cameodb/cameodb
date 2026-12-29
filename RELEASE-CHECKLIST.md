@@ -251,7 +251,9 @@ FAQ that 0.3 cannot read upgraded data.
 - Tag `v0.4.0` on `50fc663`; `main` moved to `86e2b57`, two commits of this record later.
 - Docker: `cameodb/cameodb` and `goranc/cameodb`, `0.4.0` and `latest`, the same images; amd64 and arm64
   start and report 0.4.0.
-- CI on `main`: green. The Windows workflow there had not finished when this was written.
+- CI on `main` at `86e2b57`: green. The Windows workflow passed there and at `092c204`, the restart
+  test's fix: all five stages, validate 39 of 39. CI at `092c204` is green on `develop`; on `main` its
+  macOS job got no runner from GitHub and has to be run again.
 - No release post yet: the site's newest is that of 0.3.11.
 
 ## v0.3.11 — 2026-11-30
