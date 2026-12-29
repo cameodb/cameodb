@@ -12,7 +12,7 @@ docker pull cameodb/cameodb:0.4.0
 
 ## What it is
 
-CameoDB is an ACID document store and a full-text search engine in one Rust binary, with a web Studio for people and an MCP endpoint for agents.
+**The engine built to connect your data to AI.** CameoDB stores your data, indexes every field and controls who can read what, in one Rust binary. Your AI reaches it over MCP, and people through a web Studio.
 
 ```bash
 docker run -d --name cameodb \
