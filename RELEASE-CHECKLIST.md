@@ -237,7 +237,12 @@ On the staged files, built from the release commit `50fc663`, 2026-12-29:
   fails it every time. A restarted service is a new process and is not affected. To be fixed in the
   test after the release; it can fail a Windows run the same way.
 
-Not done yet: the Windows files at 0.4.0, the signatures, the tag, the Docker image and the website.
+Windows, `windows-release.ps1` on HPENVY at `50fc663`, clean tree, one run, 2026-12-29: preflight, build,
+test, validate and msi PASS. `cargo test --workspace` 1,947 passed, none failed, one ignored (a
+measurement); validate 39/39. The files copied to the Mac pass the checks of the build stage: the hashes of
+`verify.json` are those of the exe and the MSI, the MSI records that exe, rustc 1.99.1, `cameodb 0.4.0`.
+
+Not done yet: the signatures, the tag, the Docker image and the website.
 
 ## v0.3.11 — 2026-11-30
 
