@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **A modern books example.** `examples/data/books_modern.tsv.gz` holds 34,254 books up to 2026,
+  each with author, publication date and summary, and with genres, publisher, language, pages,
+  ISBN, series, setting, subjects, characters, awards and ratings where the sources state them. It
+  loads with `cameodb client data load`, or with `examples/ingest_books_modern.py`, which also
+  describes the fields for agents. `tools/books-dataset` builds it from Wikipedia, Wikidata and
+  Open Library. The examples README now names the licence of both book files, CC BY-SA.
+
 ## [0.4.0] - 2026-12-29
 
 **Upgrading from 0.3: the data directory is upgraded in place, and a 0.3 node cannot read it

@@ -1,0 +1,9 @@
+[project]
+name = "books-dataset"
+version = "0.1.0"
+description = "Builds the books example dataset from Wikipedia, Wikidata and Open Library"
+requires-python = ">=3.11"
+dependencies = ["mwparserfromhell>=0.6.6"]
+
+[tool.uv]
+package = false
