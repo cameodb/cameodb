@@ -49,7 +49,8 @@ box is a question that has not been answered, not a formality.
 6. **Review the advisory exceptions.** `deps.sh` fails once a `review-by` date in
    `deny.toml` has passed. Renewing one means checking for an upstream fix first, not
    moving the date.
-7. **Confirm the posture of the configs you ship or document.** Two files matter: the example
+7. **Confirm the posture of the configs you ship or document.** `build-mac-package.sh` checks the
+   Homebrew one, `crates/server/macos/cameodb.toml`. Two more matter: the example
    in the repo root, and `crates/server/cameodb.toml`, which is what both the DEB and the RPM
    install to `/etc/cameodb/cameodb.toml`.
    ```bash
@@ -89,8 +90,9 @@ box is a question that has not been answered, not a formality.
    scripts/release/publish.sh              # review the add/replace report
    scripts/release/publish.sh --commit
    ```
-10. **Commit the web project.** `publish.sh` only copies files; the `cameodb-web` checkout is
-    left dirty for review.
+10. **Commit the web project, then the Homebrew tap.** `publish.sh` only copies files; the
+    `cameodb-web` and `homebrew-tap` checkouts are left dirty for review. Push the tap once
+    `dl.cameodb.com` serves the new archive, then check it: `brew update && brew upgrade cameodb`.
 11. **Record the outcome below**, including anything skipped and why.
 12. **Test this release's compatibility, and record the result.** Generate a shard with the
     release build itself, from a worktree at the release commit, using the generator in

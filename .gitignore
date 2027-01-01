@@ -214,6 +214,7 @@ dev.toml
 cameodb.toml
 cameodb.yaml
 # …except the configs the packages install, which are sources: the .deb/.rpm ship the first,
-# the Windows installer the second, and a build fails without it.
+# the Windows installer the second, Homebrew the third, and a build fails without them.
 !crates/server/cameodb.toml
 !crates/server/windows/cameodb.toml
+!crates/server/macos/cameodb.toml

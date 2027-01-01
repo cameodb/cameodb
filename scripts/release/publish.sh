@@ -166,13 +166,29 @@ for f in "$DIST"/*.json "$SUMS" "$MANIFEST"; do
     if [ -f "$f.sha256" ]; then copy_one "$f.sha256" "$WEB_ROOT/$(basename "$f").sha256"; fi
 done
 
+# The Homebrew formula, into the tap's checkout: another repository again, left for review.
+FORMULA="$DIST/homebrew/cameodb.rb"
+if [ -f "$FORMULA" ]; then
+    section "Homebrew formula → $TAP_ROOT"
+    grep -q "sha256 \"$(shasum -a 256 "$DIST/mac/$(mac_archive_name)" | cut -d' ' -f1)\"" "$FORMULA" \
+        || die "$FORMULA does not name the staged $(mac_archive_name) — run scripts/build/build-mac-package.sh --release"
+    if [ -d "$TAP_ROOT" ]; then
+        copy_one "$FORMULA" "$TAP_ROOT/Formula/cameodb.rb"
+        info "push the tap only once the site serves $(mac_archive_name): until then an install fails"
+    else
+        warn "no checkout of cameodb/homebrew-tap there (override with CAMEODB_TAP=...) — formula not copied"
+    fi
+else
+    warn "no homebrew/cameodb.rb staged — Homebrew stays at the version it has"
+fi
+
 # Nothing is deleted unless asked: a published artifact may be linked from release notes, an
 # issue, or a user's script, and removing it on the strength of a version bump is not this
 # script's call. But version-stamped files from an earlier release do linger, so name them —
 # otherwise downloads/linux/ silently accumulates every version ever shipped.
 #
-# --prune is that ask. It removes the version-stamped packages of other releases (the .deb, .rpm
-# and .msi, with their .bundle and .sha256), and only those: the unstamped binaries, SBOMs,
+# --prune is that ask. It removes the version-stamped packages of other releases (the .deb, .rpm,
+# .msi and the Mac .tar.gz, with their .bundle and .sha256), and only those: the unstamped binaries, SBOMs,
 # SHA256SUMS, MANIFEST.txt and cosign.pub are never candidates. Each earlier release stays in
 # its own dist/<version>/ here. Like the copy, it is a dry run until --commit.
 stale="$(find "$WEB_ROOT" -type f \( -name 'cameodb[-_]*' \) ! -name "*${VERSION}*" 2>/dev/null | sort)"

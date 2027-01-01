@@ -923,24 +923,84 @@ then answer with documents missing and nothing to say so. To put it right, eithe
 A damaged file usually means a failing disk, a copy taken from a running node, or two processes on
 one data directory: find which before loading the data back.
 
-## 🍎 macOS: the binary
+## 🍎 macOS: Homebrew
 
-The macOS release is a single program, `mac/cameodb`, built for Apple Silicon (arm64) only.
-There is no installer and no service. Homebrew's `bin` (`$(brew --prefix)/bin`) is already on
-your `PATH`, so put the program there:
+On Apple Silicon, Homebrew installs CameoDB and runs it as a service under your own user:
+
+```bash
+brew install cameodb/tap/cameodb
+brew services start cameodb        # now, and at every login
+curl -s http://localhost:9480/_cluster/health
+```
+
+| | macOS | Linux packages |
+|---|---|---|
+| Program | `/opt/homebrew/bin/cameodb` | `/usr/local/bin/cameodb` |
+| Config | `/opt/homebrew/etc/cameodb/cameodb.toml` | `/etc/cameodb/cameodb.toml` |
+| Data | `/opt/homebrew/var/cameodb` | `/var/lib/cameodb` |
+| Logs | `/opt/homebrew/var/log/cameodb/cameodb.YYYY-MM-DD.log`, 14 days | the journal |
+| Key digests | `/opt/homebrew/etc/cameodb/keys` | `/etc/cameodb/keys` |
+| Runs as | you, from login | the `cameodb` user, from boot |
+| Service | `brew services`: started again 10 s after a failure | `cameodb.service`, `Restart=on-failure` |
+| Listens on | `127.0.0.1:9480`, profile `local` | `0.0.0.0:9480`, profile `internal` |
+
+Unlike the packages for servers, this node answers the Mac it runs on and nothing else. As there,
+nothing authenticates a caller until `[security]` is enabled.
+
+**The service.**
+
+```bash
+brew services info cameodb
+brew services stop cameodb         # the same graceful shutdown as Ctrl+C; it no longer starts at login
+brew services restart cameodb      # after a change to the config
+tail -f /opt/homebrew/var/log/cameodb/cameodb.$(date -u +%F).log      # the log's day is UTC
+```
+
+A node that fails to start says why in that log, including a config it refuses. What it says
+before the log is opened, such as a config that cannot be read at all, is in `service.log` beside it.
+launchd, which runs the service, was seen to allow a stop 60 seconds, less than the 120 the node may
+take; one cut short there is recovered at the next start, as after a crash, which `quick_repair` keeps
+short.
+
+**Configuration.** Edit the file, check it, restart:
+
+```bash
+cameodb check-config -c /opt/homebrew/etc/cameodb/cameodb.toml
+brew services restart cameodb
+```
+
+**Serving other machines.** Mint a key and enable `[security]` first (see
+[Securing a Deployment](#-securing-a-deployment)), then set `profile = "internal"` and
+`bind_address = "0.0.0.0"`. macOS asks whether to let the program accept connections if its
+firewall is on.
+
+**Offline commands** such as `compact` need the files to themselves, so stop the service first:
+
+```bash
+brew services stop cameodb
+cameodb compact -c /opt/homebrew/etc/cameodb/cameodb.toml --dry-run
+brew services start cameodb
+```
+
+**Upgrading.** `brew upgrade cameodb`, then `brew services restart cameodb`: the old version runs
+until the restart. An edited config is kept, and the new default is put beside it as
+`cameodb.toml.default`.
+
+**Uninstalling.** `brew services stop cameodb`, then `brew uninstall cameodb`. The config, data and
+logs stay; delete `cameodb` under `/opt/homebrew/etc`, `/opt/homebrew/var` and
+`/opt/homebrew/var/log` to remove everything.
+
+### The program alone
+
+The release also has the bare program, `mac/cameodb`, for a Mac without Homebrew or one that only
+runs the client. Put it in a directory of your own, and that on your `PATH` once:
 
 ```bash
 xattr -d com.apple.quarantine cameodb 2>/dev/null   # a browser download is quarantined; Gatekeeper refuses to run it
 chmod +x cameodb
-mv cameodb "$(brew --prefix)/bin/"
-which cameodb && cameodb --version
-```
-
-Without Homebrew, use `~/bin`, and add it to your `PATH` once:
-
-```bash
 mkdir -p ~/bin && mv cameodb ~/bin/
 echo 'export PATH="$HOME/bin:$PATH"' >> ~/.zshrc && exec zsh
+cameodb --version
 ```
 
 To upgrade, replace the file the same way. A binary you build from source can be linked into

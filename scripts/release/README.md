@@ -44,6 +44,8 @@ ROADMAP, the checklist) is not touched, and nor is `[Unreleased]`: that is a by-
 ```
 dist/0.3.0/
   mac/cameodb                       + .bundle .sha256    arm64, Apple Silicon only
+  mac/cameodb-0.3.0-arm64.tar.gz    + .bundle .sha256    the same binary with its config, for Homebrew
+  homebrew/cameodb.rb                                    the formula, for the tap's repository
   linux/cameodb                     + .bundle .sha256    static-pie musl x86_64
   linux/cameodb_0.3.0_amd64.deb     + .bundle .sha256
   linux/cameodb-0.3.0-1.x86_64.rpm  + .bundle .sha256
@@ -62,6 +64,11 @@ dist/0.3.0/
 macOS comes from `cargo build --release`; the stage asserts the result is `arm64` rather than
 trusting the host, because a wrong-architecture Mach-O fails at exec time with "bad CPU type"
 and no checksum or signature catches that.
+
+`scripts/build/build-mac-package.sh --release` then packages that binary for Homebrew, with the
+config and the licences, and writes the formula with the archive's URL and SHA-256 from the template
+`crates/server/macos/cameodb.rb`. Without `--release` it packages `target/release/cameodb`, with a
+formula that installs from this disk; its header has the commands to try that through `brew`.
 
 Linux goes through `scripts/build/build-musl.sh`, which runs
 `scripts/validate/artifact.sh` and exits non-zero on a hardening failure. **A release must use
@@ -174,10 +181,15 @@ one staged with `--allow-unhardened`, which the build stage records in `dist/<ve
 because an unhardened binary signs and checksums exactly as cleanly as a hardened one.
 
 Nothing is deleted by default: version-stamped files from earlier releases are listed as stale and
-left in place. `--prune` removes them: the `.deb`, `.rpm` and `.msi` of other versions, with their
+left in place. `--prune` removes them: the `.deb`, `.rpm`, `.msi` and Mac `.tar.gz` of other versions, with their
 `.bundle` and `.sha256`, and nothing else (the unstamped binaries, SBOMs, `SHA256SUMS`,
 `MANIFEST.txt` and `cosign.pub` are never candidates). It is a dry run until `--commit`, like the
 copy: `publish.sh --commit --prune`. Earlier releases stay in their own `dist/<version>/`.
+
+The formula goes into a checkout of [cameodb/homebrew-tap](https://github.com/cameodb/homebrew-tap), as
+`Formula/cameodb.rb`, under the same dry run. Commit and push it there **after** the site serves the new archive: it names that
+archive's URL and SHA-256, so until then an install fails. With `--prune`, push it soon after, since
+the formula users still have names the archive just removed.
 
 ## Environment
 
@@ -185,6 +197,7 @@ copy: `publish.sh --commit --prune`. Earlier releases stay in their own `dist/<v
 |---|---|---|
 | `CAMEODB_VERSION` | from `crates/*/Cargo.toml` | override for a test run |
 | `CAMEODB_WEB` | `/Users/gc/code/cameodb-web/public/downloads` | publish target |
+| `CAMEODB_TAP` | `homebrew-tap` beside this checkout | the tap's checkout, for the formula |
 | `COSIGN_KEY` | `~/.cosign/cosign.key` | signing key |
 | `COSIGN_PUB` | `$CAMEODB_WEB/cosign.pub` | key signatures are verified against |
 | `COSIGN_PUB_URL` | `https://dl.cameodb.com/cosign.pub` | public URL for that key, named in `MANIFEST.txt` |

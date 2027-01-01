@@ -352,6 +352,7 @@ max_response_bytes = 16777216
     const SHIPPED_CONFIGS: &[&str] = &[
         "cameodb.toml",
         "windows/cameodb.toml",
+        "macos/cameodb.toml",
         "../../cameodb.example.toml",
         "../../docker/cameodb-docker.toml",
     ];

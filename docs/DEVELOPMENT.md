@@ -243,8 +243,9 @@ which cameodb && cameodb --version
 The link follows the build. Every `cargo build --release` updates what it points to, so there is
 nothing to reinstall. `cargo clean` leaves it pointing at nothing until the next build.
 Homebrew does not manage the file, so `brew upgrade` and `brew cleanup` leave it alone.
-`rm "$(brew --prefix)/bin/cameodb"` removes it. To install a downloaded release instead, see
-[DEPLOYMENT.md](DEPLOYMENT.md#-macos-the-binary).
+`rm "$(brew --prefix)/bin/cameodb"` removes it. The Homebrew formula puts its own link at that same
+path: to have a release installed and run as a service instead, remove yours first, then see
+[DEPLOYMENT.md](DEPLOYMENT.md#-macos-homebrew).
 
 ## Where macOS differs from where it runs
 

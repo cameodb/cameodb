@@ -5,6 +5,8 @@
 #
 # What gets built here:
 #   mac/cameodb                     native host build (Apple Silicon)
+#   mac/cameodb-<v>-arm64.tar.gz    the same binary with its config, for Homebrew
+#   homebrew/cameodb.rb             the formula that installs that archive
 #   linux/cameodb                   static musl, via scripts/build/build-musl.sh
 #   linux/cameodb_<v>_<arch>.deb    packaged from the binary above — not rebuilt
 #   linux/cameodb-<v>-1.<arch>.rpm  packaged from the binary above — not rebuilt
@@ -103,6 +105,7 @@ esac
 ok "runs: $mac_reported"
 
 cp "$MAC_BIN" "$DIST/mac/cameodb"
+scripts/build/build-mac-package.sh --release
 
 # ---------------------------------------------------------------- Linux (static musl)
 

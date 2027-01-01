@@ -16,6 +16,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   describes the fields for agents. `tools/books-dataset` builds it from Wikipedia, Wikidata and
   Open Library. The examples README now names the licence of both book files, CC BY-SA.
 
+- **Homebrew installs CameoDB on macOS.** `brew install cameodb/tap/cameodb` puts the program, a
+  config and its directories in place on Apple Silicon, and `brew services start cameodb` runs it
+  at login, started again after a failure. The config it installs keeps the node to the Mac it runs
+  on: profile `local`, on `127.0.0.1`. An upgrade keeps an edited config. See DEPLOYMENT, "macOS:
+  Homebrew".
+
 ### Fixed
 
 - **A node no longer runs out of open files after a few indexes.** It ran under the limit it was

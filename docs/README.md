@@ -7,7 +7,7 @@ write that belongs to another node, and a search that every node answers.
 |---|---|
 | [API_REFERENCE.md](API_REFERENCE.md) | Every HTTP route: documents, search, schema, keys and tenants, admin, health |
 | [CONFIGURATION.md](CONFIGURATION.md) | `cameodb.toml`, the command-line and environment overrides, and the limits |
-| [DEPLOYMENT.md](DEPLOYMENT.md) | Docker, the DEB/RPM/MSI packages, clusters, and key provisioning |
+| [DEPLOYMENT.md](DEPLOYMENT.md) | Docker, the DEB/RPM/MSI packages, Homebrew, clusters, and key provisioning |
 | [MCP.md](MCP.md) | The Model Context Protocol surface for agents; the tool reference is [crates/mcp/README.md](../crates/mcp/README.md) |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | The design: hybrid shards, the actors, the cluster |
 | [ADR.md](ADR.md) | Architecture decisions, with the alternatives turned down |

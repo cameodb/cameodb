@@ -62,6 +62,10 @@ COSIGN_PUB="${COSIGN_PUB:-$WEB_ROOT/cosign.pub}"
 # path: a reader of MANIFEST.txt is on their own machine, so a path under /Users/ is both
 # unusable to them and a disclosure of the maintainer's layout.
 COSIGN_PUB_URL="${COSIGN_PUB_URL:-https://dl.cameodb.com/cosign.pub}"
+# Where $WEB_ROOT is served from, for the Homebrew formula, which names its archive by URL.
+DOWNLOAD_URL="https://dl.cameodb.com"
+# The checkout of cameodb/homebrew-tap that publish.sh copies the formula into.
+TAP_ROOT="${CAMEODB_TAP:-$(dirname "$PROJECT_ROOT")/homebrew-tap}"
 
 # Linux architectures to build. x86_64 alone by default: that is what
 # downloads/linux/ currently publishes, and adding a second arch changes public filenames.
@@ -80,6 +84,10 @@ linux_bin_name() {
     [ "$1" = "$PRIMARY_ARCH" ] && { echo cameodb; return; }
     echo "cameodb-$1"
 }
+
+# The archive Homebrew installs from. Version-stamped, unlike mac/cameodb beside it: a formula
+# records a SHA-256, which a file replaced at every release stops matching.
+mac_archive_name() { echo "cameodb-$VERSION-arm64.tar.gz"; }
 
 require_tool() {
     command -v "$1" > /dev/null 2>&1 || die "$1 not installed${2:+ — $2}"
@@ -112,10 +120,12 @@ usage() {
 # extension rather than by trying to remember what was added when.
 # windows-verify/ is the Windows machine's record of its own run. build.sh reads it; it is not a
 # download, so it is neither signed, hashed nor listed in the manifest, and publish.sh never copies it.
+# homebrew/ holds the formula, which goes to the tap's repository and not to the download site.
 staged_artifacts() {
     [ -d "$DIST" ] || return 0
     find "$DIST" -type f \
         ! -path "$DIST/windows-verify/*" \
+        ! -path "$DIST/homebrew/*" \
         ! -name '*.bundle' \
         ! -name '*.sha256' \
         ! -name 'SHA256SUMS' \

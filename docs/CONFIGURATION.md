@@ -354,7 +354,7 @@ label = "cameo-node-01"
 
 Where the log goes besides standard output, and what is in it. Under systemd, standard output
 is the journal and nothing here is needed. A Windows service has no standard output, so there
-the log file is the only log; the MSI's config sets it.
+the log file is the only log; the MSI's config sets it, and so does Homebrew's on macOS.
 
 ```toml
 [logging]
