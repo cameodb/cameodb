@@ -92,6 +92,11 @@ tikv-jemalloc-sys = { version = "0.7", features = ["unprefixed_malloc_on_support
 tikv-jemallocator = { version = "0.7", features = ["stats"] }
 tikv-jemalloc-sys = { version = "0.7", features = ["stats"] }
 
+# The open-files limit, raised at startup (open_files.rs): safe calls, and already built for fs4
+# and tempfile.
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", features = ["process"] }
+
 # `cameodb service run`: the node as a Windows service, answering the service control manager.
 [target.'cfg(windows)'.dependencies]
 windows-service = "0.8"

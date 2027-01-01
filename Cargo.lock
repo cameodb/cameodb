@@ -4310,6 +4310,7 @@ dependencies = [
  "rcgen",
  "redb",
  "reqwest",
+ "rustix",
  "rustls",
  "serde",
  "serde-saphyr",

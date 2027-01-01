@@ -27,6 +27,8 @@ mod mcp;
 mod migrate;
 mod node;
 mod oauth;
+#[cfg(unix)]
+mod open_files;
 mod posture;
 mod query;
 mod ratelimit;
@@ -129,6 +131,11 @@ fn main() -> Result<()> {
     if args.get(1).map(String::as_str) == Some("service") {
         return service::run(&args[0], &args[2..]);
     }
+
+    // Before the runtime, which opens files of its own: the node, and `compact` and `migrate`,
+    // keep several open for every index.
+    #[cfg(unix)]
+    open_files::raise();
 
     runtime()?.block_on(run(args))
 }
@@ -520,6 +527,9 @@ async fn run(args: Vec<String>) -> Result<()> {
         tracing::error!("Refusing to start: {e:#}");
         return Err(e);
     }
+
+    #[cfg(unix)]
+    open_files::report();
 
     // Every data directory claimed before anything in it is read — node_identity.json, a store,
     // metadata.redb. redb's own locks do not cross a container's bind mount, and the port is

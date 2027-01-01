@@ -16,6 +16,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   describes the fields for agents. `tools/books-dataset` builds it from Wikipedia, Wikidata and
   Open Library. The examples README now names the licence of both book files, CC BY-SA.
 
+### Fixed
+
+- **A node no longer runs out of open files after a few indexes.** It ran under the limit it was
+  started with, which is 256 for a service on macOS: there, writes failed with "Too many open
+  files" from the tenth index on. It now raises the limit to the highest the system lets it have,
+  at startup, as do `compact` and `migrate`. This concerns Linux too, where systemd starts a
+  service at 1,024. The node logs its limit, with a warning when that is under 4,096.
+
 ## [0.4.0] - 2026-12-29
 
 **Upgrading from 0.3: the data directory is upgraded in place, and a 0.3 node cannot read it
